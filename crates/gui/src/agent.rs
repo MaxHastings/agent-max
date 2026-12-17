@@ -95,6 +95,16 @@ impl Agent {
         });
     }
 
+    /// Forward one line of typed text to the workspace terminal's shell: the agent
+    /// spawns the shell on the first line, announced by `terminal_started`, and writes the
+    /// line to its stdin over the PTY. The screen the shell draws comes back as
+    /// `terminal_output`, and its exit as `terminal_exited`.
+    /// The text is written to the shell exactly as given, so the caller carries the line's
+    /// newline: a shell runs a command only once its stdin sees one.
+    pub fn terminal_input(&self, text: &str) {
+        let _ = self.requests.send(Request::TerminalInput { text: text.to_string() });
+    }
+
     /// so the agent also exits if it never answers the shutdown.
     pub fn shutdown(&self) {
         let _ = self.requests.send(Request::Shutdown);
@@ -406,6 +416,20 @@ mod tests {
         let written = String::from_utf8(written).unwrap();
         let lines: Vec<&str> = written.lines().collect();
         assert_eq!(lines, [r#"{"type":"set_settings","base_url":"http://127.0.0.1:8080/v1","model":"strata-local"}"#]);
+    }
+
+    #[test]
+    fn typed_terminal_text_is_written_as_ndjson_with_its_newline() {
+        let (requests, receiver) = mpsc::channel();
+        requests.send(Request::TerminalInput { text: "printf hi\n".to_string() }).unwrap();
+        drop(requests);
+
+        let mut written: Vec<u8> = Vec::new();
+        write_requests(&mut written, receiver);
+
+        let written = String::from_utf8(written).unwrap();
+        let lines: Vec<&str> = written.lines().collect();
+        assert_eq!(lines, [r#"{"type":"terminal_input","text":"printf hi\n"}"#]);
     }
 
     #[test]

@@ -51,52 +51,58 @@ const DOCUMENT_TAIL: &str = concat!(
     "}\n",
     "window.scrollTo(0, document.body.scrollHeight)\n",
     "</script>\n</body>\n</html>\n");
-/// The pane's stylesheet: markdown elements get real typography, the non-assistant
-/// rows get a quiet monospace line each, and pre-wrapping keeps multi-line tool
+/// The pane's stylesheet, in one dark palette: markdown elements get real typography, the
+/// non-assistant rows get a quiet monospace line each, and pre-wrapping keeps multi-line tool
 /// output readable without inserting `<br>` tags.
+///
+/// Every surface here is dark, matching the dark AppKit appearance the window is launched in
+/// (`NSAppearanceNameDarkAqua`), so the pane and the native widgets around it agree on one
+/// surface: a base `#14161a` page, raised `#1b1f26` panels, `#232932` fills, `#2b3038` borders,
+/// `#d7dce3` text, and `#8b949e` quiet text. `crates/gui/tests/dark_surface.rs` fails if a
+/// light-surface colour comes back.
 const STYLE: &str = concat!(
-    "body{font:13px -apple-system,system-ui,sans-serif;margin:8px;color:#1c1c1e;}",
-    ".prompt{font-weight:600;margin:10px 0 2px;}",
+    "body{font:13px -apple-system,system-ui,sans-serif;margin:8px;color:#d7dce3;background:#14161a;}",
+    ".prompt{font-weight:600;margin:10px 0 2px;color:#eef1f5;}",
     ".config,.direction{margin:2px 0;}",
     // The Decision Card: the question, the detail the operator decides on, and either the
     // buttons that answer it or the answer that was recorded.
-    ".card{margin:6px 0 10px;border:1px solid #e3e3e6;border-radius:8px;padding:10px 12px;background:#fafafa;}",
+    ".card{margin:6px 0 10px;border:1px solid #2b3038;border-radius:8px;padding:10px 12px;background:#1b1f26;}",
     ".card-title{font-weight:600;margin:0 0 4px;}",
-    ".card-body{margin:0 0 8px;color:#3c3c43;white-space:pre-wrap;word-break:break-word;}",
+    ".card-body{margin:0 0 8px;color:#9aa3af;white-space:pre-wrap;word-break:break-word;}",
     ".card-buttons{display:flex;gap:8px;margin:0;}",
     ".card-button{font:12px -apple-system,system-ui,sans-serif;padding:4px 12px;",
-        "border-radius:6px;border:1px solid #d2d2d6;background:#ffffff;color:#1c1c1e;cursor:pointer;}",
-    ".card-button:hover{background:#f2f2f4;}",
+        "border-radius:6px;border:1px solid #39414c;background:#232932;color:#d7dce3;cursor:pointer;}",
+    ".card-button:hover{background:#2c333d;}",
     ".card-button:disabled{opacity:0.5;cursor:default;}",
-    ".card-button[data-choice=accept],.card-button[data-choice=allow]{border-color:#0b6b2c;",
-        "color:#0b6b2c;font-weight:600;}",
-    ".card-answer{margin:0;color:#6e6e73;font-size:12px;}",
-    ".failure{color:#b00020;margin:2px 0;}",
-    ".cancelled{color:#6e6e73;margin:2px 0;}",
-    ".meta{color:#6e6e73;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;",
+    ".card-button[data-choice=accept],.card-button[data-choice=allow]{border-color:#3fb950;",
+        "color:#3fb950;font-weight:600;}",
+    ".card-answer{margin:0;color:#8b949e;font-size:12px;}",
+    ".failure{color:#f85149;margin:2px 0;}",
+    ".cancelled{color:#8b949e;margin:2px 0;}",
+    ".meta{color:#8b949e;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;",
     "font-size:12px;white-space:pre-wrap;word-break:break-word;margin:2px 0;}",
     ".assistant{margin:6px 0 10px;}",
     ".assistant h1,.assistant h2,.assistant h3{margin:10px 0 6px;line-height:1.25;}",
     ".assistant h1{font-size:19px;}.assistant h2{font-size:16px;}.assistant h3{font-size:14px;}",
     ".assistant p{margin:6px 0;}",
     ".assistant code{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px;",
-    "background:#f2f2f4;border-radius:4px;padding:1px 4px;}",
-    ".assistant pre{background:#f2f2f4;border-radius:6px;padding:8px 10px;overflow-x:auto;",
+    "background:#232932;border-radius:4px;padding:1px 4px;}",
+    ".assistant pre{background:#1b1f26;border-radius:6px;padding:8px 10px;overflow-x:auto;",
     "white-space:pre;}",
     ".assistant pre code{background:none;padding:0;}",
     ".assistant ul,.assistant ol{margin:6px 0;padding-left:22px;}",
     // The diff review: one column of full-width rows, each tinted by what happened to it,
     // wrapped rather than scrolled sideways so the pane stays single-column.
-    ".diff{margin:6px 0 10px;border:1px solid #e3e3e6;border-radius:6px;overflow:hidden;}",
+    ".diff{margin:6px 0 10px;border:1px solid #2b3038;border-radius:6px;overflow:hidden;}",
     ".diff-path{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px;",
-        "font-weight:600;margin:0;padding:6px 10px;background:#f2f2f4;}",
+        "font-weight:600;margin:0;padding:6px 10px;background:#232932;}",
     ".diff-line{display:block;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px;",
         "line-height:1.45;white-space:pre-wrap;word-break:break-word;padding:0 10px;min-height:1.45em;}",
-    ".diff-add{background:#e6f4ea;color:#0b6b2c;}",
-    ".diff-del{background:#fce8e6;color:#a11c14;}",
-    ".diff-hunk{background:#f7f7f8;color:#6e6e73;}",
-    ".diff-label{color:#6e6e73;}",
-    ".diff-ctx{color:#1c1c1e;}",
+    ".diff-add{background:#12261a;color:#3fb950;}",
+    ".diff-del{background:#2a1417;color:#f85149;}",
+    ".diff-hunk{background:#1c2129;color:#8b949e;}",
+    ".diff-label{color:#8b949e;}",
+    ".diff-ctx{color:#d7dce3;}",
 );
 
 /// The whole transcript as one HTML document, oldest row first. The rows sit inside

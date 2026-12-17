@@ -15,3 +15,4 @@ futures-util = { version = "0.3", default-features = false }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream"] }
 similar = { version = "2.7", default-features = false, features = ["text"] }
 tokio = { version = "1", features = ["rt", "net", "time"] }
+portable-pty = "0.8"

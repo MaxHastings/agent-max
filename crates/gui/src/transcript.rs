@@ -129,6 +129,10 @@ impl Transcript {
 
             // Its own row too: a cancellation is not a failure.
             Event::TurnCancelled { .. } => self.rows.push(Row::Cancelled),
+
+            // The terminal's events belong to the terminal pane, not the chat transcript:
+            // the pane has none yet, so they are ignored here.
+            Event::TerminalStarted | Event::TerminalOutput { .. } | Event::TerminalExited { .. } => {}
         }
     }
 

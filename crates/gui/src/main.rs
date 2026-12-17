@@ -11,6 +11,10 @@
 //! Later repaints patch that pane instead of reloading it: `markdown::update` names only the rows
 //! that changed or arrived, so a streaming reply never disturbs a pending Decision Card, and the
 //! pane sticks to the bottom only when the operator was already there.
+//! Under the transcript sits the terminal: a line typed to the workspace shell goes out as
+//! `terminal_input`, and the rendered screen the agent reports as `terminal_output` is painted in
+//! its own `WKWebView` pane by `gui::terminal` — escaped monospace HTML, so shell output is text
+//! and never markup. A screen that did not change asks the pane for nothing.
 //! A destructive tool call is gated per call, and a task proposal is gated the same way,
 //! both as Decision Cards in the transcript rather than modal dialogs: an
 //! `approval_request` renders an Allow/Deny card and a `proposal` an Accept/Decline one.
@@ -25,6 +29,9 @@
 //! current child down, respawns it with that directory as its working directory, and clears the
 //! transcript, the thread sidebar, and the direction and provider-settings fields, so the window
 //! shows what that workspace holds rather than what the last one did.
+//! The whole window is dark: the app's appearance is forced to `NSAppearanceNameDarkAqua` at
+//! launch, and `markdown` and `terminal` paint their panes in the same dark palette, so the native
+//! chrome, the transcript, and the terminal read as one surface on a light-mode Mac too.
 //!
 //! Agent events arrive from the child's stdout reader thread and are drained onto the
 //! main thread by a timer. At launch the transcript is
@@ -40,9 +47,10 @@ use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, ProtocolObject};
 use objc2::{define_class, msg_send, sel, DefinedClass, MainThreadOnly};
 use objc2_app_kit::{
-    NSApplication, NSApplicationActivationPolicy, NSApplicationDelegate, NSAutoresizingMaskOptions,
-    NSBackingStoreType, NSButton, NSModalResponse, NSModalResponseOK, NSOpenPanel, NSTextField,
-    NSWindow, NSWindowDelegate, NSWindowStyleMask,
+    NSAppearance, NSApplication, NSApplicationActivationPolicy, NSApplicationDelegate,
+    NSAppearanceNameDarkAqua, NSAutoresizingMaskOptions, NSBackingStoreType, NSButton,
+    NSModalResponse, NSModalResponseOK, NSOpenPanel, NSTextField, NSWindow, NSWindowDelegate,
+    NSWindowStyleMask,
 };
 use objc2_web_kit::{
     WKScriptMessage, WKScriptMessageHandler, WKUserContentController, WKWebView, WKWebViewConfiguration,
@@ -52,7 +60,7 @@ use objc2_foundation::{
     NSRect, NSString, NSSize, NSTimer,
 };
 
-use gui::{agent, build, maintain, markdown, session, transcript};
+use gui::{agent, build, maintain, markdown, session, terminal, transcript};
 use protocol::Event;
 
 /// How often the main thread drains agent updates off the channel.
@@ -62,6 +70,19 @@ fn main() {
     let mtm = MainThreadMarker::new().expect("the GUI must run on the main thread");
 
     let app = NSApplication::sharedApplication(mtm);
+
+    // Dark end to end: the app is forced to the dark appearance rather than left to the
+    // system setting, so the native window chrome, buttons, fields, and the open panel sit on
+    // the same dark surface the transcript and terminal panes are painted in, even on a Mac
+    // set to light. Nothing here can silently fall back: AppKit defines this name, so a
+    // `None` means the appearance is unavailable and the launch stops loudly instead of
+    // showing light native widgets around dark panes.
+    // SAFETY: `NSAppearanceNameDarkAqua` is an AppKit constant: it is only read here, never
+    // written, and AppKit owns it for the life of the process.
+    let appearance = unsafe { NSAppearance::appearanceNamed(&NSAppearanceNameDarkAqua) }
+        .expect("AppKit must know the dark appearance name");
+    app.setAppearance(Some(&appearance));
+
     let delegate = AppDelegate::new(mtm);
     app.setDelegate(Some(ProtocolObject::from_ref(&*delegate)));
 
@@ -75,6 +96,13 @@ struct UiState {
     /// What the transcript pane was last painted with, so the next repaint names only the
     /// rows that changed or arrived instead of reloading the whole document.
     painted: markdown::Painted,
+    /// What the terminal pane was last given: the batch it already shows, so a screen that
+    /// did not change asks the pane for nothing.
+    terminal_painted: terminal::Painted,
+    /// The batch the shell last drew, which is what the terminal pane is caught up with on
+    /// the next repaint: kept apart from what the pane shows so a batch that arrived while
+    /// the pane was still loading is not lost.
+    terminal_batch: Option<String>,
     /// The agent child process, once it is up.
     /// The workspace root the agent child was started in: the directory its session logs
     /// and tool paths resolve against. The launch's directory, or the one an
@@ -97,8 +125,13 @@ struct DelegateIvars {
     /// The transcript pane: a web view showing every row, with assistant text rendered
     /// as markdown by `gui::markdown`.
     transcript_view: OnceCell<Retained<WKWebView>>,
+    /// The terminal pane: a web view showing the workspace shell's rendered screen as
+    /// escaped monospace HTML, painted by `gui::terminal`.
+    terminal_view: OnceCell<Retained<WKWebView>>,
     status_label: OnceCell<Retained<NSTextField>>,
     prompt_field: OnceCell<Retained<NSTextField>>,
+    /// The terminal field: the line the Run button forwards to the workspace shell.
+    terminal_field: OnceCell<Retained<NSTextField>>,
     /// The direction field: the text the Save button persists as the workspace direction.
     direction_field: OnceCell<Retained<NSTextField>>,
     /// The base-URL field: the endpoint the Save settings button persists for this workspace.
@@ -383,6 +416,39 @@ define_class!(
             render(self);
         }
 
+        /// The terminal field or its Run button fired: send the typed line to the workspace
+        /// shell. The agent spawns the shell on the first line, announced by
+        /// `terminal_started`, and every batch it draws comes back as `terminal_output`, which
+        /// the terminal pane paints. The line is sent with its newline, since a shell runs a
+        /// command only once its stdin sees one.
+        // SAFETY: The signature is correct.
+        #[unsafe(method(sendTerminalInput:))]
+        fn send_terminal_input(&self, _sender: &AnyObject) {
+            let ivars = self.ivars();
+            let Some(field) = ivars.terminal_field.get() else {
+                return;
+            };
+
+            // The line exactly as typed: trailing spaces matter to a shell, so only the
+            // missing newline is added.
+            let line = field.stringValue().to_string();
+            if line.is_empty() {
+                return;
+            }
+            let line = if line.ends_with('\n') { line } else { format!("{line}\n") };
+
+            let mut state = ivars.state.borrow_mut();
+            match state.agent.clone() {
+                Some(handle) => {
+                    handle.terminal_input(&line);
+                    field.setStringValue(ns_string!(""));
+                }
+                None => state.status = Some("the agent process is not running".to_string()),
+            }
+            drop(state);
+            render(self);
+        }
+
         /// Drain the agent's updates off the channel and repaint what changed.
         // SAFETY: The signature is correct.
         #[unsafe(method(drainUpdates:))]
@@ -443,6 +509,20 @@ define_class!(
                                 } else {
                                     format!("changed files: {}", files.join(", "))
                                 });
+                            }
+
+                            // The workspace terminal's own traffic: the shell is running,
+                            // its rendered screen has changed, or it is gone. None of these
+                            // are transcript rows — the screen belongs to the terminal pane,
+                            // which `render` catches up with from `state.terminal_batch`.
+                            Event::TerminalStarted => {
+                                state.status = Some("terminal started".to_string());
+                            }
+                            Event::TerminalOutput { text } => {
+                                state.terminal_batch = Some(text.clone());
+                            }
+                            Event::TerminalExited { code } => {
+                                state.status = Some(format!("terminal exited ({code})"));
                             }
 
                             _ => state.transcript.apply(&event),
@@ -573,7 +653,7 @@ fn build_window(delegate: &AppDelegate) {
     let window = unsafe {
         NSWindow::initWithContentRect_styleMask_backing_defer(
             NSWindow::alloc(mtm),
-            NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(760.0, 560.0)),
+            NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(760.0, 760.0)),
             NSWindowStyleMask::Titled
                 | NSWindowStyleMask::Closable
                 | NSWindowStyleMask::Miniaturizable
@@ -606,13 +686,13 @@ fn build_window(delegate: &AppDelegate) {
             &NSString::from_str(DECISION_HANDLER),
         );
     };
-    // Shortened on the left for the thread sidebar and below by the direction and
-    // provider-settings rows, so nothing overlaps.
+    // Shortened on the left for the thread sidebar, and below by the terminal pane and the
+    // terminal, direction, and provider-settings rows, so nothing overlaps.
     // SAFETY: The signature of `WKWebView`'s designated initializer is correct.
     let transcript_view = unsafe {
         WKWebView::initWithFrame_configuration(
             WKWebView::alloc(mtm),
-            NSRect::new(NSPoint::new(200.0, 104.0), NSSize::new(560.0, 432.0)),
+            NSRect::new(NSPoint::new(200.0, 304.0), NSSize::new(560.0, 432.0)),
             &configuration,
         )
     };
@@ -621,9 +701,26 @@ fn build_window(delegate: &AppDelegate) {
     );
     content.addSubview(&transcript_view);
 
+    // The terminal pane: a second web view under the transcript, showing the workspace
+    // shell's rendered screen. `gui::terminal` escapes each `terminal_output` batch into
+    // monospace HTML, so the pane carries no scripts of its own and shell output can never
+    // run here. It needs no message handler: the operator types with the field below it.
+    // SAFETY: The signature of `WKWebView`'s designated initializer is correct.
+    let terminal_view = unsafe {
+        WKWebView::initWithFrame_configuration(
+            WKWebView::alloc(mtm),
+            NSRect::new(NSPoint::new(200.0, 134.0), NSSize::new(560.0, 162.0)),
+            &configuration,
+        )
+    };
+    terminal_view.setAutoresizingMask(
+        NSAutoresizingMaskOptions::ViewWidthSizable | NSAutoresizingMaskOptions::ViewHeightSizable,
+    );
+    content.addSubview(&terminal_view);
+
     // The status line: empty until the agent has something to report.
     let status_label = NSTextField::labelWithString(ns_string!(""), mtm);
-    status_label.setFrame(NSRect::new(NSPoint::new(200.0, 540.0), NSSize::new(548.0, 16.0)));
+    status_label.setFrame(NSRect::new(NSPoint::new(200.0, 740.0), NSSize::new(548.0, 16.0)));
     status_label.setAutoresizingMask(NSAutoresizingMaskOptions::ViewWidthSizable);
     content.addSubview(&status_label);
 
@@ -640,13 +737,13 @@ fn build_window(delegate: &AppDelegate) {
             mtm,
         )
     };
-    open_workspace_button.setFrame(NSRect::new(NSPoint::new(8.0, 532.0), NSSize::new(176.0, 24.0)));
+    open_workspace_button.setFrame(NSRect::new(NSPoint::new(8.0, 732.0), NSSize::new(176.0, 24.0)));
     content.addSubview(&open_workspace_button);
 
     // The thread sidebar's header: one button per session directory sits under it,
     // repainted by `rebuild_session_sidebar` whenever the session list changes.
     let threads_label = NSTextField::labelWithString(ns_string!("Threads"), mtm);
-    threads_label.setFrame(NSRect::new(NSPoint::new(12.0, 514.0), NSSize::new(176.0, 16.0)));
+    threads_label.setFrame(NSRect::new(NSPoint::new(12.0, 714.0), NSSize::new(176.0, 16.0)));
     content.addSubview(&threads_label);
 
     // The prompt field: Enter fires the same action as the Send button.
@@ -740,15 +837,47 @@ fn build_window(delegate: &AppDelegate) {
     new_session_button.setFrame(NSRect::new(NSPoint::new(492.0, 10.0), NSSize::new(124.0, 28.0)));
     content.addSubview(&new_session_button);
 
+    // The terminal row: one line typed to the workspace shell, sent by the Run button or by
+    // Return. The agent spawns the shell on the first line, announced by `terminal_started`,
+    // and every batch it draws comes back as `terminal_output`, painted in the pane above.
+    let terminal_field = NSTextField::new(mtm);
+    terminal_field.setEditable(true);
+    terminal_field.setBezeled(true);
+    terminal_field.setBordered(true);
+    terminal_field.setDrawsBackground(true);
+    terminal_field.setPlaceholderString(Some(ns_string!("Run a command in this workspace's shell…")));
+    // Narrowed to leave room for the Run button beside it.
+    terminal_field.setFrame(NSRect::new(NSPoint::new(12.0, 42.0), NSSize::new(556.0, 24.0)));
+    terminal_field.setAutoresizingMask(NSAutoresizingMaskOptions::ViewWidthSizable);
+    // SAFETY: The delegate implements `sendTerminalInput:`.
+    unsafe {
+        terminal_field.setTarget(Some(target));
+        terminal_field.setAction(Some(sel!(sendTerminalInput:)));
+    }
+    content.addSubview(&terminal_field);
+
+    // The Run button: the typed line goes to the shell as `terminal_input`.
+    // SAFETY: The delegate implements `sendTerminalInput:`.
+    let run_button = unsafe {
+        NSButton::buttonWithTitle_target_action(
+            ns_string!("Run"),
+            Some(target),
+            Some(sel!(sendTerminalInput:)),
+            mtm,
+        )
+    };
+    run_button.setFrame(NSRect::new(NSPoint::new(580.0, 40.0), NSSize::new(172.0, 28.0)));
+    content.addSubview(&run_button);
+
     // The direction row: the workspace's standing instructions, edited here and saved
-    // above the prompt row. Save fires `saveDirection:`, which sends `set_direction`.
+    // above the terminal row. Save fires `saveDirection:`, which sends `set_direction`.
     let direction_field = NSTextField::new(mtm);
     direction_field.setEditable(true);
     direction_field.setBezeled(true);
     direction_field.setBordered(true);
     direction_field.setDrawsBackground(true);
     direction_field.setPlaceholderString(Some(ns_string!("Direction for this workspace (saved to .pi/direction.md)")));
-    direction_field.setFrame(NSRect::new(NSPoint::new(12.0, 44.0), NSSize::new(620.0, 24.0)));
+    direction_field.setFrame(NSRect::new(NSPoint::new(12.0, 74.0), NSSize::new(620.0, 24.0)));
     direction_field.setAutoresizingMask(NSAutoresizingMaskOptions::ViewWidthSizable);
     // SAFETY: The delegate implements `saveDirection:`.
     unsafe {
@@ -768,7 +897,7 @@ fn build_window(delegate: &AppDelegate) {
             mtm,
         )
     };
-    save_direction_button.setFrame(NSRect::new(NSPoint::new(640.0, 42.0), NSSize::new(108.0, 28.0)));
+    save_direction_button.setFrame(NSRect::new(NSPoint::new(640.0, 72.0), NSSize::new(108.0, 28.0)));
     content.addSubview(&save_direction_button);
 
     // The provider-settings row: this workspace's endpoint and model, edited here and saved
@@ -780,7 +909,7 @@ fn build_window(delegate: &AppDelegate) {
     base_url_field.setBordered(true);
     base_url_field.setDrawsBackground(true);
     base_url_field.setPlaceholderString(Some(ns_string!("Provider base URL (saved to .pi/settings.json)")));
-    base_url_field.setFrame(NSRect::new(NSPoint::new(12.0, 74.0), NSSize::new(300.0, 24.0)));
+    base_url_field.setFrame(NSRect::new(NSPoint::new(12.0, 106.0), NSSize::new(300.0, 24.0)));
     base_url_field.setAutoresizingMask(NSAutoresizingMaskOptions::ViewWidthSizable);
     content.addSubview(&base_url_field);
 
@@ -790,7 +919,7 @@ fn build_window(delegate: &AppDelegate) {
     model_field.setBordered(true);
     model_field.setDrawsBackground(true);
     model_field.setPlaceholderString(Some(ns_string!("Model")));
-    model_field.setFrame(NSRect::new(NSPoint::new(320.0, 74.0), NSSize::new(304.0, 24.0)));
+    model_field.setFrame(NSRect::new(NSPoint::new(320.0, 106.0), NSSize::new(304.0, 24.0)));
     model_field.setAutoresizingMask(NSAutoresizingMaskOptions::ViewWidthSizable);
     content.addSubview(&model_field);
 
@@ -804,15 +933,17 @@ fn build_window(delegate: &AppDelegate) {
             mtm,
         )
     };
-    save_settings_button.setFrame(NSRect::new(NSPoint::new(640.0, 72.0), NSSize::new(108.0, 28.0)));
+    save_settings_button.setFrame(NSRect::new(NSPoint::new(640.0, 104.0), NSSize::new(108.0, 28.0)));
     content.addSubview(&save_settings_button);
     // Keep the window alive and let closing it quit the app.
     window.setDelegate(Some(ProtocolObject::from_ref(delegate)));
     window.makeKeyAndOrderFront(None);
     ivars.window.set(window).expect("the window is stored once");
     ivars.transcript_view.set(transcript_view).expect("the transcript view is stored once");
+    ivars.terminal_view.set(terminal_view).expect("the terminal view is stored once");
     ivars.status_label.set(status_label).expect("the status label is stored once");
     ivars.prompt_field.set(prompt_field).expect("the prompt field is stored once");
+    ivars.terminal_field.set(terminal_field).expect("the terminal field is stored once");
     ivars.direction_field.set(direction_field).expect("the direction field is stored once");
     ivars.base_url_field.set(base_url_field).expect("the base URL field is stored once");
     ivars.model_field.set(model_field).expect("the model field is stored once");
@@ -857,7 +988,8 @@ fn rebuild_session_sidebar(delegate: &AppDelegate) {
     };
 
     let target: &AnyObject = delegate;
-    let mut y = 484.0;
+    // The first thread button sits under the sidebar's header, which moved up with the window.
+    let mut y = 684.0;
     for session_id in session::list_sessions(&root) {
         // SAFETY: The signature of `NSButton`'s factory method is correct.
         let button = unsafe {
@@ -950,6 +1082,10 @@ fn switch_workspace(delegate: &AppDelegate, root: &Path) {
             // A new workspace shows a different transcript, not a grown one: the pane is
             // loaded from scratch, which is also what scrolls it to its newest row.
             state.painted = markdown::Painted::default();
+            // The new workspace's shell is a different shell: the terminal pane is loaded
+            // from scratch on its first batch rather than patched with the old screen.
+            state.terminal_painted = terminal::Painted::default();
+            state.terminal_batch = None;
             state.status = Some(format!("opened workspace: {}", root.display()));
         }
         Err(error) => {
@@ -964,9 +1100,14 @@ fn switch_workspace(delegate: &AppDelegate, root: &Path) {
     }
     drop(state);
 
-    // The direction and the provider settings belong to the workspace that just went away:
-    // cleared here so the window cannot save them into the new one.
-    for field in [ivars.direction_field.get(), ivars.base_url_field.get(), ivars.model_field.get()] {
+    // The direction, the provider settings, and any half-typed shell line belong to the
+    // workspace that just went away: cleared here so none of them lands in the new one.
+    for field in [
+        ivars.direction_field.get(),
+        ivars.base_url_field.get(),
+        ivars.model_field.get(),
+        ivars.terminal_field.get(),
+    ] {
         if let Some(field) = field {
             field.setStringValue(ns_string!(""));
         }
@@ -979,13 +1120,21 @@ fn switch_workspace(delegate: &AppDelegate, root: &Path) {
     render(delegate);
 }
 
-/// Repaint the transcript and the status line from the current state.
+/// Repaint the transcript pane, the terminal pane, and the status line from the current
+/// state.
 fn render(delegate: &AppDelegate) {
     let ivars = delegate.ivars();
 
     if let Some(view) = ivars.transcript_view.get() {
         let mut state = ivars.state.borrow_mut();
         paint_pane(view, &mut state);
+    }
+
+    // The terminal pane catches up with the batch the shell last drew; a screen that did not
+    // change asks it for nothing, so this is safe to call on every drain.
+    if let Some(view) = ivars.terminal_view.get() {
+        let mut state = ivars.state.borrow_mut();
+        paint_terminal_pane(view, &mut state);
     }
 
     let state = ivars.state.borrow();
@@ -1033,6 +1182,40 @@ fn paint_pane(view: &Retained<WKWebView>, state: &mut UiState) {
         }
     }
 }
+
+/// Catch the terminal pane up with the screen the shell last drew: load the whole document on
+/// the first batch, replace the screen's contents when a later batch differs, and ask for
+/// nothing when the screen is what the pane already shows — a shell that redraws the same rows
+/// (a prompt blinking, say) never disturbs the operator's scroll position.
+fn paint_terminal_pane(view: &Retained<WKWebView>, state: &mut UiState) {
+    // The batch the shell last drew: until one arrives there is no screen to paint.
+    let batch = match state.terminal_batch.as_deref() {
+        Some(batch) => batch.to_string(),
+        None => return,
+    };
+
+    match terminal::update(&mut state.terminal_painted, &batch) {
+        terminal::Update::Load(document) => {
+            // SAFETY: The signature of `loadHTMLString:baseURL:` is correct.
+            unsafe { view.loadHTMLString_baseURL(&NSString::from_str(&document), None) };
+        }
+        terminal::Update::Patch { html } => {
+            // The document is still on its way: nothing is painted yet, and the next drain
+            // patches whatever arrived while it loaded.
+            // SAFETY: The signature of `isLoading` is correct.
+            if unsafe { view.isLoading() } {
+                return;
+            }
+
+            let script = terminal::patch_script(&html);
+            // SAFETY: The signature of `evaluateJavaScript:completionHandler:` is correct, and a
+            // null completion handler is a valid "no result wanted" answer.
+            unsafe { view.evaluateJavaScript_completionHandler(&NSString::from_str(&script), None) };
+        }
+        terminal::Update::Nothing => {},
+    }
+}
+
 
 
 #[cfg(test)]

@@ -39,6 +39,10 @@ pub enum Request {
     /// with `Config`, so later turns drive the endpoint and model just saved. The API key is
     /// never part of this request and stays exactly as the settings file already carried it.
     SetSettings { base_url: String, model: String },
+    /// Forward one line of typed text to the workspace terminal's shell: the agent writes it
+    /// to the shell's stdin over its PTY, and the screen it draws comes back as `TerminalOutput`.
+    /// The shell starts on the first line of input, announced by `TerminalStarted`.
+    TerminalInput { text: String },
     /// Ask the agent process to exit cleanly.
     Shutdown,
 }
@@ -87,6 +91,14 @@ pub enum Event {
     /// provider it is talking to. The API key never travels on the wire, and an empty field
     /// means that value could not be resolved from `.pi/settings.json` or the environment.
     Config { base_url: String, model: String },
+    /// The workspace terminal's shell is running: reported once when the shell spawns
+    /// (on the first `TerminalInput`), so the window knows the terminal is live.
+    TerminalStarted,
+    /// The terminal screen after one batch of PTY output: `text` carries the rendered rows,
+    /// oldest first, with trailing blank rows trimmed.
+    TerminalOutput { text: String },
+    /// The terminal's shell exited, carrying its exit code.
+    TerminalExited { code: i32 },
 }
 
 impl Request {
@@ -248,5 +260,30 @@ mod tests {
         assert_eq!(line, r#"{"type":"config","base_url":"http://127.0.0.1:8080/v1","model":"strata-local"}"#);
         assert!(!line.contains("api_key"), "the wire must never carry an API key, got {line:?}");
         assert_eq!(serde_json::from_str::<Event>(&line).unwrap(), event);
+    }
+    #[test]
+    fn terminal_input_request_round_trips_as_one_line() {
+        let req = Request::TerminalInput { text: "printf hi\n".into() };
+        let line = serde_json::to_string(&req).unwrap();
+        assert_eq!(line, r#"{"type":"terminal_input","text":"printf hi\n"}"#);
+        assert_eq!(Request::from_line(&line).unwrap(), req);
+    }
+
+    #[test]
+    fn terminal_events_round_trip_as_one_line_each() {
+        let started = Event::TerminalStarted;
+        let line = started.to_line().unwrap();
+        assert_eq!(line, r#"{"type":"terminal_started"}"#);
+        assert_eq!(serde_json::from_str::<Event>(&line).unwrap(), started);
+
+        let output = Event::TerminalOutput { text: "hi".into() };
+        let line = output.to_line().unwrap();
+        assert_eq!(line, r#"{"type":"terminal_output","text":"hi"}"#);
+        assert_eq!(serde_json::from_str::<Event>(&line).unwrap(), output);
+
+        let exited = Event::TerminalExited { code: 0 };
+        let line = exited.to_line().unwrap();
+        assert_eq!(line, r#"{"type":"terminal_exited","code":0}"#);
+        assert_eq!(serde_json::from_str::<Event>(&line).unwrap(), exited);
     }
 }

@@ -12,4 +12,5 @@ pub mod markdown;
 pub mod maintain;
 pub mod mock_server;
 pub mod session;
+pub mod terminal;
 pub mod transcript;

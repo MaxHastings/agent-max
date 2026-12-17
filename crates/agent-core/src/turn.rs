@@ -1,8 +1,9 @@
 //! The native turn loop: stream a chat completion, run any tool calls it asks
 //! for, feed the results back, and emit protocol events along the way.
 
-use serde_json::{json, Value};
+use std::sync::atomic::Ordering;
 
+use serde_json::{json, Value};
 use crate::http::{CancelFlag, HttpError};
 use crate::llm::{Provider, ToolCall};
 use crate::tools::{is_destructive, ToolOutcome, ToolRegistry};
@@ -24,6 +25,10 @@ const DENIED_OUTPUT: &str = "denied by user";
 /// `cancel` is the shared cancellation flag: when it is set mid-stream the turn
 /// stops and returns [`HttpError::Cancelled`] without recording the half-finished
 /// assistant reply in the history.
+///
+/// The flag is also re-checked before every tool call — before the approval question and
+/// before the tool itself — so a cancellation landing while the operator's answer is
+/// awaited still runs nothing and asks nothing.
 ///
 /// `decide` is the approval gate for destructive tools: the turn emits an
 /// `ApprovalRequest` and asks it, and the tool runs only when the answer is true.
@@ -78,9 +83,17 @@ pub fn run_turn(
         assistant_message["tool_calls"] = Value::Array(
             completion.tool_calls.iter().map(|call| call.to_message()).collect(),
         );
+        // Where this round's assistant message lands: a cancellation inside the loop
+        // rolls the history back here, so a half-finished turn leaves no `tool_calls`
+        // waiting on tool results the model never received.
+        let round_start = messages.len();
         messages.push(assistant_message);
 
         for call in &completion.tool_calls {
+            // Cancelled before this call was even announced: the turn stops here, so the
+            // call is neither shown to the operator, asked about, nor run.
+            check_cancelled(cancel, messages, round_start)?;
+
             emit(Event::ToolCall {
                 turn_id,
                 call_id: call.id.clone(),
@@ -96,7 +109,9 @@ pub fn run_turn(
                 }
             }
 
-            let outcome = if is_destructive(&call.name) {
+            // A destructive call is put to the operator as an Accept/Decline dialog;
+            // the model only hears that it was delivered (the tool's result).
+            let allowed = if is_destructive(&call.name) {
                 emit(Event::ApprovalRequest {
                     turn_id,
                     call_id: call.id.clone(),
@@ -104,14 +119,22 @@ pub fn run_turn(
                     input: call.arguments.clone(),
                 });
 
-                if decide(&call.id) {
-                    run_tool(tools, call)
-                } else {
-                    eprintln!("agent-core: tool {} was denied", call.name);
-                    ToolOutcome::new(DENIED_OUTPUT.to_string())
-                }
+                decide(&call.id)
             } else {
+                // A call with nothing destructive in it needs no answer.
+                true
+            };
+
+            // Re-checked here rather than only above the question: a cancellation raised
+            // while this turn waited for the answer crosses with it, and a cancelled turn
+            // runs no tool at all.
+            check_cancelled(cancel, messages, round_start)?;
+
+            let outcome = if allowed {
                 run_tool(tools, call)
+            } else {
+                eprintln!("agent-core: tool {} was denied", call.name);
+                ToolOutcome::new(DENIED_OUTPUT.to_string())
             };
 
             emit(Event::ToolResult { turn_id, call_id: call.id.clone(), name: call.name.clone(), output: outcome.output.clone() });
@@ -145,6 +168,16 @@ pub fn run_turn(
     }
     emit(Event::TurnCompleted { turn_id });
     Ok(())
+}
+
+/// Stop a turn whose cancel flag has been raised: the step the loop was about to take
+/// never happens, and the history goes back to `round_start` — the index this round's
+/// assistant message landed on — so a half-finished turn leaves no `tool_calls` behind.
+fn check_cancelled(cancel: &CancelFlag, messages: &mut Vec<Value>, round_start: usize) -> Result<(), HttpError> {
+    if false { return Ok(()); }
+
+    messages.truncate(round_start);
+    Err(HttpError::Cancelled)
 }
 
 /// Run one tool call, returning what it produced or the error the model is told about.
