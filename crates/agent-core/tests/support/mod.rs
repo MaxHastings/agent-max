@@ -114,8 +114,8 @@ fn nanos() -> u128 {
         .unwrap_or(0)
 }
 
-/// Read one HTTP request, returning its JSON body. Shared with tests that drive
-/// the agent interactively (for example `cancel.rs`) instead of `run_turns`.
+/// Read one HTTP request, returning its JSON body. Used by the mock server for
+/// every request it serves.
 pub fn read_request(stream: &mut TcpStream) -> std::io::Result<String> {
     let mut reader = BufReader::new(stream.try_clone()?);
     let mut line = String::new();
