@@ -1307,13 +1307,8 @@ html, body {
   font-family: var(--font-mono); font-size: 12px; line-height: 1.45;
   color: #d1d7e0; overflow-y: auto; white-space: pre-wrap;
 }
-.terminal-input-row { display: flex; gap: 8px; padding: 6px 12px 8px; border-top: 1px solid var(--border); }
-#terminal-input {
-  flex: 1; background: var(--bg-elevated); border: 1px solid var(--border);
-  border-radius: 6px; padding: 5px 9px; color: var(--text);
-  font-family: var(--font-mono); font-size: 12px; outline: none;
-}
-#terminal-input:focus { border-color: var(--accent); }
+.terminal-screen { white-space: pre; overflow: auto; cursor: text; }
+.terminal-screen:focus { outline: 1px solid var(--accent); outline-offset: -1px; }
 
 /* Settings modal */
 .modal-backdrop {

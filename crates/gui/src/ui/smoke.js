@@ -37,6 +37,14 @@
     find("#prompt-input").value = "Independent beta request";
     click("#btn-send");
     await wait("two concurrent workers", () => document.querySelectorAll(".workspace-item .activity-dot").length === 2);
+    click("#btn-terminal");
+    const shell = find("#terminal-screen");
+    const key = key => shell.dispatchEvent(new KeyboardEvent("keydown", { key, bubbles: true }));
+    await wait("shell", () => find("#terminal-status").textContent === "running");
+    for (const ch of "printf 'pty-%s\\n' live") key(ch);
+    key("Enter");
+    await wait("interactive PTY", () => shell.textContent.includes("pty-live"));
+    click("#btn-terminal-close");
     await wait("background notice", () => find(".workspace-notice")?.textContent === "Decision");
     click('[data-ws-path$="/alpha"]');
     await wait("restored draft", () => find("#prompt-input").value === "alpha draft");
@@ -48,6 +56,7 @@
     click('[data-file-path="sample.rs"]');
     await wait("read file", () => find("#files-viewer-body").innerText.includes("fn sample"));
     click("#tab-chat");
+    await wait("second worker completed", () => find('[data-ws-path$="/beta"] .workspace-notice'));
     report("");
   } catch (error) {
     report(String(error) + " " + error.stack);

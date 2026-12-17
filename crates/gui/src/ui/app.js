@@ -128,12 +128,28 @@
   });
   $("btn-terminal").addEventListener("click", () => toggleTerminal());
   $("btn-terminal-close").addEventListener("click", () => toggleTerminal(false));
-  $("btn-terminal-run").addEventListener("click", sendTerminalLine);
-  $("terminal-input").addEventListener("keydown", (e) => {
-    if (e.key === "Enter") {
-      e.preventDefault();
-      sendTerminalLine();
+  const terminal = $("terminal-screen");
+  const sendKeys = text => post({ kind: "terminal_input", text });
+  const keys = {
+    Enter: "\r", Backspace: "\x7f", Tab: "\t", Escape: "\x1b",
+    ArrowUp: "\x1b[A", ArrowDown: "\x1b[B", ArrowRight: "\x1b[C", ArrowLeft: "\x1b[D",
+    Home: "\x1b[H", End: "\x1b[F", Delete: "\x1b[3~", PageUp: "\x1b[5~", PageDown: "\x1b[6~"
+  };
+  terminal.addEventListener("keydown", e => {
+    if (e.metaKey || e.isComposing || (e.key === "Escape" && state.streaming)) return;
+    let text = keys[e.key];
+    if (!text && Array.from(e.key).length === 1) {
+      text = e.ctrlKey ? String.fromCharCode(e.key.toUpperCase().charCodeAt(0) & 31) : e.key;
     }
+    if (text) {
+      e.preventDefault();
+      e.stopPropagation();
+      sendKeys(text);
+    }
+  });
+  terminal.addEventListener("paste", e => {
+    e.preventDefault();
+    sendKeys(e.clipboardData.getData("text/plain"));
   });
 
   // Composer & Image attachments
@@ -279,14 +295,6 @@
     input.value = "";
   }
 
-  function sendTerminalLine() {
-    const input = $("terminal-input");
-    const text = input.value;
-    if (!text.trim()) return;
-    post({ kind: "terminal_input", text: text + "\n" });
-    input.value = "";
-  }
-
   function setTab(tab) {
     state.activeTab = tab;
     $("tab-chat").classList.toggle("active", tab === "chat");
@@ -308,7 +316,12 @@
     state.terminalOpen = typeof force === "boolean" ? force : !state.terminalOpen;
     $("terminal-drawer").classList.toggle("hidden", !state.terminalOpen);
     $("btn-terminal").classList.toggle("active", state.terminalOpen);
-    if (state.terminalOpen) $("terminal-input").focus();
+    if (state.terminalOpen) {
+      terminal.focus();
+      if ($("terminal-status").textContent !== "running") sendKeys("");
+    } else {
+      $("prompt-input").focus();
+    }
   }
 
   function openSettings() {
@@ -924,8 +937,10 @@
       $("terminal-status").textContent = p.terminal_status || "idle";
       if (typeof p.terminal_text === "string") {
         const scr = $("terminal-screen");
-        scr.textContent = p.terminal_text;
-        scr.scrollTop = scr.scrollHeight;
+        if (scr.textContent !== p.terminal_text) {
+          scr.textContent = p.terminal_text;
+          scr.scrollTop = scr.scrollHeight;
+        }
       }
 
       if (p.review_updated) {

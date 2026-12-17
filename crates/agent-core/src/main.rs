@@ -97,52 +97,12 @@ fn main() {
     // Cancellation never queues behind a running turn: the stdin reader raises
     // this flag and the streaming reader re-checks it between socket reads.
     let cancel = Arc::new(AtomicBool::new(false));
-    let (requests, received) = mpsc::channel::<terminal::AgentMessage>();
-    // The workspace terminal starts on the first `TerminalInput`; its shell and
-    // reader thread live until it exits.
-    let mut terminal: Option<terminal::Terminal> = None;
-    // Tool approvals travel on their own channel so the stdin reader can hand a
-    // running turn its answer without queueing behind the request loop.
+    let (requests, received) = mpsc::channel::<Request>();
     let (approvals, answers) = mpsc::channel::<Request>();
-    spawn_request_reader(requests.clone(), approvals, Arc::clone(&cancel));
+    let (tty, terminal_worker) = terminal::worker();
+    spawn_request_reader(requests, tty, approvals, Arc::clone(&cancel));
 
-    // The loop ends once stdin has closed and no terminal is still running: a
-    // terminal's queued output and exit drain first, so the last screen and the
-    // shell's exit code are still reported before the launch ends.
-    let mut stdin_closed = false;
-    loop {
-        if stdin_closed && terminal.is_none() {
-            break;
-        }
-
-        let message = match received.recv() {
-            Ok(message) => message,
-            Err(_) => break,
-        };
-
-        // Terminal updates from the shell's reader thread become events directly;
-        // requests fall through to the request match below.
-        let request = match message {
-            terminal::AgentMessage::Request(request) => request,
-            terminal::AgentMessage::StdinClosed => {
-                stdin_closed = true;
-                continue;
-            }
-            terminal::AgentMessage::Terminal(terminal::TerminalEvent::Output(text)) => {
-                if !write_event(&mut stdout, &mut event_log, &Event::TerminalOutput { text }) {
-                    std::process::exit(1);
-                }
-                continue;
-            }
-            terminal::AgentMessage::Terminal(terminal::TerminalEvent::Exited(code)) => {
-                // The shell is gone, so further input has nowhere to go.
-                terminal = None;
-                if !write_event(&mut stdout, &mut event_log, &Event::TerminalExited { code }) {
-                    std::process::exit(1);
-                }
-                continue;
-            }
-        };
+    while let Ok(request) = received.recv() {
         let autonomous = matches!(request, Request::RunApprovedTask { .. });
         match request {
             Request::Shutdown => {
@@ -480,32 +440,7 @@ fn main() {
                 }
             }
 
-            Request::TerminalInput { text } => {
-                // The shell starts on the first line of input, announced by
-                // `TerminalStarted`; later lines go straight to its stdin over the PTY.
-                if terminal.is_none() {
-                    match terminal::spawn(requests.clone()) {
-                        Ok(handle) => {
-                            terminal = Some(handle);
-                            if !write_event(&mut stdout, &mut event_log, &Event::TerminalStarted) {
-                                std::process::exit(1);
-                            }
-                        }
-                        Err(err) => {
-                            eprintln!("agent-core: terminal could not start: {err}");
-                            continue;
-                        }
-                    }
-                }
-                match terminal.as_mut() {
-                    Some(active) => {
-                        if let Err(err) = active.send_input(&text) {
-                            eprintln!("agent-core: failed to write to the terminal: {err}");
-                        }
-                    }
-                    None => eprintln!("agent-core: the terminal has exited; input dropped"),
-                }
-            }
+            Request::TerminalInput { .. } => unreachable!("routed by the stdin reader"),
 
             Request::StartDiscovery { prompt, fresh_context } => {
                 let turn_id = next_turn_id;
@@ -671,6 +606,8 @@ fn main() {
             }
         }
     }
+    // Drain a scripted shell's final output on EOF. Explicit Shutdown exits immediately.
+    let _ = terminal_worker.join();
 }
 
 /// Read NDJSON requests from stdin on its own thread so a turn in flight cannot
@@ -679,7 +616,7 @@ fn main() {
 /// forwarded over the channel. Closing stdin ends the thread, which drops both
 /// senders, and reports `StdinClosed` so the receive loop finishes once any terminal
 /// it started has exited; a tool still waiting for its answer is denied.
-fn spawn_request_reader(requests: mpsc::Sender<terminal::AgentMessage>, approvals: mpsc::Sender<Request>, cancel: Arc<AtomicBool>) {
+fn spawn_request_reader(requests: mpsc::Sender<Request>, tty: mpsc::Sender<terminal::TerminalEvent>, approvals: mpsc::Sender<Request>, cancel: Arc<AtomicBool>) {
     thread::spawn(move || {
         let stdin = io::stdin();
         for line in stdin.lock().lines() {
@@ -687,7 +624,7 @@ fn spawn_request_reader(requests: mpsc::Sender<terminal::AgentMessage>, approval
                 Ok(line) => line,
                 Err(err) => {
                     eprintln!("agent-core: failed to read stdin: {err}");
-                    let _ = requests.send(terminal::AgentMessage::StdinClosed);
+                    let _ = tty.send(terminal::TerminalEvent::StdinClosed);
                     return;
                 }
             };
@@ -701,6 +638,9 @@ fn spawn_request_reader(requests: mpsc::Sender<terminal::AgentMessage>, approval
                     eprintln!("agent-core: cancelling turn {turn_id}");
                     cancel.store(true, Ordering::SeqCst);
                 }
+                Ok(Request::TerminalInput { text }) => {
+                    if tty.send(terminal::TerminalEvent::Input(text)).is_err() { return; }
+                }
                 Ok(request @ Request::ApprovalResponse { .. }) => {
                     // The waiting turn takes this off `approvals`; a send failing means it
                     // already stopped waiting, so nothing is left to answer.
@@ -709,7 +649,7 @@ fn spawn_request_reader(requests: mpsc::Sender<terminal::AgentMessage>, approval
                     }
                 }
                 Ok(request) => {
-                    if requests.send(terminal::AgentMessage::Request(request)).is_err() {
+                    if requests.send(request).is_err() {
                         return;
                     }
                 }
@@ -719,7 +659,7 @@ fn spawn_request_reader(requests: mpsc::Sender<terminal::AgentMessage>, approval
 
         // stdin closed: tell the loop no further requests will arrive, so it can
         // finish once any terminal it started has reported its exit.
-        let _ = requests.send(terminal::AgentMessage::StdinClosed);
+        let _ = tty.send(terminal::TerminalEvent::StdinClosed);
     });
 }
 
@@ -749,7 +689,7 @@ fn write_event(out: &mut impl Write, event_log: &mut SessionLog, event: &Event) 
             return false;
         }
     };
-    if writeln!(out, "{line}").is_err() || out.flush().is_err() {
+    if out.write_all(format!("{line}\n").as_bytes()).is_err() || out.flush().is_err() {
         eprintln!("agent-core: failed to write stdout");
         return false;
     }
@@ -766,7 +706,7 @@ fn write_live_event(out: &mut impl Write, event: &Event) -> bool {
             return false;
         }
     };
-    if writeln!(out, "{line}").is_err() || out.flush().is_err() {
+    if out.write_all(format!("{line}\n").as_bytes()).is_err() || out.flush().is_err() {
         eprintln!("agent-core: failed to write stdout");
         return false;
     }

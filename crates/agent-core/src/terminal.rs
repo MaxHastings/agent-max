@@ -19,24 +19,58 @@ use portable_pty::{native_pty_system, CommandBuilder, PtySize};
 pub const SCREEN_ROWS: u16 = 24;
 pub const SCREEN_COLS: u16 = 80;
 
-/// One thing the terminal's reader thread reports back to the request loop.
 pub enum TerminalEvent {
-    /// The rendered screen after one batch of PTY output, trailing blank rows trimmed.
+    Input(String),
     Output(String),
-    /// The shell exited with this code.
     Exited(i32),
+    StdinClosed,
 }
 
-/// What the request loop receives: an operator request, or something the
-/// terminal's reader thread reported.
-pub enum AgentMessage {
-    /// A request line read from stdin.
-    Request(protocol::Request),
-    /// A rendered terminal update from the shell's reader thread.
-    Terminal(TerminalEvent),
-
-    /// stdin has closed: no further requests will arrive.
-    StdinClosed,
+/// Keep keystrokes and PTY output independent of synchronous model and tool calls.
+/// Terminal data is live only and never becomes part of the model's history.
+pub fn worker() -> (mpsc::Sender<TerminalEvent>, thread::JoinHandle<()>) {
+    use protocol::Event;
+    let (tx, rx) = mpsc::channel();
+    let events = tx.clone();
+    let handle = thread::spawn(move || {
+        let mut terminal = None;
+        let mut closed = false;
+        let emit = |event| crate::write_live_event(&mut std::io::stdout().lock(), &event);
+        while let Ok(message) = rx.recv() {
+            match message {
+                TerminalEvent::Input(text) => {
+                    if terminal.is_none() {
+                        match spawn(events.clone()) {
+                            Ok(shell) => {
+                                terminal = Some(shell);
+                                emit(Event::TerminalStarted);
+                            }
+                            Err(err) => {
+                                emit(Event::TerminalOutput { text: err.to_string() });
+                                emit(Event::TerminalExited { code: -1 });
+                                continue;
+                            }
+                        }
+                    }
+                    if let Some(shell) = &mut terminal {
+                        if let Err(err) = shell.send_input(&text) {
+                            eprintln!("terminal input: {err}");
+                        }
+                    }
+                }
+                TerminalEvent::Output(text) => {
+                    if !emit(Event::TerminalOutput { text }) { break; }
+                }
+                TerminalEvent::Exited(code) => {
+                    terminal = None;
+                    emit(Event::TerminalExited { code });
+                }
+                TerminalEvent::StdinClosed => closed = true,
+            }
+            if closed && terminal.is_none() { break; }
+        }
+    });
+    (tx, handle)
 }
 
 /// A running shell over a PTY rooted at the workspace. The writer stays with the
@@ -67,7 +101,7 @@ impl Terminal {
 /// the workspace root — and every read it makes is reported on `events` as a
 /// rendered [`TerminalEvent::Output`]; the shell's exit follows as
 /// [`TerminalEvent::Exited`].
-pub fn spawn(events: mpsc::Sender<AgentMessage>) -> std::io::Result<Terminal> {
+pub fn spawn(events: mpsc::Sender<TerminalEvent>) -> std::io::Result<Terminal> {
     let shell = std::env::var("SHELL").ok().filter(|value| !value.trim().is_empty()).unwrap_or_else(|| "/bin/sh".to_string());
 
     let pty_system = native_pty_system();
@@ -95,7 +129,7 @@ pub fn spawn(events: mpsc::Sender<AgentMessage>) -> std::io::Result<Terminal> {
                 Ok(0) | Err(_) => break,
                 Ok(count) => {
                     screen.feed(&buffer[..count]);
-                    if events.send(AgentMessage::Terminal(TerminalEvent::Output(screen.render()))).is_err() {
+                    if events.send(TerminalEvent::Output(screen.interactive())).is_err() {
                         return;
                     }
                 }
@@ -106,7 +140,7 @@ pub fn spawn(events: mpsc::Sender<AgentMessage>) -> std::io::Result<Terminal> {
             Ok(status) => status.exit_code() as i32,
             Err(_) => -1,
         };
-        let _ = events.send(AgentMessage::Terminal(TerminalEvent::Exited(code)));
+        let _ = events.send(TerminalEvent::Exited(code));
     });
 
     Ok(Terminal { writer, shell })
@@ -281,6 +315,18 @@ impl Screen {
         self.pending.drain(..index);
     }
 
+    fn interactive(&self) -> String {
+        let mut rows = self.lines.clone();
+        let row = &mut rows[self.cursor_row];
+        let len = row.chars().count();
+        if self.cursor_col > len { row.push_str(&" ".repeat(self.cursor_col - len)); }
+        let offset = row.char_indices().nth(self.cursor_col).map_or(row.len(), |(i, _)| i);
+        row.insert(offset, '▏');
+        let start = if self.alt { self.scrollback.len() } else { self.scrollback.len().saturating_sub(500) };
+        self.scrollback[start..].iter().chain(rows.iter()).map(String::as_str).collect::<Vec<_>>().join("\n").trim_end().into()
+    }
+
+    #[cfg(test)]
     /// The screen as text: every row right-trimmed, trailing blank rows dropped,
     /// rows joined oldest first.
     pub fn render(&self) -> String {
@@ -348,7 +394,10 @@ impl Screen {
             self.cursor_row += 1;
         } else {
             // The window is full: the top line scrolls into the scrollback.
-            self.scrollback.push(std::mem::take(&mut self.lines[0]));
+            if !self.alt {
+                if self.scrollback.len() >= 1000 { self.scrollback.drain(..500); }
+                self.scrollback.push(std::mem::take(&mut self.lines[0]));
+            }
             self.lines.rotate_left(1);
             self.lines[self.rows - 1] = String::new();
         }
