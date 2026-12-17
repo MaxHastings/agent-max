@@ -5,7 +5,7 @@ use std::sync::atomic::Ordering;
 
 use serde_json::{json, Value};
 use crate::http::{CancelFlag, HttpError};
-use crate::llm::{Provider, ToolCall};
+use crate::llm::{Provider, StreamChunk, ToolCall};
 use crate::tools::{is_destructive, ToolOutcome, ToolRegistry};
 use protocol::{Event, PlanStep};
 
@@ -115,11 +115,15 @@ pub fn run_turn_full(
             &window,
             &specs,
             cancel,
-            &mut |is_reasoning: bool, text: &str| {
-                if is_reasoning {
+            &mut |chunk| match chunk {
+                StreamChunk::Reasoning(text) => {
                     emit(Event::ReasoningDelta { turn_id, text: text.to_string() });
-                } else {
+                }
+                StreamChunk::Text(text) => {
                     emit(Event::AssistantDelta { turn_id, text: text.to_string() });
+                }
+                StreamChunk::ToolProgress { name, bytes } => {
+                    emit(Event::ToolStreaming { turn_id, name: name.to_string(), bytes });
                 }
             },
         )?;

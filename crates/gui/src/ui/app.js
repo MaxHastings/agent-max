@@ -700,6 +700,13 @@
       }
 
       $("btn-cancel").classList.toggle("hidden", !state.streaming);
+      const liveEl = $("live-activity");
+      if (state.streaming && p.live_activity) {
+        liveEl.classList.remove("hidden");
+        $("live-activity-text").textContent = p.live_activity;
+      } else {
+        liveEl.classList.add("hidden");
+      }
       $("btn-auto").classList.toggle("active", Boolean(p.auto_active));
       $("auto-banner").classList.toggle("hidden", !p.auto_active);
       if (p.auto_label) $("auto-banner-text").textContent = p.auto_label;

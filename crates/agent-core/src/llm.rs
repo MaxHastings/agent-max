@@ -45,6 +45,13 @@ pub struct Completion {
 ///
 /// This is the seam for further providers; [`ChatClient`] is the only
 /// implementation today, so the wire format is unchanged.
+/// One incremental chunk emitted while streaming a completion.
+pub enum StreamChunk<'a> {
+    Text(&'a str),
+    Reasoning(&'a str),
+    ToolProgress { name: &'a str, bytes: usize },
+}
+
 pub trait Provider {
     /// Format the registry's tool specs for this provider's request body.
     ///
@@ -64,15 +71,15 @@ pub trait Provider {
         on_delta: &mut dyn FnMut(&str),
     ) -> Result<Completion, HttpError>;
 
-    /// Like [`stream`], also forwarding streamed reasoning/thinking tokens via `(is_reasoning, text)`.
+    /// Like [`stream`], also forwarding streamed reasoning and tool-argument progress.
     fn stream_events(
         &self,
         messages: &[Value],
         tools: &[Value],
         cancel: &CancelFlag,
-        on_chunk: &mut dyn FnMut(bool, &str),
+        on_chunk: &mut dyn FnMut(StreamChunk<'_>),
     ) -> Result<Completion, HttpError> {
-        self.stream(messages, tools, cancel, &mut |text| on_chunk(false, text))
+        self.stream(messages, tools, cancel, &mut |text| on_chunk(StreamChunk::Text(text)))
     }
 }
 /// Streaming chat client driven by the workspace's resolved provider settings.
@@ -122,8 +129,8 @@ impl Provider for ChatClient {
         cancel: &CancelFlag,
         on_delta: &mut dyn FnMut(&str),
     ) -> Result<Completion, HttpError> {
-        self.stream_events(messages, tools, cancel, &mut |is_reasoning, text| {
-            if !is_reasoning {
+        self.stream_events(messages, tools, cancel, &mut |chunk| {
+            if let StreamChunk::Text(text) = chunk {
                 on_delta(text);
             }
         })
@@ -134,7 +141,7 @@ impl Provider for ChatClient {
         messages: &[Value],
         tools: &[Value],
         cancel: &CancelFlag,
-        on_chunk: &mut dyn FnMut(bool, &str),
+        on_chunk: &mut dyn FnMut(StreamChunk<'_>),
     ) -> Result<Completion, HttpError> {
         let tools = self.specs(tools);
         let mut body = json!({
@@ -151,6 +158,7 @@ impl Provider for ChatClient {
 
         let mut content = String::new();
         let mut pending: Vec<PendingToolCall> = Vec::new();
+        let mut last_tool_report = std::time::Instant::now();
 
         while let Some(line) = stream.next_line()? {
             let payload = match line.strip_prefix("data:").map(str::trim) {
@@ -174,18 +182,29 @@ impl Provider for ChatClient {
                 .or_else(|| choice["delta"]["reasoning"].as_str())
             {
                 if !reasoning.is_empty() {
-                    on_chunk(true, reasoning);
+                    on_chunk(StreamChunk::Reasoning(reasoning));
                 }
             }
             if let Some(text) = choice["delta"]["content"].as_str() {
                 if !text.is_empty() {
                     content.push_str(text);
-                    on_chunk(false, text);
+                    on_chunk(StreamChunk::Text(text));
                 }
             }
             if let Some(calls) = choice["delta"]["tool_calls"].as_array() {
                 for call in calls {
                     merge_delta(&mut pending, call);
+                }
+                if last_tool_report.elapsed() >= std::time::Duration::from_millis(180) {
+                    if let Some(active) = pending.last() {
+                        if !active.name.is_empty() {
+                            on_chunk(StreamChunk::ToolProgress {
+                                name: &active.name,
+                                bytes: active.arguments.len(),
+                            });
+                            last_tool_report = std::time::Instant::now();
+                        }
+                    }
                 }
             }
         }

@@ -96,6 +96,7 @@ struct UiState {
     recent_workspaces: Vec<PathBuf>,
     auto: AutoState,
     plan_steps: Vec<PlanStep>,
+    live_activity: Option<String>,
     dismissed_decision_row: Option<usize>,
 }
 
@@ -133,6 +134,7 @@ impl Default for UiState {
             recent_workspaces: Vec::new(),
             auto: AutoState::default(),
             plan_steps: Vec::new(),
+            live_activity: None,
             dismissed_decision_row: None,
         }
     }
@@ -834,6 +836,30 @@ fn apply_update(delegate: &AppDelegate, update: agent::Update) {
                     state.turn_started_at = Some(Instant::now());
                     state.status = None;
                     state.plan_steps.clear();
+                    state.live_activity = Some("Working…".to_string());
+                }
+                Event::ToolStreaming { name, bytes, .. } => {
+                    let verb = match name.as_str() {
+                        "write" => "Writing file",
+                        "edit" => "Preparing edit",
+                        "exec" => "Preparing command",
+                        _ => "Preparing tool",
+                    };
+                    let size = if bytes >= 1024 {
+                        format!("{:.1} KB", bytes as f64 / 1024.0)
+                    } else {
+                        format!("{bytes} B")
+                    };
+                    state.live_activity = Some(format!("{verb}… ({size})"));
+                }
+                Event::AssistantDelta { .. } | Event::ReasoningDelta { .. } => {
+                    state.live_activity = None;
+                }
+                Event::ToolCall { name, .. } => {
+                    state.live_activity = Some(format!("Running {name}…"));
+                }
+                Event::ToolResult { .. } => {
+                    state.live_activity = Some("Thinking…".to_string());
                 }
                 Event::PlanUpdated { steps, .. } => {
                     state.plan_steps = steps;
@@ -903,6 +929,7 @@ fn apply_update(delegate: &AppDelegate, update: agent::Update) {
                 }
                 Event::TurnCompleted { .. } => {
                     state.streaming_turn = None;
+                    state.live_activity = None;
                     if let Some(started) = state.turn_started_at.take() {
                         let secs = started.elapsed().as_secs();
                         let end_idx = state.transcript.rows().len();
@@ -914,6 +941,7 @@ fn apply_update(delegate: &AppDelegate, update: agent::Update) {
                 }
                 Event::TurnFailed { error, .. } => {
                     state.streaming_turn = None;
+                    state.live_activity = None;
                     if state.auto.active {
                         state.auto.active = false;
                         state.status = Some(format!("Auto paused: {error}"));
@@ -921,6 +949,7 @@ fn apply_update(delegate: &AppDelegate, update: agent::Update) {
                 }
                 Event::TurnCancelled { .. } => {
                     state.streaming_turn = None;
+                    state.live_activity = None;
                     if state.auto.active {
                         state.auto.active = false;
                         state.status = Some("Auto paused (cancelled).".to_string());
@@ -1086,6 +1115,7 @@ fn paint(delegate: &AppDelegate) {
             "auto_active": state.auto.active,
             "auto_label": state.auto.phase,
             "plan_steps": state.plan_steps,
+            "live_activity": state.live_activity,
             "status": state.status,
             "terminal_status": state.terminal_status,
             "terminal_text": state.terminal_text,

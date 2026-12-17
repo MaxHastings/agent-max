@@ -1240,6 +1240,7 @@ fn rebuild_history(lines: &[String]) -> Vec<Value> {
             | Event::TerminalOutput { .. }
             | Event::TerminalExited { .. }
             | Event::ReasoningDelta { .. }
+            | Event::ToolStreaming { .. }
             | Event::WorktreeChanges { .. }
             | Event::CommitResult { .. }
             | Event::Preferences { .. }

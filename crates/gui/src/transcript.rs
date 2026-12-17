@@ -142,7 +142,8 @@ impl Transcript {
             | Event::Preferences { .. }
             | Event::FileTree { .. }
             | Event::FileContent { .. }
-            | Event::PlanUpdated { .. } => {}
+            | Event::PlanUpdated { .. }
+            | Event::ToolStreaming { .. } => {}
         }
     }
 

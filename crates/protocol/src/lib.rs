@@ -100,6 +100,8 @@ pub enum Event {
     AssistantDelta { turn_id: u64, text: String },
     /// One streamed slice of model reasoning/thinking text, in the order it arrived.
     ReasoningDelta { turn_id: u64, text: String },
+    /// Live progress heartbeat while the model is streaming a tool call's arguments (e.g. a big `write`).
+    ToolStreaming { turn_id: u64, name: String, bytes: usize },
     /// One tool the model asked for; `call_id` is the provider's tool-call id so a
     /// resumed session can pair the call with its result and rebuild `tool_calls`.
     ToolCall { turn_id: u64, call_id: String, name: String, input: String },
