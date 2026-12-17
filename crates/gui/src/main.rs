@@ -75,6 +75,7 @@ struct WorkspaceRuntime {
     base_url: String,
     model: String,
     has_api_key: bool,
+    usage: Option<Value>,
     auto_commit: bool,
     verify_command: String,
     director_model: String,
@@ -117,6 +118,7 @@ impl Default for WorkspaceRuntime {
             base_url: String::new(),
             model: String::new(),
             has_api_key: false,
+            usage: None,
             auto_commit: true,
             verify_command: String::new(),
             director_model: String::new(),
@@ -1069,6 +1071,9 @@ fn apply_update(state: &mut WorkspaceRuntime, update: agent::Update) {
                     state.base_url = base_url;
                     state.model = model;
                 }
+                Event::ContextUsage {tokens,limit,measured,model} => {
+                    state.usage=Some(json!({"tokens":tokens,"limit":limit,"measured":measured,"model":model}));
+                }
                 Event::Preferences { has_api_key, auto_commit, verify_command, director_model } => {
                     state.director_model = director_model;
                     state.verify_command = verify_command;
@@ -1079,6 +1084,7 @@ fn apply_update(state: &mut WorkspaceRuntime, update: agent::Update) {
                     state.direction = text;
                 }
                 Event::SessionStarted { session_id } => {
+                    state.usage=None;
                     state.active_session = Some(session_id.clone());
                     state.transcript = transcript::Transcript::default();
                     state.turn_durations.clear();
@@ -1357,6 +1363,7 @@ fn paint(delegate: &AppDelegate) {
             "base_url": state.base_url,
             "model": state.model,
             "has_api_key": state.has_api_key,
+            "usage": state.usage,
             "auto_commit": state.auto_commit,
             "verify_command": state.verify_command,
             "director_model": state.director_model,

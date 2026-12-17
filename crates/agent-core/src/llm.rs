@@ -34,6 +34,7 @@ impl ToolCall {
 /// Everything one streamed completion produced.
 #[derive(Debug, Clone)]
 pub struct Completion {
+    pub prompt_tokens: Option<usize>,
     /// Concatenated assistant text.
     pub content: String,
     /// Tool calls requested by the model, in the order it emitted them.
@@ -53,6 +54,7 @@ pub enum StreamChunk<'a> {
 }
 
 pub trait Provider {
+    fn model(&self) -> &str;
     /// Format the registry's tool specs for this provider's request body.
     ///
     /// An OpenAI-compatible provider sends the specs through unchanged.
@@ -117,6 +119,7 @@ impl ChatClient {
 }
 
 impl Provider for ChatClient {
+    fn model(&self) -> &str {&self.model}
     fn specs(&self, tools: &[Value]) -> Vec<Value> {
         // OpenAI-compatible endpoints take the registry's specs verbatim.
         tools.to_vec()
@@ -154,7 +157,16 @@ impl Provider for ChatClient {
             body["tool_choice"] = json!("auto");
         }
 
-        let mut stream = post_stream(&self.endpoint, "/chat/completions", self.api_key.as_deref(), cancel, &serde_json::to_vec(&body).expect("request body serialization is infallible"))?;
+        body["stream_options"] = json!({"include_usage":true});
+        let send = |request: &Value| post_stream(&self.endpoint, "/chat/completions", self.api_key.as_deref(), cancel, &serde_json::to_vec(request).unwrap());
+        let mut stream = match send(&body) {
+            Err(HttpError::Status{code:400|422,body:message}) if message.contains("stream_options") || message.contains("include_usage") => {
+                body.as_object_mut().unwrap().remove("stream_options");
+                send(&body)?
+            }
+            response => response?,
+        };
+        let mut prompt_tokens=None;
 
         let mut content = String::new();
         let mut pending: Vec<PendingToolCall> = Vec::new();
@@ -179,6 +191,7 @@ impl Provider for ChatClient {
             if let Some(error) = chunk.get("error").filter(|e| !e.is_null()) {
                 return Err(HttpError::Status { code: 200, body: error.to_string() });
             }
+            if let Some(n)=chunk["usage"]["prompt_tokens"].as_u64().filter(|n|*n>0){prompt_tokens=Some(n as usize);}
             let choice = &chunk["choices"][0];
             if let Some(reasoning) = choice["delta"]["reasoning_content"]
                 .as_str()
@@ -227,7 +240,7 @@ impl Provider for ChatClient {
             })
             .collect();
 
-        Ok(Completion { content, tool_calls })
+        Ok(Completion { content, tool_calls, prompt_tokens })
     }
 }
 

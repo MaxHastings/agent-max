@@ -16,6 +16,12 @@ requests = []
 
 
 class Provider(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        assert self.path == "/v1/models"
+        self.send_response(200)
+        self.end_headers()
+        self.wfile.write(b'{"data":[{"id":"smoke-builder","context_length":65536}]}')
+
     def do_POST(self):
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         requests.append(body)
@@ -31,7 +37,8 @@ Rule: Prefer the smallest example."""
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
         self.end_headers()
-        self.wfile.write(f"data: {json.dumps(event)}\n\ndata: [DONE]\n\n".encode())
+        usage = {"choices": [], "usage": {"prompt_tokens": 321}}
+        self.wfile.write(f"data: {json.dumps(event)}\n\ndata: {json.dumps(usage)}\n\ndata: [DONE]\n\n".encode())
 
 
 with tempfile.TemporaryDirectory() as tmp, http.server.ThreadingHTTPServer(("127.0.0.1", 0), Provider) as server:
@@ -45,7 +52,7 @@ with tempfile.TemporaryDirectory() as tmp, http.server.ThreadingHTTPServer(("127
     subprocess.run(["git", "init", "-q", work], check=True)
     (work / "sample.rs").write_text("fn sample() {}\n")
     subprocess.run(["sips", "-Z", "32", ROOT / "assets/icon.png", "--out", work / "sample.png"], check=True)
-    env = dict(os.environ, HOME=str(home), AGENT_MODEL="smoke-builder", AGENT_API_KEY="test",
+    env = dict(os.environ, HOME=str(home), HISTFILE="/dev/null", AGENT_MODEL="smoke-builder", AGENT_API_KEY="test",
                AGENT_BASE_URL=f"http://127.0.0.1:{server.server_port}/v1",
                AGENT_MAX_SMOKE="manual" if "--manual" in sys.argv else "auto")
     env.pop("AGENT_CORE_BIN", None)
@@ -64,4 +71,6 @@ with tempfile.TemporaryDirectory() as tmp, http.server.ThreadingHTTPServer(("127
     assert parts[0]["text"] == "Review sample.rs"
     assert len(parts) == 4 and all(p["image_url"]["url"].startswith("data:image/png;base64,") for p in parts[1:])
     assert any(p.read_text() == "Renamed <sample>" for p in work.glob(".pi/sessions/*/title.txt"))
+    # Give exiting PTY shells time to flush their final history before cleanup.
+    time.sleep(0.5)
     print("macOS smoke passed")

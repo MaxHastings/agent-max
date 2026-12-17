@@ -237,6 +237,16 @@ impl SseStream {
 
 /// The runtime the async transport runs on. The turn loop is driven from one
 /// thread, so a single-threaded runtime needs no worker pool.
+/// Optional GUI metadata lookup, never on the turn or cancellation path.
+pub fn models(endpoint: Endpoint, key: Option<String>) -> Option<serde_json::Value> {
+    let mut request = client().get(endpoint.resource("/models")).timeout(Duration::from_secs(15));
+    if let Some(key) = key {request = request.bearer_auth(key);}
+    block_on(async {
+        let response = request.send().await.ok()?.error_for_status().ok()?;
+        serde_json::from_slice(&response.bytes().await.ok()?).ok()
+    })
+}
+
 fn runtime() -> &'static Runtime {
     static RUNTIME: OnceLock<Runtime> = OnceLock::new();
     RUNTIME.get_or_init(|| {

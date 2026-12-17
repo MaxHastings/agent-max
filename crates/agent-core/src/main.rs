@@ -41,6 +41,7 @@ mod context;
 mod direction;
 
 mod http;
+mod limits;
 mod llm;
 mod tools;
 mod settings;
@@ -70,6 +71,7 @@ fn main() {
     // provider reads, resolved once for the launch. The conversation history and the session
     // log stay whole whatever it is.
     let byte_budget = context::byte_budget();
+    let mut limits=limits::Limits::default();
 
     // Resolve this workspace's provider settings and report what they settled on before
     // any turn, so the window shows the endpoint and model the turns will use. The API key
@@ -155,7 +157,7 @@ fn main() {
                 let outcome = turn::run_turn(
                     turn::Turn {
                         turn_id, prompt: &prompt, images: &[], messages: &mut fresh_context,
-                        byte_budget, client: &client, tools: &tools, cancel: &cancel,
+                        byte_budget, limits:&mut limits, client: &client, tools: &tools, cancel: &cancel,
                         read_only: false, task: Some(&mut task),
                     },
                     &mut |event| {
@@ -249,6 +251,7 @@ fn main() {
                     continue;
                 }
                 settings = settings::Settings::load();
+                if limits.enabled {limits.discover(&settings);}
                 if !write_event(
                     &mut stdout,
                     &mut event_log,
@@ -262,6 +265,7 @@ fn main() {
             }
 
             Request::GetPreferences | Request::UpdatePreferences { .. } => {
+                let discover=limits.enabled || matches!(request,Request::GetPreferences);
                 if let Request::UpdatePreferences { api_key, auto_commit, verify_command, director_model } = request {
                     let base_url = settings.base_url().unwrap_or_default().to_string();
                     let model = settings.model().unwrap_or_default().to_string();
@@ -271,6 +275,7 @@ fn main() {
                     }
                     settings = settings::Settings::load();
                 }
+                if discover {limits.discover(&settings);}
                 if !write_live_event(
                     &mut stdout,
                     &Event::Preferences {
@@ -464,7 +469,7 @@ fn main() {
                 let outcome = turn::run_turn(
                     turn::Turn {
                         turn_id, prompt: &prompt, images: &[], messages: &mut history,
-                        byte_budget, client: &client, tools: &tools, cancel: &cancel,
+                        byte_budget, limits:&mut limits, client: &client, tools: &tools, cancel: &cancel,
                         read_only: true, task: None,
                     },
                     &mut |event| {
@@ -514,7 +519,7 @@ fn main() {
                 let outcome = turn::run_turn(
                     turn::Turn {
                         turn_id, prompt: &prompt, images: &images, messages: &mut history,
-                        byte_budget, client: &client, tools: &tools, cancel: &cancel,
+                        byte_budget, limits:&mut limits, client: &client, tools: &tools, cancel: &cancel,
                         read_only: false, task: None,
                     },
                     &mut |event| {
@@ -568,7 +573,7 @@ fn main() {
                 let outcome = turn::run_turn(
                     turn::Turn {
                         turn_id, prompt: &prompt, images: &[], messages: &mut history,
-                        byte_budget, client: &client, tools: &tools, cancel: &cancel,
+                        byte_budget, limits:&mut limits, client: &client, tools: &tools, cancel: &cancel,
                         read_only: false, task: None,
                     },
                     &mut |event| {
@@ -691,6 +696,7 @@ fn await_approval(answers: &mpsc::Receiver<Request>, call_id: &str) -> bool {
 /// Write one event as a newline-delimited JSON line and flush it immediately,
 /// mirroring the same line into the session event log in the same order.
 fn write_event(out: &mut impl Write, event_log: &mut SessionLog, event: &Event) -> bool {
+    if matches!(event,Event::ContextUsage{..}) {return write_live_event(out,event);}
     let line = match event.to_line() {
         Ok(line) => line,
         Err(err) => {
@@ -1112,6 +1118,7 @@ fn rebuild_history(lines: &[String]) -> Vec<Value> {
             | Event::ToolStreaming { .. }
             | Event::WorktreeChanges { .. }
             | Event::CommitResult { .. }
+            | Event::ContextUsage { .. }
             | Event::Preferences { .. }
             | Event::FileTree { .. }
             | Event::FileContent { .. }

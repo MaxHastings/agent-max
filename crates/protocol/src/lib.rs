@@ -104,6 +104,7 @@ pub enum Request {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Event {
+    ContextUsage { tokens: usize, limit: Option<usize>, measured: bool, model: String },
     TurnStarted { turn_id: u64, prompt: String },
     /// One streamed slice of assistant text, in the order it arrived.
     AssistantDelta { turn_id: u64, text: String },

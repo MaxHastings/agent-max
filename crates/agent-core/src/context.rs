@@ -85,7 +85,25 @@ pub fn window_for(history: &[Value], byte_budget: usize) -> Vec<Value> {
         }
         window.drain(start..cut);
     }
+    // A short first request often contains the lasting goal. Preserve it as
+    // historical user text only when there is room after the recent turns.
+    let first = leading_system_count(history);
+    if let Some(intent) = history.get(first).filter(|m| m["role"]=="user") {
+        if window.get(first)!=Some(intent) && serialized_length(intent)<=2048
+            && wire_size(&window)+serialized_length(intent)+1<=byte_budget {
+            window.insert(first,intent.clone());
+        }
+    }
     window
+}
+
+#[test]
+fn compact_window_retains_short_original_goal_and_latest_request() {
+    use serde_json::json;
+    let history=vec![json!({"role":"user","content":"Keep it native"}),
+        json!({"role":"assistant","content":"large".repeat(1000)}),
+        json!({"role":"user","content":"Now add a window"})];
+    assert_eq!(window_for(&history,512),vec![history[0].clone(),history[2].clone()]);
 }
 
 fn whole_turns(history: &[Value], byte_budget: usize) -> Vec<Value> {

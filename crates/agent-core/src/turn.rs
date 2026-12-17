@@ -39,6 +39,7 @@ pub struct Turn<'a> {
     pub images: &'a [String],
     pub messages: &'a mut Vec<Value>,
     pub byte_budget: usize,
+    pub limits: &'a mut crate::limits::Limits,
     pub client: &'a dyn Provider,
     pub tools: &'a ToolRegistry,
     pub cancel: &'a CancelFlag,
@@ -51,7 +52,7 @@ pub fn run_turn(
     emit: &mut dyn FnMut(Event),
     decide: &mut dyn FnMut(&str) -> bool,
 ) -> Result<(), HttpError> {
-    let Turn { turn_id, prompt, images, messages, byte_budget, client, tools, cancel, read_only, mut task } = turn;
+    let Turn { turn_id, prompt, images, messages, byte_budget, limits, client, tools, cancel, read_only, mut task } = turn;
     let approved = task.is_some();
     // Snapshot the gate before any model edits to the direction file.
     let verify = approved.then(crate::direction::verify_command).flatten();
@@ -90,7 +91,7 @@ pub fn run_turn(
     // Files this turn changed with successful `write`/`edit` calls, reported as
     // `FilesChanged` when the turn completes.
     let mut changed_files: Vec<String> = Vec::new();
-    let mut budget = byte_budget;
+    let mut budget = limits.budget(client.model(),byte_budget);
     loop {
         let specs = tools.specs_for(read_only);
         // The provider only reads a window of the history: whole oldest turns fall away
@@ -134,6 +135,15 @@ pub fn run_turn(
             Err(err) => return Err(err),
         };
 
+        let bytes=crate::context::wire_size(&window);
+        if let Some(tokens)=completion.prompt_tokens {
+            limits.record(client.model(),bytes,tokens);
+            budget=budget.min(limits.budget(client.model(),byte_budget));
+        }
+        if limits.enabled {
+            emit(Event::ContextUsage{tokens:completion.prompt_tokens.unwrap_or(bytes.div_ceil(4)),
+                limit:limits.tokens(client.model()), measured:completion.prompt_tokens.is_some(),model:client.model().into()});
+        }
         if completion.tool_calls.is_empty() {
             if !completion.content.is_empty() {
                 messages.push(json!({ "role": "assistant", "content": completion.content }));

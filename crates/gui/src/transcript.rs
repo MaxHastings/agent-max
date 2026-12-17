@@ -139,6 +139,7 @@ impl Transcript {
             | Event::TerminalExited { .. }
             | Event::WorktreeChanges { .. }
             | Event::CommitResult { .. }
+            | Event::ContextUsage { .. }
             | Event::Preferences { .. }
             | Event::FileTree { .. }
             | Event::FileContent { .. }

@@ -252,6 +252,11 @@ fn pick(from_file: Option<&str>, variable: &str) -> Option<String> {
     from_file.map(str::to_string).or(from_env)
 }
 
+pub fn context_tokens() -> Option<usize> {
+    path().and_then(|p|existing_object(&p).get("context_tokens")?.as_u64().map(|n|n as usize))
+        .or_else(|| std::env::var("AGENT_CONTEXT_TOKENS").ok()?.parse().ok()).filter(|n|*n>0)
+}
+
 pub fn workspace_field(name: &str) -> Option<String> {
     let fields = existing_object(&path()?);
     let value = fields.get(name)?.as_str()?.trim();

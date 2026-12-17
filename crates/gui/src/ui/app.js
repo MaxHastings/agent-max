@@ -366,6 +366,13 @@
 
   let transcriptLength = 0;
   function updateTokens() {
+    const usage = state.usage;
+    $("tokens").title = usage ? usage.model + " · Last request " + (usage.measured ? "(provider)" : "(estimate)") : "Estimated from visible text";
+    if (usage) {
+      $("tokens").textContent = (usage.measured ? "" : "~") + usage.tokens.toLocaleString() +
+        (usage.limit ? " / " + usage.limit.toLocaleString() : "") + " tokens";
+      return;
+    }
     const tokens = Math.ceil((transcriptLength + $("prompt-input").value.length) / 4);
     $("tokens").textContent = "~" + tokens.toLocaleString() + " tokens";
   }
@@ -1006,6 +1013,8 @@
       renderAttachments();
     },
     applyState(p) {
+      state.usage = p.usage;
+      updateTokens();
       if (state.root !== p.workspace_path) {
         state.root = p.workspace_path;
         state.reviewedPaths.clear();

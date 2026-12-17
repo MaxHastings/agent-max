@@ -67,7 +67,7 @@
     click("#tab-chat");
     await wait("second worker completed", () => find('[data-ws-path$="/beta"] .workspace-notice'));
     const shortcut = key => document.dispatchEvent(new KeyboardEvent("keydown", { metaKey: true, key, bubbles: true }));
-    if (!find("#branch").innerText || !find("#tokens").innerText.includes("tokens")) throw new Error("indicators");
+    if (!find("#branch").innerText || !find("#tokens").innerText.includes("321 / " + (65536).toLocaleString() + " tokens")) throw new Error("indicators");
     await wait("plain and Markdown links", () => document.querySelectorAll('.assistant-body [data-path="sample.rs"]').length === 2);
     click('.assistant-body [data-path="sample.rs"]');
     await wait("assistant file link", () => find("#files-viewer-body .syntax-keyword")?.innerText === "fn" && find("#tab-files.active"));
