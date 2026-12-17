@@ -7,13 +7,13 @@ cd "$ROOT"
 echo "Building release binaries (agent-core + gui)…"
 cargo build --release -p agent-core -p gui
 
-APP="$ROOT/target/release/Pi-Max.app"
+APP="$ROOT/target/release/Agent-Max.app"
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 
-cp "$ROOT/target/release/gui" "$APP/Contents/MacOS/Pi-Max"
+cp "$ROOT/target/release/gui" "$APP/Contents/MacOS/Agent-Max"
 cp "$ROOT/target/release/agent-core" "$APP/Contents/MacOS/agent-core"
-chmod +x "$APP/Contents/MacOS/Pi-Max" "$APP/Contents/MacOS/agent-core"
+chmod +x "$APP/Contents/MacOS/Agent-Max" "$APP/Contents/MacOS/agent-core"
 
 cat > "$APP/Contents/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
@@ -23,15 +23,15 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
   <key>CFBundleDevelopmentRegion</key>
   <string>en</string>
   <key>CFBundleExecutable</key>
-  <string>Pi-Max</string>
+  <string>Agent-Max</string>
   <key>CFBundleIdentifier</key>
-  <string>dev.maxhastings.pi-max-rust</string>
+  <string>dev.maxhastings.agent-max</string>
   <key>CFBundleInfoDictionaryVersion</key>
   <string>6.0</string>
   <key>CFBundleName</key>
-  <string>Pi-Max</string>
+  <string>Agent-Max</string>
   <key>CFBundleDisplayName</key>
-  <string>Pi-Max</string>
+  <string>Agent-Max</string>
   <key>CFBundlePackageType</key>
   <string>APPL</string>
   <key>CFBundleShortVersionString</key>

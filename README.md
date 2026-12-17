@@ -1,12 +1,12 @@
-# Pi-Max (Native Rust)
+# Agent-Max
 
 A fast, lightweight, native macOS Codex-style desktop coding agent built in Rust (`~6.8 MB` `.app` bundle — zero Electron, zero Node.js, zero Chromium).
 
 Works out of the box with **local OpenAI-compatible servers** (Strata, llama.cpp, Ollama, LM Studio, vLLM) as well as **hosted providers** (OpenAI, OpenRouter, etc.).
 
-## Why Pi-Max?
+## Why Agent-Max?
 
-Most coding-agent UIs either bury you in raw terminal logs or run off silently making 3,000 lines of assumptions you regret later. Pi-Max is built around a **Director-driven workflow**:
+Most coding-agent UIs either bury you in raw terminal logs or run off silently making 3,000 lines of assumptions you regret later. Agent-Max is built around a **Director-driven workflow**:
 
 - **Project Direction (`.pi/direction.md`)** — Standing goals, architecture bets, and engineering philosophy shared across every turn.
 - **Decision Cards** — When a next step involves an unsettled one-way-door choice (stack, architecture, data model, product scope), **Build** pauses and surfaces an executive-brief Decision Card (`1 of N` stepper, collapsed evidence, `Rule:` callout, `Dig deeper`, `Let Pi decide`, and optional `Add choices to Project Direction`) instead of silently guessing.
@@ -25,11 +25,11 @@ Three small Rust crates with zero JS build toolchain:
 ## Quick Start (macOS)
 
 ### Download a Prebuilt Release
-Grab `Pi-Max-macOS-arm64.dmg` (or `.zip`) from the [Releases](../../releases) page, drag **`Pi-Max.app`** into `/Applications`, and launch it.
+Grab `Agent-Max-macOS-arm64.dmg` (or `.zip`) from the [Releases](https://github.com/MaxHastings/agent-max/releases) page, drag **`Agent-Max.app`** into `/Applications`, and launch it.
 
-> **Note:** Prebuilt preview bundles are ad-hoc signed. If macOS Gatekeeper warns on first launch, right-click `Pi-Max.app` → **Open**, or run:
+> **Note:** Prebuilt preview bundles are ad-hoc signed. If macOS Gatekeeper warns on first launch, right-click `Agent-Max.app` → **Open**, or run:
 > ```bash
-> xattr -dr com.apple.quarantine /Applications/Pi-Max.app
+> xattr -dr com.apple.quarantine /Applications/Agent-Max.app
 > ```
 
 ### Build From Source
@@ -37,15 +37,15 @@ Grab `Pi-Max-macOS-arm64.dmg` (or `.zip`) from the [Releases](../../releases) pa
 Requires Rust (`rustup`) on macOS 13+:
 
 ```bash
-git clone <repo-url>
-cd AgenticSoftwareHarness
+git clone https://github.com/MaxHastings/agent-max.git
+cd agent-max
 
 # Run the full test suite
 cargo test --workspace
 
-# Build a self-contained ~6.8 MB release bundle at target/release/Pi-Max.app
+# Build a self-contained ~6.8 MB release bundle at target/release/Agent-Max.app
 ./scripts/bundle-macos.sh
-open target/release/Pi-Max.app
+open target/release/Agent-Max.app
 ```
 
 ### Configure a Provider

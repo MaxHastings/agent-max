@@ -259,7 +259,7 @@ fn build_window(delegate: &AppDelegate) {
             false,
         )
     };
-    window.setTitle(ns_string!("Pi-Max"));
+    window.setTitle(ns_string!("Agent-Max"));
     window.setMinSize(NSSize::new(820.0, 560.0));
     window.setDelegate(Some(ProtocolObject::from_ref(delegate)));
 
@@ -303,11 +303,11 @@ fn setup_main_menu(mtm: MainThreadMarker, app: &NSApplication) {
     let main_menu = NSMenu::new(mtm);
 
     let app_menu_item = NSMenuItem::new(mtm);
-    let app_menu = NSMenu::initWithTitle(NSMenu::alloc(mtm), ns_string!("Pi-Max"));
+    let app_menu = NSMenu::initWithTitle(NSMenu::alloc(mtm), ns_string!("Agent-Max"));
     let quit_item = unsafe {
         NSMenuItem::initWithTitle_action_keyEquivalent(
             NSMenuItem::alloc(mtm),
-            ns_string!("Quit Pi-Max"),
+            ns_string!("Quit Agent-Max"),
             Some(sel!(terminate:)),
             ns_string!("q"),
         )
@@ -1049,7 +1049,7 @@ fn paint(delegate: &AppDelegate) {
             .as_deref()
             .and_then(Path::file_name)
             .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "Pi-Max".to_string());
+            .unwrap_or_else(|| "Agent-Max".to_string());
 
         let threads: Vec<Value> = state
             .workspace
