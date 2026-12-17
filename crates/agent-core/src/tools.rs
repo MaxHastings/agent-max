@@ -48,6 +48,19 @@ impl ToolRegistry {
             json!({
                 "type": "function",
                 "function": {
+                    "name": "ls",
+                    "description": "List files and directories inside a workspace-relative directory (read-only).",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "path": { "type": "string", "description": "Directory path relative to workspace root (default '.')." },
+                        },
+                    },
+                },
+            }),
+            json!({
+                "type": "function",
+                "function": {
                     "name": "read",
                     "description": format!(
                         "Read a UTF-8 text file from the workspace at {}. Paths are relative to the workspace root.",
@@ -128,6 +141,10 @@ impl ToolRegistry {
         cancel: &CancelFlag,
     ) -> Result<ToolOutcome, String> {
         match name {
+            "ls" => {
+                let path = arguments.get("path").and_then(Value::as_str).unwrap_or(".");
+                self.ls(path).map(ToolOutcome::new)
+            }
             "read" => {
                 let path = required_str(arguments, "path")?;
                 self.read(&path).map(ToolOutcome::new)
@@ -147,6 +164,32 @@ impl ToolRegistry {
                 Ok(ToolOutcome::new(format!("proposed {title:?} to the operator; awaiting their decision")))
             }
             other => Err(format!("unknown tool {other:?}")),
+        }
+    }
+
+    fn ls(&self, raw_path: &str) -> Result<String, String> {
+        let dir = if raw_path.trim().is_empty() || raw_path.trim() == "." {
+            self.root.clone()
+        } else {
+            self.resolve(raw_path)?
+        };
+        let mut entries: Vec<String> = std::fs::read_dir(&dir)
+            .map_err(|err| format!("ls failed for {}: {err}", self.display(&dir)))?
+            .flatten()
+            .filter_map(|entry| {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if matches!(name.as_str(), ".git" | "target" | "node_modules") {
+                    return None;
+                }
+                let is_dir = entry.file_type().map(|t| t.is_dir()).unwrap_or(false);
+                Some(if is_dir { format!("{name}/") } else { name })
+            })
+            .collect();
+        entries.sort();
+        if entries.is_empty() {
+            Ok("(empty directory)".to_string())
+        } else {
+            Ok(clamp(&entries.join("\n")))
         }
     }
 
@@ -405,7 +448,7 @@ mod tests {
             .iter()
             .map(|spec| spec["function"]["name"].as_str().unwrap())
             .collect();
-        assert_eq!(names, ["read", "write", "exec", "propose_task"]);
+        assert_eq!(names, ["ls", "read", "write", "exec", "propose_task"]);
         assert!(specs.iter().all(|spec| spec["type"] == json!("function")));
     }
 
