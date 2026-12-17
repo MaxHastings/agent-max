@@ -16,6 +16,7 @@
     streaming: false,
     allReviewCollapsed: false,
     planCollapsed: false,
+    stickToBottom: true,
     reviewedPaths: new Set(),
     pendingImages: [],
     dirEntries: {},
@@ -112,6 +113,19 @@
   $("btn-build").addEventListener("click", () => post({ kind: "build" }));
   $("btn-maintain").addEventListener("click", () => post({ kind: "maintain" }));
   $("btn-auto").addEventListener("click", () => post({ kind: "auto" }));
+  $("transcript-scroll").addEventListener("scroll", () => {
+    const el = $("transcript-scroll");
+    state.stickToBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 64;
+  });
+  if (typeof ResizeObserver !== "undefined") {
+    new ResizeObserver(() => {
+      if (state.stickToBottom) {
+        const el = $("transcript-scroll");
+        el.scrollTop = el.scrollHeight;
+      }
+    }).observe($("transcript-scroll"));
+  }
+
   $("btn-pause-auto").addEventListener("click", () => post({ kind: "pause_auto" }));
   $("plan-bar-toggle").addEventListener("click", () => {
     state.planCollapsed = !state.planCollapsed;
@@ -769,7 +783,7 @@
 
     patchTranscript(rows) {
       const scroll = $("transcript-scroll");
-      const nearBottom = scroll.scrollHeight - scroll.scrollTop - scroll.clientHeight < 64;
+      const shouldStick = state.stickToBottom;
       const root = $("transcript");
 
       while (root.children.length > rows.length) {
@@ -792,7 +806,7 @@
         }
       });
 
-      if (nearBottom) {
+      if (shouldStick) {
         scroll.scrollTop = scroll.scrollHeight;
       }
     },
