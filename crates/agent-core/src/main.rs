@@ -903,7 +903,9 @@ fn collect_rel_files(root: &Path, dir: &Path, out: &mut Vec<String>, limit: usiz
             break;
         }
         if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
-            if matches!(name, ".git" | "target" | "node_modules" | ".DS_Store") {
+            if name.starts_with('.')
+                || matches!(name, "target" | "node_modules" | "Library" | "Applications" | "Movies" | "Music" | "Pictures")
+            {
                 continue;
             }
         }

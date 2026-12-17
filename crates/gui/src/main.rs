@@ -1203,7 +1203,7 @@ fn render_row(idx: usize, row: &transcript::Row) -> Value {
                 "html": format!(
                     "<div class=\"decision-card\"><div class=\"dc-kicker\">Suggested task</div><div class=\"dc-question\">{}</div><div class=\"dc-option-detail\">{}</div>{footer}</div>",
                     escape_html(title),
-                    escape_html(description)
+                    render_inline_code(description)
                 ),
             })
         }
@@ -1260,6 +1260,22 @@ fn escape_html(s: &str) -> String {
             '\'' => out.push_str("&#39;"),
             _ => out.push(ch),
         }
+    }
+    out
+}
+
+fn render_inline_code(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut in_code = false;
+    for part in s.split('`') {
+        if in_code {
+            out.push_str("<code>");
+            out.push_str(&escape_html(part));
+            out.push_str("</code>");
+        } else {
+            out.push_str(&escape_html(part));
+        }
+        in_code = !in_code;
     }
     out
 }
