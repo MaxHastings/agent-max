@@ -93,6 +93,7 @@ struct WorkspaceRuntime {
     dir_updated: bool,
     dir_path: String,
     dir_items: Vec<persistence::DirEntryItem>,
+    search: Option<Receiver<Vec<String>>>,
     file_view_path: Option<String>,
     file_view_content: Option<String>,
     file_view_error: Option<String>,
@@ -134,6 +135,7 @@ impl Default for WorkspaceRuntime {
             dir_updated: false,
             dir_path: String::new(),
             dir_items: Vec::new(),
+            search: None,
             file_view_path: None,
             file_view_content: None,
             file_view_error: None,
@@ -213,6 +215,9 @@ define_class!(
             self.ivars().state.borrow_mut().web_loaded = true;
             paint(self);
             if std::env::var_os("AGENT_MAX_SMOKE").is_some() {
+                if std::env::var("AGENT_MAX_SMOKE").as_deref() == Ok("manual") {
+                    evaluate(self, "window.manualImages = true;");
+                }
                 evaluate(self, include_str!("ui/smoke.js"));
             }
         }
@@ -518,6 +523,7 @@ fn handle_ui_message(delegate: &AppDelegate, msg: &Value) {
                 eprintln!("WKWebView smoke failure: {error}");
                 std::process::exit(1);
             }
+            println!("WKWebView checks completed");
             NSApplication::sharedApplication(delegate.mtm()).terminate(None);
         }
         "open_workspace" => {
@@ -588,8 +594,14 @@ fn handle_ui_message(delegate: &AppDelegate, msg: &Value) {
             state.auto.active = false;
             state.dismissed_decision_row = Some(state.transcript.rows().len());
             if let Some(handle) = state.agent.clone() {
-                let milestone = active_milestone_summary(&state);
-                handle.start_discovery(&build::prompt(milestone.as_deref()), true);
+                let plan = read_milestone_plan(&state);
+                let milestone = milestone_summary(plan.as_ref().and_then(MilestonePlan::active));
+                let prompt = if milestone.is_none() && plan.is_some_and(|p| !p.milestones.is_empty()) {
+                    "Read PROJECT_DIRECTION.md. The roadmap has no CURRENT milestone. Preserve all prior milestones. Ask the operator via a Decision block how to resume or extend it before proposing implementation.".to_string()
+                } else {
+                    build::prompt(milestone.as_deref())
+                };
+                handle.start_discovery(&prompt, true);
             }
         }
         "maintain" => {
@@ -790,6 +802,16 @@ fn handle_ui_message(delegate: &AppDelegate, msg: &Value) {
             }
         }
         // Instant local Files tab operations (never blocked by an in-flight agent turn!)
+        "quick_files" => {
+            let mut state = ivars.state.borrow_mut();
+            if let Some(root) = state.workspace.clone() {
+                let (tx, rx) = channel();
+                state.search = Some(rx);
+                std::thread::spawn(move || {
+                    let _ = tx.send(persistence::quick_files(&root));
+                });
+            }
+        }
         "list_dir" => {
             let rel = msg["path"].as_str().unwrap_or("").to_string();
             let mut state = ivars.state.borrow_mut();
@@ -889,6 +911,11 @@ fn handle_ui_message(delegate: &AppDelegate, msg: &Value) {
 
 fn drain_updates(delegate: &AppDelegate) {
     let ivars = delegate.ivars();
+    let files = ivars.state.borrow().search.as_ref().and_then(|rx| rx.try_recv().ok());
+    if let Some(files) = files {
+        ivars.state.borrow_mut().search = None;
+        evaluate(delegate, &format!("window.piApp.quickFiles({})", json!(files)));
+    }
     let mut dirty = drain_runtime(&mut ivars.state.borrow_mut(), false);
     for runtime in ivars.background.borrow_mut().values_mut() {
         dirty |= drain_runtime(runtime, true);
@@ -1279,6 +1306,7 @@ fn paint(delegate: &AppDelegate) {
 
         let payload = json!({
             "workspace_name": workspace_name,
+            "branch": state.workspace.as_deref().and_then(persistence::branch),
             "workspace_path": workspace_path,
             "recent_workspaces": recent_workspaces,
             "threads": threads,

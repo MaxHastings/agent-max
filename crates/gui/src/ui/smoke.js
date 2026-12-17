@@ -3,7 +3,7 @@
   const find = selector => document.querySelector(selector);
   const click = selector => find(selector).click();
   const wait = async (description, ready) => {
-    const end = Date.now() + 12000;
+    const end = Date.now() + (description === "native attachment" ? 180000 : 12000);
     while (!ready()) {
       if (Date.now() > end) throw new Error(description);
       await new Promise(resolve => setTimeout(resolve, 50));
@@ -15,16 +15,22 @@
     await wait("provider", () => find("#config-pill").textContent === "smoke-builder");
     click("#btn-settings");
     if (find("#settings-model").value !== "smoke-builder") throw new Error("settings");
+    find("#settings-director").value = "smoke-director";
     click("#btn-settings-save");
     click("#btn-attach");
     await wait("native attachment", () => find(".att-chip img"));
-    const data = new DataTransfer();
-    const blob = await (await fetch(find(".att-chip img").src)).blob();
-    data.items.add(new File([blob], "image.png", { type: "image/png" }));
-    for (const type of ["paste", "drop"]) {
-      const event = new Event(type, { bubbles: true, cancelable: true });
-      Object.defineProperty(event, type === "paste" ? "clipboardData" : "dataTransfer", { value: data });
-      find("#prompt-input").dispatchEvent(event);
+    if (window.manualImages) {
+      find("#prompt-input").focus();
+      await wait("native attachment", () => document.querySelectorAll(".att-chip").length === 3);
+    } else {
+      const data = new DataTransfer();
+      const blob = await (await fetch(find(".att-chip img").src)).blob();
+      data.items.add(new File([blob], "image.png", { type: "image/png" }));
+      for (const type of ["paste", "drop"]) {
+        const event = new Event(type, { bubbles: true, cancelable: true });
+        Object.defineProperty(event, type === "paste" ? "clipboardData" : "dataTransfer", { value: data });
+        find("#prompt-input").dispatchEvent(event);
+      }
     }
     await wait("paste and drop", () => document.querySelectorAll(".att-chip").length === 3);
     find("#prompt-input").value = "Review sample.rs";
@@ -57,6 +63,28 @@
     await wait("read file", () => find("#files-viewer-body").innerText.includes("fn sample"));
     click("#tab-chat");
     await wait("second worker completed", () => find('[data-ws-path$="/beta"] .workspace-notice'));
+    const shortcut = key => document.dispatchEvent(new KeyboardEvent("keydown", { metaKey: true, key, bubbles: true }));
+    if (!find("#branch").innerText || !find("#tokens").innerText.includes("tokens")) throw new Error("indicators");
+    click('.assistant-body [data-path="sample.rs"]');
+    await wait("assistant file link", () => find("#files-viewer-body .syntax-keyword")?.innerText === "fn" && find("#tab-files.active"));
+    for (const [k, tab] of [["1", "chat"], ["2", "review"], ["3", "files"]]) {
+      shortcut(k);
+      if (!find("#tab-" + tab + ".active")) throw new Error("shortcut " + k);
+    }
+    shortcut("k");
+    find("#quick-input").value = "sample";
+    find("#quick-input").dispatchEvent(new Event("input"));
+    await wait("quick file", () => [...document.querySelectorAll("#quick-results button")].some(b => b.textContent.startsWith("File")));
+    [...document.querySelectorAll("#quick-results button")].find(b => b.textContent.startsWith("File")).click();
+    shortcut("n");
+    await wait("new thread", () => find("#prompt-input").value === "" && document.querySelectorAll(".thread-row").length === 2);
+    shortcut("k");
+    find("#quick-input").value = "review sample";
+    find("#quick-input").dispatchEvent(new Event("input"));
+    click("#quick-results button");
+    await wait("thread draft", () => find("#prompt-input").value === "alpha draft");
+    click("#btn-settings");
+    if (find("#settings-director").value !== "smoke-director") throw new Error("director setting");
     report("");
   } catch (error) {
     report(String(error) + " " + error.stack);

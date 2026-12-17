@@ -20,5 +20,5 @@ Exit criteria: Starting a turn in one workspace, switching to another, and switc
 ### Milestone 4 (DONE): Optional Director vs. Builder Model Routing
 Exit criteria: Settings persists both model slots, agent-core routes discovery vs. execution cleanly, and tests cover single-model fallback.
 
-### Milestone 5 (CURRENT): Daily-driver polish
+### Milestone 5 (DONE): Daily-driver polish
 Exit criteria: Interactive terminal, drafts, shortcuts, search, branch and context indicators, file links and highlighting work in the bundled app.

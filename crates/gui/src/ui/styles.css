@@ -1346,3 +1346,20 @@ html, body {
 @keyframes activity { to { opacity: .35; transform: scale(.75); } }
 @media (prefers-reduced-motion: reduce) { .activity-dot { animation: none; } }
 .workspace-notice { float: right; color: var(--accent); font-size: 10px; margin: 2px 0 0 5px; }
+
+.branch { max-width: 130px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  color: var(--text-muted); font: 12px var(--font-mono); }
+#tokens { font-size: 11px; white-space: nowrap; }
+#quick { width: min(560px, 80vw); padding: 10px; margin-top: 14vh; color: var(--text);
+  background: var(--bg-elevated); border: 1px solid var(--border-strong); border-radius: 12px; }
+#quick::backdrop { background: #0008; }
+#quick-input, #quick-results button { width: 100%; padding: 10px; font: inherit; color: inherit;
+  text-align: left; background: transparent; border: 0; border-radius: 6px; }
+#quick-input { outline: 1px solid var(--accent); }
+#quick-results { max-height: 50vh; margin-top: 10px; overflow: auto; font-size: 13px; }
+#quick-results button { cursor: pointer; white-space: pre; text-overflow: ellipsis; overflow: hidden; }
+#quick-results button:hover, #quick-results .selected { background: var(--bg-active); }
+.syntax-keyword { color: #c5a7ff; }
+.syntax-string { color: #a3dba9; }
+.syntax-number { color: #f0be89; }
+.syntax-comment { color: #92a0af; font-style: italic; }

@@ -307,7 +307,11 @@ fn render_row(idx: usize, row: &transcript::Row, strip_decision: bool) -> Option
             }
             let mut html = String::new();
             let parser = MdParser::new_ext(&visible, MdOptions::ENABLE_STRIKETHROUGH | MdOptions::ENABLE_TABLES);
-            md_html::push_html(&mut html, parser);
+            use pulldown_cmark::Event as MdEvent;
+            md_html::push_html(&mut html, parser.map(|event| match event {
+                MdEvent::Html(raw) | MdEvent::InlineHtml(raw) => MdEvent::Text(raw),
+                other => other,
+            }));
             json!({
                 "kind": "assistant",
                 "sig": format!("a:{idx}:{}:{strip_decision}", visible.len()),

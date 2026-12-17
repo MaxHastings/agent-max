@@ -11,9 +11,10 @@
     <div class="sidebar-header">
       <div class="workspace-name" id="workspace-name">Agent Max</div>
       <div class="sidebar-actions">
-        <button class="sidebar-action" id="btn-new-session" title="Start a new thread">
+        <button class="sidebar-action" id="btn-new-session" title="Start a new thread (⌘N)">
           <span class="icon">+</span><span>New thread</span>
         </button>
+        <button class="sidebar-action" id="btn-quick">Search threads &amp; files · ⌘K</button>
         <button class="sidebar-action" id="btn-open-workspace" title="Open another workspace folder">
           <span class="icon">⌘</span><span>Open workspace…</span>
         </button>
@@ -45,6 +46,7 @@
           </button>
           <button class="seg-btn" id="tab-files" role="tab">Files</button>
         </div>
+        <span id="branch" class="branch hidden"></span>
         <span id="milestone-pill" class="milestone-pill hidden" title="The workspace's current milestone">
           <span class="milestone-dot"></span><span id="milestone-pill-text"></span>
         </span>
@@ -113,6 +115,7 @@
               <button id="btn-attach" class="btn-chip file-attach-label" title="Attach image">+ Image</button>
             </div>
             <div class="composer-right">
+              <span id="tokens" class="muted" title="Approximate transcript and draft tokens, excluding images"></span>
               <button class="btn-ghost btn-sm hidden" id="btn-cancel">Stop</button>
               <button class="btn-primary btn-sm" id="btn-send">Send</button>
             </div>
@@ -177,6 +180,10 @@
   </main>
 </div>
 
+<dialog id="quick">
+  <input id="quick-input" placeholder="Search threads and files…" autocomplete="off" aria-label="Search threads and files" />
+  <div id="quick-results"></div>
+</dialog>
 <div id="settings-modal" class="modal-backdrop hidden">
   <div class="modal" role="dialog" aria-modal="true">
     <div class="modal-header">

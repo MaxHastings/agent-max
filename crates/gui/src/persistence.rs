@@ -169,6 +169,39 @@ pub fn read_workspace_file(root: &Path, rel: &str) -> Result<String, String> {
     }
 }
 
+/// Read HEAD without launching a git subprocess for each streamed update.
+pub fn branch(root: &Path) -> Option<String> {
+    let mut git = root.ancestors().map(|p| p.join(".git")).find(|p| p.exists())?;
+    if git.is_file() {
+        let link = std::fs::read_to_string(&git).ok()?;
+        git = git.parent()?.join(link.trim().strip_prefix("gitdir: ")?);
+    }
+    let head = std::fs::read_to_string(git.join("HEAD")).ok()?;
+    Some(head.trim().strip_prefix("ref: refs/heads/")
+        .map(str::to_string).unwrap_or_else(|| head.chars().take(8).collect()))
+}
+
+/// Build the quick-open list off the AppKit thread. Git applies project ignore rules.
+pub fn quick_files(root: &Path) -> Vec<String> {
+    if let Ok(result) = std::process::Command::new("git").current_dir(root)
+        .args(["ls-files", "-z", "--cached", "--others", "--exclude-standard", "--", ".", ":(exclude).pi"])
+        .output()
+    {
+        if result.status.success() {
+            return String::from_utf8_lossy(&result.stdout).split('\0')
+                .filter(|p| !p.is_empty()).map(str::to_owned).collect();
+        }
+    }
+    let mut dirs = vec![String::new()];
+    let mut files = Vec::new();
+    while let Some(dir) = dirs.pop() {
+        for entry in list_dir_entries(root, &dir) {
+            if entry.is_dir { dirs.push(entry.path); } else { files.push(entry.path); }
+        }
+    }
+    files
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

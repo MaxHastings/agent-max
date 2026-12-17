@@ -259,6 +259,66 @@
     if (state.selectedFile) post({ kind: "open_file_external", path: state.selectedFile });
   });
 
+  const quick = $("quick");
+  const query = $("quick-input");
+  let files = [], threads = [], selected = 0;
+
+  function showResults() {
+    const term = query.value.toLowerCase().trim();
+    const matches = text => text.toLowerCase().includes(term);
+    const rows = threads.filter(t => matches(t.title)).slice(0, 10);
+    for (const path of files) {
+      if (matches(path)) rows.push({ path, title: path });
+      if (rows.length >= 50) break;
+    }
+    const host = $("quick-results");
+    selected = 0;
+    host.replaceChildren();
+    if (!rows.length) host.textContent = "No matches";
+    rows.forEach(({ title, path, id }, i) => {
+      const btn = document.createElement("button");
+      btn.className = i ? "" : "selected";
+      btn.textContent = (path ? "File   " : "Thread   ") + title;
+      btn.onclick = () => {
+        quick.close();
+        if (path) openFileInFiles(path);
+        else {
+          setTab("chat");
+          post({ kind: "open_session", session_id: id });
+        }
+      };
+      host.appendChild(btn);
+    });
+  }
+  $("btn-quick").onclick = () => {
+    files = [];
+    query.value = "";
+    quick.showModal();
+    query.focus();
+    showResults();
+    post({ kind: "quick_files" });
+  };
+  query.oninput = showResults;
+  query.onkeydown = e => {
+    const rows = $("quick-results").children;
+    if (!rows.length) return;
+    if (e.key === "Enter") rows[selected].click();
+    if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+      e.preventDefault();
+      rows[selected].className = "";
+      selected = (selected + (e.key === "ArrowDown" ? 1 : -1) + rows.length) % rows.length;
+      rows[selected].className = "selected";
+      rows[selected].scrollIntoView({block: "nearest"});
+    }
+  };
+
+  let transcriptLength = 0;
+  function updateTokens() {
+    const tokens = Math.ceil((transcriptLength + $("prompt-input").value.length) / 4);
+    $("tokens").textContent = "~" + tokens.toLocaleString() + " tokens";
+  }
+  $("prompt-input").addEventListener("input", updateTokens);
+
   // Keyboard shortcuts
   $("prompt-input").addEventListener("keydown", (e) => {
     if (e.key === "Enter" && !e.shiftKey) {
@@ -271,6 +331,16 @@
   });
 
   document.addEventListener("keydown", (e) => {
+    if (quick.open) return;
+    if (e.metaKey && $("settings-modal").classList.contains("hidden")) {
+      const action = {n: "btn-new-session", k: "btn-quick", 1: "tab-chat", 2: "tab-review", 3: "tab-files"}[e.key.toLowerCase()];
+      if (action) {
+        e.preventDefault();
+        if (action === "btn-new-session") setTab("chat");
+        $(action).click();
+        return;
+      }
+    }
     if (e.key === "Escape") {
       if (!$("settings-modal").classList.contains("hidden")) closeSettings();
       else if (state.directionOpen) toggleDirection(false);
@@ -417,6 +487,54 @@
     state.dirRequest = null;
     renderFileList();
     post({ kind: "read_file", path: request.file });
+  }
+
+  // Escape every token before adding trusted markup.
+  function highlight(source) {
+    const pattern = /(\/\/[^\n]*|#[^\n]*|"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'|\b(?:fn|let|var|const|impl|async|await|return|type|function|class|pub|struct|enum|use|import|from|def|if|else|match|for|while|in|true|false|null|None|Some|mut|self|mod|export|new|try|catch|throw)\b|\b\d+(?:\.\d+)?\b)/g;
+    return source.split(pattern).map((part, i) => {
+      if (!(i % 2)) return escapeHtml(part);
+      const kind = /^[#/]/.test(part) ? "comment" : /^['"]/.test(part) ? "string" : /^\d/.test(part) ? "number" : "keyword";
+      return '<span class="syntax-' + kind + '">' + escapeHtml(part) + "</span>";
+    }).join("");
+  }
+
+  function decorateAssistant(row) {
+    const body = row.querySelector(".assistant-body");
+    if (!body) return;
+    body.querySelectorAll("pre code").forEach(code => {
+      code.innerHTML = code.classList.contains("language-diff")
+        ? renderDiffLines(code.textContent) : highlight(code.textContent);
+    });
+    const walker = document.createTreeWalker(body, NodeFilter.SHOW_TEXT);
+    const nodes = [];
+    while (walker.nextNode()) {
+      if (!walker.currentNode.parentElement.closest("pre,button,a")) nodes.push(walker.currentNode);
+    }
+    for (const node of nodes) {
+      const text = node.data;
+      let offset = 0;
+      const fragment = document.createDocumentFragment();
+      const pattern = /(?<![\w./:])(?:\.?\/)?(?:[\w.-]+\/)*[\w-][\w.-]*\.[a-zA-Z][\w]{0,10}\b(?::\d+(?::\d+)?)?/g;
+      for (const match of text.matchAll(pattern)) {
+        let path = match[0].replace(/:\d+(?::\d+)?$/, "").replace(/^\.\//, "");
+        if (path.startsWith(state.root + "/")) path = path.slice(state.root.length + 1);
+        if (path.startsWith("/") || path.split("/").includes("..")) continue;
+        if (!path.includes("/") && !(state.dirEntries[""] || []).some(f => f.path === path)) continue;
+        fragment.append(text.slice(offset, match.index));
+        const btn = document.createElement("button");
+        btn.className = "file-link";
+        btn.dataset.action = "open-file";
+        btn.dataset.path = path;
+        btn.textContent = match[0];
+        fragment.append(btn);
+        offset = match.index + match[0].length;
+      }
+      if (offset) {
+        fragment.append(text.slice(offset));
+        node.replaceWith(fragment);
+      }
+    }
   }
 
   function renderDiffLines(diffText) {
@@ -656,7 +774,7 @@
     body.innerHTML = lines
       .map(
         (ln, i) =>
-          `<div class="code-line"><span class="code-ln">${i + 1}</span><span class="code-text">${escapeHtml(ln)}</span></div>`
+          `<div class="code-line"><span class="code-ln">${i + 1}</span><span class="code-text">${highlight(ln)}</span></div>`
       )
       .join("");
   }
@@ -789,6 +907,10 @@
   }
 
   window.piApp = {
+    quickFiles(paths) {
+      files = paths;
+      if (quick.open) showResults();
+    },
     attachImages(images) {
       state.pendingImages.push(...images);
       renderAttachments();
@@ -829,7 +951,10 @@
       }
 
       // Threads sidebar (memoized so streaming never drops clicks or flickers hover)
-      const threads = p.threads || [];
+      threads = p.threads || [];
+      $("branch").textContent = "⑂ " + (p.branch || "");
+      $("branch").title = p.branch || "";
+      $("branch").classList.toggle("hidden", !p.branch);
       const threadsKey = JSON.stringify([p.active_session, threads, p.streaming]);
       if (threadsKey !== state.lastThreadsKey) {
         state.lastThreadsKey = threadsKey;
@@ -984,6 +1109,7 @@
           next.className = "row " + row.kind;
           next.dataset.sig = row.sig;
           next.innerHTML = row.html;
+          if (row.kind === "assistant") decorateAssistant(next);
           if (wasOpen) {
             const det = next.querySelector("details");
             if (det) det.open = true;
@@ -993,6 +1119,8 @@
         }
       });
 
+      transcriptLength = root.textContent.length;
+      updateTokens();
       if (shouldStick) {
         scroll.scrollTop = scroll.scrollHeight;
       }
