@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver, TryRecvError};
 
 use objc2::rc::Retained;
-use objc2::runtime::{AnyObject, ProtocolObject};
+use objc2::runtime::ProtocolObject;
 use objc2::{define_class, msg_send, sel, DefinedClass, MainThreadOnly};
 use objc2_app_kit::{
     NSAppearance, NSAppearanceNameDarkAqua, NSApplication, NSApplicationActivationPolicy,
@@ -178,7 +178,11 @@ define_class!(
             message: &WKScriptMessage,
         ) {
             let body = unsafe { message.body() };
-            let json_str = objc_object_to_json(&body);
+            let json_str = if let Ok(ns_str) = body.downcast::<NSString>() {
+                ns_str.to_string()
+            } else {
+                String::new()
+            };
             if let Ok(val) = serde_json::from_str::<Value>(&json_str) {
                 handle_ui_message(self, &val);
             }
@@ -1027,24 +1031,6 @@ fn escape_html(s: &str) -> String {
         }
     }
     out
-}
-
-/// Convert a Foundation `NSDictionary`/`NSArray`/`NSString` script message body to a JSON string.
-fn objc_object_to_json(obj: &AnyObject) -> String {
-    use objc2_foundation::NSJSONSerialization;
-    let data = unsafe {
-        NSJSONSerialization::dataWithJSONObject_options_error(
-            obj,
-            objc2_foundation::NSJSONWritingOptions::empty(),
-        )
-    };
-    match data {
-        Ok(d) => {
-            let bytes = unsafe { d.as_bytes_unchecked() };
-            String::from_utf8_lossy(bytes).into_owned()
-        }
-        Err(_) => String::new(),
-    }
 }
 
 #[cfg(test)]

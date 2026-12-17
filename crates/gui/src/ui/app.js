@@ -1,7 +1,7 @@
 (function () {
   const post = (msg) => {
     try {
-      window.webkit.messageHandlers.pi.postMessage(msg);
+      window.webkit.messageHandlers.pi.postMessage(JSON.stringify(msg));
     } catch (err) {
       console.error("bridge post failed", err);
     }

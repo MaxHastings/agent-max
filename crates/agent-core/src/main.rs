@@ -173,6 +173,13 @@ fn main() {
                     Ok(client) => client,
                     Err(err) => {
                         eprintln!("agent-core: turn {turn_id} not started: {err}");
+                        if !write_event(
+                            &mut stdout,
+                            &mut event_log,
+                            &Event::TurnFailed { turn_id, error: err.to_string() },
+                        ) {
+                            std::process::exit(1);
+                        }
                         continue;
                     }
                 };
@@ -417,6 +424,13 @@ fn main() {
                     Ok(client) => client,
                     Err(err) => {
                         eprintln!("agent-core: turn {turn_id} not started: {err}");
+                        if !write_event(
+                            &mut stdout,
+                            &mut event_log,
+                            &Event::TurnFailed { turn_id, error: err.to_string() },
+                        ) {
+                            std::process::exit(1);
+                        }
                         continue;
                     }
                 };
