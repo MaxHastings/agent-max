@@ -159,7 +159,8 @@ pub fn is_roadmap_question(question: &str) -> bool {
 pub fn roadmap_followup(question: &str, answer: &str) -> String {
     format!(
         "Roadmap decision: {question} → {answer}\n\n\
-         The operator approved this workspace's milestone roadmap. Settle the final roadmap text from \
+         If the answer declines or defers this roadmap, acknowledge it and stop without calling propose_task. \
+         Only for an approved roadmap, proceed as follows. Settle the final roadmap text from \
          the decision above — 3–5 ordered milestones under a \"## Milestones\" section, using \
          \"### Milestone N (STATUS): Title\" headings where STATUS is CURRENT, UPCOMING, or DONE, \
          milestone 1 marked CURRENT, and each milestone carrying an \"Exit criteria:\" line, so \
@@ -199,7 +200,8 @@ pub fn is_advance_question(question: &str) -> bool {
 pub fn advance_followup(question: &str, answer: &str) -> String {
     format!(
         "Advance decision: {question} → {answer}\n\n\
-         The operator approved advancing to the next milestone: the milestone whose exit \
+         If the answer declines, defers or questions advancement, stay on the current milestone and stop \
+         without calling propose_task. Only if the operator chose to advance, proceed as follows: the milestone whose exit \
          criteria are met is finished, and the next milestone in document order becomes \
          CURRENT. Settle which two milestones flip from the decision above.\n\n\
          Then immediately call propose_task exactly ONCE with the single task that persists \
@@ -441,6 +443,14 @@ Decision: Where should Settings live?
             followup.contains("Advance decision: Advance to the next milestone? → Advance to Milestone 2"),
             "the approved answer must lead the follow-up: {followup}"
         );
+    }
+
+    #[test]
+    fn a_deferred_decision_is_not_framed_as_approval() {
+        for prompt in [advance_followup(ADVANCE_QUESTION, "Stay here"), roadmap_followup(ROADMAP_QUESTION, "Later")] {
+            assert!(prompt.contains("without calling propose_task"));
+            assert!(!prompt.contains("The operator approved"));
+        }
     }
 
     #[test]
