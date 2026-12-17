@@ -500,7 +500,7 @@ impl ToolRegistry {
     }
 
     /// Resolve a model-supplied path inside the workspace, refusing escapes.
-    fn resolve(&self, raw: &str) -> Result<PathBuf, String> {
+    pub(crate) fn resolve(&self, raw: &str) -> Result<PathBuf, String> {
         if raw.trim().is_empty() {
             return Err("path must not be empty".to_string());
         }
@@ -511,7 +511,7 @@ impl ToolRegistry {
         Ok(candidate)
     }
 
-    fn display(&self, path: &Path) -> String {
+    pub(crate) fn display(&self, path: &Path) -> String {
         path.strip_prefix(&self.root)
             .map(|relative| relative.display().to_string())
             .unwrap_or_else(|_| path.display().to_string())

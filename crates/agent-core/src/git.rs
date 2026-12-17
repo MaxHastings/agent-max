@@ -12,6 +12,8 @@
 //! Nothing here can hang a caller, whether `git` stalls on a lock, a slow filesystem,
 //! or a hostile repository.
 
+pub mod task;
+
 use std::io::Read;
 use std::path::Path;
 use std::process::{Child, Command, ExitStatus, Stdio};
@@ -132,14 +134,9 @@ impl Worktree {
         Ok(())
     }
 
-    /// Safely undo the last local commit (`git reset --soft HEAD~1`), keeping all edits staged.
+    /// Compare-and-swap the recorded local commit, preserving the index and working files.
     pub fn undo_last_commit(root: &Path) -> Result<(String, String), String> {
-        let subj_bytes = run_git(root, &["log", "-1", "--pretty=%s"])?;
-        let subject = String::from_utf8_lossy(&subj_bytes).trim().to_string();
-        run_git(root, &["reset", "--soft", "HEAD~1"])?;
-        let hash_bytes = run_git(root, &["rev-parse", "--short", "HEAD"])?;
-        let hash = String::from_utf8_lossy(&hash_bytes).trim().to_string();
-        Ok((hash, subject))
+        task::undo(root)
     }
 
     /// Safe local-only commit of all current working-tree changes.
@@ -170,8 +167,7 @@ impl Worktree {
 
         run_git(root, &["add", "-A", "--", ".", ":(exclude).pi"])?;
         run_git(root, &["commit", "-m", &subject])?;
-        let hash_bytes = run_git(root, &["rev-parse", "--short", "HEAD"])?;
-        let hash = String::from_utf8_lossy(&hash_bytes).trim().to_string();
+        let hash = task::record(root, &git_dir)?;
         Ok(Some((hash, subject)))
     }
 }
@@ -475,6 +471,58 @@ mod tests {
         assert!(Worktree::changes(&root).unwrap().is_empty());
         assert_eq!(std::fs::read_to_string(root.join("a.txt")).unwrap(), "v1\n");
 
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn isolated_task_preserves_staged_untracked_and_concurrent_edits() {
+        let _guard = lock_git_tests();
+        let root = temp_dir("task-only");
+        git_ok(&root, &["init", "-q"]);
+        git_ok(&root, &["config", "user.name", "Test"]);
+        git_ok(&root, &["config", "user.email", "test@example.com"]);
+        let write = |path:&str, text:&str| std::fs::write(root.join(path),text).unwrap();
+        write("human", "baseline");
+        write("code", "before");
+        git_ok(&root,&["add","."]);
+        git_ok(&root,&["commit","-qm","base"]);
+        write("human","staged");
+        git_ok(&root,&["add","human"]);
+        write("human","unstaged");
+        write("draft","untracked");
+        let mut task = task::Task::begin(&root);
+        for path in ["code","new [file]"] {
+            task.before_write(path);
+            write(path,"built");
+            task.wrote(path);
+        }
+        task.commit("verified").unwrap().unwrap();
+        let show = |path:&str| run_git(&root,&["show",path]).unwrap();
+        assert_eq!(show("HEAD:human"), b"baseline");
+        assert_eq!(show(":human"), b"staged");
+        assert_eq!(std::fs::read(root.join("human")).unwrap(), b"unstaged");
+        assert_eq!(show("HEAD:code"), b"built");
+        assert!(run_git(&root,&["show","HEAD:draft"]).is_err());
+        assert_eq!(show("HEAD:new [file]"), b"built");
+        Worktree::undo_last_commit(&root).unwrap();
+        assert_eq!(show(":human"), b"staged");
+        assert_eq!(show(":code"), b"built");
+        assert_eq!(show("HEAD:code"), b"before");
+        assert!(Worktree::undo_last_commit(&root).is_err());
+
+        let mut task = task::Task::begin(&root);
+        task.before_write("draft");
+        write("draft","overlap");
+        task.wrote("draft");
+        assert!(task.commit("overlap").is_err());
+        let mut task = task::Task::begin(&root);
+        task.before_write("clean");
+        write("clean","task");
+        task.wrote("clean");
+        write("clean","external");
+        assert!(task.commit("conflict").is_err());
+        git_ok(&root,&["commit","-qm","external"]);
+        assert!(Worktree::undo_last_commit(&root).is_err());
         let _ = std::fs::remove_dir_all(&root);
     }
 }

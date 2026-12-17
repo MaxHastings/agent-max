@@ -43,7 +43,7 @@ pub struct Turn<'a> {
     pub tools: &'a ToolRegistry,
     pub cancel: &'a CancelFlag,
     pub read_only: bool,
-    pub approved: bool,
+    pub task: Option<&'a mut crate::git::task::Task>,
 }
 
 pub fn run_turn(
@@ -51,7 +51,8 @@ pub fn run_turn(
     emit: &mut dyn FnMut(Event),
     decide: &mut dyn FnMut(&str) -> bool,
 ) -> Result<(), HttpError> {
-    let Turn { turn_id, prompt, images, messages, byte_budget, client, tools, cancel, read_only, approved } = turn;
+    let Turn { turn_id, prompt, images, messages, byte_budget, client, tools, cancel, read_only, mut task } = turn;
+    let approved = task.is_some();
     // Snapshot the gate before any model edits to the direction file.
     let verify = approved.then(crate::direction::verify_command).flatten();
     let mut attempt = 0;
@@ -153,7 +154,7 @@ pub fn run_turn(
             if !changed_files.is_empty() {
                 emit(Event::FilesChanged { turn_id, files: changed_files.clone() });
             }
-            emit(Event::TurnCompleted { turn_id });
+            if !approved { emit(Event::TurnCompleted { turn_id }); }
             return Ok(());
         }
 
@@ -236,6 +237,13 @@ pub fn run_turn(
             // runs no tool at all.
             check_cancelled(cancel, messages, round_start)?;
 
+            let path = if allowed && matches!(call.name.as_str(), "write" | "edit") {
+                call.arguments_value()["path"].as_str()
+                    .and_then(|p| tools.resolve(p).ok()).map(|p| tools.display(&p))
+            } else { None };
+            if let (Some(task), Some(path)) = (task.as_deref_mut(), &path) {
+                task.before_write(path);
+            }
             let outcome = if allowed {
                 run_tool(tools, call, cancel)
             } else {
@@ -263,7 +271,8 @@ pub fn run_turn(
             if (call.name == "write" && outcome.output.starts_with("wrote "))
                 || (call.name == "edit" && outcome.output.starts_with("edited "))
             {
-                if let Some(path) = call.arguments_value().get("path").and_then(Value::as_str) {
+                if let Some(path) = path.as_deref() {
+                    if let Some(task) = task.as_deref_mut() { task.wrote(path); }
                     if !changed_files.iter().any(|seen| seen == path) {
                         changed_files.push(path.to_string());
                     }

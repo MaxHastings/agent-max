@@ -151,11 +151,12 @@ fn main() {
 
                 let prompt = format!("{title}: {description}");
                 let mut fresh_context: Vec<Value> = Vec::new();
+                let mut task = git::task::Task::begin(tools.root());
                 let outcome = turn::run_turn(
                     turn::Turn {
                         turn_id, prompt: &prompt, images: &[], messages: &mut fresh_context,
                         byte_budget, client: &client, tools: &tools, cancel: &cancel,
-                        read_only: false, approved: true,
+                        read_only: false, task: Some(&mut task),
                     },
                     &mut |event| {
                         if autonomous && matches!(event, Event::ApprovalRequest { .. }) { return; }
@@ -180,27 +181,20 @@ fn main() {
                         }
                     }
                     Ok(()) => {
-                        if settings.auto_commit() {
-                            if let Ok(root) = std::env::current_dir() {
-                                match git::Worktree::commit_all(&root, &title) {
-                                    Ok(Some((hash, subject))) => {
-                                        if !write_live_event(
-                                            &mut stdout,
-                                            &Event::CommitResult {
-                                                hash: Some(hash),
-                                                subject: Some(subject),
-                                                error: None,
-                                            },
-                                        ) {
-                                            std::process::exit(1);
-                                        }
-                                    }
-                                    Ok(None) => {}
-                                    Err(err) => {
-                                        eprintln!("agent-core: auto-commit skipped: {err}");
-                                    }
-                                }
+                        if settings.auto_commit() && !cancel.load(Ordering::SeqCst) {
+                            let result = match task.commit(&title) {
+                                Ok(Some((hash, subject))) => Some(Event::CommitResult {
+                                    hash: Some(hash), subject: Some(subject), error: None,
+                                }),
+                                Ok(None) => None,
+                                Err(error) => Some(Event::CommitResult { hash: None, subject: None, error: Some(error) }),
+                            };
+                            if result.is_some_and(|event| !write_live_event(&mut stdout, &event)) {
+                                std::process::exit(1);
                             }
+                        }
+                        if !write_event(&mut stdout, &mut event_log, &Event::TurnCompleted { turn_id }) {
+                            std::process::exit(1);
                         }
                     }
                 }
@@ -471,7 +465,7 @@ fn main() {
                     turn::Turn {
                         turn_id, prompt: &prompt, images: &[], messages: &mut history,
                         byte_budget, client: &client, tools: &tools, cancel: &cancel,
-                        read_only: true, approved: false,
+                        read_only: true, task: None,
                     },
                     &mut |event| {
                         if !write_event(&mut stdout, &mut event_log, &event) {
@@ -521,7 +515,7 @@ fn main() {
                     turn::Turn {
                         turn_id, prompt: &prompt, images: &images, messages: &mut history,
                         byte_budget, client: &client, tools: &tools, cancel: &cancel,
-                        read_only: false, approved: false,
+                        read_only: false, task: None,
                     },
                     &mut |event| {
                         if !write_event(&mut stdout, &mut event_log, &event) {
@@ -575,7 +569,7 @@ fn main() {
                     turn::Turn {
                         turn_id, prompt: &prompt, images: &[], messages: &mut history,
                         byte_budget, client: &client, tools: &tools, cancel: &cancel,
-                        read_only: false, approved: false,
+                        read_only: false, task: None,
                     },
                     &mut |event| {
                         if !write_event(&mut stdout, &mut event_log, &event) {
