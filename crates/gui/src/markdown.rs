@@ -1,15 +1,26 @@
 //! The HTML the window's web view pane renders: one transcript document in which
-//! assistant text is parsed as markdown and every other row is escaped plain text.
+//! assistant text is parsed as markdown, a replaced file's diff is rendered as a tinted
+//! single-column review block, every Decision Card the agent asked the operator to answer
+//! carries its own buttons, and every other row is escaped plain text.
 //!
-//! The window injects this document into a `WKWebView` with
+//! A card's buttons post their choice to the window through the `decision` script-message
+//! handler, which answers the agent; once answered, the card shows the choice instead of
+//! buttons that could be pressed again.
+//! The window loads the whole document into a `WKWebView` once, with
 //! `loadHTMLString:baseURL:`, so headings, bold text, and fenced code blocks in a
 //! reply arrive styled rather than as literal `#`, `**`, and backticks. Markdown is
 //! converted here in Rust; the pane carries no JS build tooling and no scripts of
 //! its own beyond scrolling the newest row into view.
+//!
+//! Every row sits in `#rows` under a stable id — `r<index>-<kind>` — and [`update`]
+//! diffs the transcript against what the pane was last painted with: a later repaint
+//! patches only the rows that changed (the streaming assistant row) and appends only
+//! the rows that arrived, rather than reloading the document. A pending Decision Card
+//! is left untouched, and the pane sticks to the bottom only when it was already there.
 
 use pulldown_cmark::{html, Options, Parser};
 
-use crate::transcript::Row;
+use crate::transcript::{Decision, Row};
 
 /// Everything the document carries ahead of the rows: the stylesheet.
 fn document_head() -> String {
@@ -18,17 +29,48 @@ fn document_head() -> String {
     )
 }
 
-/// Everything the document carries after the rows: scroll the newest row into view.
-const DOCUMENT_TAIL: &str =
-    "\n<script>window.scrollTo(0, document.body.scrollHeight)</script>\n</body>\n</html>\n";
-
+/// Everything the document carries after the rows: the card-button helper, and scrolling the
+/// newest row into view.
+///
+/// A card button carries its whole payload in data attributes, so this script posts a JSON
+/// object to the window's `decision` handler without building markup of its own, and
+/// disables the rest of the card the instant a press lands — a second press before the next
+/// repaint must not answer the same card twice.
+const DOCUMENT_TAIL: &str = concat!(
+    "\n<script>\nfunction decide(button) {\n",
+    "  if (button.disabled) return;\n",
+    "  var data = button.dataset;\n",
+    "  var payload = { kind: data.kind, choice: data.choice };\n",
+    "  if (data.turn) payload.turn_id = Number(data.turn);\n",
+    "  if (data.call) payload.call_id = data.call;\n",
+    "  if (data.title) payload.title = data.title;\n",
+    "  if (data.description) payload.description = data.description;\n",
+    "  window.webkit.messageHandlers.decision.postMessage(JSON.stringify(payload));\n",
+    "  var card = button.closest('.card');\n",
+    "  if (card) card.querySelectorAll('button').forEach(function (other) { other.disabled = true; });\n",
+    "}\n",
+    "window.scrollTo(0, document.body.scrollHeight)\n",
+    "</script>\n</body>\n</html>\n");
 /// The pane's stylesheet: markdown elements get real typography, the non-assistant
 /// rows get a quiet monospace line each, and pre-wrapping keeps multi-line tool
 /// output readable without inserting `<br>` tags.
 const STYLE: &str = concat!(
     "body{font:13px -apple-system,system-ui,sans-serif;margin:8px;color:#1c1c1e;}",
     ".prompt{font-weight:600;margin:10px 0 2px;}",
-    ".config,.direction,.proposal{margin:2px 0;}",
+    ".config,.direction{margin:2px 0;}",
+    // The Decision Card: the question, the detail the operator decides on, and either the
+    // buttons that answer it or the answer that was recorded.
+    ".card{margin:6px 0 10px;border:1px solid #e3e3e6;border-radius:8px;padding:10px 12px;background:#fafafa;}",
+    ".card-title{font-weight:600;margin:0 0 4px;}",
+    ".card-body{margin:0 0 8px;color:#3c3c43;white-space:pre-wrap;word-break:break-word;}",
+    ".card-buttons{display:flex;gap:8px;margin:0;}",
+    ".card-button{font:12px -apple-system,system-ui,sans-serif;padding:4px 12px;",
+        "border-radius:6px;border:1px solid #d2d2d6;background:#ffffff;color:#1c1c1e;cursor:pointer;}",
+    ".card-button:hover{background:#f2f2f4;}",
+    ".card-button:disabled{opacity:0.5;cursor:default;}",
+    ".card-button[data-choice=accept],.card-button[data-choice=allow]{border-color:#0b6b2c;",
+        "color:#0b6b2c;font-weight:600;}",
+    ".card-answer{margin:0;color:#6e6e73;font-size:12px;}",
     ".failure{color:#b00020;margin:2px 0;}",
     ".cancelled{color:#6e6e73;margin:2px 0;}",
     ".meta{color:#6e6e73;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;",
@@ -43,18 +85,63 @@ const STYLE: &str = concat!(
     "white-space:pre;}",
     ".assistant pre code{background:none;padding:0;}",
     ".assistant ul,.assistant ol{margin:6px 0;padding-left:22px;}",
+    // The diff review: one column of full-width rows, each tinted by what happened to it,
+    // wrapped rather than scrolled sideways so the pane stays single-column.
+    ".diff{margin:6px 0 10px;border:1px solid #e3e3e6;border-radius:6px;overflow:hidden;}",
+    ".diff-path{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px;",
+        "font-weight:600;margin:0;padding:6px 10px;background:#f2f2f4;}",
+    ".diff-line{display:block;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px;",
+        "line-height:1.45;white-space:pre-wrap;word-break:break-word;padding:0 10px;min-height:1.45em;}",
+    ".diff-add{background:#e6f4ea;color:#0b6b2c;}",
+    ".diff-del{background:#fce8e6;color:#a11c14;}",
+    ".diff-hunk{background:#f7f7f8;color:#6e6e73;}",
+    ".diff-label{color:#6e6e73;}",
+    ".diff-ctx{color:#1c1c1e;}",
 );
 
-/// The whole transcript as one HTML document, oldest row first.
+/// The whole transcript as one HTML document, oldest row first. The rows sit inside
+/// `#rows`, so the window can append and replace single rows without reloading it.
 pub fn transcript_html(rows: &[Row]) -> String {
     let mut body = String::new();
 
-    for row in rows {
-        body.push_str(&row_html(row));
+    for (index, row) in rows.iter().enumerate() {
+        body.push_str(&row_wrapper(index, row));
         body.push('\n');
     }
 
-    format!("{}{body}{}", document_head(), DOCUMENT_TAIL)
+    format!("{}{ROWS_OPEN}{body}</main>{}", document_head(), DOCUMENT_TAIL)
+}
+
+/// Where the rows live in the document: the container the window patches and appends to.
+const ROWS_OPEN: &str = "<main id=\"rows\">\n";
+
+/// One row with the stable id the window patches it by.
+fn row_wrapper(index: usize, row: &Row) -> String {
+    format!("<div class=\"row\" data-row-id=\"{}\">{}</div>", row_id(index, row), row_html(row))
+}
+
+/// The stable id of one row: its index in the transcript plus its kind. The transcript is
+/// append-only — a row is added at the end and only the last one is ever grown — so an
+/// index never renumbers a row the pane has already painted.
+pub fn row_id(index: usize, row: &Row) -> String {
+    format!("r{index}-{}", row_kind(row))
+}
+
+/// The one word a row's id carries beside its index, naming what the row is.
+fn row_kind(row: &Row) -> &'static str {
+    match row {
+        Row::Prompt(_) => "prompt",
+        Row::Assistant(_) => "assistant",
+        Row::ToolCall { .. } => "tool-call",
+        Row::ToolResult { .. } => "tool-result",
+        Row::Diff { .. } => "diff",
+        Row::Failure { .. } => "failure",
+        Row::Cancelled => "cancelled",
+        Row::Approval { .. } => "approval",
+        Row::Proposal { .. } => "proposal",
+        Row::Direction(_) => "direction",
+        Row::Config { .. } => "config",
+    }
 }
 
 /// One transcript row as HTML: assistant text parsed as markdown, everything else
@@ -69,17 +156,103 @@ pub fn row_html(row: &Row) -> String {
         Row::ToolResult { name, output } => {
             format!("<p class=\"meta\">tool_result {} {}</p>", escaped(name), escaped(output))
         }
+        Row::Diff { path, diff } => diff_html(path, diff),
         Row::Failure { error } => format!("<p class=\"failure\">turn_failed {}</p>", escaped(error)),
         Row::Cancelled => "<p class=\"cancelled\">turn_cancelled</p>".to_string(),
-        Row::Proposal { title, description } => format!(
-            "<p class=\"proposal\">proposal: {} — {}</p>",
-            escaped(title),
-            escaped(description)
+        Row::Approval { call_id, name, input, decision, .. } => card_html(
+            "approval",
+            &format!("Allow the {name} tool?"),
+            input,
+            pending_buttons(decision.is_none(), || {
+                format!(
+                    "{}{}",
+                    card_button("approval", None, Some(call_id), "", "", "allow", "Allow"),
+                    card_button("approval", None, Some(call_id), "", "", "deny", "Deny")
+                )
+            }),
+            decision.map(answer_label)
+        ),
+        Row::Proposal { turn_id, title, description, decision } => card_html(
+            "proposal",
+            title,
+            description,
+            pending_buttons(decision.is_none(), || {
+                format!(
+                    "{}{}",
+                    card_button("proposal", Some(*turn_id), None, title, description, "accept", "Accept"),
+                    card_button("proposal", Some(*turn_id), None, title, description, "decline", "Decline")
+                )
+            }),
+            decision.map(answer_label)
         ),
         Row::Direction(text) => format!("<p class=\"direction\">direction {}</p>", escaped(text)),
         Row::Config { base_url, model } => {
             format!("<p class=\"config\">config {} {}</p>", escaped(base_url), escaped(model))
         }
+    }
+}
+
+/// One Decision Card: the question, the detail the operator decides on, and either the
+/// buttons that answer it while it is pending or the answer once it is recorded.
+fn card_html(class: &str, heading: &str, body: &str, buttons: String, answer: Option<&'static str>) -> String {
+    let tail = match answer {
+        Some(answer) => format!("<p class=\"card-answer\">{answer}</p>"),
+        None => format!("<p class=\"card-buttons\">{buttons}</p>"),
+    };
+
+    format!(
+        "<section class=\"card {class}\"><p class=\"card-title\">{}</p><p class=\"card-body\">{}</p>{tail}</section>",
+        escaped(heading),
+        escaped(body)
+    )
+}
+
+/// The card's buttons while it is pending, and nothing at all once it is answered.
+fn pending_buttons(pending: bool, buttons: impl FnOnce() -> String) -> String {
+    if pending {
+        buttons()
+    } else {
+        String::new()
+    }
+}
+
+/// One card button. Its whole payload travels in data attributes — `escaped` quotes them —
+/// so the pane's `decide` script can post the choice to the window without building any
+/// markup of its own, and the window can pair that answer with the card it came from.
+fn card_button(
+    kind: &str,
+    turn_id: Option<u64>,
+    call_id: Option<&str>,
+    title: &str,
+    description: &str,
+    choice: &str,
+    label: &str,
+) -> String {
+    let mut payload = format!(r#" data-kind="{kind}" data-choice="{choice}""#);
+
+    if let Some(turn_id) = turn_id {
+        payload.push_str(&format!(r#" data-turn="{turn_id}""#));
+    }
+    if let Some(call_id) = call_id {
+        payload.push_str(&format!(r#" data-call="{}""#, escaped(call_id)));
+    }
+    if !title.is_empty() {
+        payload.push_str(&format!(r#" data-title="{}""#, escaped(title)));
+    }
+    if !description.is_empty() {
+        payload.push_str(&format!(r#" data-description="{}""#, escaped(description)));
+    }
+
+    format!("<button class=\"card-button\"{payload} onclick=\"decide(this)\">{label}</button>")
+}
+
+/// The one word an answered card shows in place of its buttons.
+fn answer_label(decision: Decision) -> &'static str {
+    match decision {
+        Decision::Accept => "accepted",
+        Decision::Decline => "declined",
+        Decision::Allow => "allowed",
+        Decision::Deny => "denied",
     }
 }
 
@@ -92,22 +265,64 @@ pub fn assistant_html(markdown: &str) -> String {
     fragment
 }
 
+/// One replaced file as a single-column review block: its path as a caption, then one full-width
+/// row per diff line, tinted by what happened to it. Every line is escaped, so diff text can
+/// never inject markup into the pane.
+fn diff_html(path: &str, diff: &str) -> String {
+    let mut body = String::new();
+    for line in diff.lines() {
+        body.push_str(&diff_line_html(line));
+    }
+
+    format!("<section class=\"diff\"><p class=\"diff-path\">{}</p>{body}</section>", escaped(path))
+}
+
+/// One diff line as one tinted row.
+fn diff_line_html(line: &str) -> String {
+    format!("<span class=\"diff-line {}\">{}</span>", diff_class(line), escaped(line))
+}
+
+/// The tint one diff line gets, from its leading marker. The file labels are matched before the
+/// added and removed lines because `---` and `+++` start with those markers too.
+fn diff_class(line: &str) -> &'static str {
+    if line.starts_with("---") || line.starts_with("+++") {
+        "diff-label"
+    } else if line.starts_with("@@") {
+        "diff-hunk"
+    } else if line.starts_with('+') {
+        "diff-add"
+    } else if line.starts_with('-') {
+        "diff-del"
+    } else {
+        "diff-ctx"
+    }
+}
+
 /// Every row as plain text, one line each: what the window's rows said before the
 /// web view pane existed, kept for the tests that describe the transcript.
 pub fn rows_text(rows: &[Row]) -> String {
     rows.iter().map(row_text).collect::<Vec<_>>().join("\n")
 }
 
-/// One row as one line of plain text, markdown unparsed.
+/// One row as plain text, markdown unparsed. A diff row keeps its own lines, since a diff is
+/// only readable line by line.
 pub fn row_text(row: &Row) -> String {
     match row {
         Row::Prompt(prompt) => format!("» {prompt}"),
         Row::Assistant(reply) => reply.clone(),
         Row::ToolCall { name, input } => format!("tool_call {name} {input}"),
         Row::ToolResult { name, output } => format!("tool_result {name} {output}"),
+        Row::Diff { path, diff } => format!("diff {path}\n{}", diff.trim_end()),
         Row::Failure { error } => format!("turn_failed {error}"),
         Row::Cancelled => "turn_cancelled".to_string(),
-        Row::Proposal { title, description } => format!("proposal: {title} — {description}"),
+        Row::Approval { call_id, name, input, decision, .. } => match *decision {
+            Some(decision) => format!("approval: {name} {input} — {call_id} ({})", answer_label(decision)),
+            None => format!("approval: {name} {input} — {call_id}"),
+        },
+        Row::Proposal { title, description, decision, .. } => match *decision {
+            Some(decision) => format!("proposal: {title} — {description} ({})", answer_label(decision)),
+            None => format!("proposal: {title} — {description}"),
+        },
         Row::Direction(text) => format!("direction {text}"),
         Row::Config { base_url, model } => format!("config {base_url} {model}"),
     }
@@ -120,9 +335,135 @@ fn escaped(text: &str) -> String {
     out
 }
 
+/// One row the pane must paint over or add: the id its wrapper carries, and the HTML the
+/// row holds inside that wrapper.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RowDelta {
+    pub id: String,
+    pub html: String,
+}
+
+/// What the pane must do to catch up with the transcript.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Update {
+    /// Patch the loaded document: replace the rows that changed and append the rows that
+    /// arrived. Every other row, a pending Decision Card among them, is left alone.
+    Patch { appends: Vec<RowDelta>, replacements: Vec<RowDelta> },
+    /// Load the whole document instead: the pane holds no document of its own yet, or it
+    /// no longer shows the transcript's opening rows because a session switch cleared it.
+    Load(String),
+}
+
+/// The rows the pane was last painted with, oldest first: each row and the HTML it was
+/// given. The window keeps one of these so the next repaint names only what changed.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Painted {
+    rows: Vec<(Row, String)>,
+}
+
+impl Painted {
+    /// Whether the pane has never been given a transcript.
+    pub fn is_empty(&self) -> bool {
+        self.rows.is_empty()
+    }
+}
+
+/// Decide what the pane must do to show `rows`, recording what it now shows in `painted`.
+///
+/// The transcript only grows at the end and only ever rewrites the rows it already had,
+/// so this is a prefix comparison: rows the pane painted identically are skipped, a row it
+/// painted differently is replaced, and a row past what it painted is appended.
+pub fn update(painted: &mut Painted, rows: &[Row]) -> Update {
+    // A pane with no document yet, or one showing more rows than the transcript now holds,
+    // cannot be patched into shape: the document is loaded again, which is also what
+    // scrolls it to the newest row.
+    if painted.is_empty() || painted.rows.len() > rows.len() {
+        painted.rows = rows.iter().map(|row| (row.clone(), row_html(row))).collect();
+        return Update::Load(transcript_html(rows));
+    }
+
+    let mut painted_rows = std::mem::take(&mut painted.rows);
+    let mut appends = Vec::new();
+    let mut replacements = Vec::new();
+
+    for (index, row) in rows.iter().enumerate() {
+        // Already painted exactly as it is now: nothing is done to it, so a pending card
+        // keeps its buttons and the rows above it keep their height.
+        if painted_rows.get(index).is_some_and(|(painted_row, _)| painted_row == row) {
+            continue;
+        }
+
+        let html = row_html(row);
+        let delta = RowDelta { id: row_id(index, row), html: html.clone() };
+
+        match painted_rows.get_mut(index) {
+            Some(slot) => {
+                *slot = (row.clone(), html);
+                replacements.push(delta);
+            }
+            None => {
+                painted_rows.push((row.clone(), html));
+                appends.push(delta);
+            }
+        }
+    }
+
+    painted.rows = painted_rows;
+    Update::Patch { appends, replacements }
+}
+
+/// The JavaScript one [`Update::Patch`] runs in the pane: replace the rows that changed,
+/// append the rows that arrived, and scroll to the bottom only when the operator was
+/// already there — someone reading upward mid-turn keeps their place.
+///
+/// The appended row is built here exactly as [`row_wrapper`] builds it in the document, so
+/// the id a row is looked up by is the same either way.
+const PATCH_SCRIPT: &str = r#"function applyPatch(update) {
+  var rows = document.getElementById('rows');
+  // Decided before anything is inserted: the pane's own scroll position is the truth.
+  var atBottom = window.innerHeight + window.pageYOffset >=
+    document.documentElement.scrollHeight - 4;
+  (update.replacements || []).forEach(function (delta) {
+    var row = rows && rows.querySelector('[data-row-id="' + delta.id + '"]');
+    if (row) row.innerHTML = delta.html;
+  });
+  (update.appends || []).forEach(function (delta) {
+    if (!rows) return;
+    var row = document.createElement('div');
+    row.className = 'row';
+    row.setAttribute('data-row-id', delta.id);
+    row.innerHTML = delta.html;
+    rows.appendChild(row);
+  });
+  if (atBottom) window.scrollTo(0, document.documentElement.scrollHeight);
+}
+"#;
+
+/// One [`Update::Patch`] as the JavaScript the pane evaluates.
+pub fn patch_script(appends: &[RowDelta], replacements: &[RowDelta]) -> String {
+    let payload = serde_json::json!({
+        "appends": appends.iter().map(delta_json).collect::<Vec<_>>(),
+        "replacements": replacements.iter().map(delta_json).collect::<Vec<_>>(),
+    });
+
+    let script = format!("{PATCH_SCRIPT}applyPatch({payload});");
+
+    // A row's HTML can carry a `</script>` of its own, and the payload travels inside a
+    // script tag, so the closing angle brackets are written the way JSON may: `<\/` parses
+    // straight back to `</`.
+    script.replace("</", "<\\/")
+}
+
+/// One row delta as the JSON the pane's script reads.
+fn delta_json(delta: &RowDelta) -> serde_json::Value {
+    serde_json::json!({ "id": delta.id, "html": delta.html })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use protocol::Event;
+    use crate::transcript::Transcript;
 
     /// The reply the mock server sends for the markdown check: a heading, bold text,
     /// and a fenced code block, none of which may survive as literal markers.
@@ -188,4 +529,148 @@ mod tests {
 
         assert_eq!(rows_text(&rows), "» write a note\ndone\nturn_cancelled");
     }
+    /// The diff of one replaced file, in the shape `agent-core` records it.
+    const DIFF: &str = concat!(
+        "--- a/notes.txt\n",
+        "+++ b/notes.txt\n",
+        "@@ -1,2 +1,2 @@\n",
+        " one\n",
+        "-two\n",
+        "+CHANGED\n",
+    );
+
+    #[test]
+    fn a_diff_row_renders_one_column_of_tinted_rows() {
+        let rows = [Row::Diff { path: "notes.txt".to_string(), diff: DIFF.to_string() }];
+
+        let document = transcript_html(&rows);
+
+        assert!(document.contains("<section class=\"diff\">"), "the review should be one block: {document}");
+        assert!(document.contains("<p class=\"diff-path\">notes.txt</p>"), "the caption should name the file: {document}");
+        assert!(
+            document.contains("<span class=\"diff-line diff-add\">+CHANGED</span>"),
+            "an added line should be tinted: {document}"
+        );
+        assert!(
+            document.contains("<span class=\"diff-line diff-del\">-two</span>"),
+            "a removed line should be tinted: {document}"
+        );
+        assert!(
+            document.contains("<span class=\"diff-line diff-hunk\">@@ -1,2 +1,2 @@</span>"),
+            "a hunk header should be tinted apart from the lines: {document}"
+        );
+        assert!(
+            document.contains("<span class=\"diff-line diff-label\">--- a/notes.txt</span>"),
+            "the file labels must not read as removed lines: {document}"
+        );
+        assert!(
+            document.contains("<span class=\"diff-line diff-ctx\"> one</span>"),
+            "unchanged lines should stay context: {document}"
+        );
+    }
+
+    #[test]
+    fn diff_text_is_escaped_and_never_markup() {
+        let diff = "-<script>alert(1)</script>\n";
+        let rows = [Row::Diff { path: "notes.txt".to_string(), diff: diff.to_string() }];
+
+        let document = transcript_html(&rows);
+
+        assert!(
+            document.contains("&lt;script&gt;"),
+            "diff text must be escaped, never markup: {document}"
+        );
+        assert!(!document.contains("<script>alert(1)</script>"), "the diff text may not survive as markup: {document}");
+    }
+
+    #[test]
+    fn a_diff_row_keeps_its_lines_as_plain_text() {
+        let rows = [Row::Diff { path: "notes.txt".to_string(), diff: DIFF.to_string() }];
+
+        assert_eq!(rows_text(&rows), format!("diff notes.txt\n{}", DIFF.trim_end()));
+    }
+
+    /// A turn caught mid-stream: the prompt, a pending proposal card, and the assistant
+    /// message still growing. Its first paint is what the window has loaded.
+    fn streaming_transcript() -> Transcript {
+        let mut transcript = Transcript::default();
+        transcript.apply(&Event::TurnStarted { turn_id: 1, prompt: "add a changelog".to_string() });
+        transcript.apply(&Event::Proposal {
+            turn_id: 1,
+            title: "Add changelog".to_string(),
+            description: "Write a CHANGELOG.md entry".to_string(),
+        });
+        transcript.apply(&Event::AssistantDelta { turn_id: 1, text: "Hello".to_string() });
+        transcript
+    }
+
+    #[test]
+    fn a_transcript_that_grew_by_one_delta_replaces_only_that_row() {
+        let mut transcript = streaming_transcript();
+        let mut painted = Painted::default();
+
+        // The first paint has no document to patch: the window loads the whole thing.
+        assert!(matches!(update(&mut painted, transcript.rows()), Update::Load(_)));
+
+        transcript.apply(&Event::AssistantDelta { turn_id: 1, text: ", world".to_string() });
+
+        match update(&mut painted, transcript.rows()) {
+            Update::Patch { appends, replacements } => {
+                assert!(appends.is_empty(), "a delta grows the row it streams into, never a new one: {appends:?}");
+                assert_eq!(replacements.len(), 1, "only the streaming row changed: {replacements:?}");
+                assert_eq!(replacements[0].id, "r2-assistant", "the patched row is the streaming one: {replacements:?}");
+                assert!(
+                    replacements[0].html.contains("Hello, world"),
+                    "the patched row carries the grown text: {}", replacements[0].html
+                );
+                assert!(
+                    !replacements.iter().any(|delta| delta.id == "r1-proposal"),
+                    "the pending card is not repainted, so its buttons stay: {replacements:?}"
+                );
+            }
+            Update::Load(_) => panic!("a transcript growing by one delta patches, never reloads"),
+        }
+
+        // Painting the same transcript again asks the pane for nothing.
+        assert_eq!(
+            update(&mut painted, transcript.rows()),
+            Update::Patch { appends: Vec::new(), replacements: Vec::new() }
+        );
+    }
+
+    #[test]
+    fn a_row_that_arrives_after_the_first_paint_is_appended_alone() {
+        let mut transcript = streaming_transcript();
+        let mut painted = Painted::default();
+        update(&mut painted, transcript.rows());
+
+        transcript.apply(&Event::ToolResult {
+            turn_id: 1,
+            call_id: "call_read_1".to_string(),
+            name: "read".to_string(),
+            output: "the manifest".to_string(),
+        });
+
+        match update(&mut painted, transcript.rows()) {
+            Update::Patch { appends, replacements } => {
+                assert!(replacements.is_empty(), "nothing already painted changed: {replacements:?}");
+                assert_eq!(appends.len(), 1, "exactly the new row is appended: {appends:?}");
+                assert_eq!(appends[0].id, "r3-tool-result", "the appended row is the tool result: {appends:?}");
+                assert!(appends[0].html.contains("tool_result read"), "the row carries its text: {}", appends[0].html);
+            }
+            Update::Load(_) => panic!("a transcript that only grew patches, never reloads"),
+        }
+    }
+
+    #[test]
+    fn every_row_sits_under_its_stable_id_in_the_loaded_document() {
+        let transcript = streaming_transcript();
+        let document = transcript_html(transcript.rows());
+
+        assert!(document.contains("<main id=\"rows\">"), "the rows need one container to patch: {document}");
+        assert!(document.contains("data-row-id=\"r0-prompt\""), "the prompt row needs its id: {document}");
+        assert!(document.contains("data-row-id=\"r1-proposal\""), "the card row needs its id: {document}");
+        assert!(document.contains("data-row-id=\"r2-assistant\""), "the streaming row needs its id: {document}");
+    }
+
 }

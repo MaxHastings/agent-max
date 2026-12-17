@@ -2,11 +2,16 @@
 //!
 //! Each tool is declared once as an OpenAI function spec and executed against
 //! the agent process's workspace root (the directory the agent was started in).
+//!
+//! A `write` over a file that already existed also reports that file's old-vs-new change as a
+//! unified diff ([`ToolOutcome::diff`]), so the turn can show the operator what it altered. The
+//! diff is the operator's review copy and never reaches the model.
 
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 
 use serde_json::{json, Value};
+use similar::{ChangeTag, TextDiff};
 
 /// Largest tool output handed back to the model, in bytes.
 const MAX_OUTPUT_BYTES: usize = 32 * 1024;
@@ -95,14 +100,17 @@ impl ToolRegistry {
         ]
     }
 
-    /// Run one tool, returning either its output or a reason it could not run.
+    /// Run one tool, returning either what it produced or a reason it could not run.
+    ///
+    /// A `write` that replaced a file which already existed comes back with its old-vs-new
+    /// change on [`ToolOutcome::diff`]; every other call carries only its output.
     ///
     /// Callers gate destructive tools first: see [`is_destructive`].
-    pub fn execute(&self, name: &str, arguments: &Value) -> Result<String, String> {
+    pub fn execute(&self, name: &str, arguments: &Value) -> Result<ToolOutcome, String> {
         match name {
             "read" => {
                 let path = required_str(arguments, "path")?;
-                self.read(&path)
+                self.read(&path).map(ToolOutcome::new)
             }
             "write" => {
                 let path = required_str(arguments, "path")?;
@@ -111,7 +119,7 @@ impl ToolRegistry {
             }
             "exec" => {
                 let command = required_str(arguments, "command")?;
-                self.exec(&command)
+                self.exec(&command).map(ToolOutcome::new)
             }
             "propose_task" => {
                 let title = required_str(arguments, "title")?;
@@ -120,7 +128,7 @@ impl ToolRegistry {
                 let _description = required_str(arguments, "description")?;
                 // The turn loop turns this into a `Proposal` event for the GUI;
                 // the model is simply told the proposal was delivered.
-                Ok(format!("proposed {title:?} to the operator; awaiting their decision"))
+                Ok(ToolOutcome::new(format!("proposed {title:?} to the operator; awaiting their decision")))
             }
             other => Err(format!("unknown tool {other:?}")),
         }
@@ -133,7 +141,10 @@ impl ToolRegistry {
         Ok(clamp(&contents))
     }
 
-    fn write(&self, path: &str, content: &str) -> Result<String, String> {
+    /// Write `content` over `path`, creating parent directories, and report the change it made:
+    /// a file that already existed comes back with its old-vs-new unified diff for the
+    /// operator's review, and one created fresh carries nothing to review.
+    fn write(&self, path: &str, content: &str) -> Result<ToolOutcome, String> {
         let path = self.resolve(path)?;
         if let Some(parent) = path.parent() {
             if !parent.as_os_str().is_empty() {
@@ -141,9 +152,20 @@ impl ToolRegistry {
                     .map_err(|err| format!("could not create {}: {err}", parent.display()))?;
             }
         }
+
+        // Whatever the file holds right now is the old side of the review copy, so it is
+        // read before the overwrite. A missing or unreadable file has no old side: the write
+        // still goes ahead, it just has no diff.
+        let previous = std::fs::read_to_string(&path).ok();
+
         std::fs::write(&path, content)
             .map_err(|err| format!("write failed for {}: {err}", self.display(&path)))?;
-        Ok(format!("wrote {} bytes to {}", content.len(), self.display(&path)))
+
+        let relative = self.display(&path);
+        Ok(ToolOutcome {
+            output: format!("wrote {} bytes to {}", content.len(), relative),
+            diff: previous.as_deref().and_then(|old| unified_diff(&relative, old, content)),
+        })
     }
 
     fn exec(&self, command: &str) -> Result<String, String> {
@@ -193,6 +215,31 @@ impl ToolRegistry {
             .map(|relative| relative.display().to_string())
             .unwrap_or_else(|_| path.display().to_string())
     }
+}
+
+/// What one tool call produced.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ToolOutcome {
+    /// The output handed back to the model — the only part of a call it ever sees.
+    pub output: String,
+    /// The old-vs-new change of a file this call replaced, when there is one to review.
+    pub diff: Option<FileChange>,
+}
+
+impl ToolOutcome {
+    /// An outcome with nothing to review: only the output the model is told about.
+    pub fn new(output: String) -> Self {
+        ToolOutcome { output, diff: None }
+    }
+}
+
+/// One file's old-vs-new change, as the window's diff review renders it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FileChange {
+    /// The written file's path relative to the workspace root.
+    pub path: String,
+    /// The change as a unified diff, hunks in file order.
+    pub diff: String,
 }
 
 /// Whether a tool changes the workspace or runs a command, and therefore waits for
@@ -245,6 +292,20 @@ fn clamp(text: &str) -> String {
     format!("{}… [truncated at {} bytes]", &text[..end], MAX_OUTPUT_BYTES)
 }
 
+/// One file's old-vs-new change as a unified diff: three lines of context, labelled with the
+/// workspace-relative path so the window can name the file it is reviewing. `None` when the two
+/// sides match, so the review pane is never shown an empty change.
+fn unified_diff(path: &str, old: &str, content: &str) -> Option<FileChange> {
+    let diff = TextDiff::from_lines(old, content);
+    if !diff.iter_all_changes().any(|change| change.tag() != ChangeTag::Equal) {
+        return None;
+    }
+
+    let text = format!("{}", diff.unified_diff().header(&format!("a/{path}"), &format!("b/{path}")));
+
+    Some(FileChange { path: path.to_string(), diff: clamp(&text) })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -274,5 +335,74 @@ mod tests {
         assert!(is_destructive("exec"));
         assert!(!is_destructive("read"));
         assert!(!is_destructive(""));
+    }
+    #[test]
+    fn a_write_over_an_existing_file_reports_its_old_vs_new_diff() {
+        let scratch = Scratch::new("write-diff");
+        let registry = ToolRegistry { root: scratch.path().to_path_buf() };
+        std::fs::write(scratch.path().join("notes.txt"), "one\ntwo\nthree\n").expect("failed to seed the file");
+
+        let outcome = registry
+            .execute("write", &json!({ "path": "notes.txt", "content": "one\nCHANGED\nthree\n" }))
+            .expect("the write should run");
+
+        // The model is told what it wrote, exactly as before.
+        assert_eq!(outcome.output, "wrote 18 bytes to notes.txt");
+
+        let change = outcome.diff.expect("a write over an existing file should carry a review diff");
+        assert_eq!(change.path, "notes.txt");
+        assert!(change.diff.contains("--- a/notes.txt"), "the diff should name the old side: {}", change.diff);
+        assert!(change.diff.contains("+++ b/notes.txt"), "the diff should name the new side: {}", change.diff);
+        assert!(change.diff.contains("-two"), "the diff should carry the removed line: {}", change.diff);
+        assert!(change.diff.contains("+CHANGED"), "the diff should carry the added line: {}", change.diff);
+        assert_eq!(std::fs::read_to_string(scratch.path().join("notes.txt")).unwrap(), "one\nCHANGED\nthree\n");
+    }
+
+    #[test]
+    fn a_write_creating_a_new_file_carries_nothing_to_review() {
+        let scratch = Scratch::new("fresh-write");
+        let registry = ToolRegistry { root: scratch.path().to_path_buf() };
+
+        let outcome = registry
+            .execute("write", &json!({ "path": "fresh.txt", "content": "hello" }))
+            .expect("the write should run");
+
+        assert_eq!(outcome.output, "wrote 5 bytes to fresh.txt");
+        assert!(outcome.diff.is_none(), "a new file has no old side to diff against: {:?}", outcome.diff);
+    }
+
+    #[test]
+    fn a_write_that_leaves_a_file_unchanged_carries_no_diff() {
+        let scratch = Scratch::new("same-write");
+        let registry = ToolRegistry { root: scratch.path().to_path_buf() };
+        std::fs::write(scratch.path().join("notes.txt"), "one\ntwo\n").expect("failed to seed the file");
+
+        let outcome = registry
+            .execute("write", &json!({ "path": "notes.txt", "content": "one\ntwo\n" }))
+            .expect("the write should run");
+
+        assert_eq!(outcome.output, "wrote 8 bytes to notes.txt");
+        assert!(outcome.diff.is_none(), "an unchanged file has no change to review: {:?}", outcome.diff);
+    }
+
+    /// A scratch workspace root under the temp dir, removed when the test ends.
+    struct Scratch(PathBuf);
+
+    impl Scratch {
+        fn new(label: &str) -> Self {
+            let root = std::env::temp_dir().join(format!("agent-core-tools-{}-{}", std::process::id(), label));
+            std::fs::create_dir_all(&root).expect("failed to create the scratch root");
+            Scratch(root)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
     }
 }

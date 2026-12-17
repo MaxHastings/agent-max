@@ -63,6 +63,11 @@ pub enum Event {
     /// Files one turn changed in the workspace (successful `write` calls), so the
     /// GUI can report them once the turn is over.
     FilesChanged { turn_id: u64, files: Vec<String> },
+    /// The old-vs-new change one successful `write` made over a file that already
+    /// existed, as a unified diff. The GUI's diff-review pane renders it in the turn it
+    /// belongs to, and `path` is the workspace-relative file it describes. A write that
+    /// created a new file, or one that changed nothing, emits no diff — only `FilesChanged`.
+    FileDiff { turn_id: u64, path: String, diff: String },
     /// The output of one tool call, tagged with the `call_id` it answers.
     ToolResult { turn_id: u64, call_id: String, name: String, output: String },
     TurnCompleted { turn_id: u64 },
@@ -149,6 +154,19 @@ mod tests {
         let line = result.to_line().unwrap();
         assert_eq!(line, r#"{"type":"tool_result","turn_id":3,"call_id":"call_write_1","name":"write","output":"wrote 2 bytes"}"#);
         assert_eq!(serde_json::from_str::<Event>(&line).unwrap(), result);
+    }
+
+    #[test]
+    fn file_diff_round_trips_on_the_path_and_diff_it_describes() {
+        let event = Event::FileDiff {
+            turn_id: 2,
+            path: "notes.txt".to_string(),
+            diff: "--- a/notes.txt\n+++ b/notes.txt\n@@ -1 +1 @@\n-old\n+new\n".to_string(),
+        };
+
+        let line = event.to_line().unwrap();
+        assert!(line.starts_with(r#"{"type":"file_diff","turn_id":2"#), "unexpected wire shape: {line}");
+        assert_eq!(serde_json::from_str::<Event>(&line).unwrap(), event);
     }
 
     #[test]

@@ -1,6 +1,10 @@
 //! The transcript the window renders: one row per prompt, streamed assistant
-//! text, each tool call or result, any task proposal, the provider settings the agent resolved,
-//! and any turn that failed.
+//! text, each tool call or result, each Decision Card the agent asks the operator to
+//! answer, the provider settings the agent resolved, and any turn that failed.
+//!
+//! A card remembers the answer it got, so a repaint shows what was chosen instead of
+//! buttons that can be pressed a second time.
+
 
 use protocol::Event;
 
@@ -15,18 +19,38 @@ pub enum Row {
     ToolCall { name: String, input: String },
     /// What that tool returned.
     ToolResult { name: String, output: String },
+    /// One file a turn replaced: the unified diff of its old and new contents, which the
+    /// web view pane renders as a single-column, line-tinted review block.
+    Diff { path: String, diff: String },
     /// A turn that could not finish, with the agent's failure reason.
     Failure { error: String },
     /// A turn abandoned on request (`turn_cancelled`), distinct from a failure.
     Cancelled,
-    /// A task the model proposed, shown with Accept/Decline buttons.
-    Proposal { title: String, description: String },
+    /// A destructive tool call the agent is blocked on, shown as an Allow/Deny Decision
+    /// Card carrying the call id its answer is paired with.
+    Approval { turn_id: u64, call_id: String, name: String, input: String, decision: Option<Decision> },
+    /// A task the model proposed, shown as an Accept/Decline Decision Card.
+    Proposal { turn_id: u64, title: String, description: String, decision: Option<Decision> },
     /// The workspace's saved direction, reported by the agent at launch and after
     /// the operator sets a new one.
     Direction(String),
     /// The provider settings the agent resolved: the endpoint and model its turns drive,
     /// reported at launch and after the operator saves new ones.
     Config { base_url: String, model: String },
+}
+
+/// The operator's answer on one Decision Card, recorded on its row so the pane shows
+/// what was chosen rather than buttons that can be pressed a second time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Decision {
+    /// Accept the proposed task: the agent runs it as a fresh-context turn.
+    Accept,
+    /// Decline the proposed task: nothing runs and the agent is not waiting on it.
+    Decline,
+    /// Allow the tool call: the agent runs it.
+    Allow,
+    /// Deny the tool call: the agent is told the call was refused.
+    Deny,
 }
 
 /// Rows accumulated from the agent's events, in arrival order.
@@ -55,14 +79,29 @@ impl Transcript {
                 self.rows.push(Row::ToolResult { name: name.clone(), output: output.clone() });
             }
 
-            // The approval question itself is the window's Allow/Deny dialog: the
-            // transcript already shows the tool call it asks about.
-            Event::ApprovalRequest { .. } => {},
+            // The old-vs-new change of one replaced file gets its own review row, in the
+            // turn it belongs to, so the pane shows the diff where the write happened.
+            Event::FileDiff { path, diff, .. } => self.rows.push(Row::Diff {
+                path: path.clone(),
+                diff: diff.clone(),
+            }),
 
-            // The proposal gets its own row, then the window's Accept/Decline dialog.
-            Event::Proposal { title, description, .. } => self.rows.push(Row::Proposal {
+            // A destructive call waits on the operator's Allow/Deny card, which carries
+            // the call id the answer is paired with.
+            Event::ApprovalRequest { turn_id, call_id, name, input, .. } => self.rows.push(Row::Approval {
+                turn_id: *turn_id,
+                call_id: call_id.clone(),
+                name: name.clone(),
+                input: input.clone(),
+                decision: None,
+            }),
+
+            // The proposal gets its own Accept/Decline card, pending until answered.
+            Event::Proposal { turn_id, title, description, .. } => self.rows.push(Row::Proposal {
+                turn_id: *turn_id,
                 title: title.clone(),
                 description: description.clone(),
+                decision: None,
             }),
 
             // The saved direction gets its own row so the window shows the direction
@@ -96,6 +135,56 @@ impl Transcript {
     /// The rows so far, oldest first.
     pub fn rows(&self) -> &[Row] {
         &self.rows
+    }
+
+    /// Answer the Allow/Deny card the agent raised for `call_id`, recording `allowed` as
+    /// the operator's choice.
+    ///
+    /// Returns whether a card was still waiting: an already-answered card, or one this
+    /// transcript never showed, is left alone so the caller does not send the agent an
+    /// answer twice.
+    pub fn decide_approval(&mut self, call_id: &str, allowed: bool) -> bool {
+        let Some(index) = self.rows.iter().position(|row| match row {
+            Row::Approval { call_id: pending, decision: None, .. } => pending == call_id,
+            _ => false,
+        }) else {
+            return false;
+        };
+
+        let Row::Approval { decision, .. } = &mut self.rows[index] else {
+            return false;
+        };
+        *decision = Some(if allowed { Decision::Allow } else { Decision::Deny });
+
+        true
+    }
+
+    /// Answer the Accept/Decline card for the task `title` + `description` that `turn_id`
+    /// proposed, recording `accepted` as the operator's choice.
+    ///
+    /// Returns whether a card was still waiting, matched on the turn and the task text the
+    /// card carries — the same pair the window sends the agent when it accepts.
+    pub fn decide_proposal(&mut self, turn_id: u64, title: &str, description: &str, accepted: bool) -> bool {
+        let Some(index) = self.rows.iter().position(|row| match row {
+            Row::Proposal {
+                turn_id: proposed,
+                title: proposed_title,
+                description: proposed_description,
+                decision: None,
+            } => {
+                *proposed == turn_id && proposed_title == title && proposed_description == description
+            }
+            _ => false,
+        }) else {
+            return false;
+        };
+
+        let Row::Proposal { decision, .. } = &mut self.rows[index] else {
+            return false;
+        };
+        *decision = Some(if accepted { Decision::Accept } else { Decision::Decline });
+
+        true
     }
 }
 
@@ -223,5 +312,30 @@ mod tests {
                 Row::Prompt("hello".to_string()),
             ]
         );
+    }
+
+    #[test]
+    fn a_replaced_file_gets_its_own_review_row() {
+        let diff =
+            "--- a/verification-input.txt\n+++ b/verification-input.txt\n@@ -1 +1 @@\n-old\n+new\n".to_string();
+
+        let mut transcript = Transcript::default();
+
+        transcript.apply(&Event::TurnStarted { turn_id: 1, prompt: "update the fixture".to_string() });
+        transcript.apply(&Event::ToolResult {
+            turn_id: 1,
+            call_id: "call_write_1".to_string(),
+            name: "write".to_string(),
+            output: "wrote 24 bytes".to_string(),
+        });
+        transcript.apply(&Event::FileDiff {
+            turn_id: 1,
+            path: "verification-input.txt".to_string(),
+            diff: diff.clone(),
+        });
+
+        // The diff follows the write it describes, as its own review row.
+        assert_eq!(transcript.rows()[2], Row::Diff { path: "verification-input.txt".to_string(), diff });
+        assert_eq!(transcript.rows().len(), 3);
     }
 }

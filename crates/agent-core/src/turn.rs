@@ -5,7 +5,7 @@ use serde_json::{json, Value};
 
 use crate::http::{CancelFlag, HttpError};
 use crate::llm::{Provider, ToolCall};
-use crate::tools::{is_destructive, ToolRegistry};
+use crate::tools::{is_destructive, ToolOutcome, ToolRegistry};
 use protocol::Event;
 
 /// Upper bound on tool-call rounds in one turn, so a chatty model cannot spin.
@@ -96,7 +96,7 @@ pub fn run_turn(
                 }
             }
 
-            let output = if is_destructive(&call.name) {
+            let outcome = if is_destructive(&call.name) {
                 emit(Event::ApprovalRequest {
                     turn_id,
                     call_id: call.id.clone(),
@@ -108,21 +108,28 @@ pub fn run_turn(
                     run_tool(tools, call)
                 } else {
                     eprintln!("agent-core: tool {} was denied", call.name);
-                    DENIED_OUTPUT.to_string()
+                    ToolOutcome::new(DENIED_OUTPUT.to_string())
                 }
             } else {
                 run_tool(tools, call)
             };
 
-            emit(Event::ToolResult { turn_id, call_id: call.id.clone(), name: call.name.clone(), output: output.clone() });
+            emit(Event::ToolResult { turn_id, call_id: call.id.clone(), name: call.name.clone(), output: outcome.output.clone() });
+
+            // A write over a file that already existed also shows the operator what it changed:
+            // the diff is recorded with the turn it belongs to, ahead of the turn's report of
+            // the files it left altered.
+            if let Some(change) = outcome.diff {
+                emit(Event::FileDiff { turn_id, path: change.path, diff: change.diff });
+            }
             messages.push(json!({
                 "role": "tool",
                 "tool_call_id": call.id,
-                "content": output,
+                "content": outcome.output.clone(),
             }));
 
             // Track successful writes so the turn can report what it changed.
-            if call.name == "write" && output.starts_with("wrote ") {
+            if call.name == "write" && outcome.output.starts_with("wrote ") {
                 if let Some(path) = call.arguments_value().get("path").and_then(Value::as_str) {
                     if !changed_files.iter().any(|seen| seen == path) {
                         changed_files.push(path.to_string());
@@ -140,13 +147,13 @@ pub fn run_turn(
     Ok(())
 }
 
-/// Run one tool call, returning its output or the error the model is told about.
-fn run_tool(tools: &ToolRegistry, call: &ToolCall) -> String {
+/// Run one tool call, returning what it produced or the error the model is told about.
+fn run_tool(tools: &ToolRegistry, call: &ToolCall) -> ToolOutcome {
     match tools.execute(&call.name, &call.arguments_value()) {
-        Ok(output) => output,
+        Ok(outcome) => outcome,
         Err(reason) => {
             eprintln!("agent-core: tool {} failed: {reason}", call.name);
-            format!("error: {reason}")
+            ToolOutcome::new(format!("error: {reason}"))
         }
     }
 }

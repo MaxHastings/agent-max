@@ -8,11 +8,17 @@
 //! for anything the agent reports outside the protocol. Assistant text is rendered as markdown:
 //! `gui::markdown` turns the rows into HTML and the window loads them into a `WKWebView` pane, so
 //! headings, bold text, and fenced code blocks arrive styled rather than as literal markers.
-//! A destructive tool call is
-//! gated per call: an `approval_request` raises a modal Allow/Deny dialog and the
-//! choice goes back to the agent, which is waiting on it.
-//! A task proposal raises a modal Accept/Decline dialog the same way; Accept runs the
-//! task in a fresh context, and the files the turn changed land on the status line.
+//! Later repaints patch that pane instead of reloading it: `markdown::update` names only the rows
+//! that changed or arrived, so a streaming reply never disturbs a pending Decision Card, and the
+//! pane sticks to the bottom only when the operator was already there.
+//! A destructive tool call is gated per call, and a task proposal is gated the same way,
+//! both as Decision Cards in the transcript rather than modal dialogs: an
+//! `approval_request` renders an Allow/Deny card and a `proposal` an Accept/Decline one.
+//! Each button posts its choice to the window through a `WKScriptMessageHandler`, which
+//! records the answer on that card and forwards it — `answer_approval` for a tool call,
+//! `start_task` for an accepted proposal, or the declined status line for a declined one.
+//! The agent is waiting on the answer either way, and the files an accepted task changed
+//! land on the status line.
 //! Maintain is the one button that needs no typing: it sends a turn asking the agent to
 //! review the workspace and surface each fix through that same proposal tool.
 //!
@@ -29,11 +35,12 @@ use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, ProtocolObject};
 use objc2::{define_class, msg_send, sel, DefinedClass, MainThreadOnly};
 use objc2_app_kit::{
-    NSAlert, NSAlertFirstButtonReturn, NSApplication, NSApplicationActivationPolicy, NSApplicationDelegate,
-    NSAutoresizingMaskOptions, NSBackingStoreType, NSButton, NSTextField, NSWindow, NSWindowDelegate,
-    NSWindowStyleMask,
+    NSApplication, NSApplicationActivationPolicy, NSApplicationDelegate, NSAutoresizingMaskOptions,
+    NSBackingStoreType, NSButton, NSTextField, NSWindow, NSWindowDelegate, NSWindowStyleMask,
 };
-use objc2_web_kit::WKWebView;
+use objc2_web_kit::{
+    WKScriptMessage, WKScriptMessageHandler, WKUserContentController, WKWebView, WKWebViewConfiguration,
+};
 use objc2_foundation::{
     ns_string, MainThreadMarker, NSNotification, NSObject, NSObjectProtocol, NSPoint,
     NSRect, NSString, NSSize, NSTimer,
@@ -59,6 +66,9 @@ fn main() {
 #[derive(Debug, Default)]
 struct UiState {
     transcript: transcript::Transcript,
+    /// What the transcript pane was last painted with, so the next repaint names only the
+    /// rows that changed or arrived instead of reloading the whole document.
+    painted: markdown::Painted,
     /// The agent child process, once it is up.
     agent: Option<agent::Agent>,
     /// The turn currently streaming, if any: what the Cancel button abandons.
@@ -182,7 +192,7 @@ define_class!(
         //
         // The agent is asked to read `.pi/direction.md` and to surface each next step
         // through the `propose_task` tool rather than building anything itself, so the
-        // flow ends in the same Accept/Decline dialog every other proposal raises: Accept
+        // flow ends in the same Accept/Decline card every other proposal raises: Accept
         // runs the accepted step in a fresh context, and the files that turn changed land
         // on the status line.
         // SAFETY: The delegate implements `buildWorkspace:`.
@@ -202,7 +212,7 @@ define_class!(
         //
         // The agent is asked to look for defects and to surface each fix through the
         // `propose_task` tool rather than editing anything itself, so the flow ends in
-        // the same Accept/Decline dialog every other proposal raises: Accept runs the
+        // the same Accept/Decline card every other proposal raises: Accept runs the
         // accepted fix in a fresh context, and the files that turn changed land on the
         // status line.
         // SAFETY: The signature is correct.
@@ -331,10 +341,8 @@ define_class!(
 
             let mut changed = false;
             let mut disconnected = false;
-            // Tool calls waiting for this window's answer: asked once the queue is empty.
-            let mut approvals: Vec<(String, String, String)> = Vec::new();
-            // Task proposals awaiting this window's accept/reject choice.
-            let mut proposals: Vec<(String, String)> = Vec::new();
+            // Nothing to ask about out here: every question the agent raises is answered
+            // on its own Decision Card in the transcript, pressed by the operator.
             // Whether a session switch happened and the sidebar must be repainted.
             let mut session_changed = false;
             loop {
@@ -348,6 +356,9 @@ define_class!(
                             // transcript starts from an empty one.
                             Event::SessionStarted { session_id } => {
                                 state.transcript = transcript::Transcript::default();
+                                // A switch shows a different transcript, not a grown one: the pane is
+                                // loaded from scratch, which is also what scrolls it to its newest row.
+                                state.painted = markdown::Painted::default();
                                 state.streaming_turn = None;
                                 if let Ok(root) = std::env::current_dir() {
                                     session::replay_session(&root, session_id, &mut state.transcript);
@@ -366,17 +377,9 @@ define_class!(
                                 state.streaming_turn = None;
                                 state.transcript.apply(&event);
                             }
-                            // A destructive tool is waiting for this window's answer.
-                            Event::ApprovalRequest { call_id, name, input, .. } => {
-                                state.transcript.apply(&event);
-                                approvals.push((call_id.clone(), name.clone(), input.clone()));
-                            }
-
-                            // The model proposed a task: ask Accept/Decline once the queue drains.
-                            Event::Proposal { title, description, .. } => {
-                                state.transcript.apply(&event);
-                                proposals.push((title.clone(), description.clone()));
-                            }
+                            // A destructive tool waits on its Allow/Deny card, and the
+                            // proposal on its Accept/Decline one: both fold into the
+                            // transcript, which is where the operator answers them.
                             // The turn reported the files it changed: show them as status.
                             Event::FilesChanged { files, .. } => {
                                 state.transcript.apply(&event);
@@ -422,29 +425,6 @@ define_class!(
             if session_changed {
                 rebuild_session_sidebar(self);
             }
-
-            // Answer the tool calls the agent is blocked on, one dialog each.
-            for (call_id, name, input) in approvals {
-                let approved = ask_approval(self.mtm(), &name, &input);
-
-                let handle = ivars.state.borrow().agent.clone();
-                if let Some(handle) = handle {
-                    handle.answer_approval(&call_id, approved);
-                }
-            }
-
-            // Ask about the task proposals the agent reported, one dialog each.
-            for (title, description) in proposals {
-                let accepted = ask_proposal(self.mtm(), &title, &description);
-
-                match ivars.state.borrow().agent.clone() {
-                    // Accept starts a fresh-context turn running the task.
-                    Some(handle) if accepted => handle.start_task(&title, &description),
-                    // Decline changes nothing: the agent is not waiting on it.
-                    Some(_) => ivars.state.borrow_mut().status = Some(format!("declined proposal: {title}")),
-                    None => {}
-                }
-            }
         }
     }
 );
@@ -457,6 +437,78 @@ impl AppDelegate {
     }
 }
 
+// SAFETY: `WKScriptMessageHandler` has no additional safety requirements: the delegate is
+// `MainThreadOnly`, and the message body is only read here.
+unsafe impl WKScriptMessageHandler for AppDelegate {
+    // SAFETY: The signature is correct.
+    unsafe fn userContentController_didReceiveScriptMessage(
+        &self,
+        _controller: &WKUserContentController,
+        message: &WKScriptMessage,
+    ) {
+        answer_decision_card(self, message);
+    }
+}
+
+/// The name the pane's Decision Card buttons post to: `window.webkit.messageHandlers.<name>`.
+const DECISION_HANDLER: &str = "decision";
+
+/// One Decision Card button fired: record the operator's answer on that card, then forward
+/// it to the agent the card is gating.
+///
+/// A card that is no longer pending — already answered, or one this transcript never showed —
+/// is left alone, so a second press cannot start a second turn or answer a tool call twice.
+fn answer_decision_card(delegate: &AppDelegate, message: &WKScriptMessage) {
+    // The pane posts one JSON object as a string.
+    // SAFETY: The message body is an object this process posted from the pane's own page.
+    let Ok(body) = unsafe { message.body() }.downcast::<NSString>() else {
+        return;
+    };
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(&body.to_string()) else {
+        return;
+    };
+
+    let field = |name: &str| value.get(name).and_then(|value| value.as_str()).unwrap_or_default().to_string();
+    let choice = field("choice");
+    let ivars = delegate.ivars();
+
+    match field("kind").as_str() {
+        "proposal" => {
+            let turn_id = value.get("turn_id").and_then(|turn_id| turn_id.as_u64()).unwrap_or_default();
+            let (title, description) = (field("title"), field("description"));
+            let accepted = choice == "accept";
+
+            // The card records the answer before the agent is told, so a repaint cannot
+            // hand the operator the same buttons again.
+            if !ivars.state.borrow_mut().transcript.decide_proposal(turn_id, &title, &description, accepted) {
+                return;
+            }
+
+            match ivars.state.borrow().agent.clone() {
+                // Accept starts a fresh-context turn running the task.
+                Some(handle) if accepted => handle.start_task(&title, &description),
+                // Decline changes nothing: the agent is not waiting on it.
+                Some(_) => ivars.state.borrow_mut().status = Some(format!("declined proposal: {title}")),
+                None => {}
+            }
+        }
+        "approval" => {
+            let call_id = field("call_id");
+            let allowed = choice == "allow";
+
+            if !ivars.state.borrow_mut().transcript.decide_approval(&call_id, allowed) {
+                return;
+            }
+
+            if let Some(handle) = ivars.state.borrow().agent.clone() {
+                handle.answer_approval(&call_id, allowed);
+            }
+        }
+        _ => return,
+    }
+
+    render(delegate);
+}
 /// Build the window and its widgets, then show it.
 fn build_window(delegate: &AppDelegate) {
     let mtm = delegate.mtm();
@@ -483,12 +535,32 @@ fn build_window(delegate: &AppDelegate) {
     let content = window.contentView().expect("window must have content view");
 
     // The transcript pane: a web view that scrolls on its own, showing every row.
-    // Assistant text arrives as markdown-rendered HTML from `gui::markdown`.
-    // SAFETY: The signature of `WKWebView`'s `new` method is correct.
-    let transcript_view = unsafe { WKWebView::new(mtm) };
+    // Assistant text arrives as markdown-rendered HTML from `gui::markdown`, and the
+    // Decision Card buttons post their choice back through the handler registered on this
+    // view's content controller, which is why the view needs a configuration of its own.
+    // SAFETY: The signature of `WKWebViewConfiguration`'s `new` method is correct.
+    let configuration = unsafe { WKWebViewConfiguration::new(mtm) };
+    // SAFETY: `userContentController` hands back the configuration's own controller.
+    let controller = unsafe { configuration.userContentController() };
+    // SAFETY: The delegate implements `userContentController:didReceiveScriptMessage:`, and
+    // `DECISION_HANDLER` is the name the pane's buttons post to as
+    // `window.webkit.messageHandlers.decision`.
+    unsafe {
+        controller.addScriptMessageHandler_name(
+            ProtocolObject::from_ref(delegate),
+            &NSString::from_str(DECISION_HANDLER),
+        );
+    };
     // Shortened on the left for the thread sidebar and below by the direction and
     // provider-settings rows, so nothing overlaps.
-    transcript_view.setFrame(NSRect::new(NSPoint::new(200.0, 104.0), NSSize::new(560.0, 432.0)));
+    // SAFETY: The signature of `WKWebView`'s designated initializer is correct.
+    let transcript_view = unsafe {
+        WKWebView::initWithFrame_configuration(
+            WKWebView::alloc(mtm),
+            NSRect::new(NSPoint::new(200.0, 104.0), NSSize::new(560.0, 432.0)),
+            &configuration,
+        )
+    };
     transcript_view.setAutoresizingMask(
         NSAutoresizingMaskOptions::ViewWidthSizable | NSAutoresizingMaskOptions::ViewHeightSizable,
     );
@@ -538,8 +610,8 @@ fn build_window(delegate: &AppDelegate) {
     content.addSubview(&send_button);
 
     // The Build button: start one turn framed as a plan against the saved direction.
-    // The agent surfaces each step as a task proposal, which raises the Accept/Decline
-    // dialog; Accept runs the step in a fresh context and its changed files land on the
+    // The agent surfaces each step as a task proposal, which renders an Accept/Decline
+    // card; Accept runs the step in a fresh context and its changed files land on the
     // status line.
     // SAFETY: The delegate implements `buildWorkspace:`.
     let build_button = unsafe {
@@ -568,7 +640,7 @@ fn build_window(delegate: &AppDelegate) {
     content.addSubview(&cancel_button);
 
     // The Maintain button: start one turn framed as a workspace review. The agent
-    // surfaces each fix as a task proposal, which raises the Accept/Decline dialog;
+    // surfaces each fix as a task proposal, which renders an Accept/Decline card;
     // Accept runs the fix in a fresh context and its changed files land on the
     // status line.
     // SAFETY: The delegate implements `maintainWorkspace:`.
@@ -757,47 +829,16 @@ fn start_agent(delegate: &AppDelegate) {
     render(delegate);
 }
 
-
-/// Ask the operator to allow one tool call, blocking until the dialog is answered.
-///
-/// Allow is the first button, so it is also the default; anything else — Deny, or a
-/// dialog dismissed without a choice — counts as no.
-fn ask_approval(mtm: MainThreadMarker, name: &str, input: &str) -> bool {
-    let alert = NSAlert::new(mtm);
-    alert.setMessageText(&NSString::from_str(&format!("Allow the {name} tool?")));
-    alert.setInformativeText(&NSString::from_str(input));
-    alert.addButtonWithTitle(ns_string!("Allow"));
-    alert.addButtonWithTitle(ns_string!("Deny"));
-
-    alert.runModal() == NSAlertFirstButtonReturn
-}
-
-/// Ask the operator to accept one proposed task, blocking until the dialog is answered.
-///
-/// Accept is the first button, so it is also the default; anything else — Decline, or a
-/// dialog dismissed without a choice — counts as no.
-fn ask_proposal(mtm: MainThreadMarker, title: &str, description: &str) -> bool {
-    let alert = NSAlert::new(mtm);
-    alert.setMessageText(&NSString::from_str("Accept the task proposal?"));
-    alert.setInformativeText(&NSString::from_str(&format!("{title}\n\n{description}")));
-    alert.addButtonWithTitle(ns_string!("Accept"));
-    alert.addButtonWithTitle(ns_string!("Decline"));
-
-    alert.runModal() == NSAlertFirstButtonReturn
-}
 /// Repaint the transcript and the status line from the current state.
 fn render(delegate: &AppDelegate) {
     let ivars = delegate.ivars();
-    let state = ivars.state.borrow();
 
     if let Some(view) = ivars.transcript_view.get() {
-        // The transcript is loaded as HTML: assistant rows arrive as markdown-rendered
-        // markup, every other row as escaped text. The document scrolls itself to the
-        // newest row.
-        let html = markdown::transcript_html(state.transcript.rows());
-        // SAFETY: The signature of `loadHTMLString:baseURL:` is correct.
-        unsafe { view.loadHTMLString_baseURL(&NSString::from_str(&html), None) };
+        let mut state = ivars.state.borrow_mut();
+        paint_pane(view, &mut state);
     }
+
+    let state = ivars.state.borrow();
 
     if let Some(label) = ivars.status_label.get() {
         label.setStringValue(&NSString::from_str(state.status.as_deref().unwrap_or("")));
@@ -806,6 +847,40 @@ fn render(delegate: &AppDelegate) {
     // The Cancel button lives only while a turn is streaming.
     if let Some(button) = ivars.cancel_button.get() {
         button.setEnabled(state.streaming_turn.is_some());
+    }
+}
+
+/// Catch the transcript pane up with the transcript: patch only the rows that changed and the
+/// rows that arrived into the document it already holds, or load the whole document when the
+/// pane cannot be patched (nothing loaded yet, or the transcript shrank under it).
+///
+/// The incremental path is what keeps a pending Decision Card's buttons enabled and the
+/// operator's scroll position where they left it: a row nothing happened to is not sent to the
+/// pane at all, and the pane sticks to the bottom only if it was already there.
+fn paint_pane(view: &Retained<WKWebView>, state: &mut UiState) {
+    match markdown::update(&mut state.painted, state.transcript.rows()) {
+        markdown::Update::Load(document) => {
+            // SAFETY: The signature of `loadHTMLString:baseURL:` is correct.
+            unsafe { view.loadHTMLString_baseURL(&NSString::from_str(&document), None) };
+        }
+        markdown::Update::Patch { appends, replacements } => {
+            // Nothing changed: the pane keeps what it is showing, scroll position included.
+            if appends.is_empty() && replacements.is_empty() {
+                return;
+            }
+
+            // The document is still on its way: nothing is painted yet, and the next drain
+            // patches everything that piled up while it loaded.
+            // SAFETY: The signature of `isLoading` is correct.
+            if unsafe { view.isLoading() } {
+                return;
+            }
+
+            let script = markdown::patch_script(&appends, &replacements);
+            // SAFETY: The signature of `evaluateJavaScript:completionHandler:` is correct, and a
+            // null completion handler is a valid "no result wanted" answer.
+            unsafe { view.evaluateJavaScript_completionHandler(&NSString::from_str(&script), None) };
+        }
     }
 }
 

@@ -634,9 +634,9 @@ fn rebuild_history(lines: &[String]) -> Vec<Value> {
             // result around it are what the history needs.
             Event::ApprovalRequest { .. } => {}
 
-            // A proposal question and a changed-files report carry no conversation
-            // either: they belong to the window, not the chat history.
-            Event::Proposal { .. } | Event::FilesChanged { .. } => {}
+            // A proposal question, a changed-files report, and a per-file diff carry no
+            // conversation either: they belong to the window's review, not the chat history.
+            Event::Proposal { .. } | Event::FilesChanged { .. } | Event::FileDiff { .. } => {}
 
             // A session boundary carries no conversation: the log it opens is the one
             // being rebuilt, so replaying it adds nothing.

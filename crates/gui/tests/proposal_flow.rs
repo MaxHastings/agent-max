@@ -94,7 +94,7 @@ fn a_proposed_task_runs_on_accept_and_reports_its_changed_files() {
     assert!(
         transcript.rows().iter().any(|row| matches!(
             row,
-            transcript::Row::Proposal { title, description } if title == TITLE && description == DESCRIPTION
+            transcript::Row::Proposal { title, description, .. } if title == TITLE && description == DESCRIPTION
         )),
         "unexpected transcript rows: {:?}", transcript.rows()
     );

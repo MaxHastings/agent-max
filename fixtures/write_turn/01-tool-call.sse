@@ -1,0 +1,5 @@
+data: {"id":"chatcmpl-fixture-write-1","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"role":"assistant","tool_calls":[{"index":0,"id":"call_write_1","type":"function","function":{"name":"write","arguments":""}}]}}]}
+
+data: {"id":"chatcmpl-fixture-write-1","object":"chat.completion.chunk","choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"{\"path\":\"verification-input.txt\",\"content\":\"pi verification fixture\\nline two: the harness writes then reviews the diff\\nline three: end of fixture\\n\"}"}}]},"finish_reason":"tool_calls"}]}
+
+data: [DONE]

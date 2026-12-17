@@ -1,0 +1,5 @@
+data: {"id":"chatcmpl-fixture-write-2","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"content":"The fixture is rewritten"},"finish_reason":null}]}
+
+data: {"id":"chatcmpl-fixture-write-2","object":"chat.completion.chunk","choices":[{"delta":{"content":", and the diff review shows line two changed."},"finish_reason":"stop"}]}
+
+data: [DONE]
