@@ -313,6 +313,116 @@ html, body {
   font-size: 11.5px;
 }
 
+/* Header milestone pill (hidden entirely when the workspace declares no roadmap) */
+.milestone-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 320px;
+  padding: 3px 9px;
+  border: 1px solid rgba(96, 165, 250, 0.28);
+  border-radius: 99px;
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-size: 11.5px;
+  font-weight: 500;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.milestone-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--accent);
+  flex-shrink: 0;
+}
+
+/* Milestone roadmap inside the Direction drawer */
+.milestones-section {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.milestones-header {
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  color: var(--text-dim);
+}
+
+.milestones-list {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.milestone-row {
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: rgba(255, 255, 255, 0.02);
+  padding: 7px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.milestone-row.current {
+  border-color: rgba(96, 165, 250, 0.32);
+  background: var(--accent-soft);
+}
+
+.milestone-row-head {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  min-width: 0;
+}
+
+.milestone-number {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--text-dim);
+  flex-shrink: 0;
+}
+
+.milestone-row.current .milestone-number { color: var(--accent); }
+
+.milestone-title {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text);
+  min-width: 0;
+}
+
+.milestone-row.done .milestone-title {
+  color: var(--text-muted);
+  text-decoration: line-through;
+}
+
+.milestone-status {
+  margin-left: auto;
+  flex-shrink: 0;
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  padding: 1px 6px;
+  border-radius: 99px;
+  background: rgba(255, 255, 255, 0.05);
+  color: var(--text-dim);
+}
+
+.milestone-status.current { background: var(--accent-soft); color: var(--accent); }
+.milestone-status.done { background: var(--green-soft); color: var(--green); }
+
+.milestone-criteria {
+  font-size: 11.5px;
+  color: var(--text-muted);
+  line-height: 1.45;
+}
+
 /* Collapsible Direction bar */
 .direction-bar {
   border-bottom: 1px solid var(--border);

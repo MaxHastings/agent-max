@@ -12,6 +12,11 @@
 //! prompt narrows further: the only steps proposed must directly advance that
 //! milestone, and once its exit criteria are met the turn stops proposing work and
 //! asks the operator to confirm advancing to the next milestone instead.
+//!
+//! When the workspace declares no milestones yet, the prompt bootstraps instead:
+//! the agent proposes an ordered 3–5 stage roadmap as one Decision block, and the
+//! approved follow-up task writes it into `PROJECT_DIRECTION.md` so later Build
+//! turns lock onto the CURRENT milestone.
 
 /// The prompt the Build button sends as one turn.
 ///
@@ -20,8 +25,11 @@
 /// task — the whole flow is one turn's prompt, so nothing outside `protocol` needs
 /// to know the flow exists. `active_milestone` is the summary of the workspace's
 /// CURRENT milestone (title and exit criteria) when `PROJECT_DIRECTION.md`
-/// declares one; `None` keeps the prompt exactly as it is for a workspace
-/// without a roadmap.
+/// declares one; `None` bootstraps a roadmap instead — the agent proposes the
+/// 3–5 milestone plan as a Decision block whose approved task writes it into
+/// `PROJECT_DIRECTION.md`, using the same `### Milestone N (STATUS): Title` shape
+/// `protocol::milestones` parses, so later Build turns lock onto the CURRENT
+/// milestone.
 pub fn prompt(active_milestone: Option<&str>) -> String {
     let base = "Build the next step for this workspace. Read .pi/direction.md and inspect the files you need \
      to see what already works. Do not write to the workspace and do not run commands during this \
@@ -52,13 +60,28 @@ pub fn prompt(active_milestone: Option<&str>) -> String {
              Evidence: the repo evidence that the exit criteria are met, the milestone options, and \
              Rule: one-line priority)."
         ),
-        None => base,
+        None => format!(
+            "{base}\n\n\
+             Inspect the repo and the workspace's PROJECT_DIRECTION.md at the workspace root. If the \
+             workspace has no \"## Milestones\" roadmap yet, do NOT call propose_task: write at most \
+             one short context sentence and output 1 Decision block asking the operator to approve a \
+             milestone roadmap for this workspace — Evidence: one short sentence on what the repo is, \
+             3–5 milestone options in document order using \"### Milestone N (STATUS): Title\" \
+             headings where milestone 1 is marked CURRENT and each carries an \"Exit criteria:\" line, \
+             and Rule: one-line priority — which milestone order serves this repo best. State in the \
+             decision that the approved follow-up task must write the chosen roadmap into \
+             PROJECT_DIRECTION.md at the workspace root so later Build turns lock onto the CURRENT \
+             milestone. The decision must lead with \"Approve a milestone roadmap for this workspace?\" \
+             as its focused question. Only if the workspace already has a \"## Milestones\" roadmap \
+             propose one concrete next step via propose_task as described above."
+        ),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use protocol::milestones::MilestoneStatus;
 
     const MILESTONE: &str = "\"Structured Milestones & Scope Enforcement\" (Milestone 1, CURRENT). \
      Its exit criteria: Opening any repo with Milestones keeps Build laser-focused on the active milestone.";
@@ -101,10 +124,54 @@ mod tests {
     }
 
     #[test]
+    fn without_a_milestone_the_prompt_bootstraps_a_roadmap_instead_of_scoping_work() {
+        let prompt = prompt(None);
+
+        // The roadmap shape the prompt asks for must match the one
+        // `protocol::milestones::parse` accepts, without re-declaring the parser.
+        assert!(prompt.contains("### Milestone N (STATUS): Title"), "the bootstrap must ask for the parsed heading shape: {prompt}");
+        assert!(
+            prompt.contains(MilestoneStatus::Current.as_str()),
+            "the roadmap's first milestone must be CURRENT: {prompt}"
+        );
+        assert!(prompt.contains("Exit criteria:"), "every milestone must carry exit criteria: {prompt}");
+        assert!(prompt.contains("3–5"), "the roadmap is an ordered 3–5 stage plan: {prompt}");
+    }
+
+    #[test]
+    fn the_bootstrap_roadmap_is_approved_as_a_decision_and_written_to_project_direction() {
+        let prompt = prompt(None);
+
+        // Bootstrap is a Decision Card, not a task proposal: no propose_task on
+        // the missing-roadmap branch, and the approved follow-up persists the
+        // roadmap into PROJECT_DIRECTION.md so later turns lock onto CURRENT.
+        assert!(prompt.contains("do NOT call propose_task"), "a missing roadmap must raise a decision, not a proposal: {prompt}");
+        assert!(
+            prompt.contains("Approve a milestone roadmap for this workspace?"),
+            "the decision card must ask for roadmap approval: {prompt}"
+        );
+        assert!(
+            prompt.contains("write the chosen roadmap into PROJECT_DIRECTION.md"),
+            "the approved task must persist the roadmap: {prompt}"
+        );
+        assert!(
+            prompt.contains("later Build turns lock onto the CURRENT milestone"),
+            "the persisted roadmap must scope future Build turns: {prompt}"
+        );
+    }
+
+    #[test]
     fn without_a_milestone_the_prompt_keeps_its_current_behavior() {
         let prompt = prompt(None);
 
-        assert!(!prompt.contains("CURRENT milestone"), "a workspace without a roadmap gets no milestone framing: {prompt}");
+        // The no-roadmap branch still plans against the direction and must not
+        // carry the scope-enforcement or advance framing reserved for an active
+        // milestone.
+        assert!(prompt.contains(".pi/direction.md"), "the bootstrap still plans against the direction: {prompt}");
+        assert!(
+            !prompt.contains("ONLY task you propose must directly advance this CURRENT milestone"),
+            "scope enforcement only applies with an active milestone: {prompt}"
+        );
         assert!(!prompt.contains("Advance to the next milestone?"), "no advance decision without an active milestone: {prompt}");
     }
 }

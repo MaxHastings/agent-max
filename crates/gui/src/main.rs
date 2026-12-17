@@ -31,6 +31,7 @@ use objc2_web_kit::{
 use serde_json::{json, Value};
 
 use gui::{agent, auto, build, decision, maintain, persistence, render, session, transcript};
+use protocol::milestones::MilestonePlan;
 use protocol::{Event, PlanStep, WorktreeChange};
 
 const DRAIN_INTERVAL: f64 = 0.05;
@@ -1026,9 +1027,21 @@ fn advance_auto_loop(state: &mut UiState) {
 /// at the workspace root. `None` when no workspace is open or the file declares
 /// no `CURRENT` milestone, so the prompts keep their current behavior.
 fn active_milestone_summary(state: &UiState) -> Option<String> {
-    let root = state.workspace.as_deref()?;
-    let plan = protocol::milestones::read_from(root)?;
-    let milestone = plan.active()?;
+    read_milestone_plan(state).and_then(|plan| milestone_summary(plan.active()))
+}
+
+/// The workspace's milestone roadmap, parsed from `PROJECT_DIRECTION.md` at the
+/// open workspace root. `None` when no workspace is open or the file is missing,
+/// blank, or carries no `## Milestones` section.
+fn read_milestone_plan(state: &UiState) -> Option<MilestonePlan> {
+    protocol::milestones::read_from(state.workspace.as_deref()?)
+}
+
+/// The CURRENT milestone as a short summary for a discovery prompt: its quoted
+/// title, number, and status, plus its exit criteria when it carries any.
+/// `None` when the plan declares no `CURRENT` milestone.
+fn milestone_summary(milestone: Option<&protocol::milestones::Milestone>) -> Option<String> {
+    let milestone = milestone?;
     let mut summary = format!(
         "\"{}\" (Milestone {}, status CURRENT)",
         milestone.title, milestone.number
@@ -1037,6 +1050,50 @@ fn active_milestone_summary(state: &UiState) -> Option<String> {
         summary.push_str(&format!(". Its exit criteria: {criteria}"));
     }
     Some(summary)
+}
+
+/// The paint payload's milestone fragment: the header's short `active_milestone`
+/// label and the Direction drawer's ordered `milestones` roadmap.
+///
+/// Both are `None` when the workspace declares no roadmap, so the window keeps
+/// rendering the header and drawer exactly as it does today. The roadmap keeps
+/// document order; each entry carries its number, status keyword, title, and
+/// `Exit criteria:` line so the drawer can show what the milestone is judged by.
+fn milestone_payload(plan: Option<&MilestonePlan>) -> Value {
+    let (active, milestones) = match plan {
+        None => (Value::Null, Vec::new()),
+        Some(plan) => {
+            let active = match plan.active() {
+                None => Value::Null,
+                Some(milestone) => json!({
+                    "number": milestone.number,
+                    "title": milestone.title,
+                    "exit_criteria": milestone.exit_criteria,
+                }),
+            };
+            let rows: Vec<Value> = plan
+                .milestones
+                .iter()
+                .map(|milestone| json!({
+                    "number": milestone.number,
+                    "status": milestone.status.as_str(),
+                    "title": milestone.title,
+                    "exit_criteria": milestone.exit_criteria,
+                }))
+                .collect();
+            (active, rows)
+        }
+    };
+
+    json!({ "active_milestone": active, "milestones": milestones })
+}
+
+/// The header's one-line CURRENT milestone label: `Milestone 1 · Title`. `None`
+/// when the workspace declares no roadmap or no `CURRENT` milestone, so the
+/// window hides the header label entirely instead of showing an empty pill.
+fn active_milestone_label(plan: Option<&MilestonePlan>) -> Option<String> {
+    let milestone = plan?.active()?;
+    Some(format!("Milestone {} · {}", milestone.number, milestone.title))
 }
 
 fn active_decision(state: &UiState) -> Option<(usize, Vec<decision::DecisionFork>)> {
@@ -1125,6 +1182,12 @@ fn paint(delegate: &AppDelegate) {
             .map(|i| json!({ "name": i.name, "path": i.path, "is_dir": i.is_dir }))
             .collect();
 
+        // The workspace's milestone roadmap, parsed once per paint so the header
+        // pill and the Direction drawer both draw from the same parse.
+        let milestone_plan = read_milestone_plan(&state);
+        let milestone_json = milestone_payload(milestone_plan.as_ref());
+        let milestone_label = active_milestone_label(milestone_plan.as_ref());
+
         let payload = json!({
             "workspace_name": workspace_name,
             "workspace_path": workspace_path,
@@ -1138,6 +1201,9 @@ fn paint(delegate: &AppDelegate) {
             "auto_commit": state.auto_commit,
             "presets": presets,
             "direction": state.direction,
+            "milestone_label": milestone_label,
+            "active_milestone": milestone_json["active_milestone"],
+            "milestones": milestone_json["milestones"],
             "streaming": state.streaming_turn.is_some(),
             "auto_active": state.auto.active,
             "auto_label": state.auto.phase,
@@ -1181,6 +1247,127 @@ fn paint(delegate: &AppDelegate) {
 mod tests {
     use super::*;
 
+    /// A roadmap fixture in document order: a finished milestone, the active one
+    /// with exit criteria, and a later one without any.
+    const PLAN_DOCUMENT: &str = "\
+## Milestones
+
+### Milestone 1 (DONE): Bootstrap
+Exit criteria: The workbench launches.
+
+### Milestone 2 (CURRENT): Structured Milestones
+Exit criteria: Build stays focused on the active milestone.
+
+### Milestone 3 (UPCOMING): Verification Gate
+";
+
+    fn fixture_plan() -> MilestonePlan {
+        protocol::milestones::parse(PLAN_DOCUMENT)
+    }
+
+    /// The one paint payload the milestone fragment feeds into, mirroring the
+    /// `paint` wiring so a payload shape change fails a test instead of the UI.
+    fn payload_with_milestones(plan: Option<&MilestonePlan>) -> Value {
+        let fragment = milestone_payload(plan);
+        json!({
+            "workspace_name": "Agent Max",
+            "milestone_label": active_milestone_label(plan),
+            "active_milestone": fragment["active_milestone"],
+            "milestones": fragment["milestones"],
+        })
+    }
+
+    #[test]
+    fn a_roadmap_payload_carries_the_active_milestone_and_the_ordered_roadmap() {
+        let payload = payload_with_milestones(Some(&fixture_plan()));
+
+        assert_eq!(
+            payload["milestone_label"].as_str(),
+            Some("Milestone 2 · Structured Milestones"),
+            "the header label names the CURRENT milestone: {payload}"
+        );
+        assert_eq!(payload["active_milestone"]["number"], 2);
+        assert_eq!(
+            payload["active_milestone"]["exit_criteria"].as_str(),
+            Some("Build stays focused on the active milestone.")
+        );
+
+        let milestones = payload["milestones"].as_array().expect("the roadmap is an array");
+        assert_eq!(milestones.len(), 3, "every milestone travels on the wire: {payload}");
+        assert_eq!(
+            [
+                milestones[0]["status"].as_str(),
+                milestones[1]["status"].as_str(),
+                milestones[2]["status"].as_str()
+            ],
+            [Some("DONE"), Some("CURRENT"), Some("UPCOMING")],
+            "the roadmap keeps document order with its statuses: {payload}"
+        );
+        assert_eq!(
+            milestones[2]["exit_criteria"],
+            Value::Null,
+            "a milestone without criteria carries none: {payload}"
+        );
+    }
+
+    #[test]
+    fn a_workspace_without_a_roadmap_payloads_no_milestones_at_all() {
+        let payload = payload_with_milestones(None);
+
+        assert!(payload["milestone_label"].is_null(), "the header label stays hidden: {payload}");
+        assert!(payload["active_milestone"].is_null(), "no CURRENT milestone travels: {payload}");
+        assert_eq!(
+            payload["milestones"].as_array().map(Vec::len),
+            Some(0),
+            "the drawer has nothing to draw: {payload}"
+        );
+    }
+
+    #[test]
+    fn a_roadmap_without_a_current_milestone_payloads_only_the_roadmap() {
+        let plan = protocol::milestones::parse("\
+## Milestones
+
+### Milestone 1 (UPCOMING): Later work
+");
+        let payload = payload_with_milestones(Some(&plan));
+
+        assert!(payload["milestone_label"].is_null(), "no CURRENT milestone means no header label: {payload}");
+        assert!(payload["active_milestone"].is_null());
+        assert_eq!(payload["milestones"].as_array().map(Vec::len), Some(1));
+    }
+
+    #[test]
+    fn the_milestone_summary_names_the_active_milestone_and_its_criteria() {
+        let summary = milestone_summary(fixture_plan().active()).expect("the fixture declares CURRENT");
+        assert_eq!(
+            summary,
+            "\"Structured Milestones\" (Milestone 2, status CURRENT). Its exit criteria: Build stays focused on the active milestone."
+        );
+        assert!(
+            milestone_summary(None).is_none(),
+            "a plan without CURRENT yields no summary so prompts keep their behavior"
+        );
+    }
+
+    #[test]
+    fn the_milestone_plan_is_read_from_the_open_workspace_root() {
+        let dir = std::env::temp_dir().join(format!("gui-milestones-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+
+        let mut state = UiState::default();
+        assert!(read_milestone_plan(&state).is_none(), "no open workspace means no roadmap");
+
+        state.workspace = Some(dir.clone());
+        assert!(read_milestone_plan(&state).is_none(), "a missing file means no roadmap");
+
+        std::fs::write(dir.join("PROJECT_DIRECTION.md"), PLAN_DOCUMENT).expect("write direction file");
+        let plan = read_milestone_plan(&state).expect("the workspace roadmap parses");
+        assert_eq!(plan.active().map(|m| m.number), Some(2));
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
     #[test]
     fn embedded_shell_document_inlines_css_and_js() {
         let doc = shell_document();
@@ -1191,6 +1378,10 @@ mod tests {
         assert!(doc.contains("id=\"plan-bar\""));
         assert!(doc.contains("id=\"terminal-drawer\""));
         assert!(doc.contains("id=\"settings-modal\""));
+        assert!(doc.contains("id=\"milestone-pill\""));
+        assert!(doc.contains("id=\"milestones-section\""));
+        assert!(doc.contains("id=\"milestones-list\""));
+        assert!(doc.contains("renderMilestones"));
         assert!(doc.contains("window.piApp"));
         assert!(!doc.contains("/*__STYLES__*/"));
         assert!(!doc.contains("/*__SCRIPT__*/"));

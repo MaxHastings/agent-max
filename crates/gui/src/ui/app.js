@@ -27,6 +27,7 @@
     lastWorkspacesKey: "",
     lastPresetsKey: "",
     lastPlanKey: "",
+    lastMilestonesKey: "",
     decisionStep: 0,
     decisionSelections: {},
     decisionCustomOpen: {},
@@ -480,6 +481,52 @@
     }
   });
 
+  /// The header's milestone pill: the workspace's CURRENT milestone as one quiet label, hidden
+  /// entirely when `PROJECT_DIRECTION.md` declares no roadmap or no CURRENT milestone.
+  function renderMilestonePill(label) {
+    const pill = $("milestone-pill");
+    if (!label) {
+      pill.classList.add("hidden");
+      $("milestone-pill-text").textContent = "";
+      return;
+    }
+    $("milestone-pill-text").textContent = label;
+    pill.title = label;
+    pill.classList.remove("hidden");
+  }
+
+  /// The Direction drawer's roadmap: every milestone in document order with its status and its
+  /// `Exit criteria:` line. Hidden when the workspace declares no milestones.
+  function renderMilestones(milestones) {
+    const section = $("milestones-section");
+    if (!milestones || milestones.length === 0) {
+      section.classList.add("hidden");
+      $("milestones-list").innerHTML = "";
+      return;
+    }
+
+    section.classList.remove("hidden");
+    $("milestones-list").innerHTML = milestones
+      .map((m) => {
+        const status = String(m.status || "").toUpperCase();
+        const cls = status === "CURRENT" ? "current" : status === "DONE" ? "done" : "";
+        const criteria = typeof m.exit_criteria === "string" && m.exit_criteria
+          ? `<div class="milestone-criteria">${escapeHtml("Exit criteria: " + m.exit_criteria)}</div>`
+          : "";
+        return `
+          <div class="milestone-row ${cls}">
+            <div class="milestone-row-head">
+              <span class="milestone-number">${escapeHtml("M" + m.number)}</span>
+              <span class="milestone-title">${escapeHtml(m.title)}</span>
+              <span class="milestone-status ${escapeHtml(status.toLowerCase())}">${escapeHtml(status)}</span>
+            </div>
+            ${criteria}
+          </div>
+        `;
+      })
+      .join("");
+  }
+
   function renderFileList() {
     const q = ($("files-filter").value || "").trim().toLowerCase();
     const list = $("files-list");
@@ -776,6 +823,15 @@
 
       if (!state.directionOpen && typeof p.direction === "string") {
         $("direction-input").value = p.direction;
+      }
+
+      // Milestone roadmap (memoized so streaming repaints never re-render it)
+      const milestones = p.milestones || [];
+      const milestoneKey = JSON.stringify([p.milestone_label || null, milestones]);
+      if (milestoneKey !== state.lastMilestonesKey) {
+        state.lastMilestonesKey = milestoneKey;
+        renderMilestonePill(p.milestone_label || null);
+        renderMilestones(milestones);
       }
 
       $("btn-cancel").classList.toggle("hidden", !state.streaming);

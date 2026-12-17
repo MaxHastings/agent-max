@@ -45,6 +45,9 @@
           </button>
           <button class="seg-btn" id="tab-files" role="tab">Files</button>
         </div>
+        <span id="milestone-pill" class="milestone-pill hidden" title="The workspace's current milestone">
+          <span class="milestone-dot"></span><span id="milestone-pill-text"></span>
+        </span>
       </div>
       <div class="topbar-right">
         <button class="pill-btn" id="btn-direction" title="View or edit .pi/direction.md">Direction</button>
@@ -63,6 +66,10 @@
           </div>
         </div>
         <textarea id="direction-input" rows="5" placeholder="Describe what you're building, architecture bets, and standing engineering rules…"></textarea>
+        <div id="milestones-section" class="milestones-section hidden">
+          <div class="milestones-header">Milestones</div>
+          <div id="milestones-list" class="milestones-list"></div>
+        </div>
       </div>
     </section>
 
