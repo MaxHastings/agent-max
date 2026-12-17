@@ -19,12 +19,8 @@ use similar::{ChangeTag, TextDiff};
 
 use crate::http::CancelFlag;
 
-/// Default wall-clock ceiling for one `exec` tool invocation (10 min; overridable via `AGENT_EXEC_TIMEOUT_MS`).
-/// Cold Rust/wgpu builds can exceed 2 minutes; pressing Stop/Cancel still kills the process group immediately.
-const DEFAULT_EXEC_TIMEOUT_MS: u64 = 600_000;
-
 /// Largest tool output handed back to the model, in bytes.
-const MAX_OUTPUT_BYTES: usize = 128 * 1024;
+const MAX_OUTPUT_BYTES: usize = 256 * 1024;
 
 /// Tools bound to one workspace root.
 pub struct ToolRegistry {
@@ -285,10 +281,10 @@ impl ToolRegistry {
         };
         let needle = if ignore_case { pattern.to_ascii_lowercase() } else { pattern.to_string() };
         let mut files = Vec::new();
-        collect_files(&start, &mut files, 1500);
+        collect_files(&start, &mut files, 10_000);
         let mut matches = Vec::new();
         for file in files {
-            if matches.len() >= 100 {
+            if matches.len() >= 500 {
                 break;
             }
             let Ok(text) = std::fs::read_to_string(&file) else {
@@ -299,7 +295,7 @@ impl ToolRegistry {
                 let hay = if ignore_case { line.to_ascii_lowercase() } else { line.to_string() };
                 if hay.contains(&needle) {
                     matches.push(format!("{rel}:{}: {}", idx + 1, line.trim_end()));
-                    if matches.len() >= 100 {
+                    if matches.len() >= 500 {
                         break;
                     }
                 }
@@ -319,13 +315,13 @@ impl ToolRegistry {
             self.resolve(raw_path)?
         };
         let mut files = Vec::new();
-        collect_files(&start, &mut files, 1500);
+        collect_files(&start, &mut files, 10_000);
         let needle = pattern.to_ascii_lowercase();
         let mut out: Vec<String> = files
             .into_iter()
             .map(|p| self.display(&p))
             .filter(|rel| needle.is_empty() || rel.to_ascii_lowercase().contains(&needle))
-            .take(150)
+            .take(500)
             .collect();
         out.sort();
         if out.is_empty() {
@@ -418,12 +414,11 @@ impl ToolRegistry {
             buf
         });
 
-        let timeout_ms = std::env::var("AGENT_EXEC_TIMEOUT_MS")
+        let deadline = std::env::var("AGENT_EXEC_TIMEOUT_MS")
             .ok()
             .and_then(|v| v.trim().parse::<u64>().ok())
             .filter(|&ms| ms > 0)
-            .unwrap_or(DEFAULT_EXEC_TIMEOUT_MS);
-        let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+            .map(|ms| (Instant::now() + Duration::from_millis(ms), ms));
 
         let status = loop {
             if let Some(status) = child.try_wait().map_err(|err| format!("exec wait failed: {err}"))? {
@@ -435,11 +430,13 @@ impl ToolRegistry {
                 let _ = err_reader.join();
                 return Err("command cancelled".to_string());
             }
-            if Instant::now() >= deadline {
-                kill_process_tree(pid, &mut child);
-                let _ = out_reader.join();
-                let _ = err_reader.join();
-                return Err(format!("command timed out after {}s", timeout_ms.div_ceil(1000)));
+            if let Some((limit_at, timeout_ms)) = deadline {
+                if Instant::now() >= limit_at {
+                    kill_process_tree(pid, &mut child);
+                    let _ = out_reader.join();
+                    let _ = err_reader.join();
+                    return Err(format!("command timed out after {}s", timeout_ms.div_ceil(1000)));
+                }
             }
             thread::sleep(Duration::from_millis(20));
         };

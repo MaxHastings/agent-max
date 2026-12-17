@@ -399,7 +399,7 @@
       return;
     }
     list.innerHTML = filtered
-      .slice(0, 400)
+      .slice(0, 1000)
       .map(
         (p) =>
           `<button class="file-entry ${p === state.selectedFile ? "active" : ""}" data-file-path="${escapeHtml(p)}" title="${escapeHtml(p)}">${escapeHtml(p)}</button>`

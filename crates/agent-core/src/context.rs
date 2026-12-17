@@ -13,9 +13,9 @@
 
 use serde_json::Value;
 
-/// The byte budget one launch uses when nothing else is configured: 512 KiB (~128K tokens),
-/// fitting comfortably inside modern local and hosted context windows.
-pub const DEFAULT_BYTE_BUDGET: usize = 512 * 1024;
+/// The byte budget one launch uses when nothing else is configured: 1.5 MiB (~384K tokens),
+/// letting large-context local models (like 512K Qwen on Strata) keep full session context.
+pub const DEFAULT_BYTE_BUDGET: usize = 1536 * 1024;
 
 /// Environment variable carrying this launch's byte budget, in bytes.
 pub const BUDGET_VARIABLE: &str = "AGENT_CONTEXT_BUDGET";

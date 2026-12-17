@@ -20,7 +20,7 @@ use std::time::{Duration, Instant};
 
 /// The hard ceiling on a single `git` invocation. Past this the child is killed and an
 /// `Err` reason returned, so a stalled git never hangs the workspace.
-const GIT_TIMEOUT: Duration = Duration::from_secs(10);
+const GIT_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// The git binary every invocation here runs. Kept as one constant so the whole module
 /// has a single dependency boundary.

@@ -884,7 +884,7 @@ fn emit_worktree_changes(out: &mut impl Write) {
 
 fn list_workspace_files(root: &Path) -> Vec<String> {
     let mut files = Vec::new();
-    collect_rel_files(root, root, &mut files, 1500);
+    collect_rel_files(root, root, &mut files, 5000);
     files.sort();
     files
 }

@@ -9,8 +9,8 @@ use crate::llm::{Provider, ToolCall};
 use crate::tools::{is_destructive, ToolOutcome, ToolRegistry};
 use protocol::Event;
 
-/// Safety ceiling on tool-call rounds in one turn (high enough to never abort real coding tasks).
-const MAX_TOOL_ROUNDS: usize = 200;
+/// Safety ceiling on tool-call rounds in one turn (effectively unlimited; Stop/Cancel ends any run immediately).
+const MAX_TOOL_ROUNDS: usize = 10_000;
 
 /// What the model is told when the operator denies a destructive tool call.
 const DENIED_OUTPUT: &str = "denied by user";

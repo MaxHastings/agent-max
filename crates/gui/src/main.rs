@@ -884,6 +884,15 @@ fn apply_update(delegate: &AppDelegate, update: agent::Update) {
                 Event::TerminalExited { code } => {
                     state.terminal_status = format!("exited ({code})");
                 }
+                Event::ApprovalRequest { call_id, .. } => {
+                    // Match Electron Pi-Max / pi-mono: normal chat & task turns run tools autonomously
+                    // without stalling on per-call Allow/Deny popups (Stop/Esc cancels immediately).
+                    if state.transcript.decide_approval(&call_id, true) {
+                        if let Some(handle) = state.agent.clone() {
+                            handle.answer_approval(&call_id, true);
+                        }
+                    }
+                }
                 Event::Proposal { turn_id, title, description } => {
                     if state.auto.active {
                         state.auto.pending_proposal = Some((turn_id, title, description));
@@ -1102,11 +1111,15 @@ fn render_rows(rows: &[transcript::Row]) -> Vec<Value> {
     let mut out = Vec::with_capacity(rows.len());
     let mut i = 0;
     while i < rows.len() {
-        // Hide internal `propose_task` tool plumbing — the Suggested Task card itself is the UI.
+        // Hide internal `propose_task` tool plumbing and auto-approved approval cards.
         match &rows[i] {
             transcript::Row::ToolCall { name, .. } | transcript::Row::ToolResult { name, .. }
                 if name == "propose_task" =>
             {
+                i += 1;
+                continue;
+            }
+            transcript::Row::Approval { decision: Some(transcript::Decision::Allow), .. } => {
                 i += 1;
                 continue;
             }
@@ -1371,13 +1384,13 @@ fn load_recent_workspaces() -> Vec<PathBuf> {
     let Ok(list) = serde_json::from_str::<Vec<String>>(&text) else {
         return Vec::new();
     };
-    list.into_iter().map(PathBuf::from).filter(|p| p.is_dir()).take(8).collect()
+    list.into_iter().map(PathBuf::from).filter(|p| p.is_dir()).take(20).collect()
 }
 
 fn record_recent_workspace(list: &mut Vec<PathBuf>, dir: &Path) {
     list.retain(|p| p != dir);
     list.insert(0, dir.to_path_buf());
-    list.truncate(8);
+    list.truncate(20);
     if let Some(path) = pi_home_file("workspaces.json") {
         if let Some(parent) = path.parent() {
             let _ = std::fs::create_dir_all(parent);
