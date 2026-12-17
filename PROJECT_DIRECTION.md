@@ -17,8 +17,8 @@ Exit criteria: Failing verification blocks auto-commit and triggers self-fix; pa
 ### Milestone 3 (DONE): Concurrent Background Workspaces & Activity Indicators
 Exit criteria: Starting a turn in one workspace, switching to another, and switching back keeps the first workspace running uninterrupted with accurate sidebar indicators; cargo test --workspace and cargo build --release pass with zero warnings.
 
-### Milestone 4 (CURRENT): Optional Director vs. Builder Model Routing
+### Milestone 4 (DONE): Optional Director vs. Builder Model Routing
 Exit criteria: Settings persists both model slots, agent-core routes discovery vs. execution cleanly, and tests cover single-model fallback.
 
-### Milestone 5 (UPCOMING): Daily-driver polish
+### Milestone 5 (CURRENT): Daily-driver polish
 Exit criteria: Interactive terminal, drafts, shortcuts, search, branch and context indicators, file links and highlighting work in the bundled app.

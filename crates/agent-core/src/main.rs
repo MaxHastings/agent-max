@@ -308,10 +308,10 @@ fn main() {
             }
 
             Request::GetPreferences | Request::UpdatePreferences { .. } => {
-                if let Request::UpdatePreferences { api_key, auto_commit, verify_command } = request {
+                if let Request::UpdatePreferences { api_key, auto_commit, verify_command, director_model } = request {
                     let base_url = settings.base_url().unwrap_or_default().to_string();
                     let model = settings.model().unwrap_or_default().to_string();
-                    if let Err(err) = settings::save_all(&base_url, &model, api_key.as_deref(), auto_commit, verify_command.as_deref()) {
+                    if let Err(err) = settings::save_all(&base_url, &model, api_key.as_deref(), auto_commit, verify_command.as_deref(), director_model.as_deref()) {
                         eprintln!("agent-core: failed to save preferences: {err}");
                         continue;
                     }
@@ -320,6 +320,7 @@ fn main() {
                 if !write_live_event(
                     &mut stdout,
                     &Event::Preferences {
+                        director_model: settings::workspace_field("director_model").unwrap_or_default(),
                         verify_command: settings::workspace_field("verify_command").unwrap_or_default(),
                         has_api_key: settings.api_key().is_some(),
                         auto_commit: settings.auto_commit(),
@@ -510,7 +511,7 @@ fn main() {
                 let turn_id = next_turn_id;
                 next_turn_id += 1;
 
-                let client = match ChatClient::from_settings(&settings) {
+                let client = match ChatClient::from_settings(&settings.for_discovery()) {
                     Ok(client) => client,
                     Err(err) => {
                         eprintln!("agent-core: turn {turn_id} not started: {err}");

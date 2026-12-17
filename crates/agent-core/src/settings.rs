@@ -76,6 +76,14 @@ impl Settings {
         self.base_url.as_deref()
     }
 
+    pub fn for_discovery(&self) -> Self {
+        let mut discovery = self.clone();
+        if let Some(model) = workspace_field("director_model") {
+            discovery.model = Some(model);
+        }
+        discovery
+    }
+
     /// The model name the turns ask for, `None` when nothing resolved.
     pub fn model(&self) -> Option<&str> {
         self.model.as_deref()
@@ -106,7 +114,7 @@ fn path() -> Option<PathBuf> {
 /// carries — the API key above all — exactly as it was. A blank value is not a setting: the key is
 /// left out of the file, so the environment answers that field on the next resolve.
 pub fn save(base_url: &str, model: &str) -> std::io::Result<()> {
-    save_all(base_url, model, None, None, None)
+    save_all(base_url, model, None, None, None, None)
 }
 
 /// Persist workspace provider settings including optional `api_key` and `auto_commit`.
@@ -118,6 +126,7 @@ pub fn save_all(
     api_key: Option<&str>,
     auto_commit: Option<bool>,
     verify_command: Option<&str>,
+    director_model: Option<&str>,
 ) -> std::io::Result<()> {
     let path = path().ok_or_else(|| std::io::Error::other("no working directory"))?;
 
@@ -127,6 +136,7 @@ pub fn save_all(
     if let Some(key) = api_key.map(str::trim).filter(|k| !k.is_empty()) {
         settings.insert("api_key".to_string(), Value::String(key.to_string()));
     }
+    if director_model.is_some() { set_field(&mut settings, "director_model", director_model); }
     if verify_command.is_some() { set_field(&mut settings, "verify_command", verify_command); }
     if let Some(enabled) = auto_commit {
         settings.insert("auto_commit".to_string(), Value::Bool(enabled));

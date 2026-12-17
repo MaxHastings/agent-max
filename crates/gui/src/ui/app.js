@@ -88,6 +88,7 @@
       base_url: $("settings-base-url").value.trim(),
       model: $("settings-model").value.trim(),
       api_key: $("settings-api-key").value.trim(),
+      director_model: $("settings-director").value.trim(),
       verify_command: $("settings-verify").value.trim(),
       auto_commit: $("settings-auto-commit").checked,
     });
@@ -844,6 +845,7 @@
       $("config-pill").textContent = p.config_label || "Not configured";
       if ($("settings-modal").classList.contains("hidden")) {
         $("settings-base-url").value = p.base_url || "";
+        $("settings-director").value = p.director_model || "";
         $("settings-verify").value = p.verify_command || "";
         $("settings-model").value = p.model || "";
         $("settings-auto-commit").checked = p.auto_commit !== false;
