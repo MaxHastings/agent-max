@@ -7,11 +7,20 @@
 //! unified diff ([`ToolOutcome::diff`]), so the turn can show the operator what it altered. The
 //! diff is the operator's review copy and never reaches the model.
 
+use std::io::Read;
 use std::path::{Component, Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::sync::atomic::Ordering;
+use std::thread;
+use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 use similar::{ChangeTag, TextDiff};
+
+use crate::http::CancelFlag;
+
+/// Default wall-clock ceiling for one `exec` tool invocation (overridable via `AGENT_EXEC_TIMEOUT_MS`).
+const DEFAULT_EXEC_TIMEOUT_MS: u64 = 120_000;
 
 /// Largest tool output handed back to the model, in bytes.
 const MAX_OUTPUT_BYTES: usize = 32 * 1024;
@@ -107,6 +116,17 @@ impl ToolRegistry {
     ///
     /// Callers gate destructive tools first: see [`is_destructive`].
     pub fn execute(&self, name: &str, arguments: &Value) -> Result<ToolOutcome, String> {
+        let never_cancel = CancelFlag::new(std::sync::atomic::AtomicBool::new(false));
+        self.execute_cancellable(name, arguments, &never_cancel)
+    }
+
+    /// Run one tool with cancellation awareness (used by the turn loop so `exec` stops promptly).
+    pub fn execute_cancellable(
+        &self,
+        name: &str,
+        arguments: &Value,
+        cancel: &CancelFlag,
+    ) -> Result<ToolOutcome, String> {
         match name {
             "read" => {
                 let path = required_str(arguments, "path")?;
@@ -119,15 +139,11 @@ impl ToolRegistry {
             }
             "exec" => {
                 let command = required_str(arguments, "command")?;
-                self.exec(&command).map(ToolOutcome::new)
+                self.exec(&command, cancel).map(ToolOutcome::new)
             }
             "propose_task" => {
                 let title = required_str(arguments, "title")?;
-                // Validated here so a proposal without both fields fails as a tool error;
-                // the turn loop reads the fields itself for the `Proposal` event.
                 let _description = required_str(arguments, "description")?;
-                // The turn loop turns this into a `Proposal` event for the GUI;
-                // the model is simply told the proposal was delivered.
                 Ok(ToolOutcome::new(format!("proposed {title:?} to the operator; awaiting their decision")))
             }
             other => Err(format!("unknown tool {other:?}")),
@@ -168,22 +184,77 @@ impl ToolRegistry {
         })
     }
 
-    fn exec(&self, command: &str) -> Result<String, String> {
-        let output = Command::new("sh")
-            .arg("-c")
+    fn exec(&self, command: &str, cancel: &CancelFlag) -> Result<String, String> {
+        if cancel.load(Ordering::SeqCst) {
+            return Err("command cancelled".to_string());
+        }
+
+        let mut cmd = Command::new("sh");
+        cmd.arg("-c")
             .arg(command)
             .current_dir(&self.root)
-            .output()
-            .map_err(|err| format!("exec failed: {err}"))?;
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
 
-        let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
-        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            cmd.process_group(0);
+        }
+
+        let mut child = cmd.spawn().map_err(|err| format!("exec failed: {err}"))?;
+        let pid = child.id();
+
+        let mut stdout_pipe = child.stdout.take().expect("stdout was piped");
+        let mut stderr_pipe = child.stderr.take().expect("stderr was piped");
+        let out_reader = thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = stdout_pipe.read_to_end(&mut buf);
+            buf
+        });
+        let err_reader = thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = stderr_pipe.read_to_end(&mut buf);
+            buf
+        });
+
+        let timeout_ms = std::env::var("AGENT_EXEC_TIMEOUT_MS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .filter(|&ms| ms > 0)
+            .unwrap_or(DEFAULT_EXEC_TIMEOUT_MS);
+        let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+
+        let status = loop {
+            if let Some(status) = child.try_wait().map_err(|err| format!("exec wait failed: {err}"))? {
+                break status;
+            }
+            if cancel.load(Ordering::SeqCst) {
+                kill_process_tree(pid, &mut child);
+                let _ = out_reader.join();
+                let _ = err_reader.join();
+                return Err("command cancelled".to_string());
+            }
+            if Instant::now() >= deadline {
+                kill_process_tree(pid, &mut child);
+                let _ = out_reader.join();
+                let _ = err_reader.join();
+                return Err(format!("command timed out after {}s", timeout_ms.div_ceil(1000)));
+            }
+            thread::sleep(Duration::from_millis(20));
+        };
+
+        let out_bytes = out_reader.join().unwrap_or_default();
+        let err_bytes = err_reader.join().unwrap_or_default();
+        let stdout = String::from_utf8_lossy(&out_bytes).into_owned();
+        let stderr = String::from_utf8_lossy(&err_bytes).into_owned();
 
         let mut text = String::new();
-        if !output.status.success() {
-            text.push_str(&format!("command failed ({})\n", describe_status(&output.status)));
+        if !status.success() {
+            text.push_str(&format!("command failed ({})\n", describe_status(&status)));
         }
-        if stdout.trim().is_empty() && output.status.success() {
+        if stdout.trim().is_empty() && status.success() {
             text.push_str("(no output)");
         } else {
             text.push_str(stdout.trim_end());
@@ -306,6 +377,22 @@ fn unified_diff(path: &str, old: &str, content: &str) -> Option<FileChange> {
     Some(FileChange { path: path.to_string(), diff: clamp(&text) })
 }
 
+/// Kill the spawned shell and its entire process group so background children do not linger.
+fn kill_process_tree(pid: u32, child: &mut std::process::Child) {
+    #[cfg(unix)]
+    {
+        let _ = Command::new("kill")
+            .arg("-KILL")
+            .arg(format!("-{pid}"))
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -383,6 +470,27 @@ mod tests {
 
         assert_eq!(outcome.output, "wrote 8 bytes to notes.txt");
         assert!(outcome.diff.is_none(), "an unchanged file has no change to review: {:?}", outcome.diff);
+    }
+
+    #[test]
+    fn exec_stops_promptly_when_cancelled() {
+        let scratch = Scratch::new("cancel-exec");
+        let registry = ToolRegistry { root: scratch.path().to_path_buf() };
+        let cancel = CancelFlag::new(std::sync::atomic::AtomicBool::new(false));
+        let cancel_clone = CancelFlag::clone(&cancel);
+        let killer = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(80));
+            cancel_clone.store(true, Ordering::SeqCst);
+        });
+
+        let started = Instant::now();
+        let err = registry
+            .execute_cancellable("exec", &json!({ "command": "sleep 30" }), &cancel)
+            .expect_err("cancelled exec must fail");
+        let _ = killer.join();
+
+        assert!(err.contains("cancelled"), "unexpected error: {err}");
+        assert!(started.elapsed() < Duration::from_secs(2), "cancel took {:?}", started.elapsed());
     }
 
     /// A scratch workspace root under the temp dir, removed when the test ends.

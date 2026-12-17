@@ -313,18 +313,30 @@ pub fn run_requests(workspace: &Path, base_url: &str, requests: &[Request]) -> (
 /// The launch is held to [`RUN_BUDGET`]: a watchdog kills an agent still running past it, and
 /// the elapsed time is asserted, so a hung agent fails here instead of stalling the suite.
 pub fn run_stdin(workspace: &Path, base_url: &str, stdin_lines: &[String]) -> (Vec<Event>, Option<i32>, String) {
+    run_stdin_with_env(workspace, base_url, stdin_lines, &[])
+}
+
+/// [`run_stdin`] with `extra_env` handed to the launch on top of the harness's own variables,
+/// so a test can set one launch's setting — a context byte budget, say — and nothing else.
+pub fn run_stdin_with_env(
+    workspace: &Path,
+    base_url: &str,
+    stdin_lines: &[String],
+    extra_env: &[(&str, String)],
+) -> (Vec<Event>, Option<i32>, String) {
     let started = Instant::now();
-    let child = Arc::new(Mutex::new(
-        Command::new(env!("CARGO_BIN_EXE_agent-core"))
-            .current_dir(workspace)
-            .env("AGENT_BASE_URL", base_url)
-            .env("AGENT_MODEL", ENV_MODEL)
-            .env("AGENT_API_KEY", "test-key")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .spawn()
-            .expect("failed to spawn agent-core binary"),
-    ));
+    let mut command = Command::new(env!("CARGO_BIN_EXE_agent-core"));
+    command
+        .current_dir(workspace)
+        .env("AGENT_BASE_URL", base_url)
+        .env("AGENT_MODEL", ENV_MODEL)
+        .env("AGENT_API_KEY", "test-key")
+        // The launch's own settings travel with it, on top of the harness's three.
+        .envs(extra_env.iter().map(|(name, value)| (*name, value.clone())))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped());
+
+    let child = Arc::new(Mutex::new(command.spawn().expect("failed to spawn agent-core binary")));
 
     {
         let mut stdin = child.lock().expect("agent lock").stdin.take().expect("stdin should be piped");
@@ -375,12 +387,29 @@ pub fn run_stdin(workspace: &Path, base_url: &str, stdin_lines: &[String]) -> (V
 /// Spawn agent-core in `workspace`, feed `prompts` as consecutive `StartTurn`
 /// requests plus a shutdown, and collect the emitted events.
 pub fn run_turns(workspace: &Path, base_url: &str, prompts: &[&str]) -> (Vec<Event>, Option<i32>, String) {
+    run_turns_with_env(workspace, base_url, prompts, &[])
+}
+
+/// [`run_turns`] with `extra_env` handed to the launch, so a test can give one launch its own
+/// settings — a context byte budget, say — while every other harness value stays as it was.
+pub fn run_turns_with_env(
+    workspace: &Path,
+    base_url: &str,
+    prompts: &[&str],
+    extra_env: &[(&str, String)],
+) -> (Vec<Event>, Option<i32>, String) {
     let requests: Vec<Request> = prompts
         .iter()
         .map(|prompt| Request::StartTurn { prompt: (*prompt).to_string() })
         .collect();
 
-    run_requests(workspace, base_url, &requests)
+    let mut lines: Vec<String> = requests
+        .iter()
+        .map(|request| serde_json::to_string(request).expect("request serialization"))
+        .collect();
+    lines.push(r#"{"type":"shutdown"}"#.to_string());
+
+    run_stdin_with_env(workspace, base_url, &lines, extra_env)
 }
 
 

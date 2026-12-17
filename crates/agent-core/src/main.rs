@@ -37,6 +37,7 @@ use std::sync::mpsc;
 use std::sync::Arc;
 use std::thread;
 
+mod context;
 mod direction;
 
 mod http;
@@ -45,13 +46,12 @@ mod tools;
 mod settings;
 mod turn;
 mod terminal;
-#[allow(dead_code)] // not yet wired to a request; its unit tests in src/git.rs cover it
 mod git;
 
 use crate::http::HttpError;
 use llm::{ChatClient, ToolCall};
 use tools::ToolRegistry;
-use protocol::{Event, Request};
+use protocol::{Event, Request, WorktreeChange};
 use serde_json::{json, Value};
 fn main() {
     let mut stdout = io::stdout();
@@ -65,6 +65,11 @@ fn main() {
     if event_log.resumed {
         seed_system_prompt(&mut history);
     }
+
+    // How many serialized bytes one outgoing request's messages may carry: the window the
+    // provider reads, resolved once for the launch. The conversation history and the session
+    // log stay whole whatever it is.
+    let byte_budget = context::byte_budget();
 
     // Resolve this workspace's provider settings and report what they settled on before
     // any turn, so the window shows the endpoint and model the turns will use. The API key
@@ -182,6 +187,7 @@ fn main() {
                     turn_id,
                     &prompt,
                     &mut fresh_context,
+                    byte_budget,
                     &client,
                     &tools,
                     &cancel,
@@ -207,7 +213,30 @@ fn main() {
                             std::process::exit(1);
                         }
                     }
-                    Ok(()) => {}
+                    Ok(()) => {
+                        if settings.auto_commit() {
+                            if let Ok(root) = std::env::current_dir() {
+                                match git::Worktree::commit_all(&root, &title) {
+                                    Ok(Some((hash, subject))) => {
+                                        if !write_live_event(
+                                            &mut stdout,
+                                            &Event::CommitResult {
+                                                hash: Some(hash),
+                                                subject: Some(subject),
+                                                error: None,
+                                            },
+                                        ) {
+                                            std::process::exit(1);
+                                        }
+                                    }
+                                    Ok(None) => {}
+                                    Err(err) => {
+                                        eprintln!("agent-core: auto-commit skipped: {err}");
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
             }
 
@@ -255,10 +284,6 @@ fn main() {
             }
 
             Request::SetSettings { base_url, model } => {
-                // Save the endpoint and model this workspace's turns should drive, then resolve
-                // again so what is reported is exactly what the next turn uses: the saved file
-                // answers `base_url` and `model`, the environment the API key. A failed write warns
-                // on stderr and leaves the settings this launch already resolved in place.
                 if let Err(err) = settings::save(&base_url, &model) {
                     eprintln!("agent-core: failed to save the provider settings: {err}");
                     continue;
@@ -272,6 +297,85 @@ fn main() {
                         model: settings.model().unwrap_or_default().to_string(),
                     },
                 ) {
+                    std::process::exit(1);
+                }
+            }
+
+            Request::UpdatePreferences { api_key, auto_commit } => {
+                let base_url = settings.base_url().unwrap_or_default().to_string();
+                let model = settings.model().unwrap_or_default().to_string();
+                if let Err(err) = settings::save_all(&base_url, &model, api_key.as_deref(), auto_commit) {
+                    eprintln!("agent-core: failed to save preferences: {err}");
+                    continue;
+                }
+                settings = settings::Settings::load();
+                if !write_live_event(
+                    &mut stdout,
+                    &Event::Preferences {
+                        has_api_key: settings.api_key().is_some(),
+                        auto_commit: settings.auto_commit(),
+                    },
+                ) {
+                    std::process::exit(1);
+                }
+            }
+
+            Request::ListChanges => {
+                emit_worktree_changes(&mut stdout);
+            }
+
+            Request::StageFile { path } => {
+                if let Ok(root) = std::env::current_dir() {
+                    if let Err(err) = git::Worktree::stage(&root, &path) {
+                        if !write_live_event(
+                            &mut stdout,
+                            &Event::WorktreeChanges { changes: Vec::new(), error: Some(err) },
+                        ) {
+                            std::process::exit(1);
+                        }
+                        continue;
+                    }
+                }
+                emit_worktree_changes(&mut stdout);
+            }
+
+            Request::UnstageFile { path } => {
+                if let Ok(root) = std::env::current_dir() {
+                    if let Err(err) = git::Worktree::unstage(&root, &path) {
+                        if !write_live_event(
+                            &mut stdout,
+                            &Event::WorktreeChanges { changes: Vec::new(), error: Some(err) },
+                        ) {
+                            std::process::exit(1);
+                        }
+                        continue;
+                    }
+                }
+                emit_worktree_changes(&mut stdout);
+            }
+
+            Request::CommitTask { message } => {
+                let event = match std::env::current_dir() {
+                    Ok(root) => match git::Worktree::commit_all(&root, &message) {
+                        Ok(Some((hash, subject))) => Event::CommitResult {
+                            hash: Some(hash),
+                            subject: Some(subject),
+                            error: None,
+                        },
+                        Ok(None) => Event::CommitResult {
+                            hash: None,
+                            subject: None,
+                            error: Some("Nothing to commit (working tree clean or not a git repo)".to_string()),
+                        },
+                        Err(err) => Event::CommitResult { hash: None, subject: None, error: Some(err) },
+                    },
+                    Err(err) => Event::CommitResult {
+                        hash: None,
+                        subject: None,
+                        error: Some(format!("no working directory: {err}")),
+                    },
+                };
+                if !write_live_event(&mut stdout, &event) {
                     std::process::exit(1);
                 }
             }
@@ -325,6 +429,7 @@ fn main() {
                     turn_id,
                     &prompt,
                     &mut history,
+                    byte_budget,
                     &client,
                     &tools,
                     &cancel,
@@ -441,6 +546,49 @@ fn write_event(out: &mut impl Write, event_log: &mut SessionLog, event: &Event) 
     }
     event_log.record(&line);
     true
+}
+
+/// Write a live workspace event to stdout without recording it in the session transcript log.
+fn write_live_event(out: &mut impl Write, event: &Event) -> bool {
+    let line = match event.to_line() {
+        Ok(line) => line,
+        Err(err) => {
+            eprintln!("agent-core: failed to serialize live event: {err}");
+            return false;
+        }
+    };
+    if writeln!(out, "{line}").is_err() || out.flush().is_err() {
+        eprintln!("agent-core: failed to write stdout");
+        return false;
+    }
+    true
+}
+
+fn emit_worktree_changes(out: &mut impl Write) {
+    let event = match std::env::current_dir() {
+        Ok(root) => match git::Worktree::changes(&root) {
+            Ok(list) => Event::WorktreeChanges {
+                changes: list
+                    .into_iter()
+                    .map(|c| WorktreeChange {
+                        path: c.path,
+                        diff: c.diff,
+                        status: c.status,
+                        staged: c.staged,
+                    })
+                    .collect(),
+                error: None,
+            },
+            Err(err) => Event::WorktreeChanges { changes: Vec::new(), error: Some(err) },
+        },
+        Err(err) => Event::WorktreeChanges {
+            changes: Vec::new(),
+            error: Some(format!("no working directory: {err}")),
+        },
+    };
+    if !write_live_event(out, &event) {
+        std::process::exit(1);
+    }
 }
 /// Append-only NDJSON record of every event the process emits, kept under
 /// `.pi/sessions/<session-id>/events.ndjson` beneath the workspace root (the
@@ -725,7 +873,12 @@ fn rebuild_history(lines: &[String]) -> Vec<Value> {
 
             // The terminal's screen and its lifetime belong to the terminal pane, not
             // the conversation: replaying them adds no message.
-            Event::TerminalStarted | Event::TerminalOutput { .. } | Event::TerminalExited { .. } => {}
+            Event::TerminalStarted
+            | Event::TerminalOutput { .. }
+            | Event::TerminalExited { .. }
+            | Event::WorktreeChanges { .. }
+            | Event::CommitResult { .. }
+            | Event::Preferences { .. } => {}
         }
     }
 

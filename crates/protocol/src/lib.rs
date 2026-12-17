@@ -39,10 +39,28 @@ pub enum Request {
     /// with `Config`, so later turns drive the endpoint and model just saved. The API key is
     /// never part of this request and stays exactly as the settings file already carried it.
     SetSettings { base_url: String, model: String },
+    /// Update optional workspace preferences (API key saved to `.pi/settings.json` when
+    /// non-empty, and `auto_commit` toggle). Replies with a live `Preferences` event.
+    UpdatePreferences {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        api_key: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        auto_commit: Option<bool>,
+    },
     /// Forward one line of typed text to the workspace terminal's shell: the agent writes it
     /// to the shell's stdin over its PTY, and the screen it draws comes back as `TerminalOutput`.
     /// The shell starts on the first line of input, announced by `TerminalStarted`.
     TerminalInput { text: String },
+    /// Ask the agent for one live view of the workspace's worktree: the agent answers with
+    /// `WorktreeChanges` carrying every path that differs from `HEAD` and its diff, or the
+    /// reason git could not answer. No turn id and no API key travels on this request.
+    ListChanges,
+    /// Stage one workspace-relative path in git and reply with updated `WorktreeChanges`.
+    StageFile { path: String },
+    /// Unstage one workspace-relative path in git and reply with updated `WorktreeChanges`.
+    UnstageFile { path: String },
+    /// Commit all current workspace changes locally (never pushes or amends) and reply with `CommitResult`.
+    CommitTask { message: String },
     /// Ask the agent process to exit cleanly.
     Shutdown,
 }
@@ -91,6 +109,8 @@ pub enum Event {
     /// provider it is talking to. The API key never travels on the wire, and an empty field
     /// means that value could not be resolved from `.pi/settings.json` or the environment.
     Config { base_url: String, model: String },
+    /// Live workspace preferences (never carries a raw API key).
+    Preferences { has_api_key: bool, auto_commit: bool },
     /// The workspace terminal's shell is running: reported once when the shell spawns
     /// (on the first `TerminalInput`), so the window knows the terminal is live.
     TerminalStarted,
@@ -99,6 +119,45 @@ pub enum Event {
     TerminalOutput { text: String },
     /// The terminal's shell exited, carrying its exit code.
     TerminalExited { code: i32 },
+    /// One live view of the workspace's worktree, in answer to `Request::ListChanges`:
+    /// every path that differs from `HEAD` with its unified diff, workspace-relative and in
+    /// the order git reported them. When git is missing, fails, or overruns its deadline the
+    /// reason arrives as `error` on this same event with `changes` empty, so a failure is a
+    /// status the window can show rather than a panic or a hang. The line is a live view of
+    /// the workspace, never a turn's record, so it stays out of the session log — and no API
+    /// key ever travels on it.
+    WorktreeChanges {
+        changes: Vec<WorktreeChange>,
+        /// Why the worktree could not be read; absent when the changes were reported.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
+    },
+    /// Result of an automatic or explicit local git commit (never pushed).
+    CommitResult {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        hash: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        subject: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
+    },
+}
+
+/// One worktree-vs-`HEAD` change on the wire: a workspace-relative path and the unified
+/// diff describing it. A tracked modification carries its hunks; an untracked file carries a
+/// whole-file addition in the same shape.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorktreeChange {
+    /// The path relative to the workspace root.
+    pub path: String,
+    /// The unified diff for that path.
+    pub diff: String,
+    /// Short git status badge: `"M"`, `"A"`, `"D"`, `"R"`, `"?"`.
+    #[serde(default)]
+    pub status: String,
+    /// Whether this path currently has staged changes in the index.
+    #[serde(default)]
+    pub staged: bool,
 }
 
 impl Request {
@@ -246,7 +305,10 @@ mod tests {
 
     #[test]
     fn settings_request_round_trips_without_an_api_key() {
-        let req = Request::SetSettings { base_url: "http://127.0.0.1:8080/v1".into(), model: "strata-local".into() };
+        let req = Request::SetSettings {
+            base_url: "http://127.0.0.1:8080/v1".into(),
+            model: "strata-local".into(),
+        };
         let line = serde_json::to_string(&req).unwrap();
         assert_eq!(line, r#"{"type":"set_settings","base_url":"http://127.0.0.1:8080/v1","model":"strata-local"}"#);
         assert!(!line.contains("api_key"), "the wire must never carry an API key, got {line:?}");
@@ -255,7 +317,10 @@ mod tests {
 
     #[test]
     fn config_event_round_trips_without_an_api_key() {
-        let event = Event::Config { base_url: "http://127.0.0.1:8080/v1".into(), model: "strata-local".into() };
+        let event = Event::Config {
+            base_url: "http://127.0.0.1:8080/v1".into(),
+            model: "strata-local".into(),
+        };
         let line = event.to_line().unwrap();
         assert_eq!(line, r#"{"type":"config","base_url":"http://127.0.0.1:8080/v1","model":"strata-local"}"#);
         assert!(!line.contains("api_key"), "the wire must never carry an API key, got {line:?}");
@@ -285,5 +350,61 @@ mod tests {
         let line = exited.to_line().unwrap();
         assert_eq!(line, r#"{"type":"terminal_exited","code":0}"#);
         assert_eq!(serde_json::from_str::<Event>(&line).unwrap(), exited);
+    }
+
+    #[test]
+    fn list_changes_request_and_worktree_changes_event_round_trip_without_an_api_key() {
+        let req = Request::ListChanges;
+        let line = serde_json::to_string(&req).unwrap();
+        assert_eq!(line, r#"{"type":"list_changes"}"#);
+        assert!(!line.contains("api_key"), "the wire must never carry an API key, got {line:?}");
+        assert_eq!(Request::from_line(&line).unwrap(), req);
+
+        // A workspace-relative modification and a new file, each with its diff.
+        let event = Event::WorktreeChanges {
+            changes: vec![
+                WorktreeChange {
+                    path: "notes.txt".to_string(),
+                    diff: "diff --git a/notes.txt b/notes.txt\n--- a/notes.txt\n+++ b/notes.txt\n@@ -1,2 +1,2 @@\n one\n-two\n+TWO\n".to_string(),
+                    status: "M".to_string(),
+                    staged: false,
+                },
+                WorktreeChange {
+                    path: "docs/added.md".to_string(),
+                    diff: "diff --git a/docs/added.md b/docs/added.md\nnew file mode 100644\n--- /dev/null\n+++ b/docs/added.md\n@@ -0,0 +1,1 @@\n+fresh\n".to_string(),
+                    status: "A".to_string(),
+                    staged: false,
+                },
+            ],
+            error: None,
+        };
+
+        let line = event.to_line().unwrap();
+        assert_eq!(serde_json::from_str::<Event>(&line).unwrap(), event);
+        assert!(line.starts_with(r#"{"type":"worktree_changes","changes":["#), "unexpected wire shape: {line}");
+        assert!(!line.contains("error"), "a reported success carries no error field, got {line:?}");
+
+        // Every path stays inside the workspace, and every diff travels with its path.
+        let Event::WorktreeChanges { ref changes, .. } = event else { unreachable!() };
+        for change in changes {
+            assert!(!change.path.starts_with('/'), "path must be workspace-relative: {}", change.path);
+            assert!(!change.path.contains(".."), "path must not escape the workspace: {}", change.path);
+            assert!(!change.diff.is_empty(), "{} should carry its diff", change.path);
+        }
+        assert!(line.contains("notes.txt") && line.contains("docs/added.md"), "both paths on the wire: {line}");
+        assert!(!line.contains("api_key"), "the wire must never carry an API key, got {line:?}");
+    }
+
+    #[test]
+    fn a_worktree_failure_round_trips_as_a_status_on_the_same_event() {
+        let event = Event::WorktreeChanges {
+            changes: Vec::new(),
+            error: Some("`git diff HEAD --name-only` failed: not a git repository".to_string()),
+        };
+
+        let line = event.to_line().unwrap();
+        assert_eq!(serde_json::from_str::<Event>(&line).unwrap(), event);
+        assert!(line.contains(r#""error":"#) || line.contains(r#""error": "#), "the reason should be on the line: {line}");
+        assert!(!line.contains("api_key"), "the wire must never carry an API key, got {line:?}");
     }
 }

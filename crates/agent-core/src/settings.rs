@@ -29,15 +29,28 @@ struct FileSettings {
     base_url: Option<String>,
     model: Option<String>,
     api_key: Option<String>,
+    auto_commit: Option<bool>,
 }
 
 /// One launch's resolved provider settings. Each value is present when it resolved from
 /// either source and `None` when neither carries one.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Settings {
     base_url: Option<String>,
     model: Option<String>,
     api_key: Option<String>,
+    auto_commit: bool,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Settings {
+            base_url: None,
+            model: None,
+            api_key: None,
+            auto_commit: true,
+        }
+    }
 }
 
 impl Settings {
@@ -50,6 +63,7 @@ impl Settings {
             base_url: pick(file.base_url.as_deref(), "AGENT_BASE_URL"),
             model: pick(file.model.as_deref(), "AGENT_MODEL"),
             api_key: pick(file.api_key.as_deref(), "AGENT_API_KEY"),
+            auto_commit: file.auto_commit.unwrap_or(true),
         }
     }
 
@@ -67,6 +81,11 @@ impl Settings {
     pub fn api_key(&self) -> Option<&str> {
         self.api_key.as_deref()
     }
+
+    /// Whether verified accepted tasks should automatically commit locally (default `true`).
+    pub fn auto_commit(&self) -> bool {
+        self.auto_commit
+    }
 }
 
 /// `.pi/settings.json` beneath the workspace root, or `None` when there is no working
@@ -83,18 +102,29 @@ fn path() -> Option<PathBuf> {
 /// carries — the API key above all — exactly as it was. A blank value is not a setting: the key is
 /// left out of the file, so the environment answers that field on the next resolve.
 pub fn save(base_url: &str, model: &str) -> std::io::Result<()> {
-    save_fields(Some(base_url), Some(model))
+    save_all(base_url, model, None, None)
 }
 
-/// Write `base_url` and `model` into `.pi/settings.json` beneath the workspace root, keeping
-/// every other field the file already carries — the API key above all — exactly as it was. A
-/// field left blank or absent is left out of the file, so the environment answers it.
-fn save_fields(base_url: Option<&str>, model: Option<&str>) -> std::io::Result<()> {
+/// Persist workspace provider settings including optional `api_key` and `auto_commit`.
+///
+/// Leaving `api_key` as `None` or blank preserves any existing `api_key` in `.pi/settings.json`.
+pub fn save_all(
+    base_url: &str,
+    model: &str,
+    api_key: Option<&str>,
+    auto_commit: Option<bool>,
+) -> std::io::Result<()> {
     let path = path().ok_or_else(|| std::io::Error::new(std::io::ErrorKind::Other, "no working directory"))?;
 
     let mut settings = existing_object(&path);
-    set_field(&mut settings, "base_url", base_url);
-    set_field(&mut settings, "model", model);
+    set_field(&mut settings, "base_url", Some(base_url));
+    set_field(&mut settings, "model", Some(model));
+    if let Some(key) = api_key.map(str::trim).filter(|k| !k.is_empty()) {
+        settings.insert("api_key".to_string(), Value::String(key.to_string()));
+    }
+    if let Some(enabled) = auto_commit {
+        settings.insert("auto_commit".to_string(), Value::Bool(enabled));
+    }
 
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
@@ -177,6 +207,7 @@ fn parse(contents: &str, path: &Path) -> FileSettings {
         base_url: string_field(&value, "base_url"),
         model: string_field(&value, "model"),
         api_key: string_field(&value, "api_key"),
+        auto_commit: value["auto_commit"].as_bool(),
     }
 }
 
@@ -219,6 +250,7 @@ mod tests {
             base_url: Some("http://127.0.0.1:8080/v1".to_string()),
             model: Some("strata-local".to_string()),
             api_key: Some("sk-1".to_string()),
+            auto_commit: None,
         });
     }
 

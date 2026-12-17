@@ -32,6 +32,8 @@ const GIT_BIN: &str = "git";
 pub struct WorktreeFileChange {
     pub path: String,
     pub diff: String,
+    pub status: String,
+    pub staged: bool,
 }
 
 /// The worktree of a single workspace root. All access to git from this crate goes
@@ -44,21 +46,147 @@ impl Worktree {
     /// addition. Returns `Err` with the reason when git is missing, fails, or overruns
     /// [`GIT_TIMEOUT`] — it never hangs.
     pub fn changes(root: &Path) -> Result<Vec<WorktreeFileChange>, String> {
-        let tracked = split_nul(&run_git(root, &["diff", "HEAD", "--name-only", "-z"])?)?;
+        let porcelain = run_git(root, &["status", "--porcelain=v1", "-z", "-uall"])?;
+        let entries = parse_porcelain(&porcelain);
+        let has_head = run_git(root, &["rev-parse", "--verify", "HEAD"]).is_ok();
+
         let mut changes = Vec::new();
-        for path in tracked {
-            let diff = run_git(root, &["diff", "HEAD", "--", &path])?;
+        for entry in entries {
+            let diff = if entry.untracked {
+                whole_file_addition(root, &entry.path)?
+            } else if has_head {
+                let raw = run_git(root, &["diff", "HEAD", "--", &entry.path])?;
+                let text = String::from_utf8_lossy(&raw).into_owned();
+                if text.is_empty() && entry.status == "A" {
+                    whole_file_addition(root, &entry.path)?
+                } else {
+                    text
+                }
+            } else {
+                let raw = run_git(root, &["diff", "--cached", "--", &entry.path])?;
+                let text = String::from_utf8_lossy(&raw).into_owned();
+                if text.is_empty() {
+                    whole_file_addition(root, &entry.path)?
+                } else {
+                    text
+                }
+            };
             changes.push(WorktreeFileChange {
-                path,
-                diff: String::from_utf8_lossy(&diff).into_owned(),
+                path: entry.path,
+                diff,
+                status: entry.status,
+                staged: entry.staged,
             });
         }
-        let untracked = split_nul(&run_git(root, &["ls-files", "--others", "--exclude-standard", "-z"])?)?;
-        for path in untracked {
-            let diff = whole_file_addition(root, &path)?;
-            changes.push(WorktreeFileChange { path, diff });
-        }
         Ok(changes)
+    }
+
+    /// Stage one workspace-relative path.
+    pub fn stage(root: &Path, path: &str) -> Result<(), String> {
+        validate_rel_path(path)?;
+        run_git(root, &["add", "--", path])?;
+        Ok(())
+    }
+
+    /// Unstage one workspace-relative path.
+    pub fn unstage(root: &Path, path: &str) -> Result<(), String> {
+        validate_rel_path(path)?;
+        if run_git(root, &["rev-parse", "--verify", "HEAD"]).is_ok() {
+            run_git(root, &["reset", "HEAD", "--", path])?;
+        } else {
+            run_git(root, &["rm", "--cached", "--", path])?;
+        }
+        Ok(())
+    }
+
+    /// Safe local-only commit of all current working-tree changes.
+    ///
+    /// Returns `Ok(None)` when the directory is not a git repo, when there is nothing to commit,
+    /// or when a merge/rebase/cherry-pick is in progress. Never pushes, amends, or bypasses hooks.
+    pub fn commit_all(root: &Path, subject: &str) -> Result<Option<(String, String)>, String> {
+        let subject = sanitize_commit_subject(subject);
+        let Ok(git_dir_bytes) = run_git(root, &["rev-parse", "--git-dir"]) else {
+            return Ok(None);
+        };
+        let git_dir_raw = String::from_utf8_lossy(&git_dir_bytes).trim().to_string();
+        let git_dir = if Path::new(&git_dir_raw).is_absolute() {
+            Path::new(&git_dir_raw).to_path_buf()
+        } else {
+            root.join(&git_dir_raw)
+        };
+        for sentinel in ["MERGE_HEAD", "REBASE_HEAD", "CHERRY_PICK_HEAD", "rebase-merge", "rebase-apply"] {
+            if git_dir.join(sentinel).exists() {
+                return Ok(None);
+            }
+        }
+
+        let status = run_git(root, &["status", "--porcelain=v1", "-z"])?;
+        if status.is_empty() {
+            return Ok(None);
+        }
+
+        run_git(root, &["add", "-A"])?;
+        run_git(root, &["commit", "-m", &subject])?;
+        let hash_bytes = run_git(root, &["rev-parse", "--short", "HEAD"])?;
+        let hash = String::from_utf8_lossy(&hash_bytes).trim().to_string();
+        Ok(Some((hash, subject)))
+    }
+}
+
+struct PorcelainEntry {
+    path: String,
+    status: String,
+    staged: bool,
+    untracked: bool,
+}
+
+fn parse_porcelain(bytes: &[u8]) -> Vec<PorcelainEntry> {
+    let mut entries = Vec::new();
+    let mut parts = bytes.split(|&b| b == 0).filter(|s| !s.is_empty());
+    while let Some(raw) = parts.next() {
+        if raw.len() < 4 {
+            continue;
+        }
+        let x = raw[0] as char;
+        let y = raw[1] as char;
+        let path = String::from_utf8_lossy(&raw[3..]).into_owned();
+        if matches!(x, 'R' | 'C') || matches!(y, 'R' | 'C') {
+            let _ = parts.next();
+        }
+        let untracked = x == '?' && y == '?';
+        let staged = !untracked && x != ' ';
+        let status = if untracked {
+            "A".to_string()
+        } else if x == 'D' || y == 'D' {
+            "D".to_string()
+        } else if x == 'R' || y == 'R' {
+            "R".to_string()
+        } else if x == 'A' {
+            "A".to_string()
+        } else {
+            "M".to_string()
+        };
+        entries.push(PorcelainEntry { path, status, staged, untracked });
+    }
+    entries.sort_by(|a, b| a.path.cmp(&b.path));
+    entries
+}
+
+fn validate_rel_path(path: &str) -> Result<(), String> {
+    let trimmed = path.trim();
+    if trimmed.is_empty() || trimmed.starts_with('/') || trimmed.split('/').any(|p| p == "..") {
+        return Err(format!("invalid workspace-relative path: {path:?}"));
+    }
+    Ok(())
+}
+
+fn sanitize_commit_subject(raw: &str) -> String {
+    let line = raw.lines().next().unwrap_or("").trim();
+    let clean: String = line.chars().take(72).collect();
+    if clean.is_empty() {
+        "Apply verified task".to_string()
+    } else {
+        clean
     }
 }
 
@@ -156,21 +284,6 @@ fn whole_file_addition(root: &Path, path: &str) -> Result<String, String> {
         }
     }
     Ok(diff)
-}
-
-/// Splits NUL-separated git output (from `--name-only -z` / `ls-files -z`) into
-/// workspace-relative path strings, dropping any trailing empty field.
-fn split_nul(bytes: &[u8]) -> Result<Vec<String>, String> {
-    let text = String::from_utf8(bytes.to_vec())
-        .map_err(|_| "git returned a non-UTF-8 path list")?;
-    let mut paths: Vec<String> = text
-        .split('\0')
-        .filter(|entry| !entry.is_empty())
-        .map(str::to_owned)
-        .collect();
-    paths.sort();
-    paths.dedup();
-    Ok(paths)
 }
 
 #[cfg(test)]
@@ -278,5 +391,39 @@ mod tests {
         let err = result.expect_err("git unavailable must fail");
         assert!(err.contains("failed to launch"), "unexpected reason: {err}");
         assert!(elapsed < Duration::from_secs(2), "expected a fast failure, took {elapsed:?}");
+    }
+
+    #[test]
+    fn stage_unstage_and_commit_all_work_cleanly() {
+        let _guard = lock_git_tests();
+        let root = temp_dir("stage-commit");
+        git_ok(&root, &["init", "-q"]);
+        git_ok(&root, &["config", "user.name", "Test"]);
+        git_ok(&root, &["config", "user.email", "test@example.com"]);
+
+        std::fs::write(root.join("a.txt"), "v1\n").unwrap();
+        git_ok(&root, &["add", "a.txt"]);
+        git_ok(&root, &["commit", "-q", "-m", "init"]);
+
+        std::fs::write(root.join("a.txt"), "v2\n").unwrap();
+        let changes = Worktree::changes(&root).unwrap();
+        assert_eq!(changes.len(), 1);
+        assert!(!changes[0].staged);
+        assert_eq!(changes[0].status, "M");
+
+        Worktree::stage(&root, "a.txt").unwrap();
+        let changes = Worktree::changes(&root).unwrap();
+        assert!(changes[0].staged);
+
+        Worktree::unstage(&root, "a.txt").unwrap();
+        let changes = Worktree::changes(&root).unwrap();
+        assert!(!changes[0].staged);
+
+        let committed = Worktree::commit_all(&root, "Update a.txt").unwrap();
+        assert!(committed.is_some());
+        assert!(Worktree::changes(&root).unwrap().is_empty());
+        assert_eq!(Worktree::commit_all(&root, "No-op").unwrap(), None);
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

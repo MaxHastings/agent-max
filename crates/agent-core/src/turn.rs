@@ -32,10 +32,15 @@ const DENIED_OUTPUT: &str = "denied by user";
 ///
 /// `decide` is the approval gate for destructive tools: the turn emits an
 /// `ApprovalRequest` and asks it, and the tool runs only when the answer is true.
+///
+/// `byte_budget` bounds what each completion is shown: the messages handed to the provider are
+/// windowed to that many serialized bytes ([`crate::context::window_for`]), while `messages`
+/// itself — the session history the log records — keeps every turn the window drops.
 pub fn run_turn(
     turn_id: u64,
     prompt: &str,
     messages: &mut Vec<Value>,
+    byte_budget: usize,
     client: &dyn Provider,
     tools: &ToolRegistry,
     cancel: &CancelFlag,
@@ -61,7 +66,10 @@ pub fn run_turn(
     let mut changed_files: Vec<String> = Vec::new();
     for _round in 1..=MAX_TOOL_ROUNDS {
         let specs = tools.specs();
-        let completion = client.stream(&messages, &specs, cancel, &mut |delta: &str| {
+        // The provider only reads a window of the history: whole oldest turns fall away
+        // until the serialized messages fit the budget. The history itself stays whole.
+        let window = crate::context::window_for(&messages, byte_budget);
+        let completion = client.stream(&window, &specs, cancel, &mut |delta: &str| {
             emit(Event::AssistantDelta { turn_id, text: delta.to_string() });
         })?;
 
@@ -131,11 +139,13 @@ pub fn run_turn(
             check_cancelled(cancel, messages, round_start)?;
 
             let outcome = if allowed {
-                run_tool(tools, call)
+                run_tool(tools, call, cancel)
             } else {
                 eprintln!("agent-core: tool {} was denied", call.name);
                 ToolOutcome::new(DENIED_OUTPUT.to_string())
             };
+
+            check_cancelled(cancel, messages, round_start)?;
 
             emit(Event::ToolResult { turn_id, call_id: call.id.clone(), name: call.name.clone(), output: outcome.output.clone() });
 
@@ -166,8 +176,7 @@ pub fn run_turn(
     if !changed_files.is_empty() {
         emit(Event::FilesChanged { turn_id, files: changed_files.clone() });
     }
-    emit(Event::TurnCompleted { turn_id });
-    Ok(())
+    Err(HttpError::TurnLimit(MAX_TOOL_ROUNDS))
 }
 
 /// Stop a turn whose cancel flag has been raised: the step the loop was about to take
@@ -181,8 +190,8 @@ fn check_cancelled(cancel: &CancelFlag, messages: &mut Vec<Value>, round_start: 
 }
 
 /// Run one tool call, returning what it produced or the error the model is told about.
-fn run_tool(tools: &ToolRegistry, call: &ToolCall) -> ToolOutcome {
-    match tools.execute(&call.name, &call.arguments_value()) {
+fn run_tool(tools: &ToolRegistry, call: &ToolCall, cancel: &CancelFlag) -> ToolOutcome {
+    match tools.execute_cancellable(&call.name, &call.arguments_value(), cancel) {
         Ok(outcome) => outcome,
         Err(reason) => {
             eprintln!("agent-core: tool {} failed: {reason}", call.name);
