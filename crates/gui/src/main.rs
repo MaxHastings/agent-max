@@ -21,6 +21,10 @@
 //! land on the status line.
 //! Maintain is the one button that needs no typing: it sends a turn asking the agent to
 //! review the workspace and surface each fix through that same proposal tool.
+//! Open Workspace… takes on another directory: a directory-only `NSOpenPanel` pick shuts the
+//! current child down, respawns it with that directory as its working directory, and clears the
+//! transcript, the thread sidebar, and the direction and provider-settings fields, so the window
+//! shows what that workspace holds rather than what the last one did.
 //!
 //! Agent events arrive from the child's stdout reader thread and are drained onto the
 //! main thread by a timer. At launch the transcript is
@@ -29,6 +33,7 @@
 
 use std::cell::OnceCell;
 use std::cell::RefCell;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver, TryRecvError};
 
 use objc2::rc::Retained;
@@ -36,7 +41,8 @@ use objc2::runtime::{AnyObject, ProtocolObject};
 use objc2::{define_class, msg_send, sel, DefinedClass, MainThreadOnly};
 use objc2_app_kit::{
     NSApplication, NSApplicationActivationPolicy, NSApplicationDelegate, NSAutoresizingMaskOptions,
-    NSBackingStoreType, NSButton, NSTextField, NSWindow, NSWindowDelegate, NSWindowStyleMask,
+    NSBackingStoreType, NSButton, NSModalResponse, NSModalResponseOK, NSOpenPanel, NSTextField,
+    NSWindow, NSWindowDelegate, NSWindowStyleMask,
 };
 use objc2_web_kit::{
     WKScriptMessage, WKScriptMessageHandler, WKUserContentController, WKWebView, WKWebViewConfiguration,
@@ -70,6 +76,10 @@ struct UiState {
     /// rows that changed or arrived instead of reloading the whole document.
     painted: markdown::Painted,
     /// The agent child process, once it is up.
+    /// The workspace root the agent child was started in: the directory its session logs
+    /// and tool paths resolve against. The launch's directory, or the one an
+    /// `Open Workspace…` pick replaced it with.
+    workspace: Option<PathBuf>,
     agent: Option<agent::Agent>,
     /// The turn currently streaming, if any: what the Cancel button abandons.
     streaming_turn: Option<u64>,
@@ -119,6 +129,10 @@ define_class!(
         // SAFETY: The signature is correct.
         #[unsafe(method(applicationDidFinishLaunching:))]
         fn did_finish_launching(&self, _notification: &NSNotification) {
+            // This launch's directory is the workspace the agent takes on, so the
+            // transcript replay and the thread sidebar below read it from here.
+            self.ivars().state.borrow_mut().workspace = std::env::current_dir().ok();
+
             build_window(self);
             replay_prior_session(self);
             rebuild_session_sidebar(self);
@@ -244,6 +258,45 @@ define_class!(
             render(self);
         }
 
+        /// The Open workspace… button fired: pick a directory and take it on.
+        ///
+        /// The panel offers directories only. The pick replaces the workspace this agent
+        /// works in: `switch_workspace` shuts the current child down, respawns it in the
+        /// chosen directory, and clears what the old workspace was showing. Anything but an
+        /// explicit OK leaves the current workspace untouched.
+        // SAFETY: The delegate implements `openWorkspace:`.
+        #[unsafe(method(openWorkspace:))]
+        fn open_workspace(&self, _sender: &AnyObject) {
+            let mtm = self.mtm();
+
+            // A shared open panel, limited to directories below.
+            let panel = NSOpenPanel::openPanel(mtm);
+            panel.setCanChooseDirectories(true);
+            panel.setCanChooseFiles(false);
+            panel.setAllowsMultipleSelection(false);
+
+            // The panel runs modally, so the operator's answer arrives before the
+            // choice is acted on: anything but an explicit OK leaves things alone.
+            // `runModal` is declared on `NSSavePanel`, which `NSOpenPanel` inherits: the
+            // message goes to the panel either way.
+            let response: NSModalResponse = unsafe { msg_send![&*panel, runModal] };
+            if response != NSModalResponseOK {
+                return;
+            }
+
+            // One directory was chosen, and its URL carries the path to it.
+            let Some(url) = panel.URLs().firstObject() else {
+                self.ivars().state.borrow_mut().status = Some("no workspace chosen".to_string());
+                return;
+            };
+            let Some(path) = url.path() else {
+                self.ivars().state.borrow_mut().status = Some("the chosen directory has no path".to_string());
+                return;
+            };
+
+            switch_workspace(self, &PathBuf::from(path.to_string()));
+        }
+
         /// A thread-sidebar button fired: re-open that session. The agent closes the log
         /// it is appending to, re-opens the chosen session's log, replays its recorded events
         /// into its conversation history, and answers with `session_started` naming that
@@ -360,7 +413,9 @@ define_class!(
                                 // loaded from scratch, which is also what scrolls it to its newest row.
                                 state.painted = markdown::Painted::default();
                                 state.streaming_turn = None;
-                                if let Ok(root) = std::env::current_dir() {
+                                // The workspace this child works in, which is not necessarily the
+                                // directory this process was launched in.
+                                if let Some(root) = state.workspace.clone() {
                                     session::replay_session(&root, session_id, &mut state.transcript);
                                 }
                                 session_changed = true;
@@ -572,6 +627,22 @@ fn build_window(delegate: &AppDelegate) {
     status_label.setAutoresizingMask(NSAutoresizingMaskOptions::ViewWidthSizable);
     content.addSubview(&status_label);
 
+    // The workspace picker, above the thread sidebar: the directory this agent works in,
+    // replaced by a directory-only `NSOpenPanel` pick. Firing it runs `openWorkspace:`,
+    // which respawns the agent in the chosen directory and clears what the old one showed.
+    // SAFETY: The delegate implements `openWorkspace:`.
+    let picker_target: &AnyObject = delegate;
+    let open_workspace_button = unsafe {
+        NSButton::buttonWithTitle_target_action(
+            ns_string!("Open Workspace…"),
+            Some(picker_target),
+            Some(sel!(openWorkspace:)),
+            mtm,
+        )
+    };
+    open_workspace_button.setFrame(NSRect::new(NSPoint::new(8.0, 532.0), NSSize::new(176.0, 24.0)));
+    content.addSubview(&open_workspace_button);
+
     // The thread sidebar's header: one button per session directory sits under it,
     // repainted by `rebuild_session_sidebar` whenever the session list changes.
     let threads_label = NSTextField::labelWithString(ns_string!("Threads"), mtm);
@@ -754,10 +825,13 @@ fn build_window(delegate: &AppDelegate) {
     app.activateIgnoringOtherApps(true);
 }
 
-/// Repaint the transcript from the most recent session's recorded events, the
-/// same log `agent-core` resumes from, so a relaunch continues the prior chat.
+/// Repaint the transcript from the most recent session's recorded events in the workspace
+/// the agent works in, the same log `agent-core` resumes from, so the window continues
+/// the prior chat in that workspace.
 fn replay_prior_session(delegate: &AppDelegate) {
-    if let Ok(root) = std::env::current_dir() {
+    let root = delegate.ivars().state.borrow().workspace.clone();
+
+    if let Some(root) = root {
         session::replay_latest(&root, &mut delegate.ivars().state.borrow_mut().transcript);
     }
 }
@@ -777,7 +851,8 @@ fn rebuild_session_sidebar(delegate: &AppDelegate) {
     let Some(content) = ivars.window.get().and_then(|window| window.contentView()) else {
         return;
     };
-    let Ok(root) = std::env::current_dir() else {
+    // The workspace the agent works in: its session directories are what this lists.
+    let Some(root) = ivars.state.borrow().workspace.clone() else {
         return;
     };
 
@@ -806,6 +881,8 @@ fn start_agent(delegate: &AppDelegate) {
             match agent::start(&binary, updates) {
                 Ok(handle) => {
                     let mut state = ivars.state.borrow_mut();
+                    // Started in the launch's directory, which is the workspace it works in.
+                    state.workspace = std::env::current_dir().ok();
                     state.agent = Some(handle);
                     state.updates = Some(received);
                 }
@@ -826,6 +903,79 @@ fn start_agent(delegate: &AppDelegate) {
     };
     ivars.drain_timer.set(timer).expect("the drain timer is scheduled once");
 
+    render(delegate);
+}
+
+/// Take on another workspace: shut down the agent child that was working in the old one,
+/// respawn it in `root`, and clear everything the old workspace was showing before the
+/// window is repainted — the transcript, the painted pane, the streaming turn, the thread
+/// sidebar, and the direction and provider-settings fields.
+///
+/// The respawn is a new child rather than a request: `root` is the working directory every
+/// tool path and every `.pi/` session directory resolves against, so the agent needs no way
+/// to reinterpret its own workspace mid-launch.
+fn switch_workspace(delegate: &AppDelegate, root: &Path) {
+    let ivars = delegate.ivars();
+
+    // The old child is asked to exit cleanly. Its pending updates are dropped with the
+    // receiver replaced below, so nothing it reports late lands in the new window.
+    if let Some(handle) = ivars.state.borrow().agent.clone() {
+        handle.shutdown();
+    }
+
+    let binary = match agent::resolve_binary() {
+        Some(binary) => binary,
+        None => {
+            let mut state = ivars.state.borrow_mut();
+            state.agent = None;
+            state.status = Some(agent::MISSING_BINARY.to_string());
+            drop(state);
+            render(delegate);
+            return;
+        }
+    };
+
+    let (updates, received) = channel::<agent::Update>();
+    let started = agent::start_in(&binary, root, updates);
+
+    let mut state = ivars.state.borrow_mut();
+    match started {
+        Ok(handle) => {
+            state.agent = Some(handle);
+            state.workspace = Some(root.to_path_buf());
+            // Nothing is left to drain from the child that just went away.
+            state.updates = Some(received);
+            state.streaming_turn = None;
+            state.transcript = transcript::Transcript::default();
+            // A new workspace shows a different transcript, not a grown one: the pane is
+            // loaded from scratch, which is also what scrolls it to its newest row.
+            state.painted = markdown::Painted::default();
+            state.status = Some(format!("opened workspace: {}", root.display()));
+        }
+        Err(error) => {
+            state.agent = None;
+            // The child that just went away has nothing left to report into this window.
+            state.updates = None;
+            state.status = Some(error);
+            drop(state);
+            render(delegate);
+            return;
+        }
+    }
+    drop(state);
+
+    // The direction and the provider settings belong to the workspace that just went away:
+    // cleared here so the window cannot save them into the new one.
+    for field in [ivars.direction_field.get(), ivars.base_url_field.get(), ivars.model_field.get()] {
+        if let Some(field) = field {
+            field.setStringValue(ns_string!(""));
+        }
+    }
+
+    // The new workspace's own threads, and the transcript its most recent session recorded —
+    // exactly what a launch started in this directory would show.
+    rebuild_session_sidebar(delegate);
+    replay_prior_session(delegate);
     render(delegate);
 }
 

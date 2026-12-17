@@ -107,12 +107,35 @@ impl Agent {
 }
 
 /// Spawn `binary` with piped stdin/stdout and start the stdin writer and
-/// stdout reader threads. Both threads report through `updates`.
+/// stdout reader threads, leaving the child in this launch's working directory.
+/// Both threads report through `updates`.
 pub fn start(binary: &Path, updates: Sender<Update>) -> Result<Agent, String> {
-    let child = Command::new(binary)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::inherit())
+    spawn(binary, None, updates)
+}
+
+/// Spawn `binary` with `root` as the child's working directory — the workspace the
+/// agent takes on — piped exactly as [`start`].
+///
+/// `root` is what every tool path and every `.pi/` session directory resolve against,
+/// so taking on another workspace means a new child started in the new directory,
+/// not a request the running agent has to reinterpret.
+pub fn start_in(binary: &Path, root: &Path, updates: Sender<Update>) -> Result<Agent, String> {
+    spawn(binary, Some(root), updates)
+}
+
+/// Spawn `binary` with piped stdin/stdout and start the stdin writer and stdout
+/// reader threads. `None` for `root` leaves the child in the launch's working
+/// directory, which is what [`start`] does; `Some(root)` starts it in that
+/// workspace instead. Both threads report through `updates`.
+fn spawn(binary: &Path, root: Option<&Path>, updates: Sender<Update>) -> Result<Agent, String> {
+    let mut command = Command::new(binary);
+    command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::inherit());
+
+    if let Some(root) = root {
+        command.current_dir(root);
+    }
+
+    let child = command
         .spawn()
         .map_err(|err| format!("failed to spawn {}: {err}", binary.display()))?;
 
