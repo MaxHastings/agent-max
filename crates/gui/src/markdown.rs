@@ -177,6 +177,7 @@ fn row_kind(row: &Row) -> &'static str {
     match row {
         Row::Prompt(_) => "prompt",
         Row::Assistant(_) => "assistant",
+        Row::Reasoning(_) => "reasoning",
         Row::ToolCall { .. } => "tool-call",
         Row::ToolResult { .. } => "tool-result",
         Row::Diff { .. } => "diff",
@@ -193,6 +194,7 @@ fn row_kind(row: &Row) -> &'static str {
 pub fn row_html(row: &Row) -> String {
     match row {
         Row::Assistant(markdown) => format!("<section class=\"assistant\">{}</section>", assistant_html(markdown)),
+        Row::Reasoning(text) => format!("<details class=\"reasoning\"><summary>Thinking</summary><pre>{}</pre></details>", escaped(text)),
         Row::Prompt(prompt) => format!("<p class=\"prompt\">» {}</p>", escaped(prompt)),
         // A call is in flight until its result row arrives below it; the result reports done.
         Row::ToolCall { name, input } => tool_card_html(name, "running", "tool-card-pip--running", input),
@@ -363,6 +365,7 @@ pub fn row_text(row: &Row) -> String {
     match row {
         Row::Prompt(prompt) => format!("» {prompt}"),
         Row::Assistant(reply) => reply.clone(),
+        Row::Reasoning(text) => format!("thinking: {text}"),
         Row::ToolCall { name, input } => format!("tool_call {name} {input}"),
         Row::ToolResult { name, output } => format!("tool_result {name} {output}"),
         Row::Diff { path, diff } => format!("diff {path}\n{}", diff.trim_end()),

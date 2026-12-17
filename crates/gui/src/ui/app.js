@@ -15,6 +15,10 @@
     terminalOpen: false,
     streaming: false,
     allReviewCollapsed: false,
+    reviewedPaths: new Set(),
+    pendingImages: [],
+    allFiles: [],
+    selectedFile: null,
     decisionStep: 0,
     decisionSelections: {},
     decisionCustomOpen: {},
@@ -22,8 +26,6 @@
     decisionAddToDir: false,
     lastDecisionKey: "",
     forks: [],
-    changes: [],
-    reviewError: null,
   };
 
   const escapeHtml = (s) =>
@@ -36,7 +38,7 @@
   const renderInlineCode = (s) =>
     escapeHtml(s).replace(/`([^`]+)`/g, "<code>$1</code>");
 
-  // Wire static buttons
+  // Sidebar & Settings
   $("btn-new-session").addEventListener("click", () => post({ kind: "new_session" }));
   $("btn-open-workspace").addEventListener("click", () => post({ kind: "open_workspace" }));
   $("btn-settings").addEventListener("click", openSettings);
@@ -57,20 +59,37 @@
     $("settings-api-key").value = "";
     closeSettings();
   });
+  $("btn-save-preset").addEventListener("click", () => {
+    const name = $("settings-preset-name").value.trim();
+    if (!name) return;
+    post({
+      kind: "save_preset",
+      name,
+      base_url: $("settings-base-url").value.trim(),
+      model: $("settings-model").value.trim(),
+      api_key: $("settings-api-key").value.trim(),
+    });
+    $("settings-preset-name").value = "";
+  });
 
+  // Tabs
   $("tab-chat").addEventListener("click", () => setTab("chat"));
   $("tab-review").addEventListener("click", () => {
     setTab("review");
     post({ kind: "list_changes" });
   });
+  $("tab-files").addEventListener("click", () => {
+    setTab("files");
+    post({ kind: "list_files" });
+  });
 
+  // Direction & Terminal
   $("btn-direction").addEventListener("click", () => toggleDirection());
   $("btn-direction-close").addEventListener("click", () => toggleDirection(false));
   $("btn-direction-save").addEventListener("click", () => {
     post({ kind: "save_direction", text: $("direction-input").value });
     toggleDirection(false);
   });
-
   $("btn-terminal").addEventListener("click", () => toggleTerminal());
   $("btn-terminal-close").addEventListener("click", () => toggleTerminal(false));
   $("btn-terminal-run").addEventListener("click", sendTerminalLine);
@@ -81,6 +100,7 @@
     }
   });
 
+  // Composer & Image attachments
   $("btn-send").addEventListener("click", sendPrompt);
   $("btn-cancel").addEventListener("click", () => post({ kind: "cancel" }));
   $("btn-build").addEventListener("click", () => post({ kind: "build" }));
@@ -88,6 +108,63 @@
   $("btn-auto").addEventListener("click", () => post({ kind: "auto" }));
   $("btn-pause-auto").addEventListener("click", () => post({ kind: "pause_auto" }));
 
+  function addImageFile(file) {
+    if (!file || !file.type.startsWith("image/")) return;
+    const reader = new FileReader();
+    reader.onload = () => {
+      if (typeof reader.result === "string") {
+        state.pendingImages.push(reader.result);
+        renderAttachments();
+      }
+    };
+    reader.readAsDataURL(file);
+  }
+
+  $("image-file-input").addEventListener("change", (e) => {
+    Array.from(e.target.files || []).forEach(addImageFile);
+    e.target.value = "";
+  });
+
+  $("prompt-input").addEventListener("paste", (e) => {
+    const items = e.clipboardData?.items || [];
+    for (const item of items) {
+      if (item.type.startsWith("image/")) {
+        addImageFile(item.getAsFile());
+      }
+    }
+  });
+
+  function renderAttachments() {
+    const host = $("composer-attachments");
+    if (state.pendingImages.length === 0) {
+      host.classList.add("hidden");
+      host.innerHTML = "";
+      return;
+    }
+    host.classList.remove("hidden");
+    host.innerHTML = state.pendingImages
+      .map(
+        (url, idx) =>
+          `<div class="att-chip"><img src="${url}" /><button class="att-remove" data-rm-img="${idx}">×</button></div>`
+      )
+      .join("");
+    host.querySelectorAll("[data-rm-img]").forEach((btn) =>
+      btn.addEventListener("click", () => {
+        state.pendingImages.splice(Number(btn.dataset.rmImg), 1);
+        renderAttachments();
+      })
+    );
+  }
+
+  // Review toolbar
+  $("btn-commit-all").addEventListener("click", () => {
+    const msg = $("commit-msg-input").value.trim() || "Update workspace changes";
+    post({ kind: "commit_task", message: msg });
+    $("commit-msg-input").value = "";
+  });
+  $("btn-stage-all").addEventListener("click", () => post({ kind: "stage_all" }));
+  $("btn-unstage-all").addEventListener("click", () => post({ kind: "unstage_all" }));
+  $("btn-undo-commit").addEventListener("click", () => post({ kind: "undo_last_commit" }));
   $("btn-review-refresh").addEventListener("click", () => post({ kind: "list_changes" }));
   $("btn-review-toggle-all").addEventListener("click", () => {
     state.allReviewCollapsed = !state.allReviewCollapsed;
@@ -97,6 +174,18 @@
     });
   });
 
+  // Files tab
+  $("files-filter").addEventListener("input", renderFileList);
+  $("btn-file-copy-path").addEventListener("click", () => {
+    if (state.selectedFile && navigator.clipboard) {
+      navigator.clipboard.writeText(state.selectedFile).catch(() => {});
+    }
+  });
+  $("btn-file-open-ext").addEventListener("click", () => {
+    if (state.selectedFile) post({ kind: "open_file_external", path: state.selectedFile });
+  });
+
+  // Keyboard shortcuts
   $("prompt-input").addEventListener("keydown", (e) => {
     if (e.key === "Enter" && !e.shiftKey) {
       e.preventDefault();
@@ -109,13 +198,9 @@
 
   document.addEventListener("keydown", (e) => {
     if (e.key === "Escape") {
-      if (!$("settings-modal").classList.contains("hidden")) {
-        closeSettings();
-      } else if (state.directionOpen) {
-        toggleDirection(false);
-      } else if (state.streaming) {
-        post({ kind: "cancel" });
-      }
+      if (!$("settings-modal").classList.contains("hidden")) closeSettings();
+      else if (state.directionOpen) toggleDirection(false);
+      else if (state.streaming) post({ kind: "cancel" });
     } else if (e.metaKey && e.key.toLowerCase() === "j") {
       e.preventDefault();
       toggleTerminal();
@@ -125,8 +210,14 @@
   function sendPrompt() {
     const input = $("prompt-input");
     const text = input.value.trim();
-    if (!text) return;
-    post({ kind: "send", prompt: text });
+    if (!text && state.pendingImages.length === 0) return;
+    if (state.pendingImages.length > 0) {
+      post({ kind: "send_with_images", prompt: text || "Describe this image.", images: state.pendingImages.slice() });
+      state.pendingImages = [];
+      renderAttachments();
+    } else {
+      post({ kind: "send", prompt: text });
+    }
     input.value = "";
   }
 
@@ -142,8 +233,10 @@
     state.activeTab = tab;
     $("tab-chat").classList.toggle("active", tab === "chat");
     $("tab-review").classList.toggle("active", tab === "review");
+    $("tab-files").classList.toggle("active", tab === "files");
     $("chat-view").classList.toggle("hidden", tab !== "chat");
     $("review-view").classList.toggle("hidden", tab !== "review");
+    $("files-view").classList.toggle("hidden", tab !== "files");
   }
 
   function toggleDirection(force) {
@@ -169,7 +262,7 @@
     $("settings-modal").classList.add("hidden");
   }
 
-  // Delegate clicks on inline approval / proposal buttons rendered inside #transcript
+  // Delegate transcript button clicks (Approvals, Proposals, Copy)
   $("transcript").addEventListener("click", (e) => {
     const btn = e.target.closest("button[data-action]");
     if (!btn) return;
@@ -180,6 +273,14 @@
       post({ kind: "proposal", row_index: Number(btn.dataset.rowIndex), accepted: action === "accept" });
     } else if (action === "another") {
       post({ kind: "another_suggestion" });
+    } else if (action === "copy-msg") {
+      const row = btn.closest(".row.assistant");
+      const body = row?.querySelector(".assistant-body");
+      if (body && navigator.clipboard) {
+        navigator.clipboard.writeText(body.innerText || "").catch(() => {});
+        btn.textContent = "Copied";
+        setTimeout(() => { btn.textContent = "Copy"; }, 1200);
+      }
     }
   });
 
@@ -188,15 +289,10 @@
       .split("\n")
       .map((line) => {
         let cls = "";
-        if (line.startsWith("+++") || line.startsWith("---") || line.startsWith("diff --git") || line.startsWith("new file") || line.startsWith("index ")) {
-          cls = "meta";
-        } else if (line.startsWith("@@")) {
-          cls = "hunk";
-        } else if (line.startsWith("+")) {
-          cls = "add";
-        } else if (line.startsWith("-")) {
-          cls = "del";
-        }
+        if (line.startsWith("+++") || line.startsWith("---") || line.startsWith("diff --git") || line.startsWith("new file") || line.startsWith("index ")) cls = "meta";
+        else if (line.startsWith("@@")) cls = "hunk";
+        else if (line.startsWith("+")) cls = "add";
+        else if (line.startsWith("-")) cls = "del";
         return `<span class="diff-line ${cls}">${escapeHtml(line)}</span>`;
       })
       .join("");
@@ -223,23 +319,33 @@
 
     badge.textContent = String(changes.length);
     badge.classList.remove("hidden");
-    summary.textContent = `${changes.length} changed file${changes.length === 1 ? "" : "s"}`;
+    const stagedCount = changes.filter((c) => c.staged).length;
+    summary.textContent = `${changes.length} changed file${changes.length === 1 ? "" : "s"}${stagedCount ? ` · ${stagedCount} staged` : ""}`;
 
     feed.innerHTML = changes
       .map((c, idx) => {
         const status = c.status || "M";
         const stageLabel = c.staged ? "Unstage" : "Stage";
         const stageKind = c.staged ? "unstage_file" : "stage_file";
+        const isReviewed = state.reviewedPaths.has(c.path);
+        const collapsed = state.allReviewCollapsed || isReviewed;
         return `
-          <article class="review-card" data-idx="${idx}">
+          <article class="review-card ${isReviewed ? "reviewed" : ""}" data-idx="${idx}">
             <div class="review-card-header" data-toggle-card="${idx}">
               <div class="review-card-left">
                 <span class="status-badge ${escapeHtml(status)}">${escapeHtml(status)}</span>
                 <span class="review-path">${escapeHtml(c.path)}</span>
               </div>
-              <button class="btn-ghost btn-sm" data-stage-kind="${stageKind}" data-path="${escapeHtml(c.path)}">${stageLabel}</button>
+              <div class="review-card-right">
+                <label class="reviewed-label" data-stop-prop="1">
+                  <input type="checkbox" data-review-check="${escapeHtml(c.path)}" ${isReviewed ? "checked" : ""} />
+                  <span>Reviewed</span>
+                </label>
+                <button class="btn-ghost btn-sm" data-stage-kind="${stageKind}" data-path="${escapeHtml(c.path)}">${stageLabel}</button>
+                <button class="btn-ghost btn-danger btn-sm" data-discard-path="${escapeHtml(c.path)}">Discard</button>
+              </div>
             </div>
-            <div class="review-card-body ${state.allReviewCollapsed ? "hidden" : ""}" id="review-body-${idx}">
+            <div class="review-card-body ${collapsed ? "hidden" : ""}" id="review-body-${idx}">
               <pre class="diff-body">${renderDiffLines(c.diff || "")}</pre>
             </div>
           </article>
@@ -249,10 +355,31 @@
   }
 
   $("review-feed").addEventListener("click", (e) => {
+    if (e.target.closest("[data-stop-prop]")) {
+      const cb = e.target.closest("input[data-review-check]");
+      if (cb) {
+        const p = cb.dataset.reviewCheck;
+        if (cb.checked) state.reviewedPaths.add(p);
+        else state.reviewedPaths.delete(p);
+        const card = cb.closest(".review-card");
+        if (card) {
+          card.classList.toggle("reviewed", cb.checked);
+          const body = card.querySelector(".review-card-body");
+          if (body) body.classList.toggle("hidden", cb.checked);
+        }
+      }
+      return;
+    }
     const stageBtn = e.target.closest("button[data-stage-kind]");
     if (stageBtn) {
       e.stopPropagation();
       post({ kind: stageBtn.dataset.stageKind, path: stageBtn.dataset.path });
+      return;
+    }
+    const discardBtn = e.target.closest("button[data-discard-path]");
+    if (discardBtn) {
+      e.stopPropagation();
+      post({ kind: "discard_file", path: discardBtn.dataset.discardPath });
       return;
     }
     const header = e.target.closest("[data-toggle-card]");
@@ -262,6 +389,50 @@
       if (body) body.classList.toggle("hidden");
     }
   });
+
+  function renderFileList() {
+    const q = ($("files-filter").value || "").trim().toLowerCase();
+    const list = $("files-list");
+    const filtered = state.allFiles.filter((f) => !q || f.toLowerCase().includes(q));
+    if (filtered.length === 0) {
+      list.innerHTML = `<div class="muted" style="padding:10px;font-size:12px;">No matching files</div>`;
+      return;
+    }
+    list.innerHTML = filtered
+      .slice(0, 400)
+      .map(
+        (p) =>
+          `<button class="file-entry ${p === state.selectedFile ? "active" : ""}" data-file-path="${escapeHtml(p)}" title="${escapeHtml(p)}">${escapeHtml(p)}</button>`
+      )
+      .join("");
+    list.querySelectorAll("[data-file-path]").forEach((btn) =>
+      btn.addEventListener("click", () => {
+        state.selectedFile = btn.dataset.filePath;
+        renderFileList();
+        post({ kind: "read_file", path: state.selectedFile });
+      })
+    );
+  }
+
+  function renderFileContent(path, content, error) {
+    $("files-viewer-path").textContent = path || "Select a file to view";
+    $("files-viewer-path").classList.toggle("muted", !path);
+    $("btn-file-copy-path").classList.toggle("hidden", !path);
+    $("btn-file-open-ext").classList.toggle("hidden", !path);
+    const body = $("files-viewer-body");
+    if (error) {
+      body.innerHTML = `<div class="review-empty">${escapeHtml(error)}</div>`;
+      return;
+    }
+    if (typeof content !== "string") return;
+    const lines = content.split("\n");
+    body.innerHTML = lines
+      .map(
+        (ln, i) =>
+          `<div class="code-line"><span class="code-ln">${i + 1}</span><span class="code-text">${escapeHtml(ln)}</span></div>`
+      )
+      .join("");
+  }
 
   function renderDecisionHost(forks) {
     const host = $("decision-host");
@@ -289,26 +460,17 @@
     const idx = Math.min(state.decisionStep, forks.length - 1);
     const fork = forks[idx];
     const sel = state.decisionSelections[idx] ?? 0;
-    const isCustom = sel === -1;
 
     const stepperHtml =
       forks.length > 1
         ? `<div class="dc-stepper">
              <span>${idx + 1} of ${forks.length}</span>
-             ${forks
-               .map(
-                 (_, i) =>
-                   `<button class="dc-step-dot ${i === idx ? "active" : ""}" data-dc-step="${i}">${i + 1}</button>`
-               )
-               .join("")}
+             ${forks.map((_, i) => `<button class="dc-step-dot ${i === idx ? "active" : ""}" data-dc-step="${i}">${i + 1}</button>`).join("")}
            </div>`
         : "";
 
     const evidenceHtml = fork.evidence
-      ? `<details class="dc-evidence">
-           <summary>Why this came up</summary>
-           <div class="dc-evidence-body">${renderInlineCode(fork.evidence)}</div>
-         </details>`
+      ? `<details class="dc-evidence"><summary>Why this came up</summary><div class="dc-evidence-body">${renderInlineCode(fork.evidence)}</div></details>`
       : "";
 
     const optionsHtml = fork.options
@@ -332,12 +494,8 @@
       ? `<input class="dc-custom-input" id="dc-custom-input" placeholder="Type your custom decision…" value="${escapeHtml(state.decisionCustomText[idx] || "")}" />`
       : `<button class="dc-custom-toggle" id="dc-custom-toggle">+ Custom answer</button>`;
 
-    const ruleHtml = fork.rule
-      ? `<div class="dc-rule"><strong>Rule:</strong> ${renderInlineCode(fork.rule)}</div>`
-      : "";
-
+    const ruleHtml = fork.rule ? `<div class="dc-rule"><strong>Rule:</strong> ${renderInlineCode(fork.rule)}</div>` : "";
     const isLast = idx === forks.length - 1;
-    const primaryLabel = isLast ? "Continue" : "Next";
 
     host.innerHTML = `
       <div class="decision-card">
@@ -356,7 +514,7 @@
         </label>
         <div class="dc-actions">
           ${idx > 0 ? '<button class="btn-ghost" id="dc-back">Back</button>' : ""}
-          <button class="btn-primary" id="dc-continue">${primaryLabel}</button>
+          <button class="btn-primary" id="dc-continue">${isLast ? "Continue" : "Next"}</button>
           <button class="btn-ghost" id="dc-dig">Dig deeper</button>
           <button class="btn-ghost" id="dc-pi">Let Pi decide</button>
         </div>
@@ -364,16 +522,10 @@
     `;
 
     host.querySelectorAll("[data-dc-step]").forEach((b) =>
-      b.addEventListener("click", () => {
-        state.decisionStep = Number(b.dataset.dcStep);
-        renderDecisionHost(state.forks);
-      })
+      b.addEventListener("click", () => { state.decisionStep = Number(b.dataset.dcStep); renderDecisionHost(state.forks); })
     );
     host.querySelectorAll("[data-dc-opt]").forEach((el) =>
-      el.addEventListener("click", () => {
-        state.decisionSelections[idx] = Number(el.dataset.dcOpt);
-        renderDecisionHost(state.forks);
-      })
+      el.addEventListener("click", () => { state.decisionSelections[idx] = Number(el.dataset.dcOpt); renderDecisionHost(state.forks); })
     );
     const customToggle = $("dc-custom-toggle");
     if (customToggle) {
@@ -393,24 +545,11 @@
       });
     }
     const addDir = $("dc-add-dir");
-    if (addDir) {
-      addDir.addEventListener("change", (e) => {
-        state.decisionAddToDir = e.target.checked;
-      });
-    }
+    if (addDir) addDir.addEventListener("change", (e) => { state.decisionAddToDir = e.target.checked; });
     const backBtn = $("dc-back");
-    if (backBtn) {
-      backBtn.addEventListener("click", () => {
-        state.decisionStep = Math.max(0, idx - 1);
-        renderDecisionHost(state.forks);
-      });
-    }
+    if (backBtn) backBtn.addEventListener("click", () => { state.decisionStep = Math.max(0, idx - 1); renderDecisionHost(state.forks); });
     $("dc-continue").addEventListener("click", () => {
-      if (!isLast) {
-        state.decisionStep = idx + 1;
-        renderDecisionHost(state.forks);
-        return;
-      }
+      if (!isLast) { state.decisionStep = idx + 1; renderDecisionHost(state.forks); return; }
       const answers = state.forks.map((f, i) => {
         const s = state.decisionSelections[i] ?? 0;
         const choice = s === -1 ? (state.decisionCustomText[i] || "").trim() : f.options[s]?.label || "";
@@ -418,34 +557,56 @@
       });
       post({ kind: "decision_continue", answers, add_to_direction: state.decisionAddToDir });
     });
-    $("dc-dig").addEventListener("click", () => {
-      post({ kind: "decision_dig_deeper", question: fork.question });
-    });
-    $("dc-pi").addEventListener("click", () => {
-      post({ kind: "decision_let_pi_decide", questions: state.forks.map((f) => f.question) });
-    });
+    $("dc-dig").addEventListener("click", () => post({ kind: "decision_dig_deeper", question: fork.question }));
+    $("dc-pi").addEventListener("click", () => post({ kind: "decision_let_pi_decide", questions: state.forks.map((f) => f.question) }));
   }
 
-  // Public API invoked from Rust via evaluateJavaScript
   window.piApp = {
     applyState(p) {
       state.streaming = Boolean(p.streaming);
       $("workspace-name").textContent = p.workspace_name || "Pi-Max";
 
-      // Threads sidebar
+      // Multi-workspace switcher
+      const wsList = p.recent_workspaces || [];
+      const wsSec = $("workspaces-section");
+      if (wsList.length > 1) {
+        wsSec.classList.remove("hidden");
+        $("workspace-list").innerHTML = wsList
+          .map(
+            (w) =>
+              `<button class="workspace-item ${w.path === p.workspace_path ? "active" : ""}" data-ws-path="${escapeHtml(w.path)}" title="${escapeHtml(w.path)}">${escapeHtml(w.name)}</button>`
+          )
+          .join("");
+        $("workspace-list").querySelectorAll("[data-ws-path]").forEach((btn) =>
+          btn.addEventListener("click", () => post({ kind: "switch_workspace", path: btn.dataset.wsPath }))
+        );
+      } else {
+        wsSec.classList.add("hidden");
+      }
+
+      // Threads sidebar with hover delete
       const list = $("thread-list");
       const threads = p.threads || [];
       list.innerHTML = threads
         .map(
           (t) =>
-            `<button class="thread-item ${t.id === p.active_session ? "active" : ""}" data-sid="${escapeHtml(t.id)}" title="${escapeHtml(t.title)}">${escapeHtml(t.title)}</button>`
+            `<div class="thread-row ${t.id === p.active_session ? "active" : ""}">
+               <button class="thread-item" data-sid="${escapeHtml(t.id)}" title="${escapeHtml(t.title)}">${escapeHtml(t.title)}</button>
+               <button class="thread-delete" data-del-sid="${escapeHtml(t.id)}" title="Delete thread">×</button>
+             </div>`
         )
         .join("");
-      list.querySelectorAll(".thread-item").forEach((btn) =>
+      list.querySelectorAll("[data-sid]").forEach((btn) =>
         btn.addEventListener("click", () => post({ kind: "open_session", session_id: btn.dataset.sid }))
       );
+      list.querySelectorAll("[data-del-sid]").forEach((btn) =>
+        btn.addEventListener("click", (e) => {
+          e.stopPropagation();
+          post({ kind: "delete_session", session_id: btn.dataset.delSid });
+        })
+      );
 
-      // Config pill & settings fields (only overwrite settings inputs when modal is closed)
+      // Config pill, settings & presets
       $("config-pill").textContent = p.config_label || "Not configured";
       if ($("settings-modal").classList.contains("hidden")) {
         $("settings-base-url").value = p.base_url || "";
@@ -453,24 +614,31 @@
         $("settings-auto-commit").checked = p.auto_commit !== false;
         $("settings-key-hint").textContent = p.has_api_key ? "(key saved)" : "(optional for local)";
       }
+      const presets = p.presets || [];
+      $("presets-section").classList.toggle("hidden", presets.length === 0);
+      $("presets-list").innerHTML = presets
+        .map((pr) => `<button class="btn-chip" data-apply-preset="${escapeHtml(pr.name)}">${escapeHtml(pr.name)}</button>`)
+        .join("");
+      $("presets-list").querySelectorAll("[data-apply-preset]").forEach((btn) =>
+        btn.addEventListener("click", () => {
+          post({ kind: "apply_preset", name: btn.dataset.applyPreset });
+          closeSettings();
+        })
+      );
 
-      // Direction input (only overwrite when closed)
       if (!state.directionOpen && typeof p.direction === "string") {
         $("direction-input").value = p.direction;
       }
 
-      // Streaming / Auto controls
       $("btn-cancel").classList.toggle("hidden", !state.streaming);
       $("btn-auto").classList.toggle("active", Boolean(p.auto_active));
       $("auto-banner").classList.toggle("hidden", !p.auto_active);
       if (p.auto_label) $("auto-banner-text").textContent = p.auto_label;
 
-      // Status bar
       const statusText = p.status || "";
       $("status-bar").classList.toggle("hidden", !statusText);
       $("status-text").textContent = statusText;
 
-      // Terminal
       $("terminal-status").textContent = p.terminal_status || "idle";
       if (typeof p.terminal_text === "string") {
         const scr = $("terminal-screen");
@@ -478,12 +646,18 @@
         scr.scrollTop = scr.scrollHeight;
       }
 
-      // Review changes
       if (p.review_updated) {
         renderReview(p.changes, p.review_error);
       }
 
-      // Structured Decision Cards
+      if (p.files_updated) {
+        state.allFiles = p.files || [];
+        renderFileList();
+      }
+      if (p.file_content_updated) {
+        renderFileContent(p.file_view_path, p.file_view_content, p.file_view_error);
+      }
+
       renderDecisionHost(p.decision_forks || []);
     },
 
@@ -492,7 +666,6 @@
       const nearBottom = scroll.scrollHeight - scroll.scrollTop - scroll.clientHeight < 64;
       const root = $("transcript");
 
-      // Reconcile rows by stable index so open <details> stay untouched
       while (root.children.length > rows.length) {
         root.removeChild(root.lastElementChild);
       }

@@ -41,6 +41,14 @@ impl Agent {
         let _ = self.requests.send(Request::StartTurn { prompt: prompt.to_string() });
     }
 
+    /// Ask the agent to run one turn with attached image data URLs.
+    pub fn start_turn_with_images(&self, prompt: &str, images: Vec<String>) {
+        let _ = self.requests.send(Request::StartTurnWithImages {
+            prompt: prompt.to_string(),
+            images,
+        });
+    }
+
     /// Run a read-only discovery turn (Build/Maintain/Auto/Decision follow-up).
     pub fn start_discovery(&self, prompt: &str, fresh_context: bool) {
         let _ = self.requests.send(Request::StartDiscovery {
@@ -147,6 +155,36 @@ impl Agent {
     /// Commit current workspace changes locally.
     pub fn commit_task(&self, message: &str) {
         let _ = self.requests.send(Request::CommitTask { message: message.to_string() });
+    }
+
+    /// Stage all workspace changes.
+    pub fn stage_all(&self) {
+        let _ = self.requests.send(Request::StageAll);
+    }
+
+    /// Unstage all workspace changes.
+    pub fn unstage_all(&self) {
+        let _ = self.requests.send(Request::UnstageAll);
+    }
+
+    /// Discard changes to one workspace-relative path.
+    pub fn discard_file(&self, path: &str) {
+        let _ = self.requests.send(Request::DiscardFile { path: path.to_string() });
+    }
+
+    /// Soft-reset the latest local commit (`git reset --soft HEAD~1`).
+    pub fn undo_last_commit(&self) {
+        let _ = self.requests.send(Request::UndoLastCommit);
+    }
+
+    /// Request the workspace file list for the Files tab.
+    pub fn list_files(&self) {
+        let _ = self.requests.send(Request::ListFiles);
+    }
+
+    /// Read one workspace file for the Files viewer.
+    pub fn read_file(&self, path: &str) {
+        let _ = self.requests.send(Request::ReadFile { path: path.to_string() });
     }
 
     /// so the agent also exits if it never answers the shutdown.

@@ -361,6 +361,96 @@ fn main() {
                 emit_worktree_changes(&mut stdout);
             }
 
+            Request::StageAll => {
+                if let Ok(root) = std::env::current_dir() {
+                    if let Err(err) = git::Worktree::stage_all(&root) {
+                        if !write_live_event(
+                            &mut stdout,
+                            &Event::WorktreeChanges { changes: Vec::new(), error: Some(err) },
+                        ) {
+                            std::process::exit(1);
+                        }
+                        continue;
+                    }
+                }
+                emit_worktree_changes(&mut stdout);
+            }
+
+            Request::UnstageAll => {
+                if let Ok(root) = std::env::current_dir() {
+                    if let Err(err) = git::Worktree::unstage_all(&root) {
+                        if !write_live_event(
+                            &mut stdout,
+                            &Event::WorktreeChanges { changes: Vec::new(), error: Some(err) },
+                        ) {
+                            std::process::exit(1);
+                        }
+                        continue;
+                    }
+                }
+                emit_worktree_changes(&mut stdout);
+            }
+
+            Request::DiscardFile { path } => {
+                if let Ok(root) = std::env::current_dir() {
+                    if let Err(err) = git::Worktree::discard_file(&root, &path) {
+                        if !write_live_event(
+                            &mut stdout,
+                            &Event::WorktreeChanges { changes: Vec::new(), error: Some(err) },
+                        ) {
+                            std::process::exit(1);
+                        }
+                        continue;
+                    }
+                }
+                emit_worktree_changes(&mut stdout);
+            }
+
+            Request::UndoLastCommit => {
+                let event = match std::env::current_dir() {
+                    Ok(root) => match git::Worktree::undo_last_commit(&root) {
+                        Ok((hash, subject)) => Event::CommitResult {
+                            hash: Some(hash),
+                            subject: Some(format!("Undid commit: {subject}")),
+                            error: None,
+                        },
+                        Err(err) => Event::CommitResult { hash: None, subject: None, error: Some(err) },
+                    },
+                    Err(err) => Event::CommitResult {
+                        hash: None,
+                        subject: None,
+                        error: Some(format!("no working directory: {err}")),
+                    },
+                };
+                if !write_live_event(&mut stdout, &event) {
+                    std::process::exit(1);
+                }
+                emit_worktree_changes(&mut stdout);
+            }
+
+            Request::ListFiles => {
+                let files = std::env::current_dir()
+                    .map(|root| list_workspace_files(&root))
+                    .unwrap_or_default();
+                if !write_live_event(&mut stdout, &Event::FileTree { files }) {
+                    std::process::exit(1);
+                }
+            }
+
+            Request::ReadFile { path } => {
+                let event = match std::env::current_dir() {
+                    Ok(root) => read_workspace_file(&root, &path),
+                    Err(err) => Event::FileContent {
+                        path,
+                        content: None,
+                        error: Some(format!("no working directory: {err}")),
+                    },
+                };
+                if !write_live_event(&mut stdout, &event) {
+                    std::process::exit(1);
+                }
+            }
+
             Request::CommitTask { message } => {
                 let event = match std::env::current_dir() {
                     Ok(root) => match git::Worktree::commit_all(&root, &message) {
@@ -544,6 +634,60 @@ fn main() {
                             }
                         }
                     }
+                }
+            }
+
+            Request::StartTurnWithImages { prompt, images } => {
+                let turn_id = next_turn_id;
+                next_turn_id += 1;
+
+                let client = match ChatClient::from_settings(&settings) {
+                    Ok(client) => client,
+                    Err(err) => {
+                        eprintln!("agent-core: turn {turn_id} not started: {err}");
+                        if !write_event(
+                            &mut stdout,
+                            &mut event_log,
+                            &Event::TurnFailed { turn_id, error: err.to_string() },
+                        ) {
+                            std::process::exit(1);
+                        }
+                        continue;
+                    }
+                };
+                let tools = ToolRegistry::new();
+                cancel.store(false, Ordering::SeqCst);
+
+                let outcome = turn::run_turn_full(
+                    turn_id,
+                    &prompt,
+                    &images,
+                    &mut history,
+                    byte_budget,
+                    &client,
+                    &tools,
+                    &cancel,
+                    false,
+                    &mut |event| {
+                        if !write_event(&mut stdout, &mut event_log, &event) {
+                            std::process::exit(1);
+                        }
+                    },
+                    &mut |call_id: &str| -> bool { await_approval(&answers, call_id) },
+                );
+
+                match outcome {
+                    Err(HttpError::Cancelled) => {
+                        if !write_event(&mut stdout, &mut event_log, &Event::TurnCancelled { turn_id }) {
+                            std::process::exit(1);
+                        }
+                    }
+                    Err(err) => {
+                        if !write_event(&mut stdout, &mut event_log, &Event::TurnFailed { turn_id, error: err.to_string() }) {
+                            std::process::exit(1);
+                        }
+                    }
+                    Ok(()) => {}
                 }
             }
 
@@ -735,6 +879,76 @@ fn emit_worktree_changes(out: &mut impl Write) {
     };
     if !write_live_event(out, &event) {
         std::process::exit(1);
+    }
+}
+
+fn list_workspace_files(root: &Path) -> Vec<String> {
+    let mut files = Vec::new();
+    collect_rel_files(root, root, &mut files, 1500);
+    files.sort();
+    files
+}
+
+fn collect_rel_files(root: &Path, dir: &Path, out: &mut Vec<String>, limit: usize) {
+    if out.len() >= limit {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut children: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+    children.sort();
+    for path in children {
+        if out.len() >= limit {
+            break;
+        }
+        if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+            if matches!(name, ".git" | "target" | "node_modules" | ".DS_Store") {
+                continue;
+            }
+        }
+        if path.is_dir() {
+            collect_rel_files(root, &path, out, limit);
+        } else if path.is_file() {
+            if let Ok(rel) = path.strip_prefix(root) {
+                out.push(rel.display().to_string());
+            }
+        }
+    }
+}
+
+fn read_workspace_file(root: &Path, rel: &str) -> Event {
+    let trimmed = rel.trim();
+    if trimmed.is_empty() || trimmed.starts_with('/') || trimmed.split('/').any(|p| p == "..") {
+        return Event::FileContent {
+            path: rel.to_string(),
+            content: None,
+            error: Some("invalid workspace-relative path".to_string()),
+        };
+    }
+    let full = root.join(trimmed);
+    match std::fs::read(&full) {
+        Ok(bytes) => {
+            if bytes.len() > 256 * 1024 {
+                let slice = String::from_utf8_lossy(&bytes[..256 * 1024]).into_owned();
+                Event::FileContent {
+                    path: trimmed.to_string(),
+                    content: Some(format!("{slice}\n\n… [truncated at 256 KB]")),
+                    error: None,
+                }
+            } else {
+                Event::FileContent {
+                    path: trimmed.to_string(),
+                    content: Some(String::from_utf8_lossy(&bytes).into_owned()),
+                    error: None,
+                }
+            }
+        }
+        Err(err) => Event::FileContent {
+            path: trimmed.to_string(),
+            content: None,
+            error: Some(err.to_string()),
+        },
     }
 }
 /// Append-only NDJSON record of every event the process emits, kept under
@@ -1023,9 +1237,12 @@ fn rebuild_history(lines: &[String]) -> Vec<Value> {
             Event::TerminalStarted
             | Event::TerminalOutput { .. }
             | Event::TerminalExited { .. }
+            | Event::ReasoningDelta { .. }
             | Event::WorktreeChanges { .. }
             | Event::CommitResult { .. }
-            | Event::Preferences { .. } => {}
+            | Event::Preferences { .. }
+            | Event::FileTree { .. }
+            | Event::FileContent { .. } => {}
         }
     }
 

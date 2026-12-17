@@ -64,6 +64,23 @@ pub fn run_turn_with_mode(
     emit: &mut dyn FnMut(Event),
     decide: &mut dyn FnMut(&str) -> bool,
 ) -> Result<(), HttpError> {
+    run_turn_full(turn_id, prompt, &[], messages, byte_budget, client, tools, cancel, read_only, emit, decide)
+}
+
+/// Run one turn with optional image attachments (base64 data URLs) and `read_only` mode.
+pub fn run_turn_full(
+    turn_id: u64,
+    prompt: &str,
+    images: &[String],
+    messages: &mut Vec<Value>,
+    byte_budget: usize,
+    client: &dyn Provider,
+    tools: &ToolRegistry,
+    cancel: &CancelFlag,
+    read_only: bool,
+    emit: &mut dyn FnMut(Event),
+    decide: &mut dyn FnMut(&str) -> bool,
+) -> Result<(), HttpError> {
     emit(Event::TurnStarted { turn_id, prompt: prompt.to_string() });
     // Every turn carries the workspace's current direction: seed the system prompt
     // when the history has none, and refresh it otherwise so a changed or resumed
@@ -76,7 +93,15 @@ pub fn run_turn_with_mode(
         Some(first) if first["role"] == "system" => *first = system,
         _ => messages.insert(0, system),
     }
-    messages.push(json!({ "role": "user", "content": prompt }));
+    if images.is_empty() {
+        messages.push(json!({ "role": "user", "content": prompt }));
+    } else {
+        let mut parts = vec![json!({ "type": "text", "text": prompt })];
+        for url in images {
+            parts.push(json!({ "type": "image_url", "image_url": { "url": url } }));
+        }
+        messages.push(json!({ "role": "user", "content": parts }));
+    }
 
     // Files this turn changed with successful `write`/`edit` calls, reported as
     // `FilesChanged` when the turn completes.
@@ -86,9 +111,18 @@ pub fn run_turn_with_mode(
         // The provider only reads a window of the history: whole oldest turns fall away
         // until the serialized messages fit the budget. The history itself stays whole.
         let window = crate::context::window_for(&messages, byte_budget);
-        let completion = client.stream(&window, &specs, cancel, &mut |delta: &str| {
-            emit(Event::AssistantDelta { turn_id, text: delta.to_string() });
-        })?;
+        let completion = client.stream_events(
+            &window,
+            &specs,
+            cancel,
+            &mut |is_reasoning: bool, text: &str| {
+                if is_reasoning {
+                    emit(Event::ReasoningDelta { turn_id, text: text.to_string() });
+                } else {
+                    emit(Event::AssistantDelta { turn_id, text: text.to_string() });
+                }
+            },
+        )?;
 
         if completion.tool_calls.is_empty() {
             if !completion.content.is_empty() {

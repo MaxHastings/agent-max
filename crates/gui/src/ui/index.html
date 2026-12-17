@@ -20,6 +20,11 @@
       </div>
     </div>
 
+    <div id="workspaces-section" class="sidebar-group hidden">
+      <div class="sidebar-section-label">WORKSPACES</div>
+      <div id="workspace-list" class="workspace-list"></div>
+    </div>
+
     <div class="sidebar-section-label">THREADS</div>
     <div id="thread-list" class="thread-list"></div>
 
@@ -38,6 +43,7 @@
           <button class="seg-btn" id="tab-review" role="tab">
             Review <span id="review-badge" class="badge hidden">0</span>
           </button>
+          <button class="seg-btn" id="tab-files" role="tab">Files</button>
         </div>
       </div>
       <div class="topbar-right">
@@ -78,12 +84,17 @@
 
       <div class="composer-wrap">
         <div class="composer">
-          <textarea id="prompt-input" rows="2" placeholder="Ask the agent… (Enter to send, Shift+Enter for newline)"></textarea>
+          <div id="composer-attachments" class="composer-attachments hidden"></div>
+          <textarea id="prompt-input" rows="2" placeholder="Ask the agent… (Enter to send, Shift+Enter newline, ⌘V to paste screenshot)"></textarea>
           <div class="composer-footer">
             <div class="composer-left">
               <button class="btn-chip" id="btn-build" title="Plan next step against Direction">Build</button>
               <button class="btn-chip" id="btn-maintain" title="Audit workspace for defects">Maintain</button>
               <button class="btn-chip btn-chip-auto" id="btn-auto" title="Bounded Autopilot until Fork (up to 5 steps)">Auto</button>
+              <label class="btn-chip file-attach-label" title="Attach image">
+                <span>+ Image</span>
+                <input id="image-file-input" type="file" accept="image/*" multiple class="hidden" />
+              </label>
             </div>
             <div class="composer-right">
               <button class="btn-ghost btn-sm hidden" id="btn-cancel">Stop</button>
@@ -100,12 +111,40 @@
           <span id="review-summary" class="review-summary">Working tree</span>
         </div>
         <div class="review-toolbar-right">
+          <input id="commit-msg-input" class="inline-input" type="text" placeholder="Commit message…" autocomplete="off" />
+          <button class="btn-primary btn-sm" id="btn-commit-all">Commit</button>
+          <button class="btn-ghost btn-sm" id="btn-stage-all">Stage all</button>
+          <button class="btn-ghost btn-sm" id="btn-unstage-all">Unstage all</button>
+          <button class="btn-ghost btn-sm" id="btn-undo-commit" title="git reset --soft HEAD~1 (keeps edits)">Undo commit</button>
           <button class="btn-ghost btn-sm" id="btn-review-refresh">Refresh</button>
           <button class="btn-ghost btn-sm" id="btn-review-toggle-all">Collapse all</button>
         </div>
       </div>
       <div id="review-feed" class="review-feed">
         <div class="review-empty">Click Refresh to inspect git worktree changes.</div>
+      </div>
+    </section>
+
+    <section id="files-view" class="view hidden">
+      <div class="files-layout">
+        <div class="files-sidebar">
+          <div class="files-filter-wrap">
+            <input id="files-filter" class="inline-input full-width" type="text" placeholder="Filter files…" autocomplete="off" spellcheck="false" />
+          </div>
+          <div id="files-list" class="files-list"></div>
+        </div>
+        <div class="files-viewer">
+          <div class="files-viewer-header">
+            <span id="files-viewer-path" class="review-path muted">Select a file to view</span>
+            <div class="files-viewer-actions">
+              <button class="btn-ghost btn-sm hidden" id="btn-file-copy-path">Copy path</button>
+              <button class="btn-ghost btn-sm hidden" id="btn-file-open-ext">Open externally</button>
+            </div>
+          </div>
+          <div id="files-viewer-body" class="files-viewer-body">
+            <div class="review-empty">Choose any workspace file from the list on the left.</div>
+          </div>
+        </div>
       </div>
     </section>
 
@@ -133,6 +172,10 @@
       <button class="btn-ghost btn-sm" id="btn-settings-close">×</button>
     </div>
     <div class="modal-body">
+      <div id="presets-section" class="presets-section hidden">
+        <div class="field-label">Saved Presets</div>
+        <div id="presets-list" class="presets-list"></div>
+      </div>
       <label class="field">
         <span>Provider Base URL</span>
         <input id="settings-base-url" type="text" placeholder="http://127.0.0.1:18080/v1" autocomplete="off" spellcheck="false" />
@@ -145,6 +188,10 @@
         <span>API Key <span id="settings-key-hint" class="muted"></span></span>
         <input id="settings-api-key" type="password" placeholder="Leave blank to keep existing key" autocomplete="off" />
       </label>
+      <div class="preset-save-row">
+        <input id="settings-preset-name" class="inline-input full-width" type="text" placeholder="Preset name (e.g. Strata Qwen)…" autocomplete="off" />
+        <button class="btn-ghost btn-sm" id="btn-save-preset">Save preset</button>
+      </div>
       <label class="checkbox-field">
         <input id="settings-auto-commit" type="checkbox" checked />
         <span>Auto-commit verified tasks locally <span class="muted">(never pushes or amends)</span></span>

@@ -99,6 +99,49 @@ impl Worktree {
         Ok(())
     }
 
+    /// Stage all working-tree changes.
+    pub fn stage_all(root: &Path) -> Result<(), String> {
+        run_git(root, &["add", "-A"])?;
+        Ok(())
+    }
+
+    /// Unstage all staged changes.
+    pub fn unstage_all(root: &Path) -> Result<(), String> {
+        if run_git(root, &["rev-parse", "--verify", "HEAD"]).is_ok() {
+            run_git(root, &["reset", "HEAD"])?;
+        } else {
+            let _ = run_git(root, &["rm", "-r", "--cached", "."]);
+        }
+        Ok(())
+    }
+
+    /// Discard changes to one workspace-relative file (restores tracked files or removes untracked).
+    pub fn discard_file(root: &Path, path: &str) -> Result<(), String> {
+        validate_rel_path(path)?;
+        let tracked = run_git(root, &["ls-files", "--error-unmatch", "--", path]).is_ok();
+        if tracked {
+            let _ = run_git(root, &["reset", "HEAD", "--", path]);
+            run_git(root, &["checkout", "--", path])?;
+        } else {
+            let full = root.join(path);
+            if full.is_file() {
+                std::fs::remove_file(&full)
+                    .map_err(|err| format!("failed removing untracked {path}: {err}"))?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Safely undo the last local commit (`git reset --soft HEAD~1`), keeping all edits staged.
+    pub fn undo_last_commit(root: &Path) -> Result<(String, String), String> {
+        let subj_bytes = run_git(root, &["log", "-1", "--pretty=%s"])?;
+        let subject = String::from_utf8_lossy(&subj_bytes).trim().to_string();
+        run_git(root, &["reset", "--soft", "HEAD~1"])?;
+        let hash_bytes = run_git(root, &["rev-parse", "--short", "HEAD"])?;
+        let hash = String::from_utf8_lossy(&hash_bytes).trim().to_string();
+        Ok((hash, subject))
+    }
+
     /// Safe local-only commit of all current working-tree changes.
     ///
     /// Returns `Ok(None)` when the directory is not a git repo, when there is nothing to commit,

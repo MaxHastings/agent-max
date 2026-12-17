@@ -16,6 +16,8 @@ pub enum Row {
     Prompt(String),
     /// Assistant text, grown by appending every [`Event::AssistantDelta`].
     Assistant(String),
+    /// Streamed model reasoning/thinking text, shown in a collapsible disclosure.
+    Reasoning(String),
     /// A tool the agent asked to run, with its raw arguments.
     ToolCall { name: String, input: String },
     /// What that tool returned.
@@ -67,6 +69,11 @@ impl Transcript {
                 // Keep streaming one assistant message in a single row.
                 Some(Row::Assistant(current)) => current.push_str(text),
                 _ => self.rows.push(Row::Assistant(text.clone())),
+            },
+
+            Event::ReasoningDelta { text, .. } => match self.rows.last_mut() {
+                Some(Row::Reasoning(current)) => current.push_str(text),
+                _ => self.rows.push(Row::Reasoning(text.clone())),
             },
 
             Event::ToolCall { name, input, .. } => {
@@ -132,7 +139,9 @@ impl Transcript {
             | Event::TerminalExited { .. }
             | Event::WorktreeChanges { .. }
             | Event::CommitResult { .. }
-            | Event::Preferences { .. } => {}
+            | Event::Preferences { .. }
+            | Event::FileTree { .. }
+            | Event::FileContent { .. } => {}
         }
     }
 

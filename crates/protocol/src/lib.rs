@@ -11,6 +11,8 @@ use serde::{Deserialize, Serialize};
 pub enum Request {
     /// Ask the agent to run one turn against a user prompt.
     StartTurn { prompt: String },
+    /// Ask the agent to run one turn with attached image data URLs (e.g. pasted screenshots).
+    StartTurnWithImages { prompt: String, images: Vec<String> },
     /// Run a read-only discovery turn (Build/Maintain/Auto/Decision follow-up).
     /// Strips destructive tools (`write`/`edit`/`exec`) at the harness level so discovery
     /// never triggers approval prompts, and optionally runs in a fresh context.
@@ -71,6 +73,18 @@ pub enum Request {
     StageFile { path: String },
     /// Unstage one workspace-relative path in git and reply with updated `WorktreeChanges`.
     UnstageFile { path: String },
+    /// Stage all current workspace changes and reply with updated `WorktreeChanges`.
+    StageAll,
+    /// Unstage all currently staged changes and reply with updated `WorktreeChanges`.
+    UnstageAll,
+    /// Discard unstaged changes to one workspace-relative file and reply with updated `WorktreeChanges`.
+    DiscardFile { path: String },
+    /// Soft-reset the latest local commit (`git reset --soft HEAD~1`, keeping edits in the working tree).
+    UndoLastCommit,
+    /// List workspace-relative files for the Files tab (skips `.git`, `target`, `node_modules`).
+    ListFiles,
+    /// Read one workspace-relative file for the Files viewer.
+    ReadFile { path: String },
     /// Commit all current workspace changes locally (never pushes or amends) and reply with `CommitResult`.
     CommitTask { message: String },
     /// Ask the agent process to exit cleanly.
@@ -84,6 +98,8 @@ pub enum Event {
     TurnStarted { turn_id: u64, prompt: String },
     /// One streamed slice of assistant text, in the order it arrived.
     AssistantDelta { turn_id: u64, text: String },
+    /// One streamed slice of model reasoning/thinking text, in the order it arrived.
+    ReasoningDelta { turn_id: u64, text: String },
     /// One tool the model asked for; `call_id` is the provider's tool-call id so a
     /// resumed session can pair the call with its result and rebuild `tool_calls`.
     ToolCall { turn_id: u64, call_id: String, name: String, input: String },
@@ -150,6 +166,16 @@ pub enum Event {
         hash: Option<String>,
         #[serde(skip_serializing_if = "Option::is_none")]
         subject: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
+    },
+    /// Live workspace file list in answer to `Request::ListFiles`.
+    FileTree { files: Vec<String> },
+    /// Live file contents in answer to `Request::ReadFile`.
+    FileContent {
+        path: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        content: Option<String>,
         #[serde(skip_serializing_if = "Option::is_none")]
         error: Option<String>,
     },

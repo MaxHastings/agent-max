@@ -7,7 +7,9 @@
 
 use std::cell::{OnceCell, RefCell};
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::mpsc::{channel, Receiver, TryRecvError};
+use std::time::Instant;
 
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
@@ -71,6 +73,7 @@ struct UiState {
     agent: Option<agent::Agent>,
     updates: Option<Receiver<agent::Update>>,
     streaming_turn: Option<u64>,
+    turn_started_at: Option<Instant>,
     web_loaded: bool,
     base_url: String,
     model: String,
@@ -83,6 +86,13 @@ struct UiState {
     changes: Vec<WorktreeChange>,
     review_error: Option<String>,
     review_dirty: bool,
+    files: Vec<String>,
+    files_dirty: bool,
+    file_view_path: Option<String>,
+    file_view_content: Option<String>,
+    file_view_error: Option<String>,
+    file_content_dirty: bool,
+    recent_workspaces: Vec<PathBuf>,
     auto: AutoState,
     dismissed_decision_row: Option<usize>,
 }
@@ -96,6 +106,7 @@ impl Default for UiState {
             agent: None,
             updates: None,
             streaming_turn: None,
+            turn_started_at: None,
             web_loaded: false,
             base_url: String::new(),
             model: String::new(),
@@ -108,6 +119,13 @@ impl Default for UiState {
             changes: Vec::new(),
             review_error: None,
             review_dirty: false,
+            files: Vec::new(),
+            files_dirty: false,
+            file_view_path: None,
+            file_view_content: None,
+            file_view_error: None,
+            file_content_dirty: false,
+            recent_workspaces: Vec::new(),
             auto: AutoState::default(),
             dismissed_decision_row: None,
         }
@@ -137,11 +155,13 @@ define_class!(
                 .or_else(|| std::env::var_os("HOME").map(PathBuf::from));
             {
                 let mut state = self.ivars().state.borrow_mut();
-                state.workspace = root.clone();
+                state.recent_workspaces = load_recent_workspaces();
                 if let Some(ref dir) = root {
+                    record_recent_workspace(&mut state.recent_workspaces, dir);
                     state.active_session = session::latest_session(dir);
                     session::replay_latest(dir, &mut state.transcript);
                 }
+                state.workspace = root;
             }
             build_window(self);
             start_agent(self);
@@ -324,6 +344,7 @@ fn switch_workspace(delegate: &AppDelegate, new_root: PathBuf) {
         state.updates = None;
         state.streaming_turn = None;
         state.workspace = Some(new_root.clone());
+        record_recent_workspace(&mut state.recent_workspaces, &new_root);
         state.transcript = transcript::Transcript::default();
         state.active_session = session::latest_session(&new_root);
         session::replay_latest(&new_root, &mut state.transcript);
@@ -333,6 +354,12 @@ fn switch_workspace(delegate: &AppDelegate, new_root: PathBuf) {
         state.changes.clear();
         state.review_error = None;
         state.review_dirty = true;
+        state.files.clear();
+        state.files_dirty = true;
+        state.file_view_path = None;
+        state.file_view_content = None;
+        state.file_view_error = None;
+        state.file_content_dirty = true;
         state.auto = AutoState::default();
         state.dismissed_decision_row = None;
         state.status = None;
@@ -365,6 +392,31 @@ fn handle_ui_message(delegate: &AppDelegate, msg: &Value) {
             open_workspace_dialog(delegate);
             return;
         }
+        "switch_workspace" => {
+            if let Some(path) = msg["path"].as_str() {
+                let pb = PathBuf::from(path);
+                if pb.is_dir() {
+                    switch_workspace(delegate, pb);
+                    return;
+                }
+            }
+        }
+        "delete_session" => {
+            if let Some(sid) = msg["session_id"].as_str() {
+                if !sid.is_empty() && !sid.contains('/') && !sid.contains("..") {
+                    let mut state = ivars.state.borrow_mut();
+                    if let Some(ref root) = state.workspace {
+                        let target = root.join(".pi").join("sessions").join(sid);
+                        let _ = std::fs::remove_dir_all(&target);
+                        if state.active_session.as_deref() == Some(sid) {
+                            if let Some(handle) = state.agent.clone() {
+                                handle.new_session();
+                            }
+                        }
+                    }
+                }
+            }
+        }
         "send" => {
             let prompt = msg["prompt"].as_str().unwrap_or("").trim().to_string();
             if prompt.is_empty() {
@@ -374,6 +426,23 @@ fn handle_ui_message(delegate: &AppDelegate, msg: &Value) {
             state.dismissed_decision_row = Some(state.transcript.rows().len());
             if let Some(handle) = state.agent.clone() {
                 handle.start_turn(&prompt);
+            } else {
+                state.status = Some("agent-core is not running".to_string());
+            }
+        }
+        "send_with_images" => {
+            let prompt = msg["prompt"].as_str().unwrap_or("").trim().to_string();
+            let images: Vec<String> = msg["images"]
+                .as_array()
+                .map(|arr| arr.iter().filter_map(|v| v.as_str().map(str::to_string)).collect())
+                .unwrap_or_default();
+            if prompt.is_empty() && images.is_empty() {
+                return;
+            }
+            let mut state = ivars.state.borrow_mut();
+            state.dismissed_decision_row = Some(state.transcript.rows().len());
+            if let Some(handle) = state.agent.clone() {
+                handle.start_turn_with_images(&prompt, images);
             } else {
                 state.status = Some("agent-core is not running".to_string());
             }
@@ -562,6 +631,28 @@ fn handle_ui_message(delegate: &AppDelegate, msg: &Value) {
                 handle.start_discovery(&decision::let_pi_decide_prompt(&questions), false);
             }
         }
+        "save_preset" => {
+            let name = msg["name"].as_str().unwrap_or("").trim().to_string();
+            let base_url = msg["base_url"].as_str().unwrap_or("").trim().to_string();
+            let model = msg["model"].as_str().unwrap_or("").trim().to_string();
+            let api_key = msg["api_key"].as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+            if !name.is_empty() {
+                save_provider_preset(&name, &base_url, &model, api_key.as_deref());
+                ivars.state.borrow_mut().status = Some(format!("Saved preset: {name}"));
+            }
+        }
+        "apply_preset" => {
+            if let Some(name) = msg["name"].as_str() {
+                if let Some((base_url, model, api_key)) = find_provider_preset(name) {
+                    let mut state = ivars.state.borrow_mut();
+                    if let Some(handle) = state.agent.clone() {
+                        handle.set_settings(&base_url, &model);
+                        handle.update_preferences(api_key.as_deref(), None);
+                        state.status = Some(format!("Switched preset: {name}"));
+                    }
+                }
+            }
+        }
         "list_changes" => {
             if let Some(handle) = ivars.state.borrow().agent.clone() {
                 handle.list_changes();
@@ -578,6 +669,55 @@ fn handle_ui_message(delegate: &AppDelegate, msg: &Value) {
             if let Some(path) = msg["path"].as_str() {
                 if let Some(handle) = ivars.state.borrow().agent.clone() {
                     handle.unstage_file(path);
+                }
+            }
+        }
+        "stage_all" => {
+            if let Some(handle) = ivars.state.borrow().agent.clone() {
+                handle.stage_all();
+            }
+        }
+        "unstage_all" => {
+            if let Some(handle) = ivars.state.borrow().agent.clone() {
+                handle.unstage_all();
+            }
+        }
+        "discard_file" => {
+            if let Some(path) = msg["path"].as_str() {
+                if let Some(handle) = ivars.state.borrow().agent.clone() {
+                    handle.discard_file(path);
+                }
+            }
+        }
+        "commit_task" => {
+            let message = msg["message"].as_str().unwrap_or("Update workspace changes");
+            if let Some(handle) = ivars.state.borrow().agent.clone() {
+                handle.commit_task(message);
+            }
+        }
+        "undo_last_commit" => {
+            if let Some(handle) = ivars.state.borrow().agent.clone() {
+                handle.undo_last_commit();
+            }
+        }
+        "list_files" => {
+            if let Some(handle) = ivars.state.borrow().agent.clone() {
+                handle.list_files();
+            }
+        }
+        "read_file" => {
+            if let Some(path) = msg["path"].as_str() {
+                if let Some(handle) = ivars.state.borrow().agent.clone() {
+                    handle.read_file(path);
+                }
+            }
+        }
+        "open_file_external" => {
+            if let Some(path) = msg["path"].as_str() {
+                if !path.starts_with('/') && !path.split('/').any(|p| p == "..") {
+                    if let Some(root) = ivars.state.borrow().workspace.clone() {
+                        let _ = Command::new("open").arg(root.join(path)).spawn();
+                    }
                 }
             }
         }
@@ -627,6 +767,7 @@ fn apply_update(delegate: &AppDelegate, update: agent::Update) {
             match event {
                 Event::TurnStarted { turn_id, .. } => {
                     state.streaming_turn = Some(turn_id);
+                    state.turn_started_at = Some(Instant::now());
                 }
                 Event::Config { base_url, model } => {
                     state.base_url = base_url;
@@ -668,6 +809,16 @@ fn apply_update(delegate: &AppDelegate, update: agent::Update) {
                     state.review_error = error;
                     state.review_dirty = true;
                 }
+                Event::FileTree { files } => {
+                    state.files = files;
+                    state.files_dirty = true;
+                }
+                Event::FileContent { path, content, error } => {
+                    state.file_view_path = Some(path);
+                    state.file_view_content = content;
+                    state.file_view_error = error;
+                    state.file_content_dirty = true;
+                }
                 Event::TerminalStarted => {
                     state.terminal_status = "running".to_string();
                 }
@@ -684,6 +835,12 @@ fn apply_update(delegate: &AppDelegate, update: agent::Update) {
                 }
                 Event::TurnCompleted { .. } => {
                     state.streaming_turn = None;
+                    if let Some(started) = state.turn_started_at.take() {
+                        let secs = started.elapsed().as_secs();
+                        if secs >= 1 && state.status.is_none() {
+                            state.status = Some(format!("Worked for {secs}s"));
+                        }
+                    }
                     advance_auto_loop(&mut state);
                 }
                 Event::TurnFailed { error, .. } => {
@@ -821,9 +978,29 @@ fn render(delegate: &AppDelegate) {
         let forks = active_decision_forks(&state);
         let review_updated = state.review_dirty;
         state.review_dirty = false;
+        let files_updated = state.files_dirty;
+        state.files_dirty = false;
+        let file_content_updated = state.file_content_dirty;
+        state.file_content_dirty = false;
+
+        let recent_workspaces: Vec<Value> = state
+            .recent_workspaces
+            .iter()
+            .map(|p| {
+                let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| p.display().to_string());
+                json!({ "name": name, "path": p.display().to_string() })
+            })
+            .collect();
+        let workspace_path = state.workspace.as_ref().map(|p| p.display().to_string()).unwrap_or_default();
+        let presets: Vec<Value> = load_provider_presets()
+            .into_iter()
+            .map(|(name, _, _, _)| json!({ "name": name }))
+            .collect();
 
         let payload = json!({
             "workspace_name": workspace_name,
+            "workspace_path": workspace_path,
+            "recent_workspaces": recent_workspaces,
             "threads": threads,
             "active_session": state.active_session,
             "config_label": config_label,
@@ -831,6 +1008,7 @@ fn render(delegate: &AppDelegate) {
             "model": state.model,
             "has_api_key": state.has_api_key,
             "auto_commit": state.auto_commit,
+            "presets": presets,
             "direction": state.direction,
             "streaming": state.streaming_turn.is_some(),
             "auto_active": state.auto.active,
@@ -841,6 +1019,12 @@ fn render(delegate: &AppDelegate) {
             "review_updated": review_updated,
             "changes": state.changes,
             "review_error": state.review_error,
+            "files_updated": files_updated,
+            "files": state.files,
+            "file_content_updated": file_content_updated,
+            "file_view_path": state.file_view_path,
+            "file_view_content": state.file_view_content,
+            "file_view_error": state.file_view_error,
             "decision_forks": decision::forks_to_json(&forks),
         });
 
@@ -947,9 +1131,19 @@ fn render_row(idx: usize, row: &transcript::Row) -> Value {
             json!({
                 "kind": "assistant",
                 "sig": format!("a:{idx}:{}", text.len()),
-                "html": html,
+                "html": format!(
+                    "<div class=\"assistant-body\">{html}</div><div class=\"msg-actions\"><button class=\"msg-action-btn\" data-action=\"copy-msg\">Copy</button></div>"
+                ),
             })
         }
+        transcript::Row::Reasoning(text) => json!({
+            "kind": "reasoning",
+            "sig": format!("r:{idx}:{}", text.len()),
+            "html": format!(
+                "<details><summary>Thinking</summary><pre>{}</pre></details>",
+                escape_html(text)
+            ),
+        }),
         transcript::Row::ToolCall { name, input } => json!({
             "kind": "tool_call",
             "sig": format!("tc:{idx}:{name}:{}", input.len()),
@@ -1068,6 +1262,103 @@ fn escape_html(s: &str) -> String {
         }
     }
     out
+}
+
+fn pi_home_file(name: &str) -> Option<PathBuf> {
+    std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".pi").join(name))
+}
+
+fn load_recent_workspaces() -> Vec<PathBuf> {
+    let Some(path) = pi_home_file("workspaces.json") else {
+        return Vec::new();
+    };
+    let Ok(text) = std::fs::read_to_string(&path) else {
+        return Vec::new();
+    };
+    let Ok(list) = serde_json::from_str::<Vec<String>>(&text) else {
+        return Vec::new();
+    };
+    list.into_iter().map(PathBuf::from).filter(|p| p.is_dir()).take(8).collect()
+}
+
+fn record_recent_workspace(list: &mut Vec<PathBuf>, dir: &Path) {
+    list.retain(|p| p != dir);
+    list.insert(0, dir.to_path_buf());
+    list.truncate(8);
+    if let Some(path) = pi_home_file("workspaces.json") {
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let strings: Vec<String> = list.iter().map(|p| p.display().to_string()).collect();
+        if let Ok(json) = serde_json::to_string_pretty(&strings) {
+            let _ = std::fs::write(path, format!("{json}\n"));
+        }
+    }
+}
+
+fn load_provider_presets() -> Vec<(String, String, String, Option<String>)> {
+    let Some(path) = pi_home_file("presets.json") else {
+        return Vec::new();
+    };
+    let Ok(text) = std::fs::read_to_string(&path) else {
+        return Vec::new();
+    };
+    let Ok(Value::Array(arr)) = serde_json::from_str::<Value>(&text) else {
+        return Vec::new();
+    };
+    arr.into_iter()
+        .filter_map(|v| {
+            let name = v["name"].as_str()?.to_string();
+            let base_url = v["base_url"].as_str().unwrap_or("").to_string();
+            let model = v["model"].as_str().unwrap_or("").to_string();
+            let api_key = v["api_key"].as_str().map(str::to_string);
+            Some((name, base_url, model, api_key))
+        })
+        .collect()
+}
+
+fn save_provider_preset(name: &str, base_url: &str, model: &str, api_key: Option<&str>) {
+    let Some(path) = pi_home_file("presets.json") else {
+        return;
+    };
+    let mut presets = load_provider_presets();
+    let existing_key = presets
+        .iter()
+        .find(|(n, _, _, _)| n == name)
+        .and_then(|(_, _, _, k)| k.clone());
+    presets.retain(|(n, _, _, _)| n != name);
+    presets.insert(
+        0,
+        (
+            name.to_string(),
+            base_url.to_string(),
+            model.to_string(),
+            api_key.map(str::to_string).or(existing_key),
+        ),
+    );
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let arr: Vec<Value> = presets
+        .into_iter()
+        .map(|(n, u, m, k)| {
+            let mut obj = json!({ "name": n, "base_url": u, "model": m });
+            if let Some(key) = k {
+                obj["api_key"] = Value::String(key);
+            }
+            obj
+        })
+        .collect();
+    if let Ok(json) = serde_json::to_string_pretty(&arr) {
+        let _ = std::fs::write(&path, format!("{json}\n"));
+    }
+}
+
+fn find_provider_preset(name: &str) -> Option<(String, String, Option<String>)> {
+    load_provider_presets()
+        .into_iter()
+        .find(|(n, _, _, _)| n == name)
+        .map(|(_, u, m, k)| (u, m, k))
 }
 
 #[cfg(test)]

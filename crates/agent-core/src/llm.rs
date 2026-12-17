@@ -63,6 +63,17 @@ pub trait Provider {
         cancel: &CancelFlag,
         on_delta: &mut dyn FnMut(&str),
     ) -> Result<Completion, HttpError>;
+
+    /// Like [`stream`], also forwarding streamed reasoning/thinking tokens via `(is_reasoning, text)`.
+    fn stream_events(
+        &self,
+        messages: &[Value],
+        tools: &[Value],
+        cancel: &CancelFlag,
+        on_chunk: &mut dyn FnMut(bool, &str),
+    ) -> Result<Completion, HttpError> {
+        self.stream(messages, tools, cancel, &mut |text| on_chunk(false, text))
+    }
 }
 /// Streaming chat client driven by the workspace's resolved provider settings.
 pub struct ChatClient {
@@ -111,6 +122,20 @@ impl Provider for ChatClient {
         cancel: &CancelFlag,
         on_delta: &mut dyn FnMut(&str),
     ) -> Result<Completion, HttpError> {
+        self.stream_events(messages, tools, cancel, &mut |is_reasoning, text| {
+            if !is_reasoning {
+                on_delta(text);
+            }
+        })
+    }
+
+    fn stream_events(
+        &self,
+        messages: &[Value],
+        tools: &[Value],
+        cancel: &CancelFlag,
+        on_chunk: &mut dyn FnMut(bool, &str),
+    ) -> Result<Completion, HttpError> {
         let tools = self.specs(tools);
         let mut body = json!({
             "model": self.model,
@@ -144,10 +169,18 @@ impl Provider for ChatClient {
             };
 
             let choice = &chunk["choices"][0];
+            if let Some(reasoning) = choice["delta"]["reasoning_content"]
+                .as_str()
+                .or_else(|| choice["delta"]["reasoning"].as_str())
+            {
+                if !reasoning.is_empty() {
+                    on_chunk(true, reasoning);
+                }
+            }
             if let Some(text) = choice["delta"]["content"].as_str() {
                 if !text.is_empty() {
                     content.push_str(text);
-                    on_delta(text);
+                    on_chunk(false, text);
                 }
             }
             if let Some(calls) = choice["delta"]["tool_calls"].as_array() {
