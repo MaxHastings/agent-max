@@ -590,6 +590,22 @@ html, body {
   font-style: italic;
 }
 
+.row.turn_divider {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  color: var(--text-dim);
+  font-size: 11.5px;
+  margin: 2px 0;
+  user-select: none;
+}
+
+.turn-divider-line {
+  flex: 1;
+  height: 1px;
+  background: var(--border);
+}
+
 /* Inline Diffs & Review Cards */
 .diff-card, .review-card {
   background: var(--bg-elevated);

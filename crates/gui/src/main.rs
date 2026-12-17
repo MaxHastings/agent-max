@@ -6,6 +6,7 @@
 //! JSON bridge to the supervised `agent-core` child process.
 
 use std::cell::{OnceCell, RefCell};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::mpsc::{channel, Receiver, TryRecvError};
@@ -75,6 +76,7 @@ struct UiState {
     updates: Option<Receiver<agent::Update>>,
     streaming_turn: Option<u64>,
     turn_started_at: Option<Instant>,
+    turn_durations: HashMap<usize, u64>,
     web_loaded: bool,
     base_url: String,
     model: String,
@@ -108,6 +110,7 @@ impl Default for UiState {
             updates: None,
             streaming_turn: None,
             turn_started_at: None,
+            turn_durations: HashMap::new(),
             web_loaded: false,
             base_url: String::new(),
             model: String::new(),
@@ -402,6 +405,7 @@ fn switch_workspace(delegate: &AppDelegate, new_root: PathBuf) {
         state.workspace = Some(new_root.clone());
         record_recent_workspace(&mut state.recent_workspaces, &new_root);
         state.transcript = transcript::Transcript::default();
+        state.turn_durations.clear();
         state.active_session = session::latest_session(&new_root);
         session::replay_latest(&new_root, &mut state.transcript);
         state.direction.clear();
@@ -824,6 +828,7 @@ fn apply_update(delegate: &AppDelegate, update: agent::Update) {
                 Event::TurnStarted { turn_id, .. } => {
                     state.streaming_turn = Some(turn_id);
                     state.turn_started_at = Some(Instant::now());
+                    state.status = None;
                 }
                 Event::Config { base_url, model } => {
                     state.base_url = base_url;
@@ -839,6 +844,7 @@ fn apply_update(delegate: &AppDelegate, update: agent::Update) {
                 Event::SessionStarted { session_id } => {
                     state.active_session = Some(session_id.clone());
                     state.transcript = transcript::Transcript::default();
+                    state.turn_durations.clear();
                     if let Some(root) = state.workspace.clone() {
                         session::replay_session(&root, &session_id, &mut state.transcript);
                     }
@@ -902,8 +908,9 @@ fn apply_update(delegate: &AppDelegate, update: agent::Update) {
                     state.streaming_turn = None;
                     if let Some(started) = state.turn_started_at.take() {
                         let secs = started.elapsed().as_secs();
-                        if secs >= 1 && state.status.is_none() {
-                            state.status = Some(format!("Worked for {secs}s"));
+                        let end_idx = state.transcript.rows().len();
+                        if secs >= 2 && end_idx > 0 {
+                            state.turn_durations.insert(end_idx - 1, secs);
                         }
                     }
                     advance_auto_loop(&mut state);
@@ -1093,7 +1100,7 @@ fn render(delegate: &AppDelegate) {
             "decision_forks": decision::forks_to_json(&forks),
         });
 
-        let rows = render_rows(state.transcript.rows());
+        let rows = render_rows(state.transcript.rows(), &state.turn_durations);
 
         (payload.to_string(), Value::Array(rows).to_string())
     };
@@ -1107,7 +1114,7 @@ fn render(delegate: &AppDelegate) {
 
 /// Render transcript rows, pairing adjacent `ToolCall` + `ToolResult` with the same tool name
 /// into one clean collapsible card so finished tools never leave a stale `running` row behind.
-fn render_rows(rows: &[transcript::Row]) -> Vec<Value> {
+fn render_rows(rows: &[transcript::Row], turn_durations: &HashMap<usize, u64>) -> Vec<Value> {
     let mut out = Vec::with_capacity(rows.len());
     let mut i = 0;
     while i < rows.len() {
@@ -1147,14 +1154,28 @@ fn render_rows(rows: &[transcript::Row]) -> Vec<Value> {
                         escape_html(output)
                     ),
                 }));
+                if let Some(&secs) = turn_durations.get(&(i + 1)) {
+                    out.push(turn_divider_row(i + 1, secs));
+                }
                 i += 2;
                 continue;
             }
         }
         out.push(render_row(i, &rows[i]));
+        if let Some(&secs) = turn_durations.get(&i) {
+            out.push(turn_divider_row(i, secs));
+        }
         i += 1;
     }
     out
+}
+
+fn turn_divider_row(after_idx: usize, secs: u64) -> Value {
+    json!({
+        "kind": "turn_divider",
+        "sig": format!("td:{after_idx}:{secs}"),
+        "html": format!("<span class=\"turn-divider-line\"></span><span>Worked for {secs}s</span><span class=\"turn-divider-line\"></span>"),
+    })
 }
 
 fn tool_arg_preview(input: &str) -> String {
