@@ -684,7 +684,15 @@ fn handle_ui_message(delegate: &AppDelegate, msg: &Value) {
                     state.direction = updated.clone();
                     handle.set_direction(&updated);
                 }
-                handle.start_discovery(&decision::format_decision_reply(&answers), false);
+                // An approved roadmap decision needs the roadmap persisted into
+                // PROJECT_DIRECTION.md, which a generic discovery reply can only
+                // propose; the roadmap follow-up settles the text and surfaces the
+                // single task that writes it. Ordinary decisions keep their reply.
+                let followup = match answers.iter().find(|(q, _)| decision::is_roadmap_question(q)) {
+                    Some((q, a)) => decision::roadmap_followup(q, a),
+                    None => decision::format_decision_reply(&answers),
+                };
+                handle.start_discovery(&followup, false);
             }
         }
         "decision_dig_deeper" => {
@@ -1366,6 +1374,27 @@ Exit criteria: Build stays focused on the active milestone.
         assert_eq!(plan.active().map(|m| m.number), Some(2));
 
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn the_roadmap_detection_accepts_only_the_bootstrap_roadmap_question() {
+        // The bootstrap roadmap question the Build prompt mandates.
+        assert!(decision::is_roadmap_question("Approve a milestone roadmap for this workspace?"));
+        // Detection is tolerant of case and surrounding whitespace, but nothing else.
+        assert!(decision::is_roadmap_question("  approve a MILESTONE roadmap for this workspace?  "));
+
+        assert!(
+            !decision::is_roadmap_question("Advance to the next milestone?"),
+            "the advance decision must keep the generic follow-up"
+        );
+        assert!(
+            !decision::is_roadmap_question("What is the review view's source of truth?"),
+            "ordinary decisions must keep the generic follow-up"
+        );
+        assert!(
+            !decision::is_roadmap_question(""),
+            "an empty question never matches"
+        );
     }
 
     #[test]

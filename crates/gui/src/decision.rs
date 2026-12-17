@@ -137,6 +137,42 @@ pub fn format_decision_reply(answers: &[(String, String)]) -> String {
     out
 }
 
+/// The focused question the Build bootstrap roadmap Decision Card leads with.
+pub const ROADMAP_QUESTION: &str = "Approve a milestone roadmap for this workspace?";
+
+/// True when a decision answer question is the Build bootstrap's roadmap approval
+/// question — the decision whose approved follow-up must persist the roadmap into
+/// `PROJECT_DIRECTION.md` instead of proceeding generically.
+pub fn is_roadmap_question(question: &str) -> bool {
+    question.trim().to_ascii_lowercase().starts_with(&ROADMAP_QUESTION.to_ascii_lowercase())
+}
+
+/// Format the follow-up prompt for an approved roadmap Decision Card.
+///
+/// Unlike [`format_decision_reply`], the generic "propose the next step" reply is
+/// useless here: a discovery turn can only propose, so the approved roadmap would
+/// never be persisted. This prompt settles the roadmap text and asks the agent to
+/// surface exactly ONE task via `propose_task` whose description writes the chosen
+/// roadmap into `PROJECT_DIRECTION.md` at the workspace root using the
+/// `### Milestone N (STATUS): Title` shape `protocol::milestones::parse` accepts,
+/// so later Build turns lock onto the CURRENT milestone.
+pub fn roadmap_followup(question: &str, answer: &str) -> String {
+    format!(
+        "Roadmap decision: {question} → {answer}\n\n\
+         The operator approved this workspace's milestone roadmap. Settle the final roadmap text from \
+         the decision above — 3–5 ordered milestones under a \"## Milestones\" section, using \
+         \"### Milestone N (STATUS): Title\" headings where STATUS is CURRENT, UPCOMING, or DONE, \
+         milestone 1 marked CURRENT, and each milestone carrying an \"Exit criteria:\" line, so \
+         `protocol::milestones::parse` accepts every heading.\n\n\
+         Then immediately call propose_task exactly ONCE with the single task that advances \
+         Milestone 1 by persisting the roadmap: its description must tell the approved task to \
+         create or append the \"## Milestones\" section in PROJECT_DIRECTION.md at the workspace root, \
+         writing the chosen roadmap in the heading shape above while preserving the rest of any \
+         existing PROJECT_DIRECTION.md content, so later Build turns lock onto the CURRENT milestone. \
+         Do not write to the workspace or run commands during this planning turn."
+    )
+}
+
 /// Format a 1-click "Dig deeper" prompt for one decision fork.
 pub fn dig_deeper_prompt(question: &str) -> String {
     format!(
@@ -227,5 +263,90 @@ Decision: Where should Settings live?
     fn handles_multibyte_utf8_lines_without_panicking() {
         let reply = "✅ Done!\n• —→ multi-byte line\n🎯 **Goal** met\n";
         assert!(parse_decisions(reply).is_empty());
+    }
+
+    #[test]
+    fn the_roadmap_followup_names_the_target_file_and_the_parsed_heading_shape() {
+        let followup = roadmap_followup("Approve a milestone roadmap for this workspace?", "3-stage roadmap, Option B");
+
+        assert!(
+            followup.contains("PROJECT_DIRECTION.md"),
+            "the follow-up must persist the roadmap to PROJECT_DIRECTION.md: {followup}"
+        );
+        assert!(
+            followup.contains("## Milestones"),
+            "the follow-up must name the section the approved task writes: {followup}"
+        );
+        assert!(
+            followup.contains("### Milestone N (STATUS): Title"),
+            "the follow-up must name the heading shape protocol::milestones::parse accepts: {followup}"
+        );
+        assert!(
+            followup.contains("protocol::milestones::parse"),
+            "the follow-up must point at the parser that judges the shape: {followup}"
+        );
+    }
+
+    #[test]
+    fn the_roadmap_followup_marks_milestone_1_current_with_exit_criteria() {
+        let followup = roadmap_followup("Approve a milestone roadmap for this workspace?", "3-stage roadmap");
+
+        assert!(
+            followup.contains("CURRENT"),
+            "milestone 1 must be marked CURRENT so later Build turns lock onto it: {followup}"
+        );
+        assert!(
+            followup.contains("UPCOMING") && followup.contains("DONE"),
+            "every status keyword the parser accepts must be named: {followup}"
+        );
+        assert!(
+            followup.contains("Exit criteria:"),
+            "every milestone must carry exit criteria: {followup}"
+        );
+    }
+
+    #[test]
+    fn the_roadmap_followup_preserves_existing_content_and_scopes_the_task_to_milestone_1() {
+        let followup = roadmap_followup("Approve a milestone roadmap for this workspace?", "3-stage roadmap");
+
+        assert!(
+            followup.contains("preserving the rest of any existing PROJECT_DIRECTION.md content"),
+            "the approved task must not clobber existing direction content: {followup}"
+        );
+        assert!(
+            followup.contains("propose_task exactly ONCE"),
+            "the follow-up must surface exactly one task: {followup}"
+        );
+        assert!(
+            followup.contains("Milestone 1"),
+            "the proposed task must be the single task advancing Milestone 1: {followup}"
+        );
+        assert!(
+            followup.contains("Do not write to the workspace or run commands during this planning turn"),
+            "the follow-up turn stays read-only discovery: {followup}"
+        );
+        assert!(
+            followup.contains("Roadmap decision: Approve a milestone roadmap for this workspace? → 3-stage roadmap"),
+            "the approved answer must lead the follow-up: {followup}"
+        );
+    }
+
+    #[test]
+    fn ordinary_decision_replies_keep_their_generic_discovery_followup() {
+        let reply = format_decision_reply(&[(
+            "Where should Settings live?".to_string(),
+            "Modal dialog".to_string(),
+        )]);
+
+        assert!(reply.contains("- Where should Settings live? → Modal dialog"));
+        assert!(reply.contains("Proceed with the next step via propose_task"));
+        assert!(
+            !reply.contains("PROJECT_DIRECTION.md"),
+            "ordinary decisions must not acquire roadmap persistence wording: {reply}"
+        );
+        assert!(
+            !reply.contains("### Milestone"),
+            "ordinary decisions must not acquire milestone heading wording: {reply}"
+        );
     }
 }
