@@ -7,11 +7,11 @@
 //! A card's buttons post their choice to the window through the `decision` script-message
 //! handler, which answers the agent; once answered, the card shows the choice instead of
 //! buttons that could be pressed again.
-//! The window loads the whole document into a `WKWebView` once, with
-//! `loadHTMLString:baseURL:`, so headings, bold text, and fenced code blocks in a
-//! reply arrive styled rather than as literal `#`, `**`, and backticks. Markdown is
-//! converted here in Rust; the pane carries no JS build tooling and no scripts of
-//! its own beyond scrolling the newest row into view.
+//! The window loads the shell document — the thread sidebar, this transcript column, and the
+//! composer — into its `WKWebView` once, with `loadHTMLString:baseURL:`, so headings, bold
+//! text, and fenced code blocks in a reply arrive styled rather than as literal `#`, `**`, and
+//! backticks. Markdown is converted here in Rust; the pane carries no JS build tooling and no
+//! scripts of its own beyond posting a card's answer and scrolling the newest row into view.
 //!
 //! Every row sits in `#rows` under a stable id — `r<index>-<kind>` — and [`update`]
 //! diffs the transcript against what the pane was last painted with: a later repaint
@@ -30,15 +30,16 @@ fn document_head() -> String {
     )
 }
 
-/// Everything the document carries after the rows: the card-button helper, and scrolling the
-/// newest row into view.
+/// The card-button helper the loaded document carries: a Decision Card's buttons post their
+/// whole payload to the window's `decision` handler, and the rest of the card is disabled the
+/// instant a press lands, so a second press before the next repaint cannot answer the same
+/// card twice.
 ///
-/// A card button carries its whole payload in data attributes, so this script posts a JSON
-/// object to the window's `decision` handler without building markup of its own, and
-/// disables the rest of the card the instant a press lands — a second press before the next
-/// repaint must not answer the same card twice.
-const DOCUMENT_TAIL: &str = concat!(
-    "\n<script>\nfunction decide(button) {\n",
+/// The window's shell document carries this helper too — its transcript column holds these same
+/// rows, whose buttons post the same way — so both documents share one copy of it rather than
+/// two that can drift apart.
+pub const CARD_SCRIPT: &str = concat!(
+    "function decide(button) {\n",
     "  if (button.disabled) return;\n",
     "  var data = button.dataset;\n",
     "  var payload = { kind: data.kind, choice: data.choice };\n",
@@ -50,8 +51,15 @@ const DOCUMENT_TAIL: &str = concat!(
     "  var card = button.closest('.card');\n",
     "  if (card) card.querySelectorAll('button').forEach(function (other) { other.disabled = true; });\n",
     "}\n",
-    "window.scrollTo(0, document.body.scrollHeight)\n",
-    "</script>\n</body>\n</html>\n");
+);
+
+/// Everything the document carries after the rows: the card-button helper, and scrolling the
+/// newest row into view.
+fn document_tail() -> String {
+    format!(
+        "\n<script>\n{CARD_SCRIPT}window.scrollTo(0, document.body.scrollHeight)\n</script>\n</body>\n</html>\n"
+    )
+}
 /// The pane's stylesheet, in one dark palette: markdown elements get real typography, tool rows
 /// collapse into cards — a pip, name, and status header over a monospace body — and every other
 /// row gets a quiet line. Pre-wrapping keeps multi-line tool output readable without inserting
@@ -61,8 +69,10 @@ const DOCUMENT_TAIL: &str = concat!(
 /// (`NSAppearanceNameDarkAqua`), so the pane and the native widgets around it agree on one
 /// surface: a base `#14161a` page, raised `#1b1f26` panels, `#232932` fills, `#2b3038` borders,
 /// `#d7dce3` text, and `#8b949e` quiet text. `crates/gui/tests/dark_surface.rs` fails if a
-/// light-surface colour comes back.
-const STYLE: &str = concat!(
+/// light-surface colour comes back. The window's shell document carries this stylesheet ahead
+/// of its own layout rules, so the transcript's rows are styled exactly as they were in the
+/// pane that held nothing but them.
+pub const STYLE: &str = concat!(
     "body{font:13px -apple-system,system-ui,sans-serif;margin:8px;color:#d7dce3;background:#14161a;}",
     ".prompt{font-weight:600;margin:10px 0 2px;color:#eef1f5;}",
     ".config,.direction{margin:2px 0;}",
@@ -124,9 +134,19 @@ const STYLE: &str = concat!(
     ".diff-ctx{color:#d7dce3;}",
 );
 
-/// The whole transcript as one HTML document, oldest row first. The rows sit inside
-/// `#rows`, so the window can append and replace single rows without reloading it.
+/// The whole transcript as one HTML document, oldest row first: the shell document this crate
+/// feeds into, on its own for the tests that describe a document rather than a window.
 pub fn transcript_html(rows: &[Row]) -> String {
+    format!("{}{}{}", document_head(), rows_fragment(rows), document_tail())
+}
+
+/// Every row as the fragment `#rows` holds: one wrapper per row, oldest first, each under the
+/// stable id [`update`] patches it by.
+///
+/// The window's shell document carries this fragment inside its transcript column, so the rows
+/// sit in the same container the patch script appends to whether the shell loaded them whole or
+/// a later repaint grew them one at a time.
+pub fn rows_fragment(rows: &[Row]) -> String {
     let mut body = String::new();
 
     for (index, row) in rows.iter().enumerate() {
@@ -134,7 +154,7 @@ pub fn transcript_html(rows: &[Row]) -> String {
         body.push('\n');
     }
 
-    format!("{}{ROWS_OPEN}{body}</main>{}", document_head(), DOCUMENT_TAIL)
+    format!("{ROWS_OPEN}{body}</main>")
 }
 
 /// Where the rows live in the document: the container the window patches and appends to.
@@ -450,29 +470,38 @@ pub fn update(painted: &mut Painted, rows: &[Row]) -> Update {
 }
 
 /// The JavaScript one [`Update::Patch`] runs in the pane: replace the rows that changed,
-/// append the rows that arrived, and scroll to the bottom only when the operator was
-/// already there — someone reading upward mid-turn keeps their place.
+/// append the rows that arrived, and scroll to the bottom only when the operator was already
+/// there — someone reading upward mid-turn keeps their place.
 ///
 /// The appended row is built here exactly as [`row_wrapper`] builds it in the document, so
 /// the id a row is looked up by is the same either way.
+///
+/// The window scrolls the transcript column it sits in when the shell document carries one —
+/// the sidebar and the composer hold their ground while the column scrolls on its own — and
+/// falls back to the page itself for a document that is nothing but rows.
 const PATCH_SCRIPT: &str = r#"function applyPatch(update) {
   var rows = document.getElementById('rows');
+  var column = document.getElementById('transcript');
   // Decided before anything is inserted: the pane's own scroll position is the truth.
-  var atBottom = window.innerHeight + window.pageYOffset >=
-    document.documentElement.scrollHeight - 4;
+  var atBottom = column
+    ? column.scrollTop + column.clientHeight >= column.scrollHeight - 4
+    : window.innerHeight + window.pageYOffset >= document.documentElement.scrollHeight - 4;
   (update.replacements || []).forEach(function (delta) {
-    var row = rows && rows.querySelector('[data-row-id="' + delta.id + '"]');
-    if (row) row.innerHTML = delta.html;
+  var row = rows && rows.querySelector('[data-row-id="' + delta.id + '"]');
+  if (row) row.innerHTML = delta.html;
   });
   (update.appends || []).forEach(function (delta) {
-    if (!rows) return;
-    var row = document.createElement('div');
-    row.className = 'row';
-    row.setAttribute('data-row-id', delta.id);
-    row.innerHTML = delta.html;
-    rows.appendChild(row);
+  if (!rows) return;
+  var row = document.createElement('div');
+  row.className = 'row';
+  row.setAttribute('data-row-id', delta.id);
+  row.innerHTML = delta.html;
+  rows.appendChild(row);
   });
-  if (atBottom) window.scrollTo(0, document.documentElement.scrollHeight);
+  if (atBottom) {
+    if (column) column.scrollTop = column.scrollHeight;
+    else window.scrollTo(0, document.documentElement.scrollHeight);
+  }
 }
 "#;
 

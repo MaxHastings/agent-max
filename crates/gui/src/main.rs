@@ -1,75 +1,72 @@
-//! The windowed GUI: a minimal AppKit window fed by the `agent-core` child process.
+//! The windowed GUI: one `WKWebView` filling the window, fed by the `agent-core` child process.
 //!
-//! A thread sidebar on the left lists every session under `.pi/sessions/`; clicking one
-//! sends `open_session`, and the agent re-opens that session's log, replays it into the
-//! conversation, and answers `session_started`, which repaints the transcript from that
-//! session's own recorded events. The window itself is a transcript — streamed assistant
-//! conversation, and tool rows — over a prompt field with Send, Auto, Cancel, Build, Maintain, and New session buttons, plus a status line
-//! for anything the agent reports outside the protocol. Assistant text is rendered as markdown:
-//! `gui::markdown` turns the rows into HTML and the window loads them into a `WKWebView` pane, so
-//! headings, bold text, and fenced code blocks arrive styled rather than as literal markers.
-//! Later repaints patch that pane instead of reloading it: `markdown::update` names only the rows
-//! that changed or arrived, so a streaming reply never disturbs a pending Decision Card, and the
-//! pane sticks to the bottom only when the operator was already there.
-//! Under the transcript sits the terminal: a line typed to the workspace shell goes out as
-//! `terminal_input`, and the rendered screen the agent reports as `terminal_output` is painted in
-//! its own `WKWebView` pane by `gui::terminal` — escaped monospace HTML, so shell output is text
-//! and never markup. A screen that did not change asks the pane for nothing.
-//! A destructive tool call is gated per call, and a task proposal is gated the same way,
-//! both as Decision Cards in the transcript rather than modal dialogs: an
-//! `approval_request` renders an Allow/Deny card and a `proposal` an Accept/Decline one.
-//! Each button posts its choice to the window through a `WKScriptMessageHandler`, which
-//! records the answer on that card and forwards it — `answer_approval` for a tool call,
-//! `start_task` for an accepted proposal, or the declined status line for a declined one.
-//! The agent is waiting on the answer either way, and the files an accepted task changed
-//! land on the status line.
-//! Maintain is the one button that needs no typing: it sends a turn asking the agent to
-//! review the workspace and surface each fix through that same proposal tool.
-//! Auto runs that loop without the presses: it sends the same planning turn and sets the auto
+//! The window is a single full-surface web view loading one embedded shell document
+//! ([`shell_document`]): a thread sidebar on the left, the transcript column in the middle, and
+//! the composer row along the bottom. No native button, field, or label sits in it any more —
+//! every control in the shell posts its action back through the same `WKScriptMessageHandler`
+//! the Decision Cards already used, and the delegate turns that one message into the same
+//! protocol requests it always sent (`start_turn`, `cancel`, `new_session`, `open_session`,
+//! `answer_approval`, `start_task`).
+//!
+//! A thread sidebar entry re-opens that session: the agent re-opens its log, replays it into the
+//! conversation, and answers `session_started`, which repaints the transcript column from that
+//! session's own recorded events. The transcript column is what `gui::markdown` renders —
+//! streamed assistant text as markdown, tool rows as collapsible cards, diffs as tinted review
+//! blocks, and each gated call or proposal as its own Decision Card — loaded into the shell once
+//! and patched row by row afterwards, so a streaming reply never disturbs a pending card.
+//!
+//! A destructive tool call is gated per call, and a task proposal is gated the same way, both as
+//! Decision Cards in the transcript rather than modal dialogs: an `approval_request` renders an
+//! Allow/Deny card and a `proposal` an Accept/Decline one. Each button posts its choice through
+//! the handler, which records the answer on that card and forwards it — `answer_approval` for a
+//! tool call, `start_task` for an accepted proposal, or the declined status line for a declined
+//! one. The agent is waiting on the answer either way, and the files an accepted task changed
+//! land on the status line the composer row carries.
+//!
+//! Build is one turn framed as a plan against the saved direction, Maintain is one turn framed as
+//! a workspace review, and Auto runs the planning loop without the presses: it sets the auto
 //! flag, so `drain_updates` accepts every proposal and allows every gated call on its own — the
-//! window standing in for the operator — until a failed turn, a cancelled turn, a Cancel press,
-//! a session switch, or a workspace switch clears the flag.
+//! window standing in for the operator — until a failed turn, a cancelled turn, a Cancel press, a
+//! session switch, or a workspace switch clears the flag.
+//!
 //! Open Workspace… takes on another directory: a directory-only `NSOpenPanel` pick shuts the
 //! current child down, respawns it with that directory as its working directory, and clears the
-//! transcript, the thread sidebar, and the direction and provider-settings fields, so the window
-//! shows what that workspace holds rather than what the last one did.
-//! The provider settings live behind Settings…: a button beside Save direction opens a modal
-//! window holding this workspace's endpoint and model, and its Save sends the very same
-//! `set_settings` request the agent writes into `.pi/settings.json`, while Cancel leaves both
-//! alone. Nothing provider-shaped sits inline in the main window any more.
-//! The whole window is dark: the app's appearance is forced to `NSAppearanceNameDarkAqua` at
-//! launch, and `markdown` and `terminal` paint their panes in the same dark palette, so the native
-//! chrome, the transcript, and the terminal read as one surface on a light-mode Mac too.
+//! transcript, the thread listing, and the provider-settings fields, so the shell shows what that
+//! workspace holds rather than what the last one did. The provider settings stay in their modal,
+//! opened from the sidebar by `Settings…`: its Save sends the same `set_settings` request the
+//! agent writes into `.pi/settings.json`, while Cancel leaves both alone.
 //!
-//! Agent events arrive from the child's stdout reader thread and are drained onto the
-//! main thread by a timer. At launch the transcript is
-//! repainted from the most recent `.pi/sessions/<id>/events.ndjson`, the same
-//! log `agent-core` resumes from, so a relaunch continues the prior chat.
-
+//! The whole window is dark: the app's appearance is forced to `NSAppearanceNameDarkAqua` at
+//! launch, and the shell's stylesheet — the transcript's rows plus its own three columns — is one
+//! palette, so there is a single dark surface with no native chrome left to disagree with it.
+//!
+//! Agent events arrive from the child's stdout reader thread and are drained onto the main thread
+//! by a timer. At launch the transcript is repainted from the most recent `.pi/sessions/<id>/events.ndjson`,
+//! the same log `agent-core` resumes from, so a relaunch continues the prior chat.
+//!
 use std::cell::OnceCell;
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver, TryRecvError};
 
 use objc2::rc::Retained;
-use objc2::runtime::{AnyObject, ProtocolObject};
+use objc2::runtime::{AnyObject, ProtocolObject, Sel};
 use objc2::{define_class, msg_send, sel, DefinedClass, MainThreadOnly};
 use objc2_app_kit::{
     NSAppearance, NSApplication, NSApplicationActivationPolicy, NSApplicationDelegate,
     NSAppearanceNameDarkAqua, NSAutoresizingMaskOptions, NSBackingStoreType, NSButton,
     NSModalResponse, NSModalResponseCancel, NSModalResponseOK, NSOpenPanel, NSTextField, NSWindow,
-    NSWindowDelegate,
-    NSWindowStyleMask,
+    NSWindowDelegate, NSWindowStyleMask,
+};
+use objc2_foundation::{
+    ns_string, MainThreadMarker, NSNotification, NSObject, NSObjectProtocol, NSPoint, NSRect,
+    NSString, NSSize, NSTimer,
 };
 use objc2_web_kit::{
     WKScriptMessage, WKScriptMessageHandler, WKUserContentController, WKWebView, WKWebViewConfiguration,
 };
-use objc2_foundation::{
-    ns_string, MainThreadMarker, NSNotification, NSObject, NSObjectProtocol, NSPoint,
-    NSRect, NSString, NSSize, NSTimer,
-};
 
-use gui::{agent, auto, build, maintain, markdown, session, terminal, transcript};
+use gui::{agent, auto, build, maintain, markdown, session, transcript};
 use protocol::Event;
 
 /// How often the main thread drains agent updates off the channel.
@@ -80,12 +77,11 @@ fn main() {
 
     let app = NSApplication::sharedApplication(mtm);
 
-    // Dark end to end: the app is forced to the dark appearance rather than left to the
-    // system setting, so the native window chrome, buttons, fields, and the open panel sit on
-    // the same dark surface the transcript and terminal panes are painted in, even on a Mac
-    // set to light. Nothing here can silently fall back: AppKit defines this name, so a
-    // `None` means the appearance is unavailable and the launch stops loudly instead of
-    // showing light native widgets around dark panes.
+    // Dark end to end: the app is forced to the dark appearance rather than left to the system
+    // setting, so the open panel and the provider-settings modal sit on the same dark surface the
+    // shell is painted in, even on a Mac set to light. Nothing here can silently fall back:
+    // AppKit defines this name, so a `None` means the appearance is unavailable and the launch
+    // stops loudly instead of showing light native widgets around the dark shell.
     // SAFETY: `NSAppearanceNameDarkAqua` is an AppKit constant: it is only read here, never
     // written, and AppKit owns it for the life of the process.
     let appearance = unsafe { NSAppearance::appearanceNamed(&NSAppearanceNameDarkAqua) }
@@ -98,32 +94,30 @@ fn main() {
     app.run();
 }
 
-/// What the window shows and what the agent child has reported.
+/// What the shell shows and what the agent child has reported.
 #[derive(Debug, Default)]
 struct UiState {
     transcript: transcript::Transcript,
-    /// What the transcript pane was last painted with, so the next repaint names only the
-    /// rows that changed or arrived instead of reloading the whole document.
+    /// What the transcript column was last painted with, so the next repaint names only the rows
+    /// that changed or arrived instead of reloading the shell document.
     painted: markdown::Painted,
-    /// What the terminal pane was last given: the batch it already shows, so a screen that
-    /// did not change asks the pane for nothing.
-    terminal_painted: terminal::Painted,
-    /// The batch the shell last drew, which is what the terminal pane is caught up with on
-    /// the next repaint: kept apart from what the pane shows so a batch that arrived while
-    /// the pane was still loading is not lost.
-    terminal_batch: Option<String>,
+    /// Whether the shell document is on screen: the first repaint loads the whole document, and
+    /// every repaint after that patches it.
+    shell_loaded: bool,
+    /// The session the transcript column is showing, so the sidebar can mark it.
+    session_id: Option<String>,
     /// The agent child process, once it is up.
-    /// The workspace root the agent child was started in: the directory its session logs
-    /// and tool paths resolve against. The launch's directory, or the one an
-    /// `Open Workspace…` pick replaced it with.
+    /// The workspace root the agent child was started in: the directory its session logs and tool
+    /// paths resolve against. The launch's directory, or the one an `Open Workspace…` pick
+    /// replaced it with.
     workspace: Option<PathBuf>,
     agent: Option<agent::Agent>,
     /// The turn currently streaming, if any: what the Cancel button abandons.
     streaming_turn: Option<u64>,
-    /// Auto mode: while it is set the window answers every Decision Card itself, so a
-    /// proposal is accepted and its step runs, and a gated tool call is allowed, with no
-    /// operator press in between. A failed turn, a cancelled turn, a Cancel press, a
-    /// session switch, and a workspace switch all clear it.
+    /// Auto mode: while it is set the window answers every Decision Card itself, so a proposal is
+    /// accepted and its step runs, and a gated tool call is allowed, with no operator press in
+    /// between. A failed turn, a cancelled turn, a Cancel press, a session switch, and a
+    /// workspace switch all clear it.
     auto: bool,
     /// Agent updates waiting to be drained onto the main thread.
     updates: Option<Receiver<agent::Update>>,
@@ -136,30 +130,18 @@ struct UiState {
 struct DelegateIvars {
     state: RefCell<UiState>,
     window: OnceCell<Retained<NSWindow>>,
-    /// The transcript pane: a web view showing every row, with assistant text rendered
-    /// as markdown by `gui::markdown`.
-    transcript_view: OnceCell<Retained<WKWebView>>,
-    /// The terminal pane: a web view showing the workspace shell's rendered screen as
-    /// escaped monospace HTML, painted by `gui::terminal`.
-    terminal_view: OnceCell<Retained<WKWebView>>,
-    status_label: OnceCell<Retained<NSTextField>>,
-    prompt_field: OnceCell<Retained<NSTextField>>,
-    /// The terminal field: the line the Run button forwards to the workspace shell.
-    terminal_field: OnceCell<Retained<NSTextField>>,
-    /// The direction field: the text the Save button persists as the workspace direction.
-    direction_field: OnceCell<Retained<NSTextField>>,
-    /// The provider-settings modal: the window `Settings…` runs modally, holding this
-    /// workspace's endpoint and model. Built once at launch and kept out of the main window's
-    /// content view, so the inline provider-settings row is gone and only the way in is on screen.
+    /// The one pane: a full-window web view holding the shell document — the thread sidebar, the
+    /// transcript column, and the composer row — with every control posting back through the
+    /// script-message handler registered on its content controller.
+    shell_view: OnceCell<Retained<WKWebView>>,
+    /// The provider-settings modal: the window `Settings…` runs modally, holding this workspace's
+    /// endpoint and model. Built once at launch and kept out of the shell, so only the way in is
+    /// on screen.
     settings_window: OnceCell<Retained<NSWindow>>,
     /// The modal's base-URL field: the endpoint its Save button persists for this workspace.
     settings_base_url_field: OnceCell<Retained<NSTextField>>,
     /// The modal's model field: the model name its Save button persists for this workspace.
     settings_model_field: OnceCell<Retained<NSTextField>>,
-    cancel_button: OnceCell<Retained<NSButton>>,
-    /// The thread sidebar's buttons, one per session directory, repainted whenever
-    /// the session list changes: a new session is minted or one is re-opened.
-    session_buttons: RefCell<Vec<Retained<NSButton>>>,
     drain_timer: OnceCell<Retained<NSTimer>>,
 }
 
@@ -180,13 +162,12 @@ define_class!(
         // SAFETY: The signature is correct.
         #[unsafe(method(applicationDidFinishLaunching:))]
         fn did_finish_launching(&self, _notification: &NSNotification) {
-            // This launch's directory is the workspace the agent takes on, so the
-            // transcript replay and the thread sidebar below read it from here.
+            // This launch's directory is the workspace the agent takes on, so the transcript
+            // replay and the thread listing below read it from here.
             self.ivars().state.borrow_mut().workspace = std::env::current_dir().ok();
 
             build_window(self);
             replay_prior_session(self);
-            rebuild_session_sidebar(self);
             start_agent(self);
         }
 
@@ -211,139 +192,139 @@ define_class!(
     }
 
     impl AppDelegate {
-        /// The prompt field or the Send button fired: start a turn.
+        /// Drain the agent's updates off the channel and repaint what changed.
         // SAFETY: The signature is correct.
-        #[unsafe(method(submitPrompt:))]
-        fn submit_prompt(&self, _sender: &AnyObject) {
+        #[unsafe(method(drainUpdates:))]
+        fn drain_updates(&self, _timer: &NSTimer) {
             let ivars = self.ivars();
-            let Some(field) = ivars.prompt_field.get() else {
+            let Some(receiver) = ivars.state.borrow_mut().updates.take() else {
                 return;
             };
 
-            let prompt = field.stringValue().to_string().trim().to_string();
-            if prompt.is_empty() {
-                return;
-            }
+            let mut changed = false;
+            let mut disconnected = false;
+            // Nothing to ask about out here: every question the agent raises is answered on its
+            // own Decision Card in the transcript column, pressed by the operator.
+            loop {
+                match receiver.try_recv() {
+                    Ok(agent::Update::Event(event)) => {
+                        let mut state = ivars.state.borrow_mut();
+                        match &event {
+                            // A session switch repaints from that session's own recorded log:
+                            // re-opening a past session brings its transcript back, and a fresh
+                            // session's log holds nothing but its boundary, so the transcript
+                            // column starts from an empty one.
+                            Event::SessionStarted { session_id } => {
+                                state.transcript = transcript::Transcript::default();
+                                // The column shows a different transcript, not a grown one, so the
+                                // next repaint hands the pane every row of this session again.
+                                state.painted = markdown::Painted::default();
+                                state.streaming_turn = None;
+                                // The sidebar marks the session now on screen.
+                                state.session_id = Some(session_id.clone());
+                                // A session switch shows another conversation: nothing it proposes
+                                // belongs to this auto loop.
+                                state.auto = false;
+                                // The workspace this child works in, which is not necessarily the
+                                // directory this process was launched in.
+                                if let Some(root) = state.workspace.clone() {
+                                    session::replay_session(&root, session_id, &mut state.transcript);
+                                }
+                            }
+                            // The turn just begun is what the Cancel button abandons.
+                            Event::TurnStarted { turn_id, .. } => {
+                                state.streaming_turn = Some(*turn_id);
+                                state.transcript.apply(&event);
+                            }
+                            // Whatever ends the turn retires the Cancel button, and a turn that
+                            // failed or was abandoned ends the auto loop as well: a turn that
+                            // completed leaves the flag on, so the step it started is followed by
+                            // the next proposal the agent surfaces.
+                            Event::TurnCompleted { .. } => {
+                                state.streaming_turn = None;
+                                state.transcript.apply(&event);
+                            }
+                            Event::TurnFailed { .. } | Event::TurnCancelled { .. } => {
+                                state.streaming_turn = None;
+                                state.auto = false;
+                                state.transcript.apply(&event);
+                            }
+                            // The card the agent waits on: recorded on the transcript first, so a
+                            // repaint shows what was chosen rather than buttons that can be pressed
+                            // again, then answered.
+                            Event::ApprovalRequest { call_id, .. } => {
+                                state.transcript.apply(&event);
+                                // Auto mode answers the card itself: the call is allowed and the
+                                // agent is told, with no operator press.
+                                if state.auto && state.transcript.decide_approval(call_id, true) {
+                                    if let Some(handle) = state.agent.clone() {
+                                        handle.answer_approval(call_id, true);
+                                    }
+                                }
+                            }
+                            // The proposal the agent raised: the same card, accepted the same way
+                            // here — the window is what the Accept button would be.
+                            Event::Proposal { turn_id, title, description } => {
+                                state.transcript.apply(&event);
+                                if state.auto && state.transcript.decide_proposal(*turn_id, title, description, true) {
+                                    // Accepting runs the step in a fresh context, exactly as the
+                                    // Accept button does.
+                                    if let Some(handle) = state.agent.clone() {
+                                        handle.start_task(title, description);
+                                    }
+                                }
+                            }
+                            // The turn reported the files it changed: show them on the status line.
+                            Event::FilesChanged { files, .. } => {
+                                state.transcript.apply(&event);
+                                state.status = Some(if files.is_empty() {
+                                    "no files changed".to_string()
+                                } else {
+                                    format!("changed files: {}", files.join(", "))
+                                });
+                            }
 
-            let mut state = ivars.state.borrow_mut();
-            match state.agent.clone() {
-                Some(handle) => {
-                    handle.start_turn(&prompt);
-                    field.setStringValue(ns_string!(""));
+                            // The workspace terminal's own traffic carries nothing to paint any
+                            // more: the shell has no terminal pane, so the events fold into the
+                            // transcript, which has no row for them either.
+                            _ => state.transcript.apply(&event),
+                        }
+                        changed = true;
+                    }
+                    Ok(agent::Update::Exited(status)) => {
+                        ivars.state.borrow_mut().status = Some(format!("agent exited: {status}"));
+                        changed = true;
+                    }
+                    Ok(agent::Update::Failed(message)) => {
+                        ivars.state.borrow_mut().status = Some(message);
+                        changed = true;
+                    }
+                    Err(TryRecvError::Empty) => break,
+                    Err(TryRecvError::Disconnected) => {
+                        // The agent is gone: nothing more will arrive.
+                        disconnected = true;
+                        break;
+                    }
                 }
-                None => state.status = Some("the agent process is not running".to_string()),
             }
-            drop(state);
-            render(self);
+
+            if disconnected {
+                ivars.state.borrow_mut().updates = None;
+            } else {
+                ivars.state.borrow_mut().updates = Some(receiver);
+            }
+
+            if changed {
+                render(self);
+            }
         }
 
-        /// The Cancel button fired: abandon the turn that is streaming.
-        // SAFETY: The signature is correct.
-        #[unsafe(method(cancelTurn:))]
-        fn cancel_turn(&self, _sender: &AnyObject) {
-            let ivars = self.ivars();
-            let mut state = ivars.state.borrow_mut();
-            match state.agent.clone() {
-                Some(handle) => match state.streaming_turn {
-                    // Cancelling is the operator taking the wheel back: the window stops
-                    // answering cards on its own from here on.
-                    Some(turn_id) => {
-                        state.auto = false;
-                        handle.cancel(turn_id);
-                    },
-                    None => state.status = Some("no turn is running".to_string()),
-                },
-                None => state.status = Some("the agent process is not running".to_string()),
-            }
-            drop(state);
-            render(self);
-        }
-        /// The Build button fired: start one turn framed as a plan against the saved direction.
-        //
-        // The agent is asked to read `.pi/direction.md` and to surface each next step
-        // through the `propose_task` tool rather than building anything itself, so the
-        // flow ends in the same Accept/Decline card every other proposal raises: Accept
-        // runs the accepted step in a fresh context, and the files that turn changed land
-        // on the status line.
-        // SAFETY: The delegate implements `buildWorkspace:`.
-        #[unsafe(method(buildWorkspace:))]
-        fn build_workspace(&self, _sender: &AnyObject) {
-            let ivars = self.ivars();
-            let mut state = ivars.state.borrow_mut();
-            match state.agent.clone() {
-                Some(handle) => handle.start_turn(&build::prompt()),
-                None => state.status = Some("the agent process is not running".to_string()),
-            }
-            drop(state);
-            render(self);
-        }
-
-        /// The Maintain button fired: start one turn framed as a workspace review.
-        //
-        // The agent is asked to look for defects and to surface each fix through the
-        // `propose_task` tool rather than editing anything itself, so the flow ends in
-        // the same Accept/Decline card every other proposal raises: Accept runs the
-        // accepted fix in a fresh context, and the files that turn changed land on the
-        // status line.
-        // SAFETY: The signature is correct.
-        #[unsafe(method(maintainWorkspace:))]
-        fn maintain_workspace(&self, _sender: &AnyObject) {
-            let ivars = self.ivars();
-            let mut state = ivars.state.borrow_mut();
-            match state.agent.clone() {
-                Some(handle) => handle.start_turn(&maintain::prompt()),
-                None => state.status = Some("the agent process is not running".to_string()),
-            }
-            drop(state);
-            render(self);
-        }
-
-        /// The Auto button fired: start one auto-framed turn and let the window answer
-        // its cards.
-        //
-        // The turn is framed like the Build turn — plan the next step against the saved
-        // direction and surface it through `propose_task` — but pressing Auto also sets the
-        // auto flag, so `drain_updates` accepts the proposal and answers every gated call
-        // itself, with no operator press in between. The flag is cleared by a failed turn,
-        // a cancelled turn, a Cancel press, a session switch, or a workspace switch.
-        // SAFETY: The delegate implements `autoFlow:`.
-        #[unsafe(method(autoFlow:))]
-        fn auto_turn(&self, _sender: &AnyObject) {
-            let ivars = self.ivars();
-            let mut state = ivars.state.borrow_mut();
-            match state.agent.clone() {
-                Some(handle) => {
-                    state.auto = true;
-                    handle.start_turn(&auto::prompt());
-                }
-                None => state.status = Some("the agent process is not running".to_string()),
-            }
-            drop(state);
-            render(self);
-        }
-
-        /// The New session button fired: the agent closes the session log this
-        /// launch was appending to, mints a fresh one, and reports it back as
-        /// `session_started`, which clears the transcript.
-        // SAFETY: The signature is correct.
-        #[unsafe(method(newSession:))]
-        fn new_session(&self, _sender: &AnyObject) {
-            let ivars = self.ivars();
-            let mut state = ivars.state.borrow_mut();
-            match state.agent.clone() {
-                Some(handle) => handle.new_session(),
-                None => state.status = Some("the agent process is not running".to_string()),
-            }
-            drop(state);
-            render(self);
-        }
-
-        /// The Open workspace… button fired: pick a directory and take it on.
+        /// The sidebar's Open Workspace… press: pick a directory and take it on.
         ///
-        /// The panel offers directories only. The pick replaces the workspace this agent
-        /// works in: `switch_workspace` shuts the current child down, respawns it in the
-        /// chosen directory, and clears what the old workspace was showing. Anything but an
-        /// explicit OK leaves the current workspace untouched.
+        /// The panel offers directories only. The pick replaces the workspace this agent works in:
+        /// `switch_workspace` shuts the current child down, respawns it in the chosen directory,
+        /// and clears what the old workspace was showing. Anything but an explicit OK leaves the
+        /// current workspace untouched.
         // SAFETY: The delegate implements `openWorkspace:`.
         #[unsafe(method(openWorkspace:))]
         fn open_workspace(&self, _sender: &AnyObject) {
@@ -355,10 +336,9 @@ define_class!(
             panel.setCanChooseFiles(false);
             panel.setAllowsMultipleSelection(false);
 
-            // The panel runs modally, so the operator's answer arrives before the
-            // choice is acted on: anything but an explicit OK leaves things alone.
-            // `runModal` is declared on `NSSavePanel`, which `NSOpenPanel` inherits: the
-            // message goes to the panel either way.
+            // The panel runs modally, so the operator's answer arrives before the choice is acted
+            // on: anything but an explicit OK leaves things alone. `runModal` is declared on
+            // `NSSavePanel`, which `NSOpenPanel` inherits: the message goes to the panel either way.
             let response: NSModalResponse = unsafe { msg_send![&*panel, runModal] };
             if response != NSModalResponseOK {
                 return;
@@ -377,68 +357,11 @@ define_class!(
             switch_workspace(self, &PathBuf::from(path.to_string()));
         }
 
-        /// A thread-sidebar button fired: re-open that session. The agent closes the log
-        /// it is appending to, re-opens the chosen session's log, replays its recorded events
-        /// into its conversation history, and answers with `session_started` naming that
-        /// session, which repaints the transcript from that session's own log.
-        // SAFETY: The delegate implements `openSession:`.
-        #[unsafe(method(openSession:))]
-        fn open_session(&self, sender: &AnyObject) {
-            let ivars = self.ivars();
-
-            // The sender is the sidebar button that fired this action, and its title
-            // is the session id it was created with.
-            let Some(button) = sender.downcast_ref::<NSButton>() else {
-                return;
-            };
-            let session_id = button.title().to_string();
-            if session_id.is_empty() {
-                return;
-            }
-
-            let mut state = ivars.state.borrow_mut();
-            match state.agent.clone() {
-                Some(handle) => handle.open_session(&session_id),
-                None => state.status = Some("the agent process is not running".to_string()),
-            }
-            drop(state);
-            render(self);
-        }
-
-        /// The Save direction button fired: persist the direction field's text as the
-        /// workspace direction. The agent writes `.pi/direction.md` and reports the saved
-        /// direction back as `direction`, which lands on the transcript's direction row;
-        /// every later turn's system prompt carries it.
-        // SAFETY: The signature is correct.
-        #[unsafe(method(saveDirection:))]
-        fn save_direction(&self, _sender: &AnyObject) {
-            let ivars = self.ivars();
-            let Some(field) = ivars.direction_field.get() else {
-                return;
-            };
-
-            let text = field.stringValue().to_string().trim().to_string();
-            if text.is_empty() {
-                return;
-            }
-
-            let mut state = ivars.state.borrow_mut();
-            match state.agent.clone() {
-                Some(handle) => {
-                    handle.set_direction(&text);
-                    field.setStringValue(ns_string!(""));
-                }
-                None => state.status = Some("the agent process is not running".to_string()),
-            }
-            drop(state);
-            render(self);
-        }
-
-        /// The Settings… button fired: open the provider-settings modal.
-        //
-        // The modal runs on the main thread's modal loop, so the operator answers it before
-        // anything else happens: Save persists the pair and ends the session with OK, Cancel ends
-        // it with Cancel and leaves both settings as they were.
+        /// The sidebar's Settings… press: open the provider-settings modal.
+        ///
+        /// The modal runs on the main thread's modal loop, so the operator answers it before
+        /// anything else happens: Save persists the pair and ends the session with OK, Cancel ends
+        /// it with Cancel and leaves both settings as they were.
         // SAFETY: The delegate implements `openSettings:`.
         #[unsafe(method(openSettings:))]
         fn open_settings(&self, _sender: &AnyObject) {
@@ -450,9 +373,9 @@ define_class!(
             // The modal loop runs here: this returns only once the operator answered it.
             let response: NSModalResponse = NSApplication::sharedApplication(self.mtm()).runModalForWindow(window);
 
-            // A saved pair comes back from the agent as `config`, which repaints the provider row;
-            // a cancelled one changes nothing, so the status line says so rather than leaving the
-            // operator wondering whether the modal did anything.
+            // A saved pair comes back from the agent as `config`, which repaints the transcript's
+            // provider row; a cancelled one changes nothing, so the status line says so rather
+            // than leaving the operator wondering whether the modal did anything.
             if response == NSModalResponseCancel {
                 ivars.state.borrow_mut().status = Some("provider settings unchanged".to_string());
             }
@@ -466,13 +389,12 @@ define_class!(
             close_modal(self, NSModalResponseCancel);
         }
 
-        /// The Save button in the provider-settings modal: persist its base-URL and model fields
-        /// as this workspace's provider, then close the modal.
-        //
-        // The agent writes `.pi/settings.json`, resolves them again, and reports what it settled
-        // on as `config`, which lands on the transcript's provider row; every later turn drives
-        // those settings. A field left blank is left to the environment, so this sends exactly the
-        // `set_settings` request the inline row used to send.
+        /// The Save button in the provider-settings modal: persist its base-URL and model fields as
+        /// this workspace's provider, then close the modal.
+        ///
+        /// The agent writes `.pi/settings.json`, resolves them again, and reports what it settled on
+        /// as `config`, which lands on the transcript's provider row; every later turn drives those
+        /// settings. A field left blank is left to the environment.
         // SAFETY: The delegate implements `saveSettings:`.
         #[unsafe(method(saveSettings:))]
         fn save_settings(&self, _sender: &AnyObject) {
@@ -504,186 +426,6 @@ define_class!(
             close_modal(self, NSModalResponseOK);
             render(self);
         }
-
-        /// The terminal field or its Run button fired: send the typed line to the workspace
-        /// shell. The agent spawns the shell on the first line, announced by
-        /// `terminal_started`, and every batch it draws comes back as `terminal_output`, which
-        /// the terminal pane paints. The line is sent with its newline, since a shell runs a
-        /// command only once its stdin sees one.
-        // SAFETY: The signature is correct.
-        #[unsafe(method(sendTerminalInput:))]
-        fn send_terminal_input(&self, _sender: &AnyObject) {
-            let ivars = self.ivars();
-            let Some(field) = ivars.terminal_field.get() else {
-                return;
-            };
-
-            // The line exactly as typed: trailing spaces matter to a shell, so only the
-            // missing newline is added.
-            let line = field.stringValue().to_string();
-            if line.is_empty() {
-                return;
-            }
-            let line = if line.ends_with('\n') { line } else { format!("{line}\n") };
-
-            let mut state = ivars.state.borrow_mut();
-            match state.agent.clone() {
-                Some(handle) => {
-                    handle.terminal_input(&line);
-                    field.setStringValue(ns_string!(""));
-                }
-                None => state.status = Some("the agent process is not running".to_string()),
-            }
-            drop(state);
-            render(self);
-        }
-
-        /// Drain the agent's updates off the channel and repaint what changed.
-        // SAFETY: The signature is correct.
-        #[unsafe(method(drainUpdates:))]
-        fn drain_updates(&self, _timer: &NSTimer) {
-            let ivars = self.ivars();
-            let Some(receiver) = ivars.state.borrow_mut().updates.take() else {
-                return;
-            };
-
-            let mut changed = false;
-            let mut disconnected = false;
-            // Nothing to ask about out here: every question the agent raises is answered
-            // on its own Decision Card in the transcript, pressed by the operator.
-            // Whether a session switch happened and the sidebar must be repainted.
-            let mut session_changed = false;
-            loop {
-                match receiver.try_recv() {
-                    Ok(agent::Update::Event(event)) => {
-                        let mut state = ivars.state.borrow_mut();
-                        match &event {
-                            // A session switch repaints from that session's own recorded log:
-                            // re-opening a past session brings its transcript back, and a
-                            // fresh session's log holds nothing but its boundary, so the
-                            // transcript starts from an empty one.
-                            Event::SessionStarted { session_id } => {
-                                state.transcript = transcript::Transcript::default();
-                                // A switch shows a different transcript, not a grown one: the pane is
-                                // loaded from scratch, which is also what scrolls it to its newest row.
-                                state.painted = markdown::Painted::default();
-                                state.streaming_turn = None;
-                                // A session switch shows another conversation: nothing it
-                                // proposes belongs to this auto loop.
-                                state.auto = false;
-                                // The workspace this child works in, which is not necessarily the
-                                // directory this process was launched in.
-                                if let Some(root) = state.workspace.clone() {
-                                    session::replay_session(&root, session_id, &mut state.transcript);
-                                }
-                                session_changed = true;
-                            }
-                            // The turn just begun is what the Cancel button abandons.
-                            Event::TurnStarted { turn_id, .. } => {
-                                state.streaming_turn = Some(*turn_id);
-                                state.transcript.apply(&event);
-                            }
-                            // Whatever ends the turn retires the Cancel button, and a turn
-                            // that failed or was abandoned ends the auto loop as well: a turn
-                            // that completed leaves the flag on, so the step it started is
-                            // followed by the next proposal the agent surfaces.
-                            Event::TurnCompleted { .. } => {
-                                state.streaming_turn = None;
-                                state.transcript.apply(&event);
-                            }
-                            Event::TurnFailed { .. } | Event::TurnCancelled { .. } => {
-                                state.streaming_turn = None;
-                                state.auto = false;
-                                state.transcript.apply(&event);
-                            }
-                            // The card the agent waits on: recorded on the transcript first, so
-                            // a repaint shows what was chosen rather than buttons that can be
-                            // pressed again, then answered.
-                            Event::ApprovalRequest { call_id, .. } => {
-                                state.transcript.apply(&event);
-                                // Auto mode answers the card itself: the call is allowed and
-                                // the agent is told, with no operator press.
-                                if state.auto && state.transcript.decide_approval(call_id, true) {
-                                    if let Some(handle) = state.agent.clone() {
-                                        handle.answer_approval(call_id, true);
-                                    }
-                                }
-                            }
-                            // The proposal the agent raised: the same card, accepted the same
-                            // way here — the window is what the Accept button would be.
-                            Event::Proposal { turn_id, title, description } => {
-                                state.transcript.apply(&event);
-                                if state.auto && state.transcript.decide_proposal(*turn_id, title, description, true) {
-                                    // Accepting runs the step in a fresh context, exactly as
-                                    // the Accept button does.
-                                    if let Some(handle) = state.agent.clone() {
-                                        handle.start_task(title, description);
-                                    }
-                                }
-                            }
-                            // A destructive tool waits on its Allow/Deny card, and the
-                            // proposal on its Accept/Decline one: both fold into the
-                            // transcript, which is where the operator answers them.
-                            // The turn reported the files it changed: show them as status.
-                            Event::FilesChanged { files, .. } => {
-                                state.transcript.apply(&event);
-                                state.status = Some(if files.is_empty() {
-                                    "no files changed".to_string()
-                                } else {
-                                    format!("changed files: {}", files.join(", "))
-                                });
-                            }
-
-                            // The workspace terminal's own traffic: the shell is running,
-                            // its rendered screen has changed, or it is gone. None of these
-                            // are transcript rows — the screen belongs to the terminal pane,
-                            // which `render` catches up with from `state.terminal_batch`.
-                            Event::TerminalStarted => {
-                                state.status = Some("terminal started".to_string());
-                            }
-                            Event::TerminalOutput { text } => {
-                                state.terminal_batch = Some(text.clone());
-                            }
-                            Event::TerminalExited { code } => {
-                                state.status = Some(format!("terminal exited ({code})"));
-                            }
-
-                            _ => state.transcript.apply(&event),
-                        }
-                        changed = true;
-                    }
-                    Ok(agent::Update::Exited(status)) => {
-                        ivars.state.borrow_mut().status = Some(format!("agent exited: {status}"));
-                        changed = true;
-                    }
-                    Ok(agent::Update::Failed(message)) => {
-                        ivars.state.borrow_mut().status = Some(message);
-                        changed = true;
-                    }
-                    Err(TryRecvError::Empty) => break,
-                    Err(TryRecvError::Disconnected) => {
-                        // The agent is gone: nothing more will arrive.
-                        disconnected = true;
-                        break;
-                    }
-                }
-            }
-
-            if disconnected {
-                ivars.state.borrow_mut().updates = None;
-            } else {
-                ivars.state.borrow_mut().updates = Some(receiver);
-            }
-
-            if changed {
-                render(self);
-            }
-
-            // The session list changed: repaint the thread sidebar.
-            if session_changed {
-                rebuild_session_sidebar(self);
-            }
-        }
     }
 );
 
@@ -692,6 +434,130 @@ impl AppDelegate {
         let this = Self::alloc(mtm).set_ivars(DelegateIvars::default());
         // SAFETY: The signature of `NSObject`'s `init` method is correct.
         unsafe { msg_send![super(this), init] }
+    }
+
+    /// The composer's Send press: start a turn with the typed prompt.
+    fn submit_prompt(&self, prompt: &str) {
+        let prompt = prompt.trim();
+        if prompt.is_empty() {
+            return;
+        }
+
+        let mut state = self.ivars().state.borrow_mut();
+        match state.agent.clone() {
+            Some(handle) => handle.start_turn(prompt),
+            None => state.status = Some("the agent process is not running".to_string()),
+        }
+        drop(state);
+        render(self);
+    }
+
+    /// The composer's Cancel press: abandon the turn that is streaming.
+    fn cancel_turn(&self) {
+        let mut state = self.ivars().state.borrow_mut();
+        match state.agent.clone() {
+            Some(handle) => match state.streaming_turn {
+                // Cancelling is the operator taking the wheel back: the window stops answering
+                // cards on its own from here on.
+                Some(turn_id) => {
+                    state.auto = false;
+                    handle.cancel(turn_id);
+                }
+                None => state.status = Some("no turn is running".to_string()),
+            },
+            None => state.status = Some("the agent process is not running".to_string()),
+        }
+        drop(state);
+        render(self);
+    }
+
+    /// The composer's Build press: start one turn framed as a plan against the saved direction.
+    ///
+    /// The agent is asked to read `.pi/direction.md` and to surface each next step through the
+    /// `propose_task` tool rather than building anything itself, so the flow ends in the same
+    /// Accept/Decline card every other proposal raises.
+    fn build_turn(&self) {
+        let mut state = self.ivars().state.borrow_mut();
+        match state.agent.clone() {
+            Some(handle) => handle.start_turn(&build::prompt()),
+            None => state.status = Some("the agent process is not running".to_string()),
+        }
+        drop(state);
+        render(self);
+    }
+
+    /// The composer's Maintain press: start one turn framed as a workspace review.
+    fn maintain_turn(&self) {
+        let mut state = self.ivars().state.borrow_mut();
+        match state.agent.clone() {
+            Some(handle) => handle.start_turn(&maintain::prompt()),
+            None => state.status = Some("the agent process is not running".to_string()),
+        }
+        drop(state);
+        render(self);
+    }
+
+    /// The composer's Auto press: start one auto-framed turn and let the window answer its cards.
+    fn auto_turn(&self) {
+        let mut state = self.ivars().state.borrow_mut();
+        match state.agent.clone() {
+            Some(handle) => {
+                state.auto = true;
+                handle.start_turn(&auto::prompt());
+            }
+            None => state.status = Some("the agent process is not running".to_string()),
+        }
+        drop(state);
+        render(self);
+    }
+
+    /// The sidebar's New session press: the agent closes the log this launch was appending to,
+    /// mints a fresh one, and reports it back as `session_started`.
+    fn start_new_session(&self) {
+        let mut state = self.ivars().state.borrow_mut();
+        match state.agent.clone() {
+            Some(handle) => handle.new_session(),
+            None => state.status = Some("the agent process is not running".to_string()),
+        }
+        drop(state);
+        render(self);
+    }
+
+    /// A thread-sidebar entry was pressed: re-open that session. The agent closes the log it is
+    /// appending to, re-opens the chosen session's log, replays its recorded events into its
+    /// conversation history, and answers with `session_started` naming that session.
+    fn open_session(&self, session_id: &str) {
+        if session_id.is_empty() {
+            return;
+        }
+
+        let mut state = self.ivars().state.borrow_mut();
+        match state.agent.clone() {
+            Some(handle) => handle.open_session(session_id),
+            None => state.status = Some("the agent process is not running".to_string()),
+        }
+        drop(state);
+        render(self);
+    }
+
+    /// Put one action on the main run loop to run after the pane's message dispatch returns.
+    ///
+    /// The sidebar's press arrives inside the pane's own script-message dispatch. Running an open
+    /// panel or a modal window from there would nest a run loop inside a JavaScript callback, so
+    /// those two are queued instead: a one-shot timer is what queues them, and the run loop keeps
+    /// it until it fires and drops it afterwards.
+    fn defer(&self, selector: Sel) {
+        // SAFETY: The signature is correct, `self` implements the selector's class, and a timer
+        // scheduled on the current run loop is retained by that run loop until it fires.
+        unsafe {
+            NSTimer::scheduledTimerWithTimeInterval_target_selector_userInfo_repeats(
+                0.0,
+                self,
+                selector,
+                None,
+                false,
+            );
+        }
     }
 }
 
@@ -704,20 +570,19 @@ unsafe impl WKScriptMessageHandler for AppDelegate {
         _controller: &WKUserContentController,
         message: &WKScriptMessage,
     ) {
-        answer_decision_card(self, message);
+        answer_shell_message(self, message);
     }
 }
 
-/// The name the pane's Decision Card buttons post to: `window.webkit.messageHandlers.<name>`.
+/// The name the pane posts to: `window.webkit.messageHandlers.<name>`.
 const DECISION_HANDLER: &str = "decision";
 
-/// One Decision Card button fired: record the operator's answer on that card, then forward
-/// it to the agent the card is gating.
+/// One message from the shell: a Decision Card's answer, or a sidebar or composer action.
 ///
-/// A card that is no longer pending — already answered, or one this transcript never showed —
-/// is left alone, so a second press cannot start a second turn or answer a tool call twice.
-fn answer_decision_card(delegate: &AppDelegate, message: &WKScriptMessage) {
-    // The pane posts one JSON object as a string.
+/// The pane posts one JSON object as a string, tagged with `kind`. Cards answer the agent the call
+/// or proposal was gating; every other kind is one of the shell's own controls, and each one sends
+/// the same protocol request the native button that used to sit in the window sent.
+fn answer_shell_message(delegate: &AppDelegate, message: &WKScriptMessage) {
     // SAFETY: The message body is an object this process posted from the pane's own page.
     let Ok(body) = unsafe { message.body() }.downcast::<NSString>() else {
         return;
@@ -727,17 +592,17 @@ fn answer_decision_card(delegate: &AppDelegate, message: &WKScriptMessage) {
     };
 
     let field = |name: &str| value.get(name).and_then(|value| value.as_str()).unwrap_or_default().to_string();
-    let choice = field("choice");
+    let kind = field("kind");
     let ivars = delegate.ivars();
 
-    match field("kind").as_str() {
+    match kind.as_str() {
         "proposal" => {
             let turn_id = value.get("turn_id").and_then(|turn_id| turn_id.as_u64()).unwrap_or_default();
             let (title, description) = (field("title"), field("description"));
-            let accepted = choice == "accept";
+            let accepted = field("choice") == "accept";
 
-            // The card records the answer before the agent is told, so a repaint cannot
-            // hand the operator the same buttons again.
+            // The card records the answer before the agent is told, so a repaint cannot hand the
+            // operator the same buttons again.
             if !ivars.state.borrow_mut().transcript.decide_proposal(turn_id, &title, &description, accepted) {
                 return;
             }
@@ -752,7 +617,7 @@ fn answer_decision_card(delegate: &AppDelegate, message: &WKScriptMessage) {
         }
         "approval" => {
             let call_id = field("call_id");
-            let allowed = choice == "allow";
+            let allowed = field("choice") == "allow";
 
             if !ivars.state.borrow_mut().transcript.decide_approval(&call_id, allowed) {
                 return;
@@ -762,12 +627,210 @@ fn answer_decision_card(delegate: &AppDelegate, message: &WKScriptMessage) {
                 handle.answer_approval(&call_id, allowed);
             }
         }
+        "submit" => delegate.submit_prompt(&field("text")),
+        "cancel" => delegate.cancel_turn(),
+        "build" => delegate.build_turn(),
+        "maintain" => delegate.maintain_turn(),
+        "auto" => delegate.auto_turn(),
+        "new_session" => delegate.start_new_session(),
+        "session" => delegate.open_session(&field("session_id")),
+        // Both of these run a modal panel or window, so they are queued on the run loop rather
+        // than run inside the pane's own message dispatch.
+        "open_workspace" => delegate.defer(sel!(openWorkspace:)),
+        "settings" => delegate.defer(sel!(openSettings:)),
         _ => return,
     }
 
     render(delegate);
 }
-/// Build the window and its widgets, then show it.
+
+/// The shell's own stylesheet: the three columns, the sidebar's buttons, and the composer row.
+///
+/// `markdown::STYLE` comes first in the document and this second, so the shell's page rules win
+/// where they overlap and the transcript's rows keep exactly the typography they were painted in
+/// before. Every colour here is one of the transcript's dark values, so the sidebar, the column,
+/// and the composer read as one surface.
+const LAYOUT: &str = concat!(
+    "html,body{height:100%;}",
+    "body{margin:0;overflow:hidden;}",
+    "#shell{display:flex;height:100vh;}",
+    // The sidebar is one column of the row; the transcript column sits over the composer row
+    // inside the column beside it, so the composer is a bottom row and not a third column.
+    "#main{flex:1;min-width:0;display:flex;flex-direction:column;}",
+    "#sidebar{width:212px;flex-shrink:0;display:flex;flex-direction:column;gap:6px;padding:10px;",
+        "background:#16191f;border-right:1px solid #2b3038;overflow-y:auto;}",
+    ".brand{margin:0 0 4px;font-weight:600;color:#eef1f5;}",
+    ".side-heading{margin:10px 0 2px;font-size:11px;letter-spacing:0.06em;text-transform:uppercase;color:#8b949e;}",
+    ".side-button,.thread{font:12px -apple-system,system-ui,sans-serif;text-align:left;padding:6px 10px;",
+        "border-radius:6px;border:1px solid #2b3038;background:#1b1f26;color:#d7dce3;cursor:pointer;}",
+    ".side-button:hover,.thread:hover{background:#232932;}",
+    ".thread{display:block;width:100%;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;",
+        "font-size:11px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}",
+    ".thread.active{border-color:#39414c;background:#232932;color:#eef1f5;}",
+    "#transcript{flex:1;min-width:0;overflow-y:auto;padding:8px 16px;}",
+    "#composer{flex-shrink:0;padding:8px 16px 12px;background:#16191f;border-top:1px solid #2b3038;}",
+    "#status{margin:0 0 6px;min-height:15px;font-size:12px;color:#8b949e;}",
+    ".composer-row{display:flex;gap:8px;align-items:flex-end;}",
+    "#prompt{flex:1;font:13px -apple-system,system-ui,sans-serif;padding:8px 10px;line-height:1.4;",
+        "border-radius:8px;border:1px solid #2b3038;background:#1b1f26;color:#d7dce3;resize:none;outline:none;}",
+    ".composer-buttons{display:flex;gap:6px;}",
+    ".composer-button{font:12px -apple-system,system-ui,sans-serif;padding:6px 12px;border-radius:6px;",
+        "border:1px solid #39414c;background:#232932;color:#d7dce3;cursor:pointer;}",
+    ".composer-button:hover{background:#2c333d;}",
+    ".composer-button:disabled{opacity:0.45;cursor:default;}",
+    ".composer-button[data-action=submit]{border-color:#3fb950;color:#3fb950;font-weight:600;}",
+    ".composer-button[data-action=auto].active{border-color:#3fb950;color:#3fb950;}",
+);
+
+/// The shell's own script: the one posting path, what a press sends, and the column's scroll.
+///
+/// Every control in the document carries a `data-action`, so one function posts every press to the
+/// window as the same JSON object a Decision Card posts — no button is wired to anything native.
+/// Return in the composer sends the turn, Shift+Return leaves a newline in the prompt.
+const SHELL_SCRIPT: &str = r#"
+function post(payload) {
+  window.webkit.messageHandlers.decision.postMessage(JSON.stringify(payload));
+}
+function act(button) {
+  if (button.disabled) return;
+  var action = button.dataset.action;
+  if (action === 'submit') {
+    var prompt = document.getElementById('prompt');
+    var text = prompt ? prompt.value : '';
+    if (!text.trim()) return;
+    post({ kind: 'submit', text: text });
+    prompt.value = '';
+    return;
+  }
+  var payload = { kind: action };
+  if (button.dataset.session) payload.session_id = button.dataset.session;
+  post(payload);
+}
+function applyShell(update) {
+  var threads = document.getElementById('threads');
+  if (threads && update.threads !== undefined) threads.innerHTML = update.threads;
+  var status = document.getElementById('status');
+  if (status && update.status !== undefined) status.textContent = update.status;
+  var cancel = document.querySelector('[data-action="cancel"]');
+  if (cancel) cancel.disabled = !update.streaming;
+  var auto = document.querySelector('[data-action="auto"]');
+  if (auto) auto.classList.toggle('active', !!update.auto);
+  document.querySelectorAll('.thread').forEach(function (button) {
+    button.classList.toggle('active', update.current !== undefined && button.dataset.session === update.current);
+  });
+  if (update.rows !== undefined) {
+    var rows = document.getElementById('rows');
+    if (rows) rows.innerHTML = update.rows;
+    var column = document.getElementById('transcript');
+    if (column) column.scrollTop = column.scrollHeight;
+  }
+}
+document.addEventListener('keydown', function (event) {
+  if (event.key !== 'Enter' || event.shiftKey) return;
+  if (!event.target || event.target.id !== 'prompt') return;
+  event.preventDefault();
+  act(document.querySelector('[data-action="submit"]'));
+});
+var column = document.getElementById('transcript');
+if (column) column.scrollTop = column.scrollHeight;
+"#;
+
+/// Everything the document carries after the shell: the card-button helper the transcript's rows
+/// share with `gui::markdown`, and the shell's own script.
+fn shell_tail() -> String {
+    format!("\n<script>\n{}{}\n</script>\n</body>\n</html>\n", markdown::CARD_SCRIPT, SHELL_SCRIPT)
+}
+
+/// The whole window as one HTML document: the thread sidebar, the transcript column holding
+/// `rows_html`, and the composer row under it.
+///
+/// This is loaded once into the window's only web view. Every later repaint patches it — the
+/// sidebar listing, the status line, and the rows the transcript grew — so the operator's typed
+/// prompt and the cards they have not answered are never thrown away.
+fn shell_document(rows_html: &str, threads_html: &str, status: &str, streaming: bool) -> String {
+    let mut document = String::new();
+
+    document.push_str("<!DOCTYPE html>\n<html>\n<head>\n<meta charset=\"utf-8\">\n<style>");
+    // The transcript's rows are styled as they always were; the shell's layout comes after them.
+    document.push_str(markdown::STYLE);
+    document.push_str(LAYOUT);
+    document.push_str("</style>\n</head>\n<body>\n<div id=\"shell\">\n");
+    document.push_str(&sidebar_html(threads_html));
+    document.push_str("<div id=\"main\">\n");
+    document.push_str("<section id=\"transcript\">");
+    document.push_str(rows_html);
+    document.push_str("</section>\n");
+    document.push_str(&composer_html(status, streaming));
+    document.push_str("</div>\n</div>\n");
+    document.push_str(&shell_tail());
+
+    document
+}
+
+/// The left column: this workspace's controls above the thread listing.
+fn sidebar_html(threads_html: &str) -> String {
+    format!(
+        "<aside id=\"sidebar\">\n\
+         <p class=\"brand\">Pi agent</p>\n\
+         <button class=\"side-button\" data-action=\"new_session\" onclick=\"act(this)\">New session</button>\n\
+         <button class=\"side-button\" data-action=\"open_workspace\" onclick=\"act(this)\">Open Workspace…</button>\n\
+         <button class=\"side-button\" data-action=\"settings\" onclick=\"act(this)\">Settings…</button>\n\
+         <p class=\"side-heading\">Threads</p>\n\
+         <nav id=\"threads\">{}</nav>\n\
+         </aside>\n",
+        threads_html
+    )
+}
+
+/// One thread-sidebar entry per session directory: the id it re-opens, and the id it shows. The
+/// session on screen is marked, so the operator can see which transcript the column holds.
+fn threads_html(sessions: &[String], current: Option<&str>) -> String {
+    sessions
+        .iter()
+        .map(|session_id| {
+            let active = if current == Some(session_id.as_str()) { " active" } else { "" };
+            format!(
+                "<button class=\"thread{active}\" data-action=\"session\" data-session=\"{}\" onclick=\"act(this)\">{}</button>",
+                escaped(session_id),
+                escaped(session_id)
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// The bottom row: the status line, the prompt, and the buttons that start and abandon a turn.
+/// Cancel is only live while a turn is streaming, which is the state the first paint carries.
+fn composer_html(status: &str, streaming: bool) -> String {
+    let disabled = if streaming { "" } else { " disabled" };
+
+    format!(
+        "<footer id=\"composer\">\n\
+         <p id=\"status\">{}</p>\n\
+         <div class=\"composer-row\">\n\
+         <textarea id=\"prompt\" rows=\"2\" placeholder=\"Ask the agent…\"></textarea>\n\
+         <div class=\"composer-buttons\">\n\
+         <button class=\"composer-button\" data-action=\"submit\" onclick=\"act(this)\">Send</button>\n\
+         <button class=\"composer-button\" data-action=\"cancel\" onclick=\"act(this)\"{disabled}>Cancel</button>\n\
+         <button class=\"composer-button\" data-action=\"build\" onclick=\"act(this)\">Build</button>\n\
+         <button class=\"composer-button\" data-action=\"maintain\" onclick=\"act(this)\">Maintain</button>\n\
+         <button class=\"composer-button\" data-action=\"auto\" onclick=\"act(this)\">Auto</button>\n\
+         </div>\n\
+         </div>\n\
+         </footer>\n",
+        escaped(status),
+        disabled = disabled
+    )
+}
+
+/// Text as escaped HTML, so a session id or a status line cannot inject markup into the shell.
+fn escaped(text: &str) -> String {
+    let mut out = String::new();
+    pulldown_cmark_escape::escape_html(&mut out, text).expect("writing to a String cannot fail");
+    out
+}
+
+/// Build the window and its one pane — a full-surface web view — then show it.
 fn build_window(delegate: &AppDelegate) {
     let mtm = delegate.mtm();
     let ivars = delegate.ivars();
@@ -776,7 +839,7 @@ fn build_window(delegate: &AppDelegate) {
     let window = unsafe {
         NSWindow::initWithContentRect_styleMask_backing_defer(
             NSWindow::alloc(mtm),
-            NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(760.0, 760.0)),
+            NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(1100.0, 760.0)),
             NSWindowStyleMask::Titled
                 | NSWindowStyleMask::Closable
                 | NSWindowStyleMask::Miniaturizable
@@ -792,284 +855,39 @@ fn build_window(delegate: &AppDelegate) {
 
     let content = window.contentView().expect("window must have content view");
 
-    // The transcript pane: a web view that scrolls on its own, showing every row.
-    // Assistant text arrives as markdown-rendered HTML from `gui::markdown`, and the
-    // Decision Card buttons post their choice back through the handler registered on this
-    // view's content controller, which is why the view needs a configuration of its own.
+    // The one pane: a web view covering the whole content view, holding the shell document. Its
+    // configuration carries the script-message handler the shell posts every press to, under the
+    // name the document posts as `window.webkit.messageHandlers.decision`.
     // SAFETY: The signature of `WKWebViewConfiguration`'s `new` method is correct.
     let configuration = unsafe { WKWebViewConfiguration::new(mtm) };
     // SAFETY: `userContentController` hands back the configuration's own controller.
     let controller = unsafe { configuration.userContentController() };
     // SAFETY: The delegate implements `userContentController:didReceiveScriptMessage:`, and
-    // `DECISION_HANDLER` is the name the pane's buttons post to as
-    // `window.webkit.messageHandlers.decision`.
+    // `DECISION_HANDLER` is the name the shell posts to.
     unsafe {
         controller.addScriptMessageHandler_name(
             ProtocolObject::from_ref(delegate),
             &NSString::from_str(DECISION_HANDLER),
         );
     };
-    // Shortened on the left for the thread sidebar, and below by the terminal pane and the
-    // terminal and direction rows, so nothing overlaps: the provider settings moved into the
-    // modal `Settings…` opens, leaving this column with room to spare below the direction row.
+
     // SAFETY: The signature of `WKWebView`'s designated initializer is correct.
-    let transcript_view = unsafe {
-        WKWebView::initWithFrame_configuration(
-            WKWebView::alloc(mtm),
-            NSRect::new(NSPoint::new(200.0, 304.0), NSSize::new(560.0, 432.0)),
-            &configuration,
-        )
+    let shell_view = unsafe {
+        WKWebView::initWithFrame_configuration(WKWebView::alloc(mtm), content.bounds(), &configuration)
     };
-    transcript_view.setAutoresizingMask(
-        NSAutoresizingMaskOptions::ViewWidthSizable | NSAutoresizingMaskOptions::ViewHeightSizable,
-    );
-    content.addSubview(&transcript_view);
+    shell_view.setAutoresizingMask(NSAutoresizingMaskOptions::ViewWidthSizable | NSAutoresizingMaskOptions::ViewHeightSizable);
+    content.addSubview(&shell_view);
 
-    // The terminal pane: a second web view under the transcript, showing the workspace
-    // shell's rendered screen. `gui::terminal` escapes each `terminal_output` batch into
-    // monospace HTML, so the pane carries no scripts of its own and shell output can never
-    // run here. It needs no message handler: the operator types with the field below it.
-    // SAFETY: The signature of `WKWebView`'s designated initializer is correct.
-    let terminal_view = unsafe {
-        WKWebView::initWithFrame_configuration(
-            WKWebView::alloc(mtm),
-            NSRect::new(NSPoint::new(200.0, 134.0), NSSize::new(560.0, 162.0)),
-            &configuration,
-        )
-    };
-    terminal_view.setAutoresizingMask(
-        NSAutoresizingMaskOptions::ViewWidthSizable | NSAutoresizingMaskOptions::ViewHeightSizable,
-    );
-    content.addSubview(&terminal_view);
-
-    // The status line: empty until the agent has something to report.
-    let status_label = NSTextField::labelWithString(ns_string!(""), mtm);
-    status_label.setFrame(NSRect::new(NSPoint::new(200.0, 740.0), NSSize::new(548.0, 16.0)));
-    status_label.setAutoresizingMask(NSAutoresizingMaskOptions::ViewWidthSizable);
-    content.addSubview(&status_label);
-
-    // The workspace picker, above the thread sidebar: the directory this agent works in,
-    // replaced by a directory-only `NSOpenPanel` pick. Firing it runs `openWorkspace:`,
-    // which respawns the agent in the chosen directory and clears what the old one showed.
-    // SAFETY: The delegate implements `openWorkspace:`.
-    let picker_target: &AnyObject = delegate;
-    let open_workspace_button = unsafe {
-        NSButton::buttonWithTitle_target_action(
-            ns_string!("Open Workspace…"),
-            Some(picker_target),
-            Some(sel!(openWorkspace:)),
-            mtm,
-        )
-    };
-    open_workspace_button.setFrame(NSRect::new(NSPoint::new(8.0, 732.0), NSSize::new(176.0, 24.0)));
-    content.addSubview(&open_workspace_button);
-
-    // The thread sidebar's header: one button per session directory sits under it,
-    // repainted by `rebuild_session_sidebar` whenever the session list changes.
-    let threads_label = NSTextField::labelWithString(ns_string!("Threads"), mtm);
-    threads_label.setFrame(NSRect::new(NSPoint::new(12.0, 714.0), NSSize::new(176.0, 16.0)));
-    content.addSubview(&threads_label);
-
-    // The prompt field: Enter fires the same action as the Send button.
-    let prompt_field = NSTextField::new(mtm);
-    prompt_field.setEditable(true);
-    prompt_field.setBezeled(true);
-    prompt_field.setBordered(true);
-    prompt_field.setDrawsBackground(true);
-    prompt_field.setPlaceholderString(Some(ns_string!("Ask the agent…")));
-    // Narrowed to leave room for the Auto, Build, and Maintain buttons beside it.
-    prompt_field.setFrame(NSRect::new(NSPoint::new(12.0, 12.0), NSSize::new(176.0, 24.0)));
-    prompt_field.setAutoresizingMask(NSAutoresizingMaskOptions::ViewWidthSizable);
-    let target: &AnyObject = delegate;
-    // SAFETY: The delegate implements `submitPrompt:`.
-    unsafe {
-        prompt_field.setTarget(Some(target));
-        prompt_field.setAction(Some(sel!(submitPrompt:)));
-    }
-    content.addSubview(&prompt_field);
-
-    // The Send button.
-    // SAFETY: The delegate implements `submitPrompt:`.
-    let send_button = unsafe {
-        NSButton::buttonWithTitle_target_action(
-            ns_string!("Send"),
-            Some(target),
-            Some(sel!(submitPrompt:)),
-            mtm,
-        )
-    };
-    send_button.setFrame(NSRect::new(NSPoint::new(648.0, 10.0), NSSize::new(100.0, 28.0)));
-    content.addSubview(&send_button);
-
-    // The Auto button: start one auto-framed turn and let the window answer its cards.
-    // Pressing it sets the auto flag, so `drain_updates` accepts the proposal the agent
-    // surfaces and allows its gated calls with no operator press — until a failed turn,
-    // a cancelled turn, a Cancel press, a session switch, or a workspace switch clears it.
-    // SAFETY: The delegate implements `autoFlow:`.
-    let auto_button = unsafe {
-        NSButton::buttonWithTitle_target_action(
-            ns_string!("Auto"),
-            Some(target),
-            Some(sel!(autoFlow:)),
-            mtm,
-        )
-    };
-    auto_button.setFrame(NSRect::new(NSPoint::new(196.0, 10.0), NSSize::new(68.0, 28.0)));
-    content.addSubview(&auto_button);
-
-    // The Build button: start one turn framed as a plan against the saved direction.
-    // The agent surfaces each step as a task proposal, which renders an Accept/Decline
-    // card; Accept runs the step in a fresh context and its changed files land on the
-    // status line.
-    // SAFETY: The delegate implements `buildWorkspace:`.
-    let build_button = unsafe {
-        NSButton::buttonWithTitle_target_action(
-            ns_string!("Build"),
-            Some(target),
-            Some(sel!(buildWorkspace:)),
-            mtm,
-        )
-    };
-    build_button.setFrame(NSRect::new(NSPoint::new(272.0, 10.0), NSSize::new(76.0, 28.0)));
-    content.addSubview(&build_button);
-
-    // The Cancel button: enabled only while a turn is streaming, set in render.
-    // SAFETY: The delegate implements `cancelTurn:`.
-    let cancel_button = unsafe {
-        NSButton::buttonWithTitle_target_action(
-            ns_string!("Cancel"),
-            Some(target),
-            Some(sel!(cancelTurn:)),
-            mtm,
-        )
-    };
-    cancel_button.setFrame(NSRect::new(NSPoint::new(356.0, 10.0), NSSize::new(76.0, 28.0)));
-    cancel_button.setEnabled(false);
-    content.addSubview(&cancel_button);
-
-    // The Maintain button: start one turn framed as a workspace review. The agent
-    // surfaces each fix as a task proposal, which renders an Accept/Decline card;
-    // Accept runs the fix in a fresh context and its changed files land on the
-    // status line.
-    // SAFETY: The delegate implements `maintainWorkspace:`.
-    let maintain_button = unsafe {
-        NSButton::buttonWithTitle_target_action(
-            ns_string!("Maintain"),
-            Some(target),
-            Some(sel!(maintainWorkspace:)),
-            mtm,
-        )
-    };
-    maintain_button.setFrame(NSRect::new(NSPoint::new(440.0, 10.0), NSSize::new(92.0, 28.0)));
-    content.addSubview(&maintain_button);
-
-    // The New session button: the agent answers with `session_started`, which
-    // clears the transcript and starts appending to a fresh session log.
-    // SAFETY: The delegate implements `newSession:`.
-    let new_session_button = unsafe {
-        NSButton::buttonWithTitle_target_action(
-            ns_string!("New session"),
-            Some(target),
-            Some(sel!(newSession:)),
-            mtm,
-        )
-    };
-    new_session_button.setFrame(NSRect::new(NSPoint::new(540.0, 10.0), NSSize::new(100.0, 28.0)));
-    content.addSubview(&new_session_button);
-
-    // The terminal row: one line typed to the workspace shell, sent by the Run button or by
-    // Return. The agent spawns the shell on the first line, announced by `terminal_started`,
-    // and every batch it draws comes back as `terminal_output`, painted in the pane above.
-    let terminal_field = NSTextField::new(mtm);
-    terminal_field.setEditable(true);
-    terminal_field.setBezeled(true);
-    terminal_field.setBordered(true);
-    terminal_field.setDrawsBackground(true);
-    terminal_field.setPlaceholderString(Some(ns_string!("Run a command in this workspace's shell…")));
-    // Narrowed to leave room for the Run button beside it.
-    terminal_field.setFrame(NSRect::new(NSPoint::new(12.0, 42.0), NSSize::new(556.0, 24.0)));
-    terminal_field.setAutoresizingMask(NSAutoresizingMaskOptions::ViewWidthSizable);
-    // SAFETY: The delegate implements `sendTerminalInput:`.
-    unsafe {
-        terminal_field.setTarget(Some(target));
-        terminal_field.setAction(Some(sel!(sendTerminalInput:)));
-    }
-    content.addSubview(&terminal_field);
-
-    // The Run button: the typed line goes to the shell as `terminal_input`.
-    // SAFETY: The delegate implements `sendTerminalInput:`.
-    let run_button = unsafe {
-        NSButton::buttonWithTitle_target_action(
-            ns_string!("Run"),
-            Some(target),
-            Some(sel!(sendTerminalInput:)),
-            mtm,
-        )
-    };
-    run_button.setFrame(NSRect::new(NSPoint::new(580.0, 40.0), NSSize::new(172.0, 28.0)));
-    content.addSubview(&run_button);
-
-    // The direction row: the workspace's standing instructions, edited here and saved
-    // above the terminal row. Save fires `saveDirection:`, which sends `set_direction`.
-    let direction_field = NSTextField::new(mtm);
-    direction_field.setEditable(true);
-    direction_field.setBezeled(true);
-    direction_field.setBordered(true);
-    direction_field.setDrawsBackground(true);
-    direction_field.setPlaceholderString(Some(ns_string!("Direction for this workspace (saved to .pi/direction.md)")));
-    direction_field.setFrame(NSRect::new(NSPoint::new(12.0, 74.0), NSSize::new(620.0, 24.0)));
-    direction_field.setAutoresizingMask(NSAutoresizingMaskOptions::ViewWidthSizable);
-    // SAFETY: The delegate implements `saveDirection:`.
-    unsafe {
-        direction_field.setTarget(Some(target));
-        direction_field.setAction(Some(sel!(saveDirection:)));
-    }
-    content.addSubview(&direction_field);
-
-    // The Save direction button: the agent answers with `direction`, which repaints the
-    // transcript's direction row.
-    // SAFETY: The delegate implements `saveDirection:`.
-    let save_direction_button = unsafe {
-        NSButton::buttonWithTitle_target_action(
-            ns_string!("Save direction"),
-            Some(target),
-            Some(sel!(saveDirection:)),
-            mtm,
-        )
-    };
-    save_direction_button.setFrame(NSRect::new(NSPoint::new(640.0, 72.0), NSSize::new(108.0, 28.0)));
-    content.addSubview(&save_direction_button);
-
-    // The Settings… button, above the Save direction button: the provider settings are no longer
-    // edited inline here, so the window carries the way in rather than the endpoint and model.
-    // Firing it runs `openSettings:`, which shows the modal window and blocks on the operator.
-    // SAFETY: The delegate implements `openSettings:`.
-    let settings_button = unsafe {
-        NSButton::buttonWithTitle_target_action(
-            ns_string!("Settings…"),
-            Some(target),
-            Some(sel!(openSettings:)),
-            mtm,
-        )
-    };
-    settings_button.setFrame(NSRect::new(NSPoint::new(640.0, 104.0), NSSize::new(108.0, 28.0)));
-    content.addSubview(&settings_button);
-
-    // The provider-settings modal: built here but never added to this window's content view, so
-    // it stays offscreen until `Settings…` runs it modally.
-    let settings_window = build_settings_window(delegate);
-    ivars.settings_window.set(settings_window).expect("the settings window is stored once");
     // Keep the window alive and let closing it quit the app.
     window.setDelegate(Some(ProtocolObject::from_ref(delegate)));
     window.makeKeyAndOrderFront(None);
     ivars.window.set(window).expect("the window is stored once");
-    ivars.transcript_view.set(transcript_view).expect("the transcript view is stored once");
-    ivars.terminal_view.set(terminal_view).expect("the terminal view is stored once");
-    ivars.status_label.set(status_label).expect("the status label is stored once");
-    ivars.prompt_field.set(prompt_field).expect("the prompt field is stored once");
-    ivars.terminal_field.set(terminal_field).expect("the terminal field is stored once");
-    ivars.direction_field.set(direction_field).expect("the direction field is stored once");
-    ivars.cancel_button.set(cancel_button).expect("the cancel button is stored once");
+    ivars.shell_view.set(shell_view).expect("the pane is stored once");
+
+    // The provider-settings modal: built here but never added to the shell, so it stays offscreen
+    // until `Settings…` runs it modally.
+    let settings_window = build_settings_window(delegate);
+    ivars.settings_window.set(settings_window).expect("the settings window is stored once");
 
     let app = NSApplication::sharedApplication(mtm);
     app.setActivationPolicy(NSApplicationActivationPolicy::Regular);
@@ -1078,14 +896,9 @@ fn build_window(delegate: &AppDelegate) {
     app.activateIgnoringOtherApps(true);
 }
 
-/// Build the provider-settings modal: a titled window holding this workspace's endpoint and
-/// model, with Cancel and Save beside it. Nothing is added to it here — `Settings…` runs it
-/// modally with `runModalForWindow:`, and its buttons close the modal session.
-///
-/// The window is an `NSWindow` rather than an `NSPanel` because the AppKit bindings expose only
-/// `NSPanel`'s own methods: `setTitle`, `contentView`, and `center` would all have to go through
-/// `msg_send!`. `runModalForWindow:` takes an `NSWindow`, so the modal is the same window class
-/// the main window already is, and every call stays typed.
+/// Build the provider-settings modal: a titled window holding this workspace's endpoint and model,
+/// with Cancel and Save beside it. Nothing is added to it here — `Settings…` runs it modally with
+/// `runModalForWindow:`, and its buttons close the modal session.
 fn build_settings_window(delegate: &AppDelegate) -> Retained<NSWindow> {
     let mtm = delegate.mtm();
     let ivars = delegate.ivars();
@@ -1133,32 +946,22 @@ fn build_settings_window(delegate: &AppDelegate) -> Retained<NSWindow> {
     // Cancel: the modal closes and neither setting is touched.
     // SAFETY: The delegate implements `cancelSettings:`.
     let cancel_button = unsafe {
-        NSButton::buttonWithTitle_target_action(
-            ns_string!("Cancel"),
-            Some(target),
-            Some(sel!(cancelSettings:)),
-            mtm,
-        )
+        NSButton::buttonWithTitle_target_action(ns_string!("Cancel"), Some(target), Some(sel!(cancelSettings:)), mtm)
     };
     cancel_button.setFrame(NSRect::new(NSPoint::new(152.0, 8.0), NSSize::new(120.0, 28.0)));
     content.addSubview(&cancel_button);
 
-    // Save: both fields go to the agent in one `set_settings` request, exactly as the inline row
-    // sent them, and the modal closes with the operator's answer.
+    // Save: both fields go to the agent in one `set_settings` request, and the modal closes with
+    // the operator's answer.
     // SAFETY: The delegate implements `saveSettings:`.
     let save_button = unsafe {
-        NSButton::buttonWithTitle_target_action(
-            ns_string!("Save"),
-            Some(target),
-            Some(sel!(saveSettings:)),
-            mtm,
-        )
+        NSButton::buttonWithTitle_target_action(ns_string!("Save"), Some(target), Some(sel!(saveSettings:)), mtm)
     };
     save_button.setFrame(NSRect::new(NSPoint::new(284.0, 8.0), NSSize::new(120.0, 28.0)));
     content.addSubview(&save_button);
 
     // The fields belong to the modal, and a workspace switch clears them like it clears the
-    // direction and the half-typed shell line.
+    // transcript beside them.
     ivars.settings_base_url_field.set(base_url_field).expect("the modal's base URL field is stored once");
     ivars.settings_model_field.set(model_field).expect("the modal's model field is stored once");
 
@@ -1173,49 +976,14 @@ fn close_modal(delegate: &AppDelegate, response: NSModalResponse) {
     app.stopModalWithCode(response);
 }
 
-/// Repaint the transcript from the most recent session's recorded events in the workspace
-/// the agent works in, the same log `agent-core` resumes from, so the window continues
-/// the prior chat in that workspace.
+/// Repaint the transcript from the most recent session's recorded events in the workspace the agent
+/// works in, the same log `agent-core` resumes from, so the window continues the prior chat.
 fn replay_prior_session(delegate: &AppDelegate) {
-    let root = delegate.ivars().state.borrow().workspace.clone();
+    let mut state = delegate.ivars().state.borrow_mut();
 
-    if let Some(root) = root {
-        session::replay_latest(&root, &mut delegate.ivars().state.borrow_mut().transcript);
-    }
-}
-
-/// Repaint the thread sidebar: one button per session directory, newest first, each
-/// labeled with its session id. Firing one sends `open_session`, and the agent answers
-/// with `session_started`, which repaints the transcript from that session's log.
-fn rebuild_session_sidebar(delegate: &AppDelegate) {
-    let mtm = delegate.mtm();
-    let ivars = delegate.ivars();
-
-    // Take down the buttons of the previous listing.
-    for button in ivars.session_buttons.borrow_mut().drain(..) {
-        button.removeFromSuperview();
-    }
-
-    let Some(content) = ivars.window.get().and_then(|window| window.contentView()) else {
-        return;
-    };
-    // The workspace the agent works in: its session directories are what this lists.
-    let Some(root) = ivars.state.borrow().workspace.clone() else {
-        return;
-    };
-
-    let target: &AnyObject = delegate;
-    // The first thread button sits under the sidebar's header, which moved up with the window.
-    let mut y = 684.0;
-    for session_id in session::list_sessions(&root) {
-        // SAFETY: The signature of `NSButton`'s factory method is correct.
-        let button = unsafe {
-            NSButton::buttonWithTitle_target_action(&NSString::from_str(&session_id), Some(target), Some(sel!(openSession:)), mtm)
-        };
-        button.setFrame(NSRect::new(NSPoint::new(8.0, y), NSSize::new(176.0, 26.0)));
-        content.addSubview(&button);
-        ivars.session_buttons.borrow_mut().push(button);
-        y -= 30.0;
+    if let Some(root) = state.workspace.clone() {
+        state.session_id = session::latest_session(&root);
+        session::replay_latest(&root, &mut state.transcript);
     }
 }
 
@@ -1255,19 +1023,19 @@ fn start_agent(delegate: &AppDelegate) {
     render(delegate);
 }
 
-/// Take on another workspace: shut down the agent child that was working in the old one,
-/// respawn it in `root`, and clear everything the old workspace was showing before the
-/// window is repainted — the transcript, the painted pane, the streaming turn, the thread
-/// sidebar, and the direction and provider-settings fields.
+/// Take on another workspace: shut down the agent child that was working in the old one, respawn it
+/// in `root`, and clear everything the old workspace was showing — the transcript, the painted
+/// column, the streaming turn, the thread listing, the half-typed prompt, and the provider
+/// settings.
 ///
-/// The respawn is a new child rather than a request: `root` is the working directory every
-/// tool path and every `.pi/` session directory resolves against, so the agent needs no way
-/// to reinterpret its own workspace mid-launch.
+/// The respawn is a new child rather than a request: `root` is the working directory every tool path
+/// and every `.pi/` session directory resolves against, so the agent needs no way to reinterpret its
+/// own workspace mid-launch.
 fn switch_workspace(delegate: &AppDelegate, root: &Path) {
     let ivars = delegate.ivars();
 
-    // The old child is asked to exit cleanly. Its pending updates are dropped with the
-    // receiver replaced below, so nothing it reports late lands in the new window.
+    // The old child is asked to exit cleanly. Its pending updates are dropped with the receiver
+    // replaced below, so nothing it reports late lands in the new window.
     if let Some(handle) = ivars.state.borrow().agent.clone() {
         handle.shutdown();
     }
@@ -1295,17 +1063,14 @@ fn switch_workspace(delegate: &AppDelegate, root: &Path) {
             // Nothing is left to drain from the child that just went away.
             state.updates = Some(received);
             state.streaming_turn = None;
-            // Another workspace is another loop: nothing carries over from the one that
-            // just went away.
+            state.session_id = None;
+            // Another workspace is another loop: nothing carries over from the one that just went
+            // away.
             state.auto = false;
             state.transcript = transcript::Transcript::default();
-            // A new workspace shows a different transcript, not a grown one: the pane is
-            // loaded from scratch, which is also what scrolls it to its newest row.
+            // A new workspace shows a different transcript, not a grown one, so the next repaint
+            // hands the pane every row of the new one.
             state.painted = markdown::Painted::default();
-            // The new workspace's shell is a different shell: the terminal pane is loaded
-            // from scratch on its first batch rather than patched with the old screen.
-            state.terminal_painted = terminal::Painted::default();
-            state.terminal_batch = None;
             state.status = Some(format!("opened workspace: {}", root.display()));
         }
         Err(error) => {
@@ -1320,123 +1085,103 @@ fn switch_workspace(delegate: &AppDelegate, root: &Path) {
     }
     drop(state);
 
-    // The direction, the provider settings, and any half-typed shell line belong to the
-    // workspace that just went away: cleared here so none of them lands in the new one.
-    for field in [
-        ivars.direction_field.get(),
-        ivars.settings_base_url_field.get(),
-        ivars.settings_model_field.get(),
-        ivars.terminal_field.get(),
-    ] {
-        if let Some(field) = field {
-            field.setStringValue(ns_string!(""));
-        }
+    // A half-typed prompt belongs to the workspace that just went away: cleared here so none of it
+    // lands in the new one.
+    if let Some(view) = ivars.shell_view.get() {
+        // SAFETY: The signature of `evaluateJavaScript:completionHandler:` is correct, and a null
+        // completion handler is a valid "no result wanted" answer.
+        unsafe { view.evaluateJavaScript_completionHandler(&NSString::from_str("document.getElementById('prompt').value = '';"), None) };
     }
 
     // The new workspace's own threads, and the transcript its most recent session recorded —
     // exactly what a launch started in this directory would show.
-    rebuild_session_sidebar(delegate);
     replay_prior_session(delegate);
     render(delegate);
 }
 
-/// Repaint the transcript pane, the terminal pane, and the status line from the current
-/// state.
+/// Repaint the shell: the thread listing, the status line, the buttons that come and go, and the
+/// rows the transcript grew.
 fn render(delegate: &AppDelegate) {
     let ivars = delegate.ivars();
-
-    if let Some(view) = ivars.transcript_view.get() {
-        let mut state = ivars.state.borrow_mut();
-        paint_pane(view, &mut state);
-    }
-
-    // The terminal pane catches up with the batch the shell last drew; a screen that did not
-    // change asks it for nothing, so this is safe to call on every drain.
-    if let Some(view) = ivars.terminal_view.get() {
-        let mut state = ivars.state.borrow_mut();
-        paint_terminal_pane(view, &mut state);
-    }
-
-    let state = ivars.state.borrow();
-
-    if let Some(label) = ivars.status_label.get() {
-        label.setStringValue(&NSString::from_str(state.status.as_deref().unwrap_or("")));
-    }
-
-    // The Cancel button lives only while a turn is streaming.
-    if let Some(button) = ivars.cancel_button.get() {
-        button.setEnabled(state.streaming_turn.is_some());
-    }
-}
-
-/// Catch the transcript pane up with the transcript: patch only the rows that changed and the
-/// rows that arrived into the document it already holds, or load the whole document when the
-/// pane cannot be patched (nothing loaded yet, or the transcript shrank under it).
-///
-/// The incremental path is what keeps a pending Decision Card's buttons enabled and the
-/// operator's scroll position where they left it: a row nothing happened to is not sent to the
-/// pane at all, and the pane sticks to the bottom only if it was already there.
-fn paint_pane(view: &Retained<WKWebView>, state: &mut UiState) {
-    match markdown::update(&mut state.painted, state.transcript.rows()) {
-        markdown::Update::Load(document) => {
-            // SAFETY: The signature of `loadHTMLString:baseURL:` is correct.
-            unsafe { view.loadHTMLString_baseURL(&NSString::from_str(&document), None) };
-        }
-        markdown::Update::Patch { appends, replacements } => {
-            // Nothing changed: the pane keeps what it is showing, scroll position included.
-            if appends.is_empty() && replacements.is_empty() {
-                return;
-            }
-
-            // The document is still on its way: nothing is painted yet, and the next drain
-            // patches everything that piled up while it loaded.
-            // SAFETY: The signature of `isLoading` is correct.
-            if unsafe { view.isLoading() } {
-                return;
-            }
-
-            let script = markdown::patch_script(&appends, &replacements);
-            // SAFETY: The signature of `evaluateJavaScript:completionHandler:` is correct, and a
-            // null completion handler is a valid "no result wanted" answer.
-            unsafe { view.evaluateJavaScript_completionHandler(&NSString::from_str(&script), None) };
-        }
-    }
-}
-
-/// Catch the terminal pane up with the screen the shell last drew: load the whole document on
-/// the first batch, replace the screen's contents when a later batch differs, and ask for
-/// nothing when the screen is what the pane already shows — a shell that redraws the same rows
-/// (a prompt blinking, say) never disturbs the operator's scroll position.
-fn paint_terminal_pane(view: &Retained<WKWebView>, state: &mut UiState) {
-    // The batch the shell last drew: until one arrives there is no screen to paint.
-    let batch = match state.terminal_batch.as_deref() {
-        Some(batch) => batch.to_string(),
-        None => return,
+    let Some(view) = ivars.shell_view.get() else {
+        return;
     };
 
-    match terminal::update(&mut state.terminal_painted, &batch) {
-        terminal::Update::Load(document) => {
-            // SAFETY: The signature of `loadHTMLString:baseURL:` is correct.
-            unsafe { view.loadHTMLString_baseURL(&NSString::from_str(&document), None) };
-        }
-        terminal::Update::Patch { html } => {
-            // The document is still on its way: nothing is painted yet, and the next drain
-            // patches whatever arrived while it loaded.
-            // SAFETY: The signature of `isLoading` is correct.
-            if unsafe { view.isLoading() } {
-                return;
-            }
+    // What the shell must be told, gathered once so no state borrow is held across an Objective-C
+    // call. The thread listing is the workspace's own session directories, newest first, with the
+    // session on screen marked.
+    let (threads, status, streaming, auto, current) = {
+        let state = ivars.state.borrow();
+        let sessions = state.workspace.as_deref().map(session::list_sessions).unwrap_or_default();
+        (
+            threads_html(&sessions, state.session_id.as_deref()),
+            state.status.clone().unwrap_or_default(),
+            state.streaming_turn.is_some(),
+            state.auto,
+            state.session_id.clone(),
+        )
+    };
 
-            let script = terminal::patch_script(&html);
-            // SAFETY: The signature of `evaluateJavaScript:completionHandler:` is correct, and a
-            // null completion handler is a valid "no result wanted" answer.
-            unsafe { view.evaluateJavaScript_completionHandler(&NSString::from_str(&script), None) };
-        }
-        terminal::Update::Nothing => {},
+    // Which rows the pane must catch up with, recording what it is now told to show.
+    let rows = {
+        let mut state = ivars.state.borrow_mut();
+        let now = state.transcript.rows().to_vec();
+        markdown::update(&mut state.painted, &now)
+    };
+
+    // The shell document is loaded once: the first repaint hands the pane the whole document, and
+    // every repaint after that patches it, so a streaming reply never reloads the sidebar or the
+    // composer the operator is typing in.
+    if !ivars.state.borrow().shell_loaded {
+        let rows_html = if matches!(rows, markdown::Update::Load(_)) {
+            markdown::rows_fragment(ivars.state.borrow().transcript.rows())
+        } else {
+            String::new()
+        };
+
+        // SAFETY: The signature of `loadHTMLString:baseURL:` is correct.
+        unsafe { view.loadHTMLString_baseURL(&NSString::from_str(&shell_document(&rows_html, &threads, &status, streaming)), None) };
+        ivars.state.borrow_mut().shell_loaded = true;
+        return;
     }
+
+    let mut payload = serde_json::json!({
+        "threads": threads,
+        "status": status,
+        "streaming": streaming,
+        "auto": auto,
+        "current": current,
+    });
+
+    // A transcript that shrank under the pane — a session switch — comes back whole here rather
+    // than patched row by row.
+    if matches!(rows, markdown::Update::Load(_)) {
+        payload["rows"] = serde_json::json!(markdown::rows_fragment(ivars.state.borrow().transcript.rows()));
+    }
+
+    let mut script = format!("{SHELL_SCRIPT}applyShell({payload});").replace("</", "<\\/");
+
+    match rows {
+        markdown::Update::Load(_) => {}
+        markdown::Update::Patch { appends, replacements } => {
+            if appends.is_empty() && replacements.is_empty() {
+                // Nothing changed: the pane keeps what it shows, scroll position included.
+            } else if unsafe { view.isLoading() } {
+                // The document is still on its way, so nothing has been painted yet: forget what
+                // the pane was told and let the next repaint hand it every row rather than only
+                // the ones that piled up while it loaded.
+                ivars.state.borrow_mut().painted = markdown::Painted::default();
+                return;
+            } else {
+                script.push_str(&markdown::patch_script(&appends, &replacements));
+            }
+        }
+    }
+
+    // SAFETY: The signature of `evaluateJavaScript:completionHandler:` is correct, and a null
+    // completion handler is a valid "no result wanted" answer.
+    unsafe { view.evaluateJavaScript_completionHandler(&NSString::from_str(&script), None) };
 }
-
-
 
 #[cfg(test)]
 mod tests {
@@ -1472,30 +1217,6 @@ mod tests {
         );
     }
 
-    /// The rows one recorded turn produces: the prompt, the read tool's line and its
-    /// result, and the closing assistant message — what the window shows after one
-    /// completed turn against the fixtures in `fixtures/read_turn`.
-    #[test]
-    fn a_completed_read_turn_shows_the_prompt_the_tool_line_and_the_message() {
-        let rows = [
-            transcript::Row::Prompt("read the file and summarise it".to_string()),
-            transcript::Row::ToolCall {
-                name: "read".to_string(),
-                input: r#"{"path":"verification-input.txt"}"#.to_string(),
-            },
-            transcript::Row::ToolResult {
-                name: "read".to_string(),
-                output: "pi verification fixture\nline two: the harness reads then writes\nline three: end of fixture\n".to_string(),
-            },
-            transcript::Row::Assistant("The fixture says the harness reads then writes.".to_string()),
-        ];
-
-        let rendered = markdown::rows_text(&rows);
-        assert!(rendered.starts_with("» read the file and summarise it\n"), "missing prompt row: {rendered}");
-        assert!(rendered.contains("tool_call read {\"path\":\"verification-input.txt\"}\n"), "missing tool row: {rendered}");
-        assert!(rendered.ends_with("The fixture says the harness reads then writes."), "missing assistant row: {rendered}");
-    }
-
     /// The window shows which provider it is talking to: the agent's `config` event becomes one
     /// visible transcript row naming the endpoint and the model the turns drive.
     #[test]
@@ -1510,5 +1231,47 @@ mod tests {
         let rendered = markdown::rows_text(transcript.rows());
         assert!(rendered.contains("http://127.0.0.1:8080/v1"), "the row must show the endpoint: {rendered}");
         assert!(rendered.contains("strata-local"), "the row must show the model: {rendered}");
+    }
+
+    /// The shell document is the whole window: the thread sidebar, the transcript column, and the
+    /// composer row are all in it, every button in it posts through the one script-message
+    /// handler, and none of them is wired to a native target-action pair — the path this replaced.
+    #[test]
+    fn the_shell_document_holds_the_sidebar_the_composer_and_no_native_buttons() {
+        let document = shell_document("<main id=\"rows\"></main>", "", "", false);
+
+        assert!(document.contains("<aside id=\"sidebar\">"), "the sidebar needs its container: {document}");
+        assert!(document.contains("<nav id=\"threads\">"), "the sidebar needs the thread listing: {document}");
+        assert!(document.contains("<section id=\"transcript\">"), "the transcript needs its column: {document}");
+        assert!(document.contains("<div id=\"main\">"), "the transcript column sits over the composer, not beside it: {document}");
+        assert!(document.contains("flex-direction:column"), "the composer is a bottom row of that column: {document}");
+        assert!(document.contains("<main id=\"rows\">"), "the column holds the rows: {document}");
+        assert!(document.contains("<footer id=\"composer\">"), "the composer needs its container: {document}");
+        assert!(document.contains("id=\"prompt\""), "the composer needs the prompt field: {document}");
+        assert!(document.contains("<p id=\"status\">"), "the status line lives in the composer row: {document}");
+
+        // The one posting path: the shell posts to the same handler the Decision Cards use.
+        assert!(
+            document.contains("window.webkit.messageHandlers.decision.postMessage"),
+            "every press must reach the window through the handler: {document}"
+        );
+
+        // No native-button path: nothing in the document names a native target or action, and
+        // every button it carries posts through the handler's data attributes.
+        assert!(!document.contains("target=\""), "no control may name a native target: {document}");
+        assert!(!document.contains("NSButton"), "no native widget may be described in the document: {document}");
+
+        let mut buttons = 0;
+        for (index, _) in document.match_indices("<button") {
+            let opening = document[index..].split('>').next().unwrap_or("");
+            buttons += 1;
+            assert!(
+                opening.contains("data-action=\""),
+                "every button must post through the handler, never a native action: <button{opening}>"
+            );
+        }
+
+        // The sidebar's three actions and the composer's five, and nothing else.
+        assert_eq!(buttons, 8, "the shell's own controls are the only buttons: {document}");
     }
 }
