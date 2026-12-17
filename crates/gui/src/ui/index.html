@@ -1,0 +1,162 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>/*__STYLES__*/</style>
+</head>
+<body>
+<div id="app">
+  <aside id="sidebar">
+    <div class="sidebar-header">
+      <div class="workspace-name" id="workspace-name">Pi-Max</div>
+      <div class="sidebar-actions">
+        <button class="sidebar-action" id="btn-new-session" title="Start a new thread">
+          <span class="icon">+</span><span>New thread</span>
+        </button>
+        <button class="sidebar-action" id="btn-open-workspace" title="Open another workspace folder">
+          <span class="icon">⌘</span><span>Open workspace…</span>
+        </button>
+      </div>
+    </div>
+
+    <div class="sidebar-section-label">THREADS</div>
+    <div id="thread-list" class="thread-list"></div>
+
+    <div class="sidebar-footer">
+      <button class="sidebar-action" id="btn-settings">
+        <span class="icon">⚙</span><span>Settings</span>
+      </button>
+    </div>
+  </aside>
+
+  <main id="main">
+    <header id="topbar">
+      <div class="topbar-left">
+        <div class="segmented" role="tablist">
+          <button class="seg-btn active" id="tab-chat" role="tab">Chat</button>
+          <button class="seg-btn" id="tab-review" role="tab">
+            Review <span id="review-badge" class="badge hidden">0</span>
+          </button>
+        </div>
+      </div>
+      <div class="topbar-right">
+        <button class="pill-btn" id="btn-direction" title="View or edit .pi/direction.md">Direction</button>
+        <button class="pill-btn" id="btn-terminal" title="Toggle workspace terminal (⌘J)">Terminal</button>
+        <button class="pill-btn config-pill" id="config-pill" title="Provider settings">Not configured</button>
+      </div>
+    </header>
+
+    <section id="direction-bar" class="direction-bar hidden">
+      <div class="direction-bar-inner">
+        <div class="direction-header">
+          <span class="direction-title">Project Direction <span class="muted">(.pi/direction.md)</span></span>
+          <div class="direction-actions">
+            <button class="btn-ghost btn-sm" id="btn-direction-close">Close</button>
+            <button class="btn-primary btn-sm" id="btn-direction-save">Save direction</button>
+          </div>
+        </div>
+        <textarea id="direction-input" rows="5" placeholder="Describe what you're building, architecture bets, and standing engineering rules…"></textarea>
+      </div>
+    </section>
+
+    <section id="chat-view" class="view">
+      <div id="transcript-scroll" class="transcript-scroll">
+        <div id="transcript" class="transcript"></div>
+        <div id="decision-host" class="decision-host"></div>
+      </div>
+
+      <div id="auto-banner" class="auto-banner hidden">
+        <span class="auto-dot"></span>
+        <span id="auto-banner-text">Auto running…</span>
+        <button class="btn-ghost btn-sm" id="btn-pause-auto">Pause Auto</button>
+      </div>
+
+      <div id="status-bar" class="status-bar hidden">
+        <span id="status-text"></span>
+      </div>
+
+      <div class="composer-wrap">
+        <div class="composer">
+          <textarea id="prompt-input" rows="2" placeholder="Ask the agent… (Enter to send, Shift+Enter for newline)"></textarea>
+          <div class="composer-footer">
+            <div class="composer-left">
+              <button class="btn-chip" id="btn-build" title="Plan next step against Direction">Build</button>
+              <button class="btn-chip" id="btn-maintain" title="Audit workspace for defects">Maintain</button>
+              <button class="btn-chip btn-chip-auto" id="btn-auto" title="Bounded Autopilot until Fork (up to 5 steps)">Auto</button>
+            </div>
+            <div class="composer-right">
+              <button class="btn-ghost btn-sm hidden" id="btn-cancel">Stop</button>
+              <button class="btn-primary btn-sm" id="btn-send">Send</button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section id="review-view" class="view hidden">
+      <div class="review-toolbar">
+        <div class="review-toolbar-left">
+          <span id="review-summary" class="review-summary">Working tree</span>
+        </div>
+        <div class="review-toolbar-right">
+          <button class="btn-ghost btn-sm" id="btn-review-refresh">Refresh</button>
+          <button class="btn-ghost btn-sm" id="btn-review-toggle-all">Collapse all</button>
+        </div>
+      </div>
+      <div id="review-feed" class="review-feed">
+        <div class="review-empty">Click Refresh to inspect git worktree changes.</div>
+      </div>
+    </section>
+
+    <section id="terminal-drawer" class="terminal-drawer hidden">
+      <div class="terminal-header">
+        <div class="terminal-header-left">
+          <span class="terminal-title">Terminal</span>
+          <span id="terminal-status" class="muted">idle</span>
+        </div>
+        <button class="btn-ghost btn-sm" id="btn-terminal-close">×</button>
+      </div>
+      <pre id="terminal-screen" class="terminal-screen"></pre>
+      <div class="terminal-input-row">
+        <input id="terminal-input" type="text" placeholder="Run a command in workspace shell…" autocomplete="off" spellcheck="false" />
+        <button class="btn-chip" id="btn-terminal-run">Run</button>
+      </div>
+    </section>
+  </main>
+</div>
+
+<div id="settings-modal" class="modal-backdrop hidden">
+  <div class="modal" role="dialog" aria-modal="true">
+    <div class="modal-header">
+      <h2>Settings</h2>
+      <button class="btn-ghost btn-sm" id="btn-settings-close">×</button>
+    </div>
+    <div class="modal-body">
+      <label class="field">
+        <span>Provider Base URL</span>
+        <input id="settings-base-url" type="text" placeholder="http://127.0.0.1:18080/v1" autocomplete="off" spellcheck="false" />
+      </label>
+      <label class="field">
+        <span>Model</span>
+        <input id="settings-model" type="text" placeholder="qwen4-35b-a3b-gsq-rco-iq3_xxs" autocomplete="off" spellcheck="false" />
+      </label>
+      <label class="field">
+        <span>API Key <span id="settings-key-hint" class="muted"></span></span>
+        <input id="settings-api-key" type="password" placeholder="Leave blank to keep existing key" autocomplete="off" />
+      </label>
+      <label class="checkbox-field">
+        <input id="settings-auto-commit" type="checkbox" checked />
+        <span>Auto-commit verified tasks locally <span class="muted">(never pushes or amends)</span></span>
+      </label>
+    </div>
+    <div class="modal-footer">
+      <button class="btn-ghost" id="btn-settings-cancel">Cancel</button>
+      <button class="btn-primary" id="btn-settings-save">Save settings</button>
+    </div>
+  </div>
+</div>
+
+<script>/*__SCRIPT__*/</script>
+</body>
+</html>

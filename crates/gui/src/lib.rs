@@ -9,6 +9,7 @@
 pub mod agent;
 pub mod auto;
 pub mod build;
+pub mod decision;
 pub mod markdown;
 pub mod maintain;
 pub mod mock_server;

@@ -105,6 +105,34 @@ impl Agent {
         let _ = self.requests.send(Request::TerminalInput { text: text.to_string() });
     }
 
+    /// Update optional workspace preferences (API key and auto-commit toggle).
+    pub fn update_preferences(&self, api_key: Option<&str>, auto_commit: Option<bool>) {
+        let _ = self.requests.send(Request::UpdatePreferences {
+            api_key: api_key.map(str::to_string),
+            auto_commit,
+        });
+    }
+
+    /// Request a live git worktree diff snapshot.
+    pub fn list_changes(&self) {
+        let _ = self.requests.send(Request::ListChanges);
+    }
+
+    /// Stage one workspace-relative path in git.
+    pub fn stage_file(&self, path: &str) {
+        let _ = self.requests.send(Request::StageFile { path: path.to_string() });
+    }
+
+    /// Unstage one workspace-relative path in git.
+    pub fn unstage_file(&self, path: &str) {
+        let _ = self.requests.send(Request::UnstageFile { path: path.to_string() });
+    }
+
+    /// Commit current workspace changes locally.
+    pub fn commit_task(&self, message: &str) {
+        let _ = self.requests.send(Request::CommitTask { message: message.to_string() });
+    }
+
     /// so the agent also exits if it never answers the shutdown.
     pub fn shutdown(&self) {
         let _ = self.requests.send(Request::Shutdown);

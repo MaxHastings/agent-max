@@ -8,11 +8,95 @@
 //! continue from.
 
 use std::fs;
+use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 
 use protocol::Event;
 
 use crate::transcript::Transcript;
+
+/// One thread entry for the sidebar: its session id plus a human-readable title derived from
+/// the first prompt in its event log (or a compact timestamp fallback).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionSummary {
+    pub id: String,
+    pub title: String,
+}
+
+/// List every session under `.pi/sessions/` newest first, with readable titles.
+pub fn list_session_summaries(root: &Path) -> Vec<SessionSummary> {
+    list_sessions(root)
+        .into_iter()
+        .map(|id| {
+            let title = session_title(root, &id);
+            SessionSummary { id, title }
+        })
+        .collect()
+}
+
+/// Derive a short, readable title from the first `turn_started` event in `session_id`'s log.
+/// Reads line-by-line and stops on the first match so large logs open in under a millisecond.
+pub fn session_title(root: &Path, session_id: &str) -> String {
+    if let Some(dir) = sessions_dir(root) {
+        let log_path = dir.join(session_id).join("events.ndjson");
+        if let Ok(file) = fs::File::open(log_path) {
+            let reader = BufReader::new(file);
+            for line in reader.lines().take(200).flatten() {
+                let trimmed = line.trim();
+                if trimmed.is_empty() || !trimmed.contains("\"turn_started\"") {
+                    continue;
+                }
+                if let Ok(Event::TurnStarted { prompt, .. }) = serde_json::from_str::<Event>(trimmed) {
+                    let clean = summarize_prompt(&prompt);
+                    if !clean.is_empty() {
+                        return clean;
+                    }
+                }
+            }
+        }
+    }
+    short_session_label(session_id)
+}
+
+fn summarize_prompt(prompt: &str) -> String {
+    let first_line = prompt.lines().find(|l| !l.trim().is_empty()).unwrap_or("").trim();
+    // Collapse boilerplate discovery headers into concise labels.
+    if first_line.starts_with("Build the next step for this workspace.") {
+        return "Build · next step".to_string();
+    }
+    if first_line.starts_with("Maintain this workspace.") {
+        return "Maintain · review".to_string();
+    }
+    if first_line.starts_with("Run the auto direction loop") {
+        return "Auto · direction loop".to_string();
+    }
+    let normalized: String = first_line.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut chars = normalized.chars();
+    let truncated: String = chars.by_ref().take(46).collect();
+    if chars.next().is_some() {
+        format!("{truncated}…")
+    } else {
+        truncated
+    }
+}
+
+fn short_session_label(session_id: &str) -> String {
+    // Format `20261217-183516-310-30260` → `Dec 17 · 18:35` when recognizable.
+    let bytes = session_id.as_bytes();
+    if bytes.len() >= 15 && bytes[8] == b'-' {
+        let month = match &session_id[4..6] {
+            "01" => "Jan", "02" => "Feb", "03" => "Mar", "04" => "Apr",
+            "05" => "May", "06" => "Jun", "07" => "Jul", "08" => "Aug",
+            "09" => "Sep", "10" => "Oct", "11" => "Nov", "12" => "Dec",
+            _ => "",
+        };
+        if !month.is_empty() {
+            let day = session_id[6..8].trim_start_matches('0');
+            return format!("{month} {day} · {}:{}", &session_id[9..11], &session_id[11..13]);
+        }
+    }
+    session_id.to_string()
+}
 
 /// `.pi/sessions/` beneath `root`, or `None` when there is no such directory.
 fn sessions_dir(root: &Path) -> Option<PathBuf> {
