@@ -26,6 +26,12 @@ Approved tasks run the shell command under `## Verify Command` before local auto
 
 Switch workspaces while a turn runs. Pulsing dots show activity, and a badge marks a finished turn or pending decision. Drafts and attachments stay with each thread while the app is open. Use ⌘N for a new thread, ⌘K to search threads and files, ⌘1/2/3 for Chat, Review and Files, and ⌘J for the interactive terminal. Token counts estimate transcript and draft text and exclude images.
 
+## Long threads and background work
+
+Filter the sidebar by title. Hover a thread and click the pencil to rename it. Enter or leaving the field saves, Escape cancels, and an empty name restores the automatic title. Names live in `.pi/sessions/<id>/title.txt`. Returning to the app refreshes git changes, expanded folders and the selected file. Background completions and decisions use silent macOS notifications subject to system settings.
+
+The default outgoing message budget is 192 KiB, a conservative starting point for 64K local models. Set `AGENT_CONTEXT_BUDGET` in bytes to tune it. Above 80% of the budget the harness shortens older tool outputs first, retaining the beginning and end. It drops whole old turns or completed tool groups as needed. The session log stays intact. A provider context error before streaming triggers a smaller request. If the system prompt, current input and latest tool group cannot shrink further, the error is shown.
+
 ## Architecture
 
 Three small Rust crates with zero JS build toolchain:
