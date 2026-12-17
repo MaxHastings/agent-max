@@ -76,6 +76,8 @@ pub enum Request {
     /// `WorktreeChanges` carrying every path that differs from `HEAD` and its diff, or the
     /// reason git could not answer. No turn id and no API key travels on this request.
     ListChanges,
+    /// Coalesced read-only refresh that can run while the model is streaming.
+    RefreshChanges,
     /// Stage one workspace-relative path in git and reply with updated `WorktreeChanges`.
     StageFile { path: String },
     /// Unstage one workspace-relative path in git and reply with updated `WorktreeChanges`.

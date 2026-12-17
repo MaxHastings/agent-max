@@ -290,7 +290,7 @@ fn main() {
                 }
             }
 
-            Request::ListChanges => {
+            Request::ListChanges | Request::RefreshChanges => {
                 emit_worktree_changes(&mut stdout);
             }
 
@@ -619,6 +619,7 @@ fn main() {
 fn spawn_request_reader(requests: mpsc::Sender<Request>, tty: mpsc::Sender<terminal::TerminalEvent>, approvals: mpsc::Sender<Request>, cancel: Arc<AtomicBool>) {
     thread::spawn(move || {
         let stdin = io::stdin();
+        let mut refresh = None;
         for line in stdin.lock().lines() {
             let line = match line {
                 Ok(line) => line,
@@ -637,6 +638,20 @@ fn spawn_request_reader(requests: mpsc::Sender<Request>, tty: mpsc::Sender<termi
                 Ok(Request::Cancel { turn_id }) => {
                     eprintln!("agent-core: cancelling turn {turn_id}");
                     cancel.store(true, Ordering::SeqCst);
+                }
+                Ok(Request::RefreshChanges) => {
+                    // Keep the stdin reader available for Stop. At most one pending
+                    // refresh is needed even when several focus events arrive.
+                    let tx = refresh.get_or_insert_with(|| {
+                        let (tx, rx) = mpsc::sync_channel::<()>(1);
+                        thread::spawn(move || {
+                            while rx.recv().is_ok() {
+                                emit_worktree_changes(&mut io::stdout());
+                            }
+                        });
+                        tx
+                    });
+                    let _ = tx.try_send(());
                 }
                 Ok(Request::TerminalInput { text }) => {
                     if tty.send(terminal::TerminalEvent::Input(text)).is_err() { return; }

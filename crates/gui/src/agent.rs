@@ -143,6 +143,10 @@ impl Agent {
         });
     }
 
+    pub fn refresh_changes(&self) {
+        let _ = self.requests.send(Request::RefreshChanges);
+    }
+
     /// Request a live git worktree diff snapshot.
     pub fn list_changes(&self) {
         let _ = self.requests.send(Request::ListChanges);

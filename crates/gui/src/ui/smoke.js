@@ -47,10 +47,13 @@
     const shell = find("#terminal-screen");
     const key = key => shell.dispatchEvent(new KeyboardEvent("keydown", { key, bubbles: true }));
     await wait("shell", () => find("#terminal-status").textContent === "running");
-    for (const ch of "printf 'pty-%s\\n' live") key(ch);
+    for (const ch of "touch concurrent.rs; printf 'pty-%s\\n' live") key(ch);
     key("Enter");
     await wait("interactive PTY", () => shell.textContent.includes("pty-live"));
     click("#btn-terminal-close");
+    window.dispatchEvent(new Event("focus"));
+    await wait("concurrent review", () => find("#review-feed").textContent.includes("concurrent.rs"));
+    if (!find(".thread-item .activity-dot")) throw new Error("Review blocked by model");
     await wait("background notice", () => find(".workspace-notice")?.textContent === "Decision");
     click('[data-ws-path$="/alpha"]');
     await wait("restored draft", () => find("#prompt-input").value === "alpha draft");
@@ -68,6 +71,17 @@
     await wait("plain and Markdown links", () => document.querySelectorAll('.assistant-body [data-path="sample.rs"]').length === 2);
     click('.assistant-body [data-path="sample.rs"]');
     await wait("assistant file link", () => find("#files-viewer-body .syntax-keyword")?.innerText === "fn" && find("#tab-files.active"));
+    // A shell edit bypasses model tools and the Files/Review bridge.
+    click("#btn-terminal");
+    await wait("alpha shell", () => find("#terminal-status").textContent === "running");
+    for (const ch of "echo 'fn updated() {}' > sample.rs; touch added.rs; printf 'edit-%s\\n' done") key(ch);
+    key("Enter");
+    await wait("external edits", () => shell.textContent.includes("edit-done"));
+    click("#btn-terminal-close");
+    window.dispatchEvent(new Event("focus"));
+    await wait("focus refresh file", () => find("#files-viewer-body").innerText.includes("fn updated"));
+    await wait("focus refresh tree", () => find('[data-file-path="added.rs"]'));
+    await wait("focus refresh diff", () => find("#review-feed").textContent.includes("fn updated"));
     for (const [k, tab] of [["1", "chat"], ["2", "review"], ["3", "files"]]) {
       shortcut(k);
       if (!find("#tab-" + tab + ".active")) throw new Error("shortcut " + k);

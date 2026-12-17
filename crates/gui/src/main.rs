@@ -24,6 +24,8 @@ use objc2_foundation::{
     ns_string, MainThreadMarker, NSNotification, NSObject, NSObjectProtocol, NSPoint, NSRect,
     NSSize, NSString, NSTimer,
 };
+#[allow(deprecated)]
+use objc2_foundation::NSUserNotificationCenterDelegate;
 use objc2_web_kit::{
     WKNavigation, WKNavigationDelegate, WKScriptMessage, WKScriptMessageHandler,
     WKUserContentController, WKWebView, WKWebViewConfiguration,
@@ -166,6 +168,16 @@ define_class!(
 
     unsafe impl NSObjectProtocol for AppDelegate {}
 
+    #[allow(deprecated)]
+    unsafe impl NSUserNotificationCenterDelegate for AppDelegate {
+        // In-app background workspaces also need a banner when the app is frontmost.
+        #[unsafe(method(userNotificationCenter:shouldPresentNotification:))]
+        fn present_background_notification(
+            &self, _center: &objc2_foundation::NSUserNotificationCenter,
+            _notification: &objc2_foundation::NSUserNotification,
+        ) -> bool { true }
+    }
+
     unsafe impl NSApplicationDelegate for AppDelegate {
         #[unsafe(method(applicationDidFinishLaunching:))]
         fn did_finish_launching(&self, _notification: &NSNotification) {
@@ -203,6 +215,11 @@ define_class!(
     }
 
     unsafe impl NSWindowDelegate for AppDelegate {
+        #[unsafe(method(windowDidBecomeKey:))]
+        fn window_did_become_key(&self, _notification: &NSNotification) {
+            evaluate(self, "window.piApp?.refreshWorkspace()");
+        }
+
         #[unsafe(method(windowWillClose:))]
         fn window_will_close(&self, _notification: &NSNotification) {
             NSApplication::sharedApplication(self.mtm()).terminate(None);
@@ -864,6 +881,11 @@ fn handle_ui_message(delegate: &AppDelegate, msg: &Value) {
                 }
             }
         }
+        "refresh_changes" => {
+            if let Some(handle) = &ivars.state.borrow().agent {
+                handle.refresh_changes();
+            }
+        }
         "list_changes" => {
             if let Some(handle) = ivars.state.borrow().agent.clone() {
                 handle.list_changes();
@@ -931,20 +953,58 @@ fn drain_updates(delegate: &AppDelegate) {
         ivars.state.borrow_mut().search = None;
         evaluate(delegate, &format!("window.piApp.quickFiles({})", json!(files)));
     }
-    let mut dirty = drain_runtime(&mut ivars.state.borrow_mut(), false);
+    let focused = ivars.window.get().is_some_and(|w| w.isKeyWindow())
+        && NSApplication::sharedApplication(delegate.mtm()).isActive();
+    let mut notices = Vec::new();
+    let mut dirty = drain_runtime(&mut ivars.state.borrow_mut(), false, focused, &mut notices);
     for runtime in ivars.background.borrow_mut().values_mut() {
-        dirty |= drain_runtime(runtime, true);
+        dirty |= drain_runtime(runtime, true, focused, &mut notices);
     }
     if dirty { paint(delegate); }
+    for (workspace, notice) in notices {
+        notify(delegate, &workspace, notice);
+    }
 }
 
-fn drain_runtime(state: &mut WorkspaceRuntime, background: bool) -> bool {
+// Use the Foundation bindings already linked by the AppKit shell. No helper
+// process or notification sound, and no prompt or file content on the lock screen.
+#[allow(deprecated)]
+fn notify(delegate: &AppDelegate, root: &Path, notice: &str) {
+    use objc2_foundation::{NSBundle, NSUserNotification, NSUserNotificationCenter};
+    let workspace = root.file_name().unwrap_or_default().to_string_lossy();
+    if std::env::var_os("AGENT_MAX_SMOKE").is_some() {
+        println!("Notification: {workspace} {notice}");
+        if std::env::var_os("AGENT_MAX_SMOKE_NOTIFY").is_none() { return; }
+    }
+    if NSBundle::mainBundle().bundleIdentifier().is_none() { return; }
+    let center = NSUserNotificationCenter::defaultUserNotificationCenter();
+    // The main function retains the delegate through the application's run loop.
+    unsafe { center.setDelegate(Some(ProtocolObject::from_ref(delegate))) };
+    let notification = NSUserNotification::new();
+    notification.setTitle(Some(&NSString::from_str(&workspace)));
+    notification.setInformativeText(Some(&NSString::from_str(match notice {
+        "Decision" => "Decision needed",
+        "Failed" => "Turn failed",
+        _ => "Turn finished",
+    })));
+    notification.setSoundName(None);
+    center.deliverNotification(&notification);
+}
+
+fn drain_runtime(state: &mut WorkspaceRuntime, background: bool, focused: bool,
+                 notices: &mut Vec<(PathBuf, &'static str)>) -> bool {
     let mut dirty = false;
     while let Some(update) = state.updates.as_ref().and_then(|rx| rx.try_recv().ok()) {
         let running = state.streaming_turn.is_some();
+        let completed = matches!(update, agent::Update::Event(Event::TurnCompleted { .. }));
+        let failed = matches!(update, agent::Update::Event(Event::TurnFailed { .. }));
         apply_update(state, update);
-        if background && running && state.streaming_turn.is_none() {
-            state.notice = Some(if active_decision(state).is_some() { "Decision" } else { "Finished" });
+        if running && (completed || failed) && !state.auto.active && (background || !focused) {
+            let notice = if failed { "Failed" } else if active_decision(state).is_some() {
+                "Decision"
+            } else { "Finished" };
+            if background { state.notice = Some(notice); }
+            if let Some(root) = &state.workspace { notices.push((root.clone(), notice)); }
         }
         dirty |= !background || running != state.streaming_turn.is_some();
     }
@@ -1531,6 +1591,26 @@ Exit criteria: Build stays focused on the active milestone.
             !decision::is_roadmap_question("") && !decision::is_advance_question(""),
             "an empty question never matches"
         );
+    }
+
+    #[test]
+    fn only_background_or_unfocused_completions_notify_once() {
+        for (background, focused, expected) in [(true,true,1), (false,false,1), (false,true,0)] {
+            let (tx, rx) = channel();
+            let mut state = WorkspaceRuntime {
+                workspace: Some(PathBuf::from("alpha")), updates: Some(rx), ..Default::default()
+            };
+            for event in [Event::TurnStarted { turn_id: 1, prompt: "test".into() },
+                Event::TurnCompleted { turn_id: 1 }, Event::TurnCompleted { turn_id: 1 },
+                Event::TurnStarted { turn_id: 2, prompt: "stop".into() },
+                Event::TurnCancelled { turn_id: 2 }] {
+                tx.send(agent::Update::Event(event)).unwrap();
+            }
+            let mut notices = Vec::new();
+            drain_runtime(&mut state, background, focused, &mut notices);
+            assert_eq!(notices.len(), expected);
+            if expected > 0 { assert_eq!(notices[0].1, "Finished"); }
+        }
     }
 
     #[test]

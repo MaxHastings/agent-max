@@ -39,7 +39,7 @@ with tempfile.TemporaryDirectory() as tmp, http.server.ThreadingHTTPServer(("127
     home = Path(tmp).resolve()
     work = home / "alpha"
     other = home / "beta"
-    other.mkdir()
+    subprocess.run(["git", "init", "-q", other], check=True)
     (home / ".pi").mkdir()
     (home / ".pi/workspaces.json").write_text(json.dumps([str(other)]))
     subprocess.run(["git", "init", "-q", work], check=True)
@@ -57,6 +57,8 @@ with tempfile.TemporaryDirectory() as tmp, http.server.ThreadingHTTPServer(("127
     run = subprocess.run([APP], cwd=work, env=env, check=True, stdout=subprocess.PIPE,
                          timeout=240 if "--manual" in sys.argv else 60)
     assert b"WKWebView checks completed" in run.stdout, "App exited before the smoke checks finished"
+    for name in [b"alpha", b"beta"]:
+        assert run.stdout.count(b"Notification: " + name + b" Decision") == 1, run.stdout
     assert len(requests) >= 2, "Missing concurrent model request"
     parts = requests[0]["messages"][-1]["content"]
     assert parts[0]["text"] == "Review sample.rs"

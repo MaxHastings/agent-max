@@ -286,6 +286,20 @@
     });
   });
 
+  // Both AppKit key-window and WebKit focus events can arrive on activation.
+  let refreshTimer;
+  function refreshWorkspace() {
+    clearTimeout(refreshTimer);
+    refreshTimer = setTimeout(() => {
+      if (!state.root) return;
+      post({ kind: state.streaming ? "refresh_changes" : "list_changes" });
+      post({ kind: "list_dir", path: "" });
+      for (const path of state.expandedDirs) post({ kind: "list_dir", path });
+      if (state.selectedFile) post({ kind: "read_file", path: state.selectedFile });
+    }, 80);
+  }
+  window.addEventListener("focus", refreshWorkspace);
+
   // Files tab
   $("files-filter").addEventListener("input", renderFileList);
   $("btn-file-copy-path").addEventListener("click", () => {
@@ -968,6 +982,7 @@
   }
 
   window.piApp = {
+    refreshWorkspace,
     quickFiles(paths) {
       files = paths;
       if (quick.open) showResults();
@@ -1142,6 +1157,7 @@
 
       if (p.dir_reset) {
         state.dirEntries = {};
+        clearTimeout(refreshTimer);
         state.expandedDirs.clear();
         state.selectedFile = null;
         state.dirRequest = null;
@@ -1155,6 +1171,7 @@
         }
       }
       if (p.file_content_updated) {
+        state.selectedFile = p.file_view_path || null;
         renderFileContent(p.file_view_path, p.file_view_content, p.file_view_error);
       }
 
