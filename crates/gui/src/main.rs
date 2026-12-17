@@ -1,9 +1,8 @@
 //! Thin native macOS AppKit shell hosting a single full-window `WKWebView`.
 //!
-//! All UI lives in embedded HTML/CSS/vanilla JS (`src/ui/{index.html,styles.css,app.js}`)
-//! compiled straight into the binary via `include_str!`. AppKit owns only the window,
-//! dark appearance, `NSOpenPanel` workspace picker, and the `WKScriptMessageHandler`
-//! JSON bridge to the supervised `agent-core` child process.
+//! All UI lives in embedded HTML/CSS/vanilla JS (`src/ui/{index.html,styles.css,app.js}`),
+//! row rendering lives in `gui::render`, and workspace/preset persistence + instant lazy
+//! file browsing live in `gui::persistence`.
 
 use std::cell::{OnceCell, RefCell};
 use std::collections::HashMap;
@@ -29,10 +28,9 @@ use objc2_web_kit::{
     WKNavigation, WKNavigationDelegate, WKScriptMessage, WKScriptMessageHandler,
     WKUserContentController, WKWebView, WKWebViewConfiguration,
 };
-use pulldown_cmark::{html as md_html, Options as MdOptions, Parser as MdParser};
 use serde_json::{json, Value};
 
-use gui::{agent, auto, build, decision, maintain, session, transcript};
+use gui::{agent, auto, build, decision, maintain, persistence, render, session, transcript};
 use protocol::{Event, PlanStep, WorktreeChange};
 
 const DRAIN_INTERVAL: f64 = 0.05;
@@ -56,7 +54,6 @@ fn main() {
     app.run();
 }
 
-/// Bounded Autopilot-until-Fork state.
 #[derive(Debug, Default)]
 struct AutoState {
     active: bool,
@@ -66,7 +63,6 @@ struct AutoState {
     pending_proposal: Option<(u64, String, String)>,
 }
 
-/// Full UI state owned by the AppKit delegate on the main thread.
 #[derive(Debug)]
 struct UiState {
     workspace: Option<PathBuf>,
@@ -89,8 +85,10 @@ struct UiState {
     changes: Vec<WorktreeChange>,
     review_error: Option<String>,
     review_dirty: bool,
-    files: Vec<String>,
-    files_dirty: bool,
+    dir_reset: bool,
+    dir_updated: bool,
+    dir_path: String,
+    dir_items: Vec<persistence::DirEntryItem>,
     file_view_path: Option<String>,
     file_view_content: Option<String>,
     file_view_error: Option<String>,
@@ -124,8 +122,10 @@ impl Default for UiState {
             changes: Vec::new(),
             review_error: None,
             review_dirty: false,
-            files: Vec::new(),
-            files_dirty: false,
+            dir_reset: false,
+            dir_updated: false,
+            dir_path: String::new(),
+            dir_items: Vec::new(),
             file_view_path: None,
             file_view_content: None,
             file_view_error: None,
@@ -157,15 +157,19 @@ define_class!(
     unsafe impl NSApplicationDelegate for AppDelegate {
         #[unsafe(method(applicationDidFinishLaunching:))]
         fn did_finish_launching(&self, _notification: &NSNotification) {
-            let root = std::env::current_dir().ok().filter(|p| p != Path::new("/"))
+            let root = std::env::current_dir()
+                .ok()
+                .filter(|p| p != Path::new("/"))
                 .or_else(|| std::env::var_os("HOME").map(PathBuf::from));
             {
                 let mut state = self.ivars().state.borrow_mut();
-                state.recent_workspaces = load_recent_workspaces();
+                state.recent_workspaces = persistence::load_recent_workspaces();
                 if let Some(ref dir) = root {
-                    record_recent_workspace(&mut state.recent_workspaces, dir);
+                    persistence::record_recent_workspace(&mut state.recent_workspaces, dir);
                     state.active_session = session::latest_session(dir);
                     session::replay_latest(dir, &mut state.transcript);
+                    state.dir_items = persistence::list_dir_entries(dir, "");
+                    state.dir_updated = true;
                 }
                 state.workspace = root;
             }
@@ -192,7 +196,7 @@ define_class!(
         #[unsafe(method(webView:didFinishNavigation:))]
         fn did_finish_navigation(&self, _view: &WKWebView, _nav: Option<&WKNavigation>) {
             self.ivars().state.borrow_mut().web_loaded = true;
-            render(self);
+            paint(self);
         }
     }
 
@@ -204,11 +208,10 @@ define_class!(
             message: &WKScriptMessage,
         ) {
             let body = unsafe { message.body() };
-            let json_str = if let Ok(ns_str) = body.downcast::<NSString>() {
-                ns_str.to_string()
-            } else {
-                String::new()
-            };
+            let json_str = body
+                .downcast::<NSString>()
+                .map(|s| s.to_string())
+                .unwrap_or_default();
             if let Ok(val) = serde_json::from_str::<Value>(&json_str) {
                 handle_ui_message(self, &val);
             }
@@ -230,7 +233,6 @@ impl AppDelegate {
     }
 }
 
-/// Assemble the single embedded HTML document with inline CSS and JS.
 fn shell_document() -> String {
     INDEX_HTML
         .replace("/*__STYLES__*/", STYLES_CSS)
@@ -264,9 +266,7 @@ fn build_window(delegate: &AppDelegate) {
 
     let controller = unsafe { WKUserContentController::new(mtm) };
     let handler = ProtocolObject::from_ref(delegate);
-    unsafe {
-        controller.addScriptMessageHandler_name(handler, ns_string!("pi"));
-    }
+    unsafe { controller.addScriptMessageHandler_name(handler, ns_string!("pi")) };
 
     let config = unsafe { WKWebViewConfiguration::new(mtm) };
     unsafe { config.setUserContentController(&controller) };
@@ -297,12 +297,9 @@ fn build_window(delegate: &AppDelegate) {
     app.activateIgnoringOtherApps(true);
 }
 
-/// Install a standard macOS App + Edit menu so Cmd+C/V/X/A/Z/Q route through the responder chain
-/// into WKWebView inputs, transcript selections, and modals.
 fn setup_main_menu(mtm: MainThreadMarker, app: &NSApplication) {
     let main_menu = NSMenu::new(mtm);
 
-    // App menu (Quit Cmd+Q)
     let app_menu_item = NSMenuItem::new(mtm);
     let app_menu = NSMenu::initWithTitle(NSMenu::alloc(mtm), ns_string!("Pi-Max"));
     let quit_item = unsafe {
@@ -317,10 +314,8 @@ fn setup_main_menu(mtm: MainThreadMarker, app: &NSApplication) {
     app_menu_item.setSubmenu(Some(&app_menu));
     main_menu.addItem(&app_menu_item);
 
-    // Edit menu (Undo, Redo, Cut, Copy, Paste, Select All)
     let edit_menu_item = NSMenuItem::new(mtm);
     let edit_menu = NSMenu::initWithTitle(NSMenu::alloc(mtm), ns_string!("Edit"));
-
     let items: [(&str, objc2::runtime::Sel, &str, bool); 6] = [
         ("Undo", sel!(undo:), "z", false),
         ("Redo", sel!(redo:), "z", true),
@@ -345,7 +340,6 @@ fn setup_main_menu(mtm: MainThreadMarker, app: &NSApplication) {
         }
         edit_menu.addItem(&item);
     }
-
     edit_menu_item.setSubmenu(Some(&edit_menu));
     main_menu.addItem(&edit_menu_item);
     app.setMainMenu(Some(&main_menu));
@@ -392,20 +386,19 @@ fn start_agent(delegate: &AppDelegate) {
         };
         let _ = ivars.drain_timer.set(timer);
     }
-    render(delegate);
+    paint(delegate);
 }
 
 fn switch_workspace(delegate: &AppDelegate, new_root: PathBuf) {
-    let ivars = delegate.ivars();
     {
-        let mut state = ivars.state.borrow_mut();
+        let mut state = delegate.ivars().state.borrow_mut();
         if let Some(old) = state.agent.take() {
             old.shutdown();
         }
         state.updates = None;
         state.streaming_turn = None;
         state.workspace = Some(new_root.clone());
-        record_recent_workspace(&mut state.recent_workspaces, &new_root);
+        persistence::record_recent_workspace(&mut state.recent_workspaces, &new_root);
         state.transcript = transcript::Transcript::default();
         state.turn_durations.clear();
         state.active_session = session::latest_session(&new_root);
@@ -416,8 +409,10 @@ fn switch_workspace(delegate: &AppDelegate, new_root: PathBuf) {
         state.changes.clear();
         state.review_error = None;
         state.review_dirty = true;
-        state.files.clear();
-        state.files_dirty = true;
+        state.dir_reset = true;
+        state.dir_path.clear();
+        state.dir_items = persistence::list_dir_entries(&new_root, "");
+        state.dir_updated = true;
         state.file_view_path = None;
         state.file_view_content = None;
         state.file_view_error = None;
@@ -467,10 +462,9 @@ fn handle_ui_message(delegate: &AppDelegate, msg: &Value) {
         "delete_session" => {
             if let Some(sid) = msg["session_id"].as_str() {
                 if !sid.is_empty() && !sid.contains('/') && !sid.contains("..") {
-                    let mut state = ivars.state.borrow_mut();
+                    let state = ivars.state.borrow();
                     if let Some(ref root) = state.workspace {
-                        let target = root.join(".pi").join("sessions").join(sid);
-                        let _ = std::fs::remove_dir_all(&target);
+                        let _ = std::fs::remove_dir_all(root.join(".pi").join("sessions").join(sid));
                         if state.active_session.as_deref() == Some(sid) {
                             if let Some(handle) = state.agent.clone() {
                                 handle.new_session();
@@ -506,8 +500,6 @@ fn handle_ui_message(delegate: &AppDelegate, msg: &Value) {
             state.dismissed_decision_row = Some(state.transcript.rows().len());
             if let Some(handle) = state.agent.clone() {
                 handle.start_turn_with_images(&prompt, images);
-            } else {
-                state.status = Some("agent-core is not running".to_string());
             }
         }
         "cancel" => {
@@ -582,10 +574,7 @@ fn handle_ui_message(delegate: &AppDelegate, msg: &Value) {
         "save_settings" => {
             let base_url = msg["base_url"].as_str().unwrap_or("").to_string();
             let model = msg["model"].as_str().unwrap_or("").to_string();
-            let api_key = msg["api_key"]
-                .as_str()
-                .map(str::trim)
-                .filter(|s| !s.is_empty());
+            let api_key = msg["api_key"].as_str().map(str::trim).filter(|s| !s.is_empty());
             let auto_commit = msg["auto_commit"].as_bool();
             let mut state = ivars.state.borrow_mut();
             if let Some(ac) = auto_commit {
@@ -595,6 +584,28 @@ fn handle_ui_message(delegate: &AppDelegate, msg: &Value) {
                 handle.set_settings(&base_url, &model);
                 handle.update_preferences(api_key, auto_commit);
                 state.status = Some("Settings saved.".to_string());
+            }
+        }
+        "save_preset" => {
+            let name = msg["name"].as_str().unwrap_or("").trim().to_string();
+            let base_url = msg["base_url"].as_str().unwrap_or("").trim().to_string();
+            let model = msg["model"].as_str().unwrap_or("").trim().to_string();
+            let api_key = msg["api_key"].as_str().map(str::trim).filter(|s| !s.is_empty());
+            if !name.is_empty() {
+                persistence::save_provider_preset(&name, &base_url, &model, api_key);
+                ivars.state.borrow_mut().status = Some(format!("Saved preset: {name}"));
+            }
+        }
+        "apply_preset" => {
+            if let Some(name) = msg["name"].as_str() {
+                if let Some((base_url, model, api_key)) = persistence::find_provider_preset(name) {
+                    let mut state = ivars.state.borrow_mut();
+                    if let Some(handle) = state.agent.clone() {
+                        handle.set_settings(&base_url, &model);
+                        handle.update_preferences(api_key.as_deref(), None);
+                        state.status = Some(format!("Switched preset: {name}"));
+                    }
+                }
             }
         }
         "another_suggestion" => {
@@ -667,8 +678,7 @@ fn handle_ui_message(delegate: &AppDelegate, msg: &Value) {
                     state.direction = updated.clone();
                     handle.set_direction(&updated);
                 }
-                let reply = decision::format_decision_reply(&answers);
-                handle.start_discovery(&reply, false);
+                handle.start_discovery(&decision::format_decision_reply(&answers), false);
             }
         }
         "decision_dig_deeper" => {
@@ -682,11 +692,7 @@ fn handle_ui_message(delegate: &AppDelegate, msg: &Value) {
         "decision_let_pi_decide" => {
             let questions: Vec<String> = msg["questions"]
                 .as_array()
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(|v| v.as_str().map(str::to_string))
-                        .collect()
-                })
+                .map(|arr| arr.iter().filter_map(|v| v.as_str().map(str::to_string)).collect())
                 .unwrap_or_default();
             let mut state = ivars.state.borrow_mut();
             state.dismissed_decision_row = Some(state.transcript.rows().len());
@@ -694,24 +700,40 @@ fn handle_ui_message(delegate: &AppDelegate, msg: &Value) {
                 handle.start_discovery(&decision::let_pi_decide_prompt(&questions), false);
             }
         }
-        "save_preset" => {
-            let name = msg["name"].as_str().unwrap_or("").trim().to_string();
-            let base_url = msg["base_url"].as_str().unwrap_or("").trim().to_string();
-            let model = msg["model"].as_str().unwrap_or("").trim().to_string();
-            let api_key = msg["api_key"].as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
-            if !name.is_empty() {
-                save_provider_preset(&name, &base_url, &model, api_key.as_deref());
-                ivars.state.borrow_mut().status = Some(format!("Saved preset: {name}"));
+        // Instant local Files tab operations (never blocked by an in-flight agent turn!)
+        "list_dir" => {
+            let rel = msg["path"].as_str().unwrap_or("").to_string();
+            let mut state = ivars.state.borrow_mut();
+            if let Some(root) = state.workspace.clone() {
+                state.dir_items = persistence::list_dir_entries(&root, &rel);
+                state.dir_path = rel;
+                state.dir_updated = true;
             }
         }
-        "apply_preset" => {
-            if let Some(name) = msg["name"].as_str() {
-                if let Some((base_url, model, api_key)) = find_provider_preset(name) {
-                    let mut state = ivars.state.borrow_mut();
-                    if let Some(handle) = state.agent.clone() {
-                        handle.set_settings(&base_url, &model);
-                        handle.update_preferences(api_key.as_deref(), None);
-                        state.status = Some(format!("Switched preset: {name}"));
+        "read_file" => {
+            if let Some(path) = msg["path"].as_str() {
+                let mut state = ivars.state.borrow_mut();
+                if let Some(root) = state.workspace.clone() {
+                    state.file_view_path = Some(path.to_string());
+                    match persistence::read_workspace_file(&root, path) {
+                        Ok(content) => {
+                            state.file_view_content = Some(content);
+                            state.file_view_error = None;
+                        }
+                        Err(err) => {
+                            state.file_view_content = None;
+                            state.file_view_error = Some(err);
+                        }
+                    }
+                    state.file_content_dirty = true;
+                }
+            }
+        }
+        "open_file_external" => {
+            if let Some(path) = msg["path"].as_str() {
+                if !path.starts_with('/') && !path.split('/').any(|p| p == "..") {
+                    if let Some(root) = ivars.state.borrow().workspace.clone() {
+                        let _ = Command::new("open").arg(root.join(path)).spawn();
                     }
                 }
             }
@@ -763,27 +785,6 @@ fn handle_ui_message(delegate: &AppDelegate, msg: &Value) {
                 handle.undo_last_commit();
             }
         }
-        "list_files" => {
-            if let Some(handle) = ivars.state.borrow().agent.clone() {
-                handle.list_files();
-            }
-        }
-        "read_file" => {
-            if let Some(path) = msg["path"].as_str() {
-                if let Some(handle) = ivars.state.borrow().agent.clone() {
-                    handle.read_file(path);
-                }
-            }
-        }
-        "open_file_external" => {
-            if let Some(path) = msg["path"].as_str() {
-                if !path.starts_with('/') && !path.split('/').any(|p| p == "..") {
-                    if let Some(root) = ivars.state.borrow().workspace.clone() {
-                        let _ = Command::new("open").arg(root.join(path)).spawn();
-                    }
-                }
-            }
-        }
         "terminal_input" => {
             if let Some(text) = msg["text"].as_str() {
                 if let Some(handle) = ivars.state.borrow().agent.clone() {
@@ -794,7 +795,7 @@ fn handle_ui_message(delegate: &AppDelegate, msg: &Value) {
         _ => {}
     }
 
-    render(delegate);
+    paint(delegate);
 }
 
 fn drain_updates(delegate: &AppDelegate) {
@@ -819,7 +820,7 @@ fn drain_updates(delegate: &AppDelegate) {
     for update in pending {
         apply_update(delegate, update);
     }
-    render(delegate);
+    paint(delegate);
 }
 
 fn apply_update(delegate: &AppDelegate, update: agent::Update) {
@@ -879,16 +880,6 @@ fn apply_update(delegate: &AppDelegate, update: agent::Update) {
                     state.review_error = error;
                     state.review_dirty = true;
                 }
-                Event::FileTree { files } => {
-                    state.files = files;
-                    state.files_dirty = true;
-                }
-                Event::FileContent { path, content, error } => {
-                    state.file_view_path = Some(path);
-                    state.file_view_content = content;
-                    state.file_view_error = error;
-                    state.file_content_dirty = true;
-                }
                 Event::TerminalStarted => {
                     state.terminal_status = "running".to_string();
                 }
@@ -899,8 +890,6 @@ fn apply_update(delegate: &AppDelegate, update: agent::Update) {
                     state.terminal_status = format!("exited ({code})");
                 }
                 Event::ApprovalRequest { call_id, .. } => {
-                    // Match Electron Pi-Max / pi-mono: normal chat & task turns run tools autonomously
-                    // without stalling on per-call Allow/Deny popups (Stop/Esc cancels immediately).
                     if state.transcript.decide_approval(&call_id, true) {
                         if let Some(handle) = state.agent.clone() {
                             handle.answer_approval(&call_id, true);
@@ -953,17 +942,12 @@ fn apply_update(delegate: &AppDelegate, update: agent::Update) {
     }
 }
 
-/// Advance bounded Auto ("Autopilot until Fork"):
-/// - Pauses immediately if the last assistant reply surfaced a `Decision:` fork.
-/// - Accepts a pending `Proposal` and runs it in a fresh context.
-/// - Otherwise advances to the next Build (or Maintain every 3rd build) up to `MAX_AUTO_STEPS`.
 fn advance_auto_loop(state: &mut UiState) {
     if !state.auto.active {
         return;
     }
 
-    // Pause immediately on any structured Decision Card fork.
-    if !active_decision_forks(state).is_empty() {
+    if active_decision(state).is_some() {
         state.auto.active = false;
         state.status = Some("Auto paused — decision needed.".to_string());
         return;
@@ -976,10 +960,7 @@ fn advance_auto_loop(state: &mut UiState) {
 
     if let Some((turn_id, title, description)) = state.auto.pending_proposal.take() {
         state.transcript.decide_proposal(turn_id, &title, &description, true);
-        state.auto.phase = format!(
-            "Step {}/{MAX_AUTO_STEPS} · Running: {title}",
-            state.auto.step
-        );
+        state.auto.phase = format!("Step {}/{MAX_AUTO_STEPS} · Running: {title}", state.auto.step);
         handle.run_approved_task(&title, &description);
         return;
     }
@@ -1002,25 +983,23 @@ fn advance_auto_loop(state: &mut UiState) {
     }
 }
 
-fn active_decision_forks(state: &UiState) -> Vec<decision::DecisionFork> {
+fn active_decision(state: &UiState) -> Option<(usize, Vec<decision::DecisionFork>)> {
     if state.streaming_turn.is_some() {
-        return Vec::new();
+        return None;
     }
     let rows = state.transcript.rows();
-    let Some((idx, row)) = rows.iter().enumerate().rev().find(|(_, r)| matches!(r, transcript::Row::Assistant(_))) else {
-        return Vec::new();
-    };
+    let (idx, row) = rows.iter().enumerate().rev().find(|(_, r)| matches!(r, transcript::Row::Assistant(_)))?;
     if state.dismissed_decision_row.is_some_and(|d| d > idx) {
-        return Vec::new();
+        return None;
     }
-    if let transcript::Row::Assistant(text) = row {
-        decision::parse_decisions(text)
-    } else {
-        Vec::new()
-    }
+    let transcript::Row::Assistant(text) = row else {
+        return None;
+    };
+    let forks = decision::parse_decisions(text);
+    if forks.is_empty() { None } else { Some((idx, forks)) }
 }
 
-fn render(delegate: &AppDelegate) {
+fn paint(delegate: &AppDelegate) {
     let ivars = delegate.ivars();
     let Some(webview) = ivars.webview.get() else {
         return;
@@ -1055,11 +1034,16 @@ fn render(delegate: &AppDelegate) {
             (m, _) => m.to_string(),
         };
 
-        let forks = active_decision_forks(&state);
+        let active_dec = active_decision(&state);
+        let active_dec_row = active_dec.as_ref().map(|(idx, _)| *idx);
+        let forks = active_dec.map(|(_, f)| f).unwrap_or_default();
+
         let review_updated = state.review_dirty;
         state.review_dirty = false;
-        let files_updated = state.files_dirty;
-        state.files_dirty = false;
+        let dir_reset = state.dir_reset;
+        state.dir_reset = false;
+        let dir_updated = state.dir_updated;
+        state.dir_updated = false;
         let file_content_updated = state.file_content_dirty;
         state.file_content_dirty = false;
 
@@ -1067,14 +1051,22 @@ fn render(delegate: &AppDelegate) {
             .recent_workspaces
             .iter()
             .map(|p| {
-                let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| p.display().to_string());
+                let name = p
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| p.display().to_string());
                 json!({ "name": name, "path": p.display().to_string() })
             })
             .collect();
         let workspace_path = state.workspace.as_ref().map(|p| p.display().to_string()).unwrap_or_default();
-        let presets: Vec<Value> = load_provider_presets()
+        let presets: Vec<Value> = persistence::load_provider_presets()
             .into_iter()
             .map(|(name, _, _, _)| json!({ "name": name }))
+            .collect();
+        let dir_items: Vec<Value> = state
+            .dir_items
+            .iter()
+            .map(|i| json!({ "name": i.name, "path": i.path, "is_dir": i.is_dir }))
             .collect();
 
         let payload = json!({
@@ -1100,8 +1092,10 @@ fn render(delegate: &AppDelegate) {
             "review_updated": review_updated,
             "changes": state.changes,
             "review_error": state.review_error,
-            "files_updated": files_updated,
-            "files": state.files,
+            "dir_reset": dir_reset,
+            "dir_updated": dir_updated,
+            "dir_path": state.dir_path,
+            "dir_items": dir_items,
             "file_content_updated": file_content_updated,
             "file_view_path": state.file_view_path,
             "file_view_content": state.file_view_content,
@@ -1109,10 +1103,11 @@ fn render(delegate: &AppDelegate) {
             "decision_forks": decision::forks_to_json(&forks),
         });
 
-        let rows = render_rows(
+        let rows = render::render_rows(
             state.transcript.rows(),
             &state.turn_durations,
             state.streaming_turn.is_some(),
+            active_dec_row,
         );
 
         (payload.to_string(), Value::Array(rows).to_string())
@@ -1125,551 +1120,6 @@ fn render(delegate: &AppDelegate) {
     }
 }
 
-/// Render transcript rows, pairing adjacent `ToolCall` + `ToolResult` with the same tool name
-/// and collapsing consecutive bursts of 2+ tool/thinking steps into one compact Activity Group card.
-fn render_rows(
-    rows: &[transcript::Row],
-    turn_durations: &HashMap<usize, u64>,
-    is_streaming: bool,
-) -> Vec<Value> {
-    struct ActivityItem {
-        row_idx: usize,
-        kind: &'static str,
-        summary_label: String,
-        html: String,
-    }
-
-    let mut out = Vec::with_capacity(rows.len());
-    let mut group: Vec<ActivityItem> = Vec::new();
-    let mut group_start_idx: usize = 0;
-
-    let flush_group = |group: &mut Vec<ActivityItem>, start_idx: usize, active: bool, out: &mut Vec<Value>| {
-        if group.is_empty() {
-            return;
-        }
-        if group.len() == 1 {
-            let item = group.remove(0);
-            out.push(json!({
-                "kind": item.kind,
-                "sig": format!("s:{}:{}", item.row_idx, item.html.len()),
-                "html": item.html,
-            }));
-            return;
-        }
-
-        let mut reads = 0usize;
-        let mut edits = 0usize;
-        let mut cmds = 0usize;
-        for item in group.iter() {
-            match item.kind {
-                "tool_edit" => edits += 1,
-                "tool_cmd" => cmds += 1,
-                "tool_read" => reads += 1,
-                _ => {}
-            }
-        }
-        let step_count = reads + edits + cmds;
-        let title = if active {
-            format!("Working · {} step{}", step_count.max(1), if step_count == 1 { "" } else { "s" })
-        } else {
-            let mut parts = Vec::new();
-            if edits > 0 {
-                parts.push(format!("Edited {edits} file{}", if edits == 1 { "" } else { "s" }));
-            }
-            if cmds > 0 {
-                parts.push(format!("Ran {cmds} command{}", if cmds == 1 { "" } else { "s" }));
-            }
-            if reads > 0 {
-                parts.push(format!("Inspected {reads} item{}", if reads == 1 { "" } else { "s" }));
-            }
-            if parts.is_empty() {
-                format!("Thought through {} steps", group.len())
-            } else {
-                parts.join(" · ")
-            }
-        };
-
-        let latest = group
-            .iter()
-            .rev()
-            .find(|it| !it.summary_label.is_empty())
-            .map(|it| it.summary_label.as_str())
-            .unwrap_or("");
-        let dot_cls = if active { "thinking-dot" } else { "tool-dot done" };
-        let inner: String = group
-            .iter()
-            .map(|it| format!("<div class=\"row {}\">{}</div>", it.kind, it.html))
-            .collect();
-        let total_len: usize = group.iter().map(|it| it.html.len()).sum();
-
-        out.push(json!({
-            "kind": "activity_group",
-            "sig": format!("ag:{start_idx}:{}:{active}:{total_len}", group.len()),
-            "html": format!(
-                "<details class=\"activity-outer\"><summary class=\"activity-summary\"><span class=\"{dot_cls}\"></span><span class=\"activity-title\">{}</span><span class=\"activity-latest\">{}</span></summary><div class=\"activity-items\">{inner}</div></details>",
-                escape_html(&title),
-                escape_html(latest)
-            ),
-        }));
-        group.clear();
-    };
-
-    let mut i = 0;
-    while i < rows.len() {
-        // Hide internal `propose_task` / `update_plan` tool plumbing and auto-approved approval cards.
-        match &rows[i] {
-            transcript::Row::ToolCall { name, .. } | transcript::Row::ToolResult { name, .. }
-                if name == "propose_task" || name == "update_plan" =>
-            {
-                i += 1;
-                continue;
-            }
-            transcript::Row::Approval { decision: Some(transcript::Decision::Allow), .. } => {
-                i += 1;
-                continue;
-            }
-            _ => {}
-        }
-
-        // Pair adjacent ToolCall + ToolResult into one activity item.
-        if let (
-            transcript::Row::ToolCall { name, input },
-            Some(transcript::Row::ToolResult { name: res_name, output }),
-        ) = (&rows[i], rows.get(i + 1))
-        {
-            if name == res_name {
-                if group.is_empty() {
-                    group_start_idx = i;
-                }
-                let target = tool_arg_preview(input);
-                let summary_label = if target.is_empty() {
-                    name.clone()
-                } else {
-                    format!("{name} {target}")
-                };
-                let label = if target.is_empty() {
-                    escape_html(name)
-                } else {
-                    format!("{} <span class=\"muted\">{}</span>", escape_html(name), escape_html(&target))
-                };
-                let kind = match name.as_str() {
-                    "write" | "edit" => "tool_edit",
-                    "exec" => "tool_cmd",
-                    _ => "tool_read",
-                };
-                group.push(ActivityItem {
-                    row_idx: i,
-                    kind,
-                    summary_label,
-                    html: format!(
-                        "<details><summary><span class=\"tool-dot done\"></span>{label}</summary><pre class=\"tool-body\">{}\n\n{}</pre></details>",
-                        escape_html(input),
-                        escape_html(output)
-                    ),
-                });
-                if let Some(&secs) = turn_durations.get(&(i + 1)) {
-                    flush_group(&mut group, group_start_idx, false, &mut out);
-                    out.push(turn_divider_row(i + 1, secs));
-                }
-                i += 2;
-                continue;
-            }
-        }
-
-        match &rows[i] {
-            transcript::Row::Reasoning(text) => {
-                if group.is_empty() {
-                    group_start_idx = i;
-                }
-                let latest = latest_thought_line(text);
-                group.push(ActivityItem {
-                    row_idx: i,
-                    kind: "reasoning",
-                    summary_label: latest.clone(),
-                    html: format!(
-                        "<details><summary class=\"thinking-summary\"><span class=\"thinking-dot\"></span><span class=\"thinking-label\">Thinking</span><span class=\"thinking-preview\">{}</span></summary><pre>{}</pre></details>",
-                        escape_html(&latest),
-                        escape_html(text)
-                    ),
-                });
-            }
-            transcript::Row::ToolCall { name, input } => {
-                if group.is_empty() {
-                    group_start_idx = i;
-                }
-                let target = tool_arg_preview(input);
-                let summary_label = if target.is_empty() {
-                    format!("{name}…")
-                } else {
-                    format!("{name} {target}")
-                };
-                let kind = match name.as_str() {
-                    "write" | "edit" => "tool_edit",
-                    "exec" => "tool_cmd",
-                    _ => "tool_read",
-                };
-                group.push(ActivityItem {
-                    row_idx: i,
-                    kind,
-                    summary_label,
-                    html: format!(
-                        "<details><summary><span class=\"tool-dot running\"></span>{} <span class=\"muted\">{}</span></summary><pre class=\"tool-body\">{}</pre></details>",
-                        escape_html(name),
-                        escape_html(&target),
-                        escape_html(input)
-                    ),
-                });
-            }
-            transcript::Row::ToolResult { name, output } => {
-                if group.is_empty() {
-                    group_start_idx = i;
-                }
-                group.push(ActivityItem {
-                    row_idx: i,
-                    kind: "tool_result",
-                    summary_label: format!("{name} done"),
-                    html: format!(
-                        "<details><summary><span class=\"tool-dot done\"></span>{} <span class=\"muted\">done</span></summary><pre class=\"tool-body\">{}</pre></details>",
-                        escape_html(name),
-                        escape_html(output)
-                    ),
-                });
-            }
-            _ => {
-                flush_group(&mut group, group_start_idx, false, &mut out);
-                out.push(render_row(i, &rows[i]));
-            }
-        }
-
-        if let Some(&secs) = turn_durations.get(&i) {
-            flush_group(&mut group, group_start_idx, false, &mut out);
-            out.push(turn_divider_row(i, secs));
-        }
-        i += 1;
-    }
-
-    flush_group(&mut group, group_start_idx, is_streaming, &mut out);
-    out
-}
-
-fn turn_divider_row(after_idx: usize, secs: u64) -> Value {
-    json!({
-        "kind": "turn_divider",
-        "sig": format!("td:{after_idx}:{secs}"),
-        "html": format!("<span class=\"turn-divider-line\"></span><span>Worked for {secs}s</span><span class=\"turn-divider-line\"></span>"),
-    })
-}
-
-fn tool_arg_preview(input: &str) -> String {
-    let Ok(val) = serde_json::from_str::<Value>(input) else {
-        return String::new();
-    };
-    for key in ["path", "command", "title"] {
-        if let Some(s) = val.get(key).and_then(Value::as_str) {
-            let trimmed = s.trim();
-            if !trimmed.is_empty() {
-                let preview: String = trimmed.chars().take(60).collect();
-                return preview;
-            }
-        }
-    }
-    String::new()
-}
-
-fn render_row(idx: usize, row: &transcript::Row) -> Value {
-    match row {
-        transcript::Row::Prompt(text) => {
-            let display = if text.starts_with("Build the next step for this workspace.") {
-                "Build"
-            } else if text.starts_with("Maintain this workspace.") {
-                "Maintain"
-            } else if text.starts_with("Run the auto direction loop") {
-                "Auto"
-            } else if text.starts_with("Given the same context, suggest one different next step") {
-                "Suggest another"
-            } else {
-                text.as_str()
-            };
-            json!({
-                "kind": "prompt",
-                "sig": format!("p:{idx}:{}", display.len()),
-                "html": escape_html(display),
-            })
-        }
-        transcript::Row::Assistant(text) => {
-            let mut html = String::new();
-            let parser = MdParser::new_ext(text, MdOptions::ENABLE_STRIKETHROUGH | MdOptions::ENABLE_TABLES);
-            md_html::push_html(&mut html, parser);
-            json!({
-                "kind": "assistant",
-                "sig": format!("a:{idx}:{}", text.len()),
-                "html": format!(
-                    "<div class=\"assistant-body\">{html}</div><div class=\"msg-actions\"><button class=\"msg-action-btn\" data-action=\"copy-msg\">Copy</button></div>"
-                ),
-            })
-        }
-        transcript::Row::Reasoning(text) => {
-            let latest = latest_thought_line(text);
-            json!({
-                "kind": "reasoning",
-                "sig": format!("r:{idx}:{}", text.len()),
-                "html": format!(
-                    "<details><summary class=\"thinking-summary\"><span class=\"thinking-dot\"></span><span class=\"thinking-label\">Thinking</span><span class=\"thinking-preview\">{}</span></summary><pre>{}</pre></details>",
-                    escape_html(&latest),
-                    escape_html(text)
-                ),
-            })
-        }
-        transcript::Row::ToolCall { name, input } => json!({
-            "kind": "tool_call",
-            "sig": format!("tc:{idx}:{name}:{}", input.len()),
-            "html": format!(
-                "<details><summary><span class=\"tool-dot running\"></span>{name} <span class=\"muted\">running</span></summary><pre class=\"tool-body\">{}</pre></details>",
-                escape_html(input)
-            ),
-        }),
-        transcript::Row::ToolResult { name, output } => json!({
-            "kind": "tool_result",
-            "sig": format!("tr:{idx}:{name}:{}", output.len()),
-            "html": format!(
-                "<details><summary><span class=\"tool-dot done\"></span>{name} <span class=\"muted\">done</span></summary><pre class=\"tool-body\">{}</pre></details>",
-                escape_html(output)
-            ),
-        }),
-        transcript::Row::Diff { path, diff } => json!({
-            "kind": "diff",
-            "sig": format!("d:{idx}:{path}:{}", diff.len()),
-            "html": format!(
-                "<div class=\"diff-card\"><div class=\"diff-card-header\"><span>{}</span></div><pre class=\"diff-body\">{}</pre></div>",
-                escape_html(path),
-                render_diff_html(diff)
-            ),
-        }),
-        transcript::Row::Approval { call_id, name, input, decision, .. } => {
-            let footer = match decision {
-                None => format!(
-                    "<div class=\"dc-actions\"><button class=\"btn-primary btn-sm\" data-action=\"allow\" data-call-id=\"{}\">Allow</button><button class=\"btn-ghost btn-sm\" data-action=\"deny\" data-call-id=\"{}\">Deny</button></div>",
-                    escape_html(call_id),
-                    escape_html(call_id)
-                ),
-                Some(transcript::Decision::Allow) => "<div class=\"dc-resolved\">Allowed</div>".to_string(),
-                Some(_) => "<div class=\"dc-resolved\">Denied</div>".to_string(),
-            };
-            json!({
-                "kind": "approval",
-                "sig": format!("ap:{idx}:{call_id}:{decision:?}"),
-                "html": format!(
-                    "<div class=\"decision-card\"><div class=\"dc-kicker\">Approval required</div><div class=\"dc-question\">Run <code>{}</code>?</div><pre class=\"tool-body\">{}</pre>{footer}</div>",
-                    escape_html(name),
-                    escape_html(input)
-                ),
-            })
-        }
-        transcript::Row::Proposal { title, description, decision, .. } => {
-            let footer = match decision {
-                None => format!(
-                    "<div class=\"dc-actions\"><button class=\"btn-primary btn-sm\" data-action=\"accept\" data-row-index=\"{idx}\">Accept task</button><button class=\"btn-ghost btn-sm\" data-action=\"another\">Suggest another</button><button class=\"btn-ghost btn-sm\" data-action=\"decline\" data-row-index=\"{idx}\">Decline</button></div>"
-                ),
-                Some(transcript::Decision::Accept) => "<div class=\"dc-resolved\">Accepted — running in fresh context</div>".to_string(),
-                Some(_) => "<div class=\"dc-resolved\">Declined</div>".to_string(),
-            };
-            json!({
-                "kind": "proposal",
-                "sig": format!("pr:{idx}:{decision:?}:{}", title.len()),
-                "html": format!(
-                    "<div class=\"decision-card\"><div class=\"dc-kicker\">Suggested task</div><div class=\"dc-question\">{}</div><div class=\"dc-option-detail\">{}</div>{footer}</div>",
-                    escape_html(title),
-                    render_inline_code(description)
-                ),
-            })
-        }
-        transcript::Row::Failure { error } => json!({
-            "kind": "failure",
-            "sig": format!("f:{idx}:{}", error.len()),
-            "html": escape_html(error),
-        }),
-        transcript::Row::Cancelled => json!({
-            "kind": "cancelled",
-            "sig": format!("c:{idx}"),
-            "html": "Turn cancelled.",
-        }),
-        transcript::Row::Direction(_) => json!({
-            "kind": "direction",
-            "sig": format!("dir:{idx}"),
-            "html": "",
-        }),
-    }
-}
-
-fn render_diff_html(diff: &str) -> String {
-    diff.lines()
-        .map(|line| {
-            let cls = if line.starts_with("+++")
-                || line.starts_with("---")
-                || line.starts_with("diff --git")
-                || line.starts_with("new file")
-                || line.starts_with("index ")
-            {
-                "meta"
-            } else if line.starts_with("@@") {
-                "hunk"
-            } else if line.starts_with('+') {
-                "add"
-            } else if line.starts_with('-') {
-                "del"
-            } else {
-                ""
-            };
-            format!("<span class=\"diff-line {cls}\">{}</span>", escape_html(line))
-        })
-        .collect()
-}
-
-fn latest_thought_line(text: &str) -> String {
-    let line = text
-        .lines()
-        .rev()
-        .map(str::trim)
-        .find(|l| !l.is_empty())
-        .unwrap_or("");
-    let normalized: String = line.split_whitespace().collect::<Vec<_>>().join(" ");
-    let mut chars = normalized.chars();
-    let preview: String = chars.by_ref().take(120).collect();
-    if chars.next().is_some() {
-        format!("{preview}…")
-    } else {
-        preview
-    }
-}
-
-fn escape_html(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for ch in s.chars() {
-        match ch {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '"' => out.push_str("&quot;"),
-            '\'' => out.push_str("&#39;"),
-            _ => out.push(ch),
-        }
-    }
-    out
-}
-
-fn render_inline_code(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    let mut in_code = false;
-    for part in s.split('`') {
-        if in_code {
-            out.push_str("<code>");
-            out.push_str(&escape_html(part));
-            out.push_str("</code>");
-        } else {
-            out.push_str(&escape_html(part));
-        }
-        in_code = !in_code;
-    }
-    out
-}
-
-fn pi_home_file(name: &str) -> Option<PathBuf> {
-    std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".pi").join(name))
-}
-
-fn load_recent_workspaces() -> Vec<PathBuf> {
-    let Some(path) = pi_home_file("workspaces.json") else {
-        return Vec::new();
-    };
-    let Ok(text) = std::fs::read_to_string(&path) else {
-        return Vec::new();
-    };
-    let Ok(list) = serde_json::from_str::<Vec<String>>(&text) else {
-        return Vec::new();
-    };
-    list.into_iter().map(PathBuf::from).filter(|p| p.is_dir()).take(20).collect()
-}
-
-fn record_recent_workspace(list: &mut Vec<PathBuf>, dir: &Path) {
-    list.retain(|p| p != dir);
-    list.insert(0, dir.to_path_buf());
-    list.truncate(20);
-    if let Some(path) = pi_home_file("workspaces.json") {
-        if let Some(parent) = path.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        let strings: Vec<String> = list.iter().map(|p| p.display().to_string()).collect();
-        if let Ok(json) = serde_json::to_string_pretty(&strings) {
-            let _ = std::fs::write(path, format!("{json}\n"));
-        }
-    }
-}
-
-fn load_provider_presets() -> Vec<(String, String, String, Option<String>)> {
-    let Some(path) = pi_home_file("presets.json") else {
-        return Vec::new();
-    };
-    let Ok(text) = std::fs::read_to_string(&path) else {
-        return Vec::new();
-    };
-    let Ok(Value::Array(arr)) = serde_json::from_str::<Value>(&text) else {
-        return Vec::new();
-    };
-    arr.into_iter()
-        .filter_map(|v| {
-            let name = v["name"].as_str()?.to_string();
-            let base_url = v["base_url"].as_str().unwrap_or("").to_string();
-            let model = v["model"].as_str().unwrap_or("").to_string();
-            let api_key = v["api_key"].as_str().map(str::to_string);
-            Some((name, base_url, model, api_key))
-        })
-        .collect()
-}
-
-fn save_provider_preset(name: &str, base_url: &str, model: &str, api_key: Option<&str>) {
-    let Some(path) = pi_home_file("presets.json") else {
-        return;
-    };
-    let mut presets = load_provider_presets();
-    let existing_key = presets
-        .iter()
-        .find(|(n, _, _, _)| n == name)
-        .and_then(|(_, _, _, k)| k.clone());
-    presets.retain(|(n, _, _, _)| n != name);
-    presets.insert(
-        0,
-        (
-            name.to_string(),
-            base_url.to_string(),
-            model.to_string(),
-            api_key.map(str::to_string).or(existing_key),
-        ),
-    );
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    let arr: Vec<Value> = presets
-        .into_iter()
-        .map(|(n, u, m, k)| {
-            let mut obj = json!({ "name": n, "base_url": u, "model": m });
-            if let Some(key) = k {
-                obj["api_key"] = Value::String(key);
-            }
-            obj
-        })
-        .collect();
-    if let Ok(json) = serde_json::to_string_pretty(&arr) {
-        let _ = std::fs::write(&path, format!("{json}\n"));
-    }
-}
-
-fn find_provider_preset(name: &str) -> Option<(String, String, Option<String>)> {
-    load_provider_presets()
-        .into_iter()
-        .find(|(n, _, _, _)| n == name)
-        .map(|(_, u, m, k)| (u, m, k))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1680,6 +1130,8 @@ mod tests {
         assert!(doc.contains("id=\"sidebar\""));
         assert!(doc.contains("id=\"config-pill\""));
         assert!(doc.contains("id=\"review-view\""));
+        assert!(doc.contains("id=\"files-view\""));
+        assert!(doc.contains("id=\"plan-bar\""));
         assert!(doc.contains("id=\"terminal-drawer\""));
         assert!(doc.contains("id=\"settings-modal\""));
         assert!(doc.contains("window.piApp"));

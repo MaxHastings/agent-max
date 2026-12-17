@@ -467,6 +467,14 @@ mod tests {
         assert!(Worktree::changes(&root).unwrap().is_empty());
         assert_eq!(Worktree::commit_all(&root, "No-op").unwrap(), None);
 
+        // Undo last commit keeps edits staged, and discard restores tracked file cleanly.
+        let (_, undone_subj) = Worktree::undo_last_commit(&root).unwrap();
+        assert_eq!(undone_subj, "Update a.txt");
+        assert_eq!(Worktree::changes(&root).unwrap().len(), 1);
+        Worktree::discard_file(&root, "a.txt").unwrap();
+        assert!(Worktree::changes(&root).unwrap().is_empty());
+        assert_eq!(std::fs::read_to_string(root.join("a.txt")).unwrap(), "v1\n");
+
         let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -18,9 +18,13 @@
     planCollapsed: false,
     reviewedPaths: new Set(),
     pendingImages: [],
-    allFiles: [],
+    dirEntries: {},
     expandedDirs: new Set(),
     selectedFile: null,
+    lastThreadsKey: "",
+    lastWorkspacesKey: "",
+    lastPresetsKey: "",
+    lastPlanKey: "",
     decisionStep: 0,
     decisionSelections: {},
     decisionCustomOpen: {},
@@ -82,7 +86,7 @@
   });
   $("tab-files").addEventListener("click", () => {
     setTab("files");
-    post({ kind: "list_files" });
+    post({ kind: "list_dir", path: "" });
   });
 
   // Direction & Terminal
@@ -397,73 +401,65 @@
     }
   });
 
-  function buildFileTree(paths) {
-    const root = { dirs: new Map(), files: [] };
-    for (const fullPath of paths) {
-      const parts = fullPath.split("/");
-      let node = root;
-      for (let i = 0; i < parts.length - 1; i++) {
-        const seg = parts[i];
-        if (!node.dirs.has(seg)) {
-          node.dirs.set(seg, { dirs: new Map(), files: [] });
-        }
-        node = node.dirs.get(seg);
-      }
-      node.files.push({ name: parts[parts.length - 1], path: fullPath });
-    }
-    return root;
-  }
-
   function renderFileList() {
     const q = ($("files-filter").value || "").trim().toLowerCase();
     const list = $("files-list");
-    const filtered = state.allFiles.filter((f) => !q || f.toLowerCase().includes(q));
-    if (filtered.length === 0) {
-      list.innerHTML = `<div class="muted" style="padding:10px;font-size:12px;">No matching files</div>`;
+    const rootItems = state.dirEntries[""] || [];
+    if (rootItems.length === 0) {
+      list.innerHTML = `<div class="muted" style="padding:10px;font-size:12px;">No files in this directory</div>`;
       return;
     }
 
-    const tree = buildFileTree(filtered);
     const rows = [];
-    const autoExpand = q.length > 0;
-
-    function walk(node, prefix, depth) {
-      const dirNames = Array.from(node.dirs.keys()).sort((a, b) => a.localeCompare(b));
-      for (const name of dirNames) {
-        const dirPath = prefix ? `${prefix}/${name}` : name;
-        const isOpen = autoExpand || state.expandedDirs.has(dirPath);
-        const pad = 8 + depth * 14;
-        rows.push(
-          `<button class="tree-row tree-dir" style="padding-left:${pad}px" data-dir-path="${escapeHtml(dirPath)}" title="${escapeHtml(dirPath)}">` +
-            `<span class="tree-caret">${isOpen ? "▾" : "▸"}</span>` +
-            `<span class="tree-name">${escapeHtml(name)}</span>` +
-          `</button>`
-        );
-        if (isOpen) {
-          walk(node.dirs.get(name), dirPath, depth + 1);
+    function walk(dirPath, depth) {
+      const entries = state.dirEntries[dirPath] || [];
+      for (const item of entries) {
+        if (q && !item.is_dir && !item.path.toLowerCase().includes(q)) {
+          continue;
         }
-      }
-      const files = node.files.slice().sort((a, b) => a.name.localeCompare(b.name));
-      for (const file of files) {
-        const pad = 22 + depth * 14;
-        const active = file.path === state.selectedFile ? "active" : "";
-        rows.push(
-          `<button class="tree-row tree-file ${active}" style="padding-left:${pad}px" data-file-path="${escapeHtml(file.path)}" title="${escapeHtml(file.path)}">` +
-            `<span class="tree-name">${escapeHtml(file.name)}</span>` +
-          `</button>`
-        );
+        if (item.is_dir) {
+          const isOpen = state.expandedDirs.has(item.path);
+          const pad = 8 + depth * 14;
+          rows.push(
+            `<button class="tree-row tree-dir" style="padding-left:${pad}px" data-dir-path="${escapeHtml(item.path)}" title="${escapeHtml(item.path)}">` +
+              `<span class="tree-caret">${isOpen ? "▾" : "▸"}</span>` +
+              `<span class="tree-name">${escapeHtml(item.name)}</span>` +
+            `</button>`
+          );
+          if (isOpen) {
+            walk(item.path, depth + 1);
+          }
+        } else {
+          const pad = 22 + depth * 14;
+          const active = item.path === state.selectedFile ? "active" : "";
+          rows.push(
+            `<button class="tree-row tree-file ${active}" style="padding-left:${pad}px" data-file-path="${escapeHtml(item.path)}" title="${escapeHtml(item.path)}">` +
+              `<span class="tree-name">${escapeHtml(item.name)}</span>` +
+            `</button>`
+          );
+        }
       }
     }
 
-    walk(tree, "", 0);
-    list.innerHTML = rows.join("");
+    walk("", 0);
+    list.innerHTML = rows.length
+      ? rows.join("")
+      : `<div class="muted" style="padding:10px;font-size:12px;">No matching files</div>`;
 
     list.querySelectorAll("[data-dir-path]").forEach((btn) =>
       btn.addEventListener("click", () => {
         const dp = btn.dataset.dirPath;
-        if (state.expandedDirs.has(dp)) state.expandedDirs.delete(dp);
-        else state.expandedDirs.add(dp);
-        renderFileList();
+        if (state.expandedDirs.has(dp)) {
+          state.expandedDirs.delete(dp);
+          renderFileList();
+        } else {
+          state.expandedDirs.add(dp);
+          if (!state.dirEntries[dp]) {
+            post({ kind: "list_dir", path: dp });
+          } else {
+            renderFileList();
+          }
+        }
       })
     );
     list.querySelectorAll("[data-file-path]").forEach((btn) =>
@@ -627,45 +623,53 @@
       state.streaming = Boolean(p.streaming);
       $("workspace-name").textContent = p.workspace_name || "Pi-Max";
 
-      // Multi-workspace switcher
+      // Multi-workspace switcher (memoized so streaming never causes flicker)
       const wsList = p.recent_workspaces || [];
-      const wsSec = $("workspaces-section");
-      if (wsList.length > 1) {
-        wsSec.classList.remove("hidden");
-        $("workspace-list").innerHTML = wsList
-          .map(
-            (w) =>
-              `<button class="workspace-item ${w.path === p.workspace_path ? "active" : ""}" data-ws-path="${escapeHtml(w.path)}" title="${escapeHtml(w.path)}">${escapeHtml(w.name)}</button>`
-          )
-          .join("");
-        $("workspace-list").querySelectorAll("[data-ws-path]").forEach((btn) =>
-          btn.addEventListener("click", () => post({ kind: "switch_workspace", path: btn.dataset.wsPath }))
-        );
-      } else {
-        wsSec.classList.add("hidden");
+      const wsKey = JSON.stringify([p.workspace_path, wsList]);
+      if (wsKey !== state.lastWorkspacesKey) {
+        state.lastWorkspacesKey = wsKey;
+        const wsSec = $("workspaces-section");
+        if (wsList.length > 1) {
+          wsSec.classList.remove("hidden");
+          $("workspace-list").innerHTML = wsList
+            .map(
+              (w) =>
+                `<button class="workspace-item ${w.path === p.workspace_path ? "active" : ""}" data-ws-path="${escapeHtml(w.path)}" title="${escapeHtml(w.path)}">${escapeHtml(w.name)}</button>`
+            )
+            .join("");
+          $("workspace-list").querySelectorAll("[data-ws-path]").forEach((btn) =>
+            btn.addEventListener("click", () => post({ kind: "switch_workspace", path: btn.dataset.wsPath }))
+          );
+        } else {
+          wsSec.classList.add("hidden");
+        }
       }
 
-      // Threads sidebar with hover delete
-      const list = $("thread-list");
+      // Threads sidebar (memoized so streaming never drops clicks or flickers hover)
       const threads = p.threads || [];
-      list.innerHTML = threads
-        .map(
-          (t) =>
-            `<div class="thread-row ${t.id === p.active_session ? "active" : ""}">
-               <button class="thread-item" data-sid="${escapeHtml(t.id)}" title="${escapeHtml(t.title)}">${escapeHtml(t.title)}</button>
-               <button class="thread-delete" data-del-sid="${escapeHtml(t.id)}" title="Delete thread">×</button>
-             </div>`
-        )
-        .join("");
-      list.querySelectorAll("[data-sid]").forEach((btn) =>
-        btn.addEventListener("click", () => post({ kind: "open_session", session_id: btn.dataset.sid }))
-      );
-      list.querySelectorAll("[data-del-sid]").forEach((btn) =>
-        btn.addEventListener("click", (e) => {
-          e.stopPropagation();
-          post({ kind: "delete_session", session_id: btn.dataset.delSid });
-        })
-      );
+      const threadsKey = JSON.stringify([p.active_session, threads]);
+      if (threadsKey !== state.lastThreadsKey) {
+        state.lastThreadsKey = threadsKey;
+        const list = $("thread-list");
+        list.innerHTML = threads
+          .map(
+            (t) =>
+              `<div class="thread-row ${t.id === p.active_session ? "active" : ""}">
+                 <button class="thread-item" data-sid="${escapeHtml(t.id)}" title="${escapeHtml(t.title)}">${escapeHtml(t.title)}</button>
+                 <button class="thread-delete" data-del-sid="${escapeHtml(t.id)}" title="Delete thread">×</button>
+               </div>`
+          )
+          .join("");
+        list.querySelectorAll("[data-sid]").forEach((btn) =>
+          btn.addEventListener("click", () => post({ kind: "open_session", session_id: btn.dataset.sid }))
+        );
+        list.querySelectorAll("[data-del-sid]").forEach((btn) =>
+          btn.addEventListener("click", (e) => {
+            e.stopPropagation();
+            post({ kind: "delete_session", session_id: btn.dataset.delSid });
+          })
+        );
+      }
 
       // Config pill, settings & presets
       $("config-pill").textContent = p.config_label || "Not configured";
@@ -676,16 +680,20 @@
         $("settings-key-hint").textContent = p.has_api_key ? "(key saved)" : "(optional for local)";
       }
       const presets = p.presets || [];
-      $("presets-section").classList.toggle("hidden", presets.length === 0);
-      $("presets-list").innerHTML = presets
-        .map((pr) => `<button class="btn-chip" data-apply-preset="${escapeHtml(pr.name)}">${escapeHtml(pr.name)}</button>`)
-        .join("");
-      $("presets-list").querySelectorAll("[data-apply-preset]").forEach((btn) =>
-        btn.addEventListener("click", () => {
-          post({ kind: "apply_preset", name: btn.dataset.applyPreset });
-          closeSettings();
-        })
-      );
+      const presetsKey = JSON.stringify(presets);
+      if (presetsKey !== state.lastPresetsKey) {
+        state.lastPresetsKey = presetsKey;
+        $("presets-section").classList.toggle("hidden", presets.length === 0);
+        $("presets-list").innerHTML = presets
+          .map((pr) => `<button class="btn-chip" data-apply-preset="${escapeHtml(pr.name)}">${escapeHtml(pr.name)}</button>`)
+          .join("");
+        $("presets-list").querySelectorAll("[data-apply-preset]").forEach((btn) =>
+          btn.addEventListener("click", () => {
+            post({ kind: "apply_preset", name: btn.dataset.applyPreset });
+            closeSettings();
+          })
+        );
+      }
 
       if (!state.directionOpen && typeof p.direction === "string") {
         $("direction-input").value = p.direction;
@@ -697,24 +705,28 @@
       if (p.auto_label) $("auto-banner-text").textContent = p.auto_label;
 
       const planSteps = p.plan_steps || [];
-      const planBar = $("plan-bar");
-      if (planSteps.length === 0) {
-        planBar.classList.add("hidden");
-      } else {
-        planBar.classList.remove("hidden");
-        const doneCount = planSteps.filter((s) => s.status === "done").length;
-        const activeStep = planSteps.find((s) => s.status === "in_progress");
-        $("plan-bar-title").textContent = activeStep
-          ? `Plan · ${doneCount}/${planSteps.length} · ${activeStep.title}`
-          : `Plan · ${doneCount}/${planSteps.length} complete`;
-        $("plan-bar-steps").innerHTML = planSteps
-          .map((s) => {
-            const st = s.status || "pending";
-            const icon = st === "done" ? "✓" : st === "in_progress" ? "●" : "○";
-            return `<div class="plan-step ${escapeHtml(st)}"><span class="plan-icon">${icon}</span><span>${escapeHtml(s.title)}</span></div>`;
-          })
-          .join("");
-        $("plan-bar-steps").classList.toggle("hidden", state.planCollapsed);
+      const planKey = JSON.stringify([planSteps, state.planCollapsed]);
+      if (planKey !== state.lastPlanKey) {
+        state.lastPlanKey = planKey;
+        const planBar = $("plan-bar");
+        if (planSteps.length === 0) {
+          planBar.classList.add("hidden");
+        } else {
+          planBar.classList.remove("hidden");
+          const doneCount = planSteps.filter((s) => s.status === "done").length;
+          const activeStep = planSteps.find((s) => s.status === "in_progress");
+          $("plan-bar-title").textContent = activeStep
+            ? `Plan · ${doneCount}/${planSteps.length} · ${activeStep.title}`
+            : `Plan · ${doneCount}/${planSteps.length} complete`;
+          $("plan-bar-steps").innerHTML = planSteps
+            .map((s) => {
+              const st = s.status || "pending";
+              const icon = st === "done" ? "✓" : st === "in_progress" ? "●" : "○";
+              return `<div class="plan-step ${escapeHtml(st)}"><span class="plan-icon">${icon}</span><span>${escapeHtml(s.title)}</span></div>`;
+            })
+            .join("");
+          $("plan-bar-steps").classList.toggle("hidden", state.planCollapsed);
+        }
       }
 
       const statusText = p.status || "";
@@ -732,8 +744,13 @@
         renderReview(p.changes, p.review_error);
       }
 
-      if (p.files_updated) {
-        state.allFiles = p.files || [];
+      if (p.dir_reset) {
+        state.dirEntries = {};
+        state.expandedDirs.clear();
+        state.selectedFile = null;
+      }
+      if (p.dir_updated) {
+        state.dirEntries[p.dir_path || ""] = p.dir_items || [];
         renderFileList();
       }
       if (p.file_content_updated) {

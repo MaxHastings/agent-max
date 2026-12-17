@@ -1,0 +1,194 @@
+//! Persistence for global user preferences (`~/.pi/workspaces.json` and `~/.pi/presets.json`)
+//! and instant, workspace-jailed read-only file browsing for the GUI's Files tab.
+
+use std::path::{Path, PathBuf};
+use serde_json::{json, Value};
+
+fn pi_home_file(name: &str) -> Option<PathBuf> {
+    std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".pi").join(name))
+}
+
+pub fn load_recent_workspaces() -> Vec<PathBuf> {
+    let Some(path) = pi_home_file("workspaces.json") else {
+        return Vec::new();
+    };
+    let Ok(text) = std::fs::read_to_string(&path) else {
+        return Vec::new();
+    };
+    let Ok(list) = serde_json::from_str::<Vec<String>>(&text) else {
+        return Vec::new();
+    };
+    list.into_iter().map(PathBuf::from).filter(|p| p.is_dir()).take(20).collect()
+}
+
+pub fn record_recent_workspace(list: &mut Vec<PathBuf>, dir: &Path) {
+    list.retain(|p| p != dir);
+    list.insert(0, dir.to_path_buf());
+    list.truncate(20);
+    if let Some(path) = pi_home_file("workspaces.json") {
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let strings: Vec<String> = list.iter().map(|p| p.display().to_string()).collect();
+        if let Ok(json) = serde_json::to_string_pretty(&strings) {
+            let _ = std::fs::write(path, format!("{json}\n"));
+        }
+    }
+}
+
+pub fn load_provider_presets() -> Vec<(String, String, String, Option<String>)> {
+    let Some(path) = pi_home_file("presets.json") else {
+        return Vec::new();
+    };
+    let Ok(text) = std::fs::read_to_string(&path) else {
+        return Vec::new();
+    };
+    let Ok(Value::Array(arr)) = serde_json::from_str::<Value>(&text) else {
+        return Vec::new();
+    };
+    arr.into_iter()
+        .filter_map(|v| {
+            let name = v["name"].as_str()?.to_string();
+            let base_url = v["base_url"].as_str().unwrap_or("").to_string();
+            let model = v["model"].as_str().unwrap_or("").to_string();
+            let api_key = v["api_key"].as_str().map(str::to_string);
+            Some((name, base_url, model, api_key))
+        })
+        .collect()
+}
+
+pub fn save_provider_preset(name: &str, base_url: &str, model: &str, api_key: Option<&str>) {
+    let Some(path) = pi_home_file("presets.json") else {
+        return;
+    };
+    let mut presets = load_provider_presets();
+    let existing_key = presets
+        .iter()
+        .find(|(n, _, _, _)| n == name)
+        .and_then(|(_, _, _, k)| k.clone());
+    presets.retain(|(n, _, _, _)| n != name);
+    presets.insert(
+        0,
+        (
+            name.to_string(),
+            base_url.to_string(),
+            model.to_string(),
+            api_key.map(str::to_string).or(existing_key),
+        ),
+    );
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let arr: Vec<Value> = presets
+        .into_iter()
+        .map(|(n, u, m, k)| {
+            let mut obj = json!({ "name": n, "base_url": u, "model": m });
+            if let Some(key) = k {
+                obj["api_key"] = Value::String(key);
+            }
+            obj
+        })
+        .collect();
+    if let Ok(json) = serde_json::to_string_pretty(&arr) {
+        let _ = std::fs::write(&path, format!("{json}\n"));
+    }
+}
+
+pub fn find_provider_preset(name: &str) -> Option<(String, String, Option<String>)> {
+    load_provider_presets()
+        .into_iter()
+        .find(|(n, _, _, _)| n == name)
+        .map(|(_, u, m, k)| (u, m, k))
+}
+
+/// One entry in a lazy directory listing for the Files tab.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DirEntryItem {
+    pub name: String,
+    pub path: String,
+    pub is_dir: bool,
+}
+
+/// Instant 1-level directory listing inside `root` (never blocks on agent turns or walks 5000 files).
+pub fn list_dir_entries(root: &Path, rel_dir: &str) -> Vec<DirEntryItem> {
+    let trimmed = rel_dir.trim().trim_matches('/');
+    if trimmed.starts_with('/') || trimmed.split('/').any(|p| p == "..") {
+        return Vec::new();
+    }
+    let target = if trimmed.is_empty() || trimmed == "." {
+        root.to_path_buf()
+    } else {
+        root.join(trimmed)
+    };
+    let Ok(entries) = std::fs::read_dir(&target) else {
+        return Vec::new();
+    };
+    let mut dirs = Vec::new();
+    let mut files = Vec::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.starts_with('.')
+            || matches!(
+                name.as_str(),
+                "target" | "node_modules" | "Library" | "Applications" | "Movies" | "Music" | "Pictures"
+            )
+        {
+            continue;
+        }
+        let is_dir = entry.file_type().map(|t| t.is_dir()).unwrap_or(false);
+        let path = if trimmed.is_empty() || trimmed == "." {
+            name.clone()
+        } else {
+            format!("{trimmed}/{name}")
+        };
+        let item = DirEntryItem { name, path, is_dir };
+        if is_dir {
+            dirs.push(item);
+        } else {
+            files.push(item);
+        }
+    }
+    dirs.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    files.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    dirs.extend(files);
+    dirs
+}
+
+/// Read one workspace-relative file directly for the Files viewer (capped at 256 KB).
+pub fn read_workspace_file(root: &Path, rel: &str) -> Result<String, String> {
+    let trimmed = rel.trim();
+    if trimmed.is_empty() || trimmed.starts_with('/') || trimmed.split('/').any(|p| p == "..") {
+        return Err("invalid workspace-relative path".to_string());
+    }
+    let bytes = std::fs::read(root.join(trimmed)).map_err(|err| err.to_string())?;
+    if bytes.len() > 256 * 1024 {
+        let slice = String::from_utf8_lossy(&bytes[..256 * 1024]).into_owned();
+        Ok(format!("{slice}\n\n… [truncated at 256 KB]"))
+    } else {
+        Ok(String::from_utf8_lossy(&bytes).into_owned())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn list_dir_entries_sorts_dirs_first_and_skips_hidden_and_target() {
+        let root = std::env::temp_dir().join(format!("gui-persist-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::create_dir_all(root.join("target")).unwrap();
+        std::fs::create_dir_all(root.join(".git")).unwrap();
+        std::fs::write(root.join("Cargo.toml"), "[workspace]\n").unwrap();
+        std::fs::write(root.join("README.md"), "# hi\n").unwrap();
+
+        let items = list_dir_entries(&root, "");
+        let names: Vec<(&str, bool)> = items.iter().map(|i| (i.name.as_str(), i.is_dir)).collect();
+        assert_eq!(names, vec![("src", true), ("Cargo.toml", false), ("README.md", false)]);
+        assert!(read_workspace_file(&root, "../escape").is_err());
+        assert_eq!(read_workspace_file(&root, "Cargo.toml").unwrap(), "[workspace]\n");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}

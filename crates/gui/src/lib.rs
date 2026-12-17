@@ -13,6 +13,8 @@ pub mod decision;
 pub mod markdown;
 pub mod maintain;
 pub mod mock_server;
+pub mod persistence;
+pub mod render;
 pub mod session;
 pub mod terminal;
 pub mod transcript;

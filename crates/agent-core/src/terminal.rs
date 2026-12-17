@@ -44,6 +44,7 @@ pub enum AgentMessage {
 /// the shell exits.
 pub struct Terminal {
     writer: Box<dyn Write + Send>,
+    #[allow(dead_code)]
     shell: String,
 }
 
@@ -55,6 +56,7 @@ impl Terminal {
     }
 
     /// The shell program this terminal runs.
+    #[allow(dead_code)]
     pub fn shell(&self) -> &str {
         &self.shell
     }
@@ -290,16 +292,19 @@ impl Screen {
     }
 
     /// The rows currently visible, oldest first.
+    #[allow(dead_code)]
     pub fn rows(&self) -> &[String] {
         &self.lines
     }
 
     /// The lines scrolled off the top, oldest first.
+    #[allow(dead_code)]
     pub fn scrollback(&self) -> &[String] {
         &self.scrollback
     }
 
     /// The cursor position as (row, column), zero-based.
+    #[allow(dead_code)]
     pub fn cursor(&self) -> (usize, usize) {
         (self.cursor_row, self.cursor_col)
     }

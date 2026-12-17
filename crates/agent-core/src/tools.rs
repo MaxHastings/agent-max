@@ -40,6 +40,7 @@ impl ToolRegistry {
     }
 
     /// OpenAI `tools` array for the chat-completions request.
+    #[allow(dead_code)]
     pub fn specs(&self) -> Vec<Value> {
         self.specs_for(false)
     }
@@ -205,6 +206,7 @@ impl ToolRegistry {
     /// change on [`ToolOutcome::diff`]; every other call carries only its output.
     ///
     /// Callers gate destructive tools first: see [`is_destructive`].
+    #[allow(dead_code)]
     pub fn execute(&self, name: &str, arguments: &Value) -> Result<ToolOutcome, String> {
         let never_cancel = CancelFlag::new(std::sync::atomic::AtomicBool::new(false));
         self.execute_cancellable(name, arguments, &never_cancel)
@@ -755,6 +757,35 @@ mod tests {
 
         assert!(err.contains("cancelled"), "unexpected error: {err}");
         assert!(started.elapsed() < Duration::from_secs(2), "cancel took {:?}", started.elapsed());
+    }
+
+    #[test]
+    fn edit_grep_find_ls_and_update_plan_work_cleanly() {
+        let scratch = Scratch::new("new-tools");
+        let registry = ToolRegistry { root: scratch.path().to_path_buf() };
+        std::fs::create_dir_all(scratch.path().join("src")).unwrap();
+        std::fs::write(scratch.path().join("src/lib.rs"), "pub fn alpha() {}\npub fn beta() {}\n").unwrap();
+
+        let ls_out = registry.execute("ls", &json!({ "path": "." })).unwrap();
+        assert!(ls_out.output.contains("src/"));
+
+        let find_out = registry.execute("find", &json!({ "pattern": "lib.rs" })).unwrap();
+        assert!(find_out.output.contains("src/lib.rs"));
+
+        let grep_out = registry.execute("grep", &json!({ "pattern": "beta" })).unwrap();
+        assert!(grep_out.output.contains("src/lib.rs:2:"));
+
+        let edit_out = registry
+            .execute("edit", &json!({ "path": "src/lib.rs", "old_text": "beta", "new_text": "gamma" }))
+            .unwrap();
+        assert!(edit_out.output.starts_with("edited "));
+        assert!(edit_out.diff.is_some());
+        assert!(std::fs::read_to_string(scratch.path().join("src/lib.rs")).unwrap().contains("gamma"));
+
+        let plan_out = registry
+            .execute("update_plan", &json!({ "steps": [{"title": "Build", "status": "in_progress"}] }))
+            .unwrap();
+        assert!(plan_out.output.contains("1 steps"));
     }
 
     /// A scratch workspace root under the temp dir, removed when the test ends.
