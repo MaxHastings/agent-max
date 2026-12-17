@@ -70,6 +70,12 @@ impl Agent {
         });
     }
 
+    /// Persist the workspace direction: the agent writes `text` to `.pi/direction.md`
+    /// under the workspace root and reports it back as `direction`, so every later turn's
+    /// system prompt carries it and relaunches in the same workspace resume it.
+    pub fn set_direction(&self, text: &str) {
+        let _ = self.requests.send(Request::SetDirection { text: text.to_string() });
+    }
     /// Ask the agent to exit cleanly. The writer thread closes stdin afterwards,
     /// so the agent also exits if it never answers the shutdown.
     pub fn shutdown(&self) {
@@ -317,6 +323,20 @@ mod tests {
         assert_eq!(lines, [
             r#"{"type":"accept_proposal","title":"Add changelog","description":"Write a CHANGELOG entry"}"#
         ]);
+    }
+
+    #[test]
+    fn a_saved_direction_is_written_as_ndjson() {
+        let (requests, receiver) = mpsc::channel();
+        requests.send(Request::SetDirection { text: "keep the rewrite minimal".into() }).unwrap();
+        drop(requests);
+
+        let mut written: Vec<u8> = Vec::new();
+        write_requests(&mut written, receiver);
+
+        let written = String::from_utf8(written).unwrap();
+        let lines: Vec<&str> = written.lines().collect();
+        assert_eq!(lines, [r#"{"type":"set_direction","text":"keep the rewrite minimal"}"#]);
     }
 
     #[test]

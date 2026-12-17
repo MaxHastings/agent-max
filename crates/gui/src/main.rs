@@ -68,6 +68,8 @@ struct DelegateIvars {
     transcript_view: OnceCell<Retained<NSTextView>>,
     status_label: OnceCell<Retained<NSTextField>>,
     prompt_field: OnceCell<Retained<NSTextField>>,
+    /// The direction field: the text the Save button persists as the workspace direction.
+    direction_field: OnceCell<Retained<NSTextField>>,
     cancel_button: OnceCell<Retained<NSButton>>,
     drain_timer: OnceCell<Retained<NSTimer>>,
 }
@@ -168,6 +170,35 @@ define_class!(
             let mut state = ivars.state.borrow_mut();
             match state.agent.clone() {
                 Some(handle) => handle.new_session(),
+                None => state.status = Some("the agent process is not running".to_string()),
+            }
+            drop(state);
+            render(self);
+        }
+
+        /// The Save direction button fired: persist the direction field's text as the
+        /// workspace direction. The agent writes `.pi/direction.md` and reports the saved
+        /// direction back as `direction`, which lands on the transcript's direction row;
+        /// every later turn's system prompt carries it.
+        // SAFETY: The signature is correct.
+        #[unsafe(method(saveDirection:))]
+        fn save_direction(&self, _sender: &AnyObject) {
+            let ivars = self.ivars();
+            let Some(field) = ivars.direction_field.get() else {
+                return;
+            };
+
+            let text = field.stringValue().to_string().trim().to_string();
+            if text.is_empty() {
+                return;
+            }
+
+            let mut state = ivars.state.borrow_mut();
+            match state.agent.clone() {
+                Some(handle) => {
+                    handle.set_direction(&text);
+                    field.setStringValue(ns_string!(""));
+                }
                 None => state.status = Some("the agent process is not running".to_string()),
             }
             drop(state);
@@ -340,7 +371,8 @@ fn build_window(delegate: &AppDelegate) {
 
     let scroll_view = NSScrollView::new(mtm);
     scroll_view.setHasVerticalScroller(true);
-    scroll_view.setFrame(NSRect::new(NSPoint::new(0.0, 48.0), NSSize::new(760.0, 488.0)));
+    // Shortened by the direction row added under it, so nothing overlaps.
+    scroll_view.setFrame(NSRect::new(NSPoint::new(0.0, 76.0), NSSize::new(760.0, 460.0)));
     scroll_view.setAutoresizingMask(
         NSAutoresizingMaskOptions::ViewWidthSizable | NSAutoresizingMaskOptions::ViewHeightSizable,
     );
@@ -410,6 +442,37 @@ fn build_window(delegate: &AppDelegate) {
     };
     new_session_button.setFrame(NSRect::new(NSPoint::new(500.0, 10.0), NSSize::new(128.0, 28.0)));
     content.addSubview(&new_session_button);
+
+    // The direction row: the workspace's standing instructions, edited here and saved
+    // above the prompt row. Save fires `saveDirection:`, which sends `set_direction`.
+    let direction_field = NSTextField::new(mtm);
+    direction_field.setEditable(true);
+    direction_field.setBezeled(true);
+    direction_field.setBordered(true);
+    direction_field.setDrawsBackground(true);
+    direction_field.setPlaceholderString(Some(ns_string!("Direction for this workspace (saved to .pi/direction.md)")));
+    direction_field.setFrame(NSRect::new(NSPoint::new(12.0, 44.0), NSSize::new(620.0, 24.0)));
+    direction_field.setAutoresizingMask(NSAutoresizingMaskOptions::ViewWidthSizable);
+    // SAFETY: The delegate implements `saveDirection:`.
+    unsafe {
+        direction_field.setTarget(Some(target));
+        direction_field.setAction(Some(sel!(saveDirection:)));
+    }
+    content.addSubview(&direction_field);
+
+    // The Save direction button: the agent answers with `direction`, which repaints the
+    // transcript's direction row.
+    // SAFETY: The delegate implements `saveDirection:`.
+    let save_direction_button = unsafe {
+        NSButton::buttonWithTitle_target_action(
+            ns_string!("Save direction"),
+            Some(target),
+            Some(sel!(saveDirection:)),
+            mtm,
+        )
+    };
+    save_direction_button.setFrame(NSRect::new(NSPoint::new(640.0, 42.0), NSSize::new(108.0, 28.0)));
+    content.addSubview(&save_direction_button);
     // Keep the window alive and let closing it quit the app.
     window.setDelegate(Some(ProtocolObject::from_ref(delegate)));
     window.makeKeyAndOrderFront(None);
@@ -417,6 +480,7 @@ fn build_window(delegate: &AppDelegate) {
     ivars.transcript_view.set(transcript_view).expect("the transcript view is stored once");
     ivars.status_label.set(status_label).expect("the status label is stored once");
     ivars.prompt_field.set(prompt_field).expect("the prompt field is stored once");
+    ivars.direction_field.set(direction_field).expect("the direction field is stored once");
     ivars.cancel_button.set(cancel_button).expect("the cancel button is stored once");
 
     let app = NSApplication::sharedApplication(mtm);
