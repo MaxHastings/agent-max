@@ -61,4 +61,5 @@ with tempfile.TemporaryDirectory() as tmp, http.server.ThreadingHTTPServer(("127
     parts = requests[0]["messages"][-1]["content"]
     assert parts[0]["text"] == "Review sample.rs"
     assert len(parts) == 4 and all(p["image_url"]["url"].startswith("data:image/png;base64,") for p in parts[1:])
+    assert any(p.read_text() == "Renamed <sample>" for p in work.glob(".pi/sessions/*/title.txt"))
     print("macOS smoke passed")

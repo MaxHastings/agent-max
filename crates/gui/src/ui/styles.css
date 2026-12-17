@@ -193,7 +193,7 @@ html, body {
   background: var(--bg-active);
 }
 
-.thread-delete {
+.thread-rename, .thread-delete {
   border: none;
   background: transparent;
   color: var(--text-dim);
@@ -204,7 +204,15 @@ html, body {
   transition: opacity 0.12s, color 0.12s;
 }
 
-.thread-row:hover .thread-delete { opacity: 1; }
+.thread-row:hover :is(.thread-delete,.thread-rename), .thread-row:focus-within button { opacity: 1; }
+.thread-rename:hover { color: var(--accent); }
+#thread-filter, .thread-title {
+  background: var(--bg); color: var(--text); padding: 6px 8px; border-radius: 6px;
+  border: 1px solid var(--border); font: inherit; font-size: 12px; min-width: 0;
+}
+#thread-filter { margin: 0 5px 6px; }
+.thread-title { flex: 1; }
+#thread-filter:focus, .thread-title:focus { outline: 1px solid var(--accent); }
 .thread-delete:hover { color: var(--red); }
 
 .sidebar-footer {

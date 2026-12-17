@@ -84,6 +84,18 @@
     find("#quick-input").dispatchEvent(new Event("input"));
     click("#quick-results button");
     await wait("thread draft", () => find("#prompt-input").value === "alpha draft");
+    click(".thread-row.active .thread-rename");
+    const editor = find(".thread-title");
+    editor.value = "Renamed <sample>";
+    editor.dispatchEvent(new KeyboardEvent("keydown", {key: "Enter", bubbles: true}));
+    await wait("inline rename", () => find(".thread-row.active .thread-item")?.title === editor.value);
+    const filter = find("#thread-filter");
+    filter.value = "RENAMED";
+    filter.dispatchEvent(new Event("input"));
+    if (document.querySelectorAll(".thread-row:not(.hidden)").length !== 1 || find(".thread-row.active.hidden")) throw new Error("filter");
+    filter.value = "";
+    filter.dispatchEvent(new Event("input"));
+    if (document.querySelectorAll(".thread-row:not(.hidden)").length !== 2) throw new Error("filter reset");
     click("#btn-settings");
     if (find("#settings-director").value !== "smoke-director") throw new Error("director setting");
     report("");

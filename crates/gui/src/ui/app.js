@@ -72,6 +72,44 @@
   const renderInlineCode = (s) =>
     escapeHtml(s).replace(/`([^`]+)`/g, "<code>$1</code>");
 
+  function filterThreads() {
+    const term = $("thread-filter").value.trim().toLocaleLowerCase();
+    for (const row of $("thread-list").children) {
+      const label = row.querySelector("[data-sid]").title;
+      row.classList.toggle("hidden", !label.toLocaleLowerCase().includes(term));
+    }
+  }
+  $("thread-filter").addEventListener("input", filterThreads);
+
+  function editTitle(row) {
+    const button = row.querySelector("[data-sid]");
+    const input = document.createElement("input");
+    input.className = "thread-title";
+    input.maxLength = 120;
+    input.setAttribute("aria-label", "Rename thread");
+    input.value = button.title;
+    button.classList.add("hidden");
+    row.prepend(input);
+    input.focus();
+    input.select();
+    const finish = save => {
+      input.onblur = null;
+      input.remove();
+      button.classList.remove("hidden");
+      if (save && input.value.trim() !== button.title) {
+        state.lastThreadsKey = "";
+        post({ kind: "rename_session", session_id: button.dataset.sid, title: input.value.trim() });
+      }
+    };
+    input.onblur = () => finish(true);
+    input.onkeydown = e => {
+      if (e.isComposing || !["Enter", "Escape"].includes(e.key)) return;
+      e.stopPropagation();
+      e.preventDefault();
+      finish(e.key === "Enter");
+    };
+  }
+
   // Sidebar & Settings
   $("btn-new-session").addEventListener("click", () => post({ kind: "new_session" }));
   $("btn-open-workspace").addEventListener("click", () => post({ kind: "open_workspace" }));
@@ -944,6 +982,8 @@
         state.reviewedPaths.clear();
         $("commit-msg-input").value = "";
         $("files-filter").value = "";
+        $("thread-filter").value = "";
+        state.lastThreadsKey = "";
         toggleDirection(false);
         closeSettings();
       }
@@ -979,7 +1019,7 @@
       $("branch").title = p.branch || "";
       $("branch").classList.toggle("hidden", !p.branch);
       const threadsKey = JSON.stringify([p.active_session, threads, p.streaming]);
-      if (threadsKey !== state.lastThreadsKey) {
+      if (threadsKey !== state.lastThreadsKey && !$("thread-list").querySelector(".thread-title:focus")) {
         state.lastThreadsKey = threadsKey;
         const list = $("thread-list");
         list.innerHTML = threads
@@ -987,12 +1027,17 @@
             (t) =>
               `<div class="thread-row ${t.id === p.active_session ? "active" : ""}">
                  <button class="thread-item" data-sid="${escapeHtml(t.id)}" title="${escapeHtml(t.title)}">${p.streaming && t.id === p.active_session ? dot : ""}${escapeHtml(t.title)}</button>
+                 <button class="thread-rename" title="Rename thread" aria-label="Rename thread">✎</button>
                  <button class="thread-delete" data-del-sid="${escapeHtml(t.id)}" title="Delete thread">×</button>
                </div>`
           )
           .join("");
         list.querySelectorAll("[data-sid]").forEach((btn) =>
           btn.addEventListener("click", () => post({ kind: "open_session", session_id: btn.dataset.sid }))
+        );
+        filterThreads();
+        list.querySelectorAll(".thread-rename").forEach(btn =>
+          btn.onclick = () => editTitle(btn.parentElement)
         );
         list.querySelectorAll("[data-del-sid]").forEach((btn) =>
           btn.addEventListener("click", (e) => {

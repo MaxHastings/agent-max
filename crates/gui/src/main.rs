@@ -539,6 +539,14 @@ fn handle_ui_message(delegate: &AppDelegate, msg: &Value) {
                 }
             }
         }
+        "rename_session" => {
+            let mut state = ivars.state.borrow_mut();
+            if let (Some(root), Some(id), Some(title)) = (state.workspace.as_deref(), msg["session_id"].as_str(), msg["title"].as_str()) {
+                if let Err(err) = session::rename_session(root, id, title) {
+                    state.status = Some(format!("Rename failed: {err}"));
+                }
+            }
+        }
         "delete_session" => {
             if let Some(sid) = msg["session_id"].as_str() {
                 if !sid.is_empty() && !sid.contains('/') && !sid.contains("..") {

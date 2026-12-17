@@ -34,10 +34,44 @@ pub fn list_session_summaries(root: &Path) -> Vec<SessionSummary> {
         .collect()
 }
 
+/// Keep display names separate from the immutable provider conversation.
+pub fn rename_session(root: &Path, id: &str, title: &str) -> std::io::Result<()> {
+    use std::io::{Error, ErrorKind};
+    let title = title.trim();
+    if title.chars().any(char::is_control) || title.chars().count() > 120
+        || !list_sessions(root).iter().any(|s| s == id)
+    {
+        return Err(Error::new(ErrorKind::InvalidInput, "Invalid thread or title"));
+    }
+    let dir = root.join(".pi/sessions").join(id);
+    if !dir.canonicalize()?.starts_with(root.canonicalize()?) {
+        return Err(Error::new(ErrorKind::InvalidInput, "Invalid session path"));
+    }
+    let path = dir.join("title.txt");
+    if title.is_empty() {
+        return match fs::remove_file(path) {
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
+            result => result,
+        };
+    }
+    let tmp = dir.join(format!(".title-{}", std::process::id()));
+    let mut file = fs::OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+    use std::io::Write;
+    let result = file.write_all(title.as_bytes()).and_then(|_| fs::rename(&tmp, path));
+    if result.is_err() { let _ = fs::remove_file(tmp); }
+    result
+}
+
 /// Derive a short, readable title from the first `turn_started` event in `session_id`'s log.
 /// Reads line-by-line and stops on the first match so large logs open in under a millisecond.
 pub fn session_title(root: &Path, session_id: &str) -> String {
     if let Some(dir) = sessions_dir(root) {
+        let title = dir.join(session_id).join("title.txt");
+        if title.symlink_metadata().is_ok_and(|m| m.is_file() && m.len() <= 480) {
+            if let Ok(custom) = fs::read_to_string(title) {
+                if !custom.trim().is_empty() { return custom.trim().to_owned(); }
+            }
+        }
         let log_path = dir.join(session_id).join("events.ndjson");
         if let Ok(file) = fs::File::open(log_path) {
             let reader = BufReader::new(file);
@@ -284,6 +318,17 @@ mod tests {
         transcript.apply(&Event::TurnStarted { turn_id: 2, prompt: "live turn".to_string() });
         replay_session(&scratch.0, "20269999-000000-000-9", &mut transcript);
         assert_eq!(transcript.rows().last().unwrap(), &Row::Prompt("live turn".to_string()));
+    }
+
+    #[test]
+    fn thread_names_are_persistent_resettable_and_scoped() {
+        let scratch = ScratchRoot::new("rename");
+        scratch.record("thread", &[r#"{"type":"turn_started","turn_id":1,"prompt":"Original"}"#]);
+        assert!(rename_session(&scratch.0, "../thread", "escape").is_err());
+        rename_session(&scratch.0, "thread", "  日本語 & <tests>  ").unwrap();
+        assert_eq!(list_session_summaries(&scratch.0)[0].title, "日本語 & <tests>");
+        rename_session(&scratch.0, "thread", "").unwrap();
+        assert_eq!(session_title(&scratch.0, "thread"), "Original");
     }
 
     #[test]
