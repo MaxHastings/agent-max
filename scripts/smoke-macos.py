@@ -19,7 +19,7 @@ class Provider(http.server.BaseHTTPRequestHandler):
     def do_POST(self):
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         requests.append(body)
-        time.sleep(1)
+        time.sleep(2 if len(requests) == 1 else 3)
         text = """Decision: Which file should we review?
 Evidence: The workspace contains sample.rs.
 - sample.rs (Recommended) — Small example
@@ -51,7 +51,7 @@ with tempfile.TemporaryDirectory() as tmp, http.server.ThreadingHTTPServer(("127
         APP = APP.parent / "Agent Max.app/Contents/MacOS/Agent Max"
     print("Image fixture", work / "sample.png", flush=True)
     subprocess.run([APP], cwd=work, env=env, check=True, timeout=240 if "--manual" in sys.argv else 60)
-    assert requests, "No model request"
+    assert len(requests) >= 2, "Missing concurrent model request"
     parts = requests[0]["messages"][-1]["content"]
     assert parts[0]["text"] == "Review sample.rs"
     assert len(parts) == 4 and all(p["image_url"]["url"].startswith("data:image/png;base64,") for p in parts[1:])

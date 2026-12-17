@@ -8,7 +8,7 @@ use std::cell::{OnceCell, RefCell};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::mpsc::{channel, Receiver, TryRecvError};
+use std::sync::mpsc::{channel, Receiver};
 use std::time::Instant;
 
 use objc2::rc::Retained;
@@ -65,7 +65,7 @@ struct AutoState {
 }
 
 #[derive(Debug)]
-struct UiState {
+struct WorkspaceRuntime {
     workspace: Option<PathBuf>,
     active_session: Option<String>,
     transcript: transcript::Transcript,
@@ -74,6 +74,7 @@ struct UiState {
     streaming_turn: Option<u64>,
     turn_started_at: Option<Instant>,
     turn_durations: HashMap<usize, u64>,
+    notice: Option<&'static str>,
     web_loaded: bool,
     base_url: String,
     model: String,
@@ -102,7 +103,7 @@ struct UiState {
     dismissed_decision_row: Option<usize>,
 }
 
-impl Default for UiState {
+impl Default for WorkspaceRuntime {
     fn default() -> Self {
         Self {
             workspace: None,
@@ -113,6 +114,7 @@ impl Default for UiState {
             streaming_turn: None,
             turn_started_at: None,
             turn_durations: HashMap::new(),
+            notice: None,
             web_loaded: false,
             base_url: String::new(),
             model: String::new(),
@@ -145,7 +147,8 @@ impl Default for UiState {
 
 #[derive(Default)]
 struct DelegateIvars {
-    state: RefCell<UiState>,
+    state: RefCell<WorkspaceRuntime>,
+    background: RefCell<HashMap<PathBuf, WorkspaceRuntime>>,
     window: OnceCell<Retained<NSWindow>>,
     webview: OnceCell<Retained<WKWebView>>,
     drain_timer: OnceCell<Retained<NSTimer>>,
@@ -184,8 +187,13 @@ define_class!(
 
         #[unsafe(method(applicationWillTerminate:))]
         fn will_terminate(&self, _notification: &NSNotification) {
-            if let Some(handle) = &self.ivars().state.borrow().agent {
-                handle.shutdown();
+            let active = self.ivars().state.borrow();
+            let background = self.ivars().background.borrow();
+            for runtime in std::iter::once(&*active).chain(background.values()) {
+                if let Some(handle) = &runtime.agent {
+                    if let Some(id) = runtime.streaming_turn { handle.cancel(id); }
+                    handle.shutdown();
+                }
             }
         }
     }
@@ -399,39 +407,44 @@ fn start_agent(delegate: &AppDelegate) {
 }
 
 fn switch_workspace(delegate: &AppDelegate, new_root: PathBuf) {
+    let new_root = new_root.canonicalize().unwrap_or(new_root);
+    let ivars = delegate.ivars();
     {
-        let mut state = delegate.ivars().state.borrow_mut();
-        if let Some(old) = state.agent.take() {
-            old.shutdown();
+        let mut active = ivars.state.borrow_mut();
+        if active.workspace.as_ref() == Some(&new_root) { return; }
+        let mut background = ivars.background.borrow_mut();
+        let mut next = background.remove(&new_root).unwrap_or_else(|| {
+            let mut transcript = transcript::Transcript::default();
+            session::replay_latest(&new_root, &mut transcript);
+            WorkspaceRuntime {
+                workspace: Some(new_root.clone()),
+                active_session: session::latest_session(&new_root),
+                transcript,
+                ..Default::default()
+            }
+        });
+        next.notice = None;
+        next.web_loaded = active.web_loaded;
+        next.recent_workspaces = std::mem::take(&mut active.recent_workspaces);
+        persistence::record_recent_workspace(&mut next.recent_workspaces, &new_root);
+        next.dir_reset = true;
+        next.dir_path.clear();
+        next.dir_items = persistence::list_dir_entries(&new_root, "");
+        next.dir_updated = true;
+        next.file_content_dirty = true;
+        next.review_dirty = true;
+        let old = std::mem::replace(&mut *active, next);
+        if let Some(root) = old.workspace.clone() {
+            background.insert(root, old);
         }
-        state.updates = None;
-        state.streaming_turn = None;
-        state.workspace = Some(new_root.clone());
-        persistence::record_recent_workspace(&mut state.recent_workspaces, &new_root);
-        state.transcript = transcript::Transcript::default();
-        state.turn_durations.clear();
-        state.active_session = session::latest_session(&new_root);
-        session::replay_latest(&new_root, &mut state.transcript);
-        state.direction.clear();
-        state.terminal_text.clear();
-        state.terminal_status = "idle".to_string();
-        state.changes.clear();
-        state.review_error = None;
-        state.review_dirty = true;
-        state.dir_reset = true;
-        state.dir_path.clear();
-        state.dir_items = persistence::list_dir_entries(&new_root, "");
-        state.dir_updated = true;
-        state.file_view_path = None;
-        state.file_view_content = None;
-        state.file_view_error = None;
-        state.file_content_dirty = true;
-        state.auto = AutoState::default();
-        state.plan_steps.clear();
-        state.dismissed_decision_row = None;
-        state.status = None;
     }
-    start_agent(delegate);
+    let existing = ivars.state.borrow().agent.clone();
+    if let Some(handle) = existing {
+        handle.list_changes();
+        paint(delegate);
+    } else {
+        start_agent(delegate);
+    }
 }
 
 fn open_workspace_dialog(delegate: &AppDelegate) {
@@ -873,36 +886,33 @@ fn handle_ui_message(delegate: &AppDelegate, msg: &Value) {
 
 fn drain_updates(delegate: &AppDelegate) {
     let ivars = delegate.ivars();
-    let mut pending = Vec::new();
-    {
-        let state = ivars.state.borrow();
-        let Some(rx) = state.updates.as_ref() else {
-            return;
-        };
-        loop {
-            match rx.try_recv() {
-                Ok(upd) => pending.push(upd),
-                Err(TryRecvError::Empty) | Err(TryRecvError::Disconnected) => break,
-            }
-        }
+    let mut dirty = drain_runtime(&mut ivars.state.borrow_mut(), false);
+    for runtime in ivars.background.borrow_mut().values_mut() {
+        dirty |= drain_runtime(runtime, true);
     }
-    if pending.is_empty() {
-        return;
-    }
-
-    for update in pending {
-        apply_update(delegate, update);
-    }
-    paint(delegate);
+    if dirty { paint(delegate); }
 }
 
-fn apply_update(delegate: &AppDelegate, update: agent::Update) {
-    let mut state = delegate.ivars().state.borrow_mut();
+fn drain_runtime(state: &mut WorkspaceRuntime, background: bool) -> bool {
+    let mut dirty = false;
+    while let Some(update) = state.updates.as_ref().and_then(|rx| rx.try_recv().ok()) {
+        let running = state.streaming_turn.is_some();
+        apply_update(state, update);
+        if background && running && state.streaming_turn.is_none() {
+            state.notice = Some(if active_decision(state).is_some() { "Decision" } else { "Finished" });
+        }
+        dirty |= !background || running != state.streaming_turn.is_some();
+    }
+    dirty
+}
+
+fn apply_update(state: &mut WorkspaceRuntime, update: agent::Update) {
     match update {
         agent::Update::Event(event) => {
             state.transcript.apply(&event);
             match event {
                 Event::TurnStarted { turn_id, .. } => {
+                    state.notice = None;
                     state.streaming_turn = Some(turn_id);
                     state.turn_started_at = Some(Instant::now());
                     state.status = None;
@@ -940,6 +950,9 @@ fn apply_update(delegate: &AppDelegate, update: agent::Update) {
                     state.plan_steps = steps;
                 }
                 Event::Config { base_url, model } => {
+                    if state.active_session.is_none() {
+                        state.active_session = state.workspace.as_deref().and_then(session::latest_session);
+                    }
                     state.base_url = base_url;
                     state.model = model;
                 }
@@ -1013,7 +1026,7 @@ fn apply_update(delegate: &AppDelegate, update: agent::Update) {
                             state.turn_durations.insert(end_idx - 1, secs);
                         }
                     }
-                    advance_auto_loop(&mut state);
+                    advance_auto_loop(state);
                 }
                 Event::TurnFailed { error, .. } => {
                     state.streaming_turn = None;
@@ -1047,7 +1060,7 @@ fn apply_update(delegate: &AppDelegate, update: agent::Update) {
     }
 }
 
-fn advance_auto_loop(state: &mut UiState) {
+fn advance_auto_loop(state: &mut WorkspaceRuntime) {
     if !state.auto.active {
         return;
     }
@@ -1094,14 +1107,14 @@ fn advance_auto_loop(state: &mut UiState) {
 /// criteria) for scoping the discovery prompts, read from `PROJECT_DIRECTION.md`
 /// at the workspace root. `None` when no workspace is open or the file declares
 /// no `CURRENT` milestone, so the prompts keep their current behavior.
-fn active_milestone_summary(state: &UiState) -> Option<String> {
+fn active_milestone_summary(state: &WorkspaceRuntime) -> Option<String> {
     read_milestone_plan(state).and_then(|plan| milestone_summary(plan.active()))
 }
 
 /// The workspace's milestone roadmap, parsed from `PROJECT_DIRECTION.md` at the
 /// open workspace root. `None` when no workspace is open or the file is missing,
 /// blank, or carries no `## Milestones` section.
-fn read_milestone_plan(state: &UiState) -> Option<MilestonePlan> {
+fn read_milestone_plan(state: &WorkspaceRuntime) -> Option<MilestonePlan> {
     protocol::milestones::read_from(state.workspace.as_deref()?)
 }
 
@@ -1164,7 +1177,7 @@ fn active_milestone_label(plan: Option<&MilestonePlan>) -> Option<String> {
     Some(format!("Milestone {} · {}", milestone.number, milestone.title))
 }
 
-fn active_decision(state: &UiState) -> Option<(usize, Vec<decision::DecisionFork>)> {
+fn active_decision(state: &WorkspaceRuntime) -> Option<(usize, Vec<decision::DecisionFork>)> {
     if state.streaming_turn.is_some() {
         return None;
     }
@@ -1228,6 +1241,7 @@ fn paint(delegate: &AppDelegate) {
         let file_content_updated = state.file_content_dirty;
         state.file_content_dirty = false;
 
+        let background = ivars.background.borrow();
         let recent_workspaces: Vec<Value> = state
             .recent_workspaces
             .iter()
@@ -1236,7 +1250,10 @@ fn paint(delegate: &AppDelegate) {
                     .file_name()
                     .map(|n| n.to_string_lossy().into_owned())
                     .unwrap_or_else(|| p.display().to_string());
-                json!({ "name": name, "path": p.display().to_string() })
+                let runtime = background.get(p).or_else(|| (state.workspace.as_ref() == Some(p)).then_some(&*state));
+                json!({ "name": name, "path": p.display().to_string(),
+                    "running": runtime.is_some_and(|r| r.streaming_turn.is_some()),
+                    "notice": runtime.and_then(|r| r.notice) })
             })
             .collect();
         let workspace_path = state.workspace.as_ref().map(|p| p.display().to_string()).unwrap_or_default();
@@ -1424,7 +1441,7 @@ Exit criteria: Build stays focused on the active milestone.
         let dir = std::env::temp_dir().join(format!("gui-milestones-{}", std::process::id()));
         std::fs::create_dir_all(&dir).expect("temp dir");
 
-        let mut state = UiState::default();
+        let mut state = WorkspaceRuntime::default();
         assert!(read_milestone_plan(&state).is_none(), "no open workspace means no roadmap");
 
         state.workspace = Some(dir.clone());

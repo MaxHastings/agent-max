@@ -37,6 +37,31 @@
     forks: [],
   };
 
+  const drafts = new Map();
+  const dot = '<span class="activity-dot" aria-label="Running"></span>';
+  let currentKey;
+  const localKeys = ["pendingImages", "decisionStep", "decisionSelections", "decisionCustomOpen",
+    "decisionCustomText", "decisionAddToDir", "lastDecisionKey", "forks"];
+
+  function selectThread(p) {
+    const key = JSON.stringify([p.workspace_path, p.active_session]);
+    if (currentKey === key) return;
+    const input = $("prompt-input");
+    if (currentKey) {
+      const local = Object.fromEntries(localKeys.map(k => [k, state[k]]));
+      drafts.set(currentKey, { text: input.value, local });
+    }
+    const draft = drafts.get(key);
+    input.value = draft?.text || "";
+    Object.assign(state, draft?.local || { pendingImages: [], lastDecisionKey: "", forks: [], decisionAddToDir: false });
+    drafts.delete(key);
+    currentKey = key;
+    state.stickToBottom = true;
+    $("transcript").replaceChildren();
+    renderAttachments();
+    renderDecisionHost(p.decision_forks || []);
+  }
+
   const escapeHtml = (s) =>
     String(s ?? "")
       .replace(/&/g, "&amp;")
@@ -138,10 +163,11 @@
 
   function addImageFile(file) {
     if (!file || !file.type.startsWith("image/")) return;
+    const target = state.pendingImages;
     const reader = new FileReader();
     reader.onload = () => {
       if (typeof reader.result === "string") {
-        state.pendingImages.push(reader.result);
+        target.push(reader.result);
         renderAttachments();
       }
     };
@@ -611,7 +637,7 @@
       body.innerHTML = `<div class="review-empty">${escapeHtml(error)}</div>`;
       return;
     }
-    if (typeof content !== "string") return;
+    if (typeof content !== "string") { body.replaceChildren(); return; }
     const lines = content.split("\n");
     body.innerHTML = lines
       .map(
@@ -754,6 +780,15 @@
       renderAttachments();
     },
     applyState(p) {
+      if (state.root !== p.workspace_path) {
+        state.root = p.workspace_path;
+        state.reviewedPaths.clear();
+        $("commit-msg-input").value = "";
+        $("files-filter").value = "";
+        toggleDirection(false);
+        closeSettings();
+      }
+      selectThread(p);
       state.streaming = Boolean(p.streaming);
       $("workspace-name").textContent = p.workspace_name || "Pi-Max";
 
@@ -768,7 +803,7 @@
           $("workspace-list").innerHTML = wsList
             .map(
               (w) =>
-                `<button class="workspace-item ${w.path === p.workspace_path ? "active" : ""}" data-ws-path="${escapeHtml(w.path)}" title="${escapeHtml(w.path)}">${escapeHtml(w.name)}</button>`
+                `<button class="workspace-item ${w.path === p.workspace_path ? "active" : ""}" data-ws-path="${escapeHtml(w.path)}" title="${escapeHtml(w.path)}">${w.running ? dot : ""}${w.notice ? `<span class="workspace-notice">${escapeHtml(w.notice)}</span>` : ""}${escapeHtml(w.name)}</button>`
             )
             .join("");
           $("workspace-list").querySelectorAll("[data-ws-path]").forEach((btn) =>
@@ -781,7 +816,7 @@
 
       // Threads sidebar (memoized so streaming never drops clicks or flickers hover)
       const threads = p.threads || [];
-      const threadsKey = JSON.stringify([p.active_session, threads]);
+      const threadsKey = JSON.stringify([p.active_session, threads, p.streaming]);
       if (threadsKey !== state.lastThreadsKey) {
         state.lastThreadsKey = threadsKey;
         const list = $("thread-list");
@@ -789,7 +824,7 @@
           .map(
             (t) =>
               `<div class="thread-row ${t.id === p.active_session ? "active" : ""}">
-                 <button class="thread-item" data-sid="${escapeHtml(t.id)}" title="${escapeHtml(t.title)}">${escapeHtml(t.title)}</button>
+                 <button class="thread-item" data-sid="${escapeHtml(t.id)}" title="${escapeHtml(t.title)}">${p.streaming && t.id === p.active_session ? dot : ""}${escapeHtml(t.title)}</button>
                  <button class="thread-delete" data-del-sid="${escapeHtml(t.id)}" title="Delete thread">×</button>
                </div>`
           )
@@ -913,7 +948,7 @@
         renderFileContent(p.file_view_path, p.file_view_content, p.file_view_error);
       }
 
-      renderDecisionHost(p.decision_forks || []);
+      if (JSON.stringify(p.decision_forks || []) !== JSON.stringify(state.forks)) renderDecisionHost(p.decision_forks || []);
     },
 
     patchTranscript(rows) {

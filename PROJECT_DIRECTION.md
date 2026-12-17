@@ -14,10 +14,10 @@ Exit criteria: Empty repos get a clean roadmap on first Build; active repos stay
 ### Milestone 2 (DONE): Harness-Enforced Verification Gate
 Exit criteria: Failing verification blocks auto-commit and triggers self-fix; passing verification auto-commits cleanly with tests covering both paths.
 
-### Milestone 3 (CURRENT): Concurrent Background Workspaces & Activity Indicators
+### Milestone 3 (DONE): Concurrent Background Workspaces & Activity Indicators
 Exit criteria: Starting a turn in one workspace, switching to another, and switching back keeps the first workspace running uninterrupted with accurate sidebar indicators; cargo test --workspace and cargo build --release pass with zero warnings.
 
-### Milestone 4 (UPCOMING): Optional Director vs. Builder Model Routing
+### Milestone 4 (CURRENT): Optional Director vs. Builder Model Routing
 Exit criteria: Settings persists both model slots, agent-core routes discovery vs. execution cleanly, and tests cover single-model fallback.
 
 ### Milestone 5 (UPCOMING): Daily-driver polish

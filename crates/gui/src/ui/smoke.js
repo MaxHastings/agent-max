@@ -29,6 +29,17 @@
     await wait("paste and drop", () => document.querySelectorAll(".att-chip").length === 3);
     find("#prompt-input").value = "Review sample.rs";
     click("#btn-send");
+    await wait("active workspace and thread", () => find(".workspace-item .activity-dot") && find(".thread-item .activity-dot"));
+    find("#prompt-input").value = "alpha draft";
+    click('[data-ws-path$="/beta"]');
+    await wait("background activity", () => find("#workspace-name").textContent === "beta" && find('[data-ws-path$="/alpha"] .activity-dot'));
+    if (find("#prompt-input").value || find("#transcript").innerText.includes("Review sample")) throw new Error("workspace leak");
+    find("#prompt-input").value = "Independent beta request";
+    click("#btn-send");
+    await wait("two concurrent workers", () => document.querySelectorAll(".workspace-item .activity-dot").length === 2);
+    await wait("background notice", () => find(".workspace-notice")?.textContent === "Decision");
+    click('[data-ws-path$="/alpha"]');
+    await wait("restored draft", () => find("#prompt-input").value === "alpha draft");
     await wait("Decision Card", () => find(".decision-card")?.innerText.includes("Which file"));
     click("#tab-review");
     await wait("review diff", () => find("#review-feed").innerText.includes("sample.rs"));
