@@ -684,13 +684,17 @@ fn handle_ui_message(delegate: &AppDelegate, msg: &Value) {
                     state.direction = updated.clone();
                     handle.set_direction(&updated);
                 }
-                // An approved roadmap decision needs the roadmap persisted into
-                // PROJECT_DIRECTION.md, which a generic discovery reply can only
-                // propose; the roadmap follow-up settles the text and surfaces the
-                // single task that writes it. Ordinary decisions keep their reply.
-                let followup = match answers.iter().find(|(q, _)| decision::is_roadmap_question(q)) {
-                    Some((q, a)) => decision::roadmap_followup(q, a),
-                    None => decision::format_decision_reply(&answers),
+                // Approved roadmap/advance decisions need PROJECT_DIRECTION.md updated
+                // (roadmap persisted / milestone statuses flipped), which a generic
+                // discovery reply can only propose; the follow-up settles the text and
+                // surfaces the single task that writes it. Ordinary decisions keep their reply.
+                let followup = if answers.iter().any(|(q, _)| decision::is_roadmap_question(q)) {
+                    let (q, a) = answers.iter().find(|(q, _)| decision::is_roadmap_question(q)).unwrap();
+                    decision::roadmap_followup(q, a)
+                } else if let Some((q, a)) = answers.iter().find(|(q, _)| decision::is_advance_question(q)) {
+                    decision::advance_followup(q, a)
+                } else {
+                    decision::format_decision_reply(&answers)
                 };
                 handle.start_discovery(&followup, false);
             }
@@ -1377,22 +1381,32 @@ Exit criteria: Build stays focused on the active milestone.
     }
 
     #[test]
-    fn the_roadmap_detection_accepts_only_the_bootstrap_roadmap_question() {
+    fn the_decision_detection_matches_only_the_persistence_questions() {
         // The bootstrap roadmap question the Build prompt mandates.
         assert!(decision::is_roadmap_question("Approve a milestone roadmap for this workspace?"));
         // Detection is tolerant of case and surrounding whitespace, but nothing else.
         assert!(decision::is_roadmap_question("  approve a MILESTONE roadmap for this workspace?  "));
 
+        // The advance question the Build/Maintain/Auto prompts mandate.
+        assert!(decision::is_advance_question(decision::ADVANCE_QUESTION));
+        assert!(decision::is_advance_question("  advance to the NEXT milestone?  "));
+
+        // Each matcher matches its own question only.
         assert!(
             !decision::is_roadmap_question("Advance to the next milestone?"),
-            "the advance decision must keep the generic follow-up"
+            "the advance question must not match the roadmap follow-up"
         );
         assert!(
-            !decision::is_roadmap_question("What is the review view's source of truth?"),
+            !decision::is_advance_question("Approve a milestone roadmap for this workspace?"),
+            "the roadmap question must not match the advance follow-up"
+        );
+        assert!(
+            !decision::is_roadmap_question("What is the review view's source of truth?")
+                && !decision::is_advance_question("What is the review view's source of truth?"),
             "ordinary decisions must keep the generic follow-up"
         );
         assert!(
-            !decision::is_roadmap_question(""),
+            !decision::is_roadmap_question("") && !decision::is_advance_question(""),
             "an empty question never matches"
         );
     }

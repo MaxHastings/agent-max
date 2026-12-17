@@ -173,6 +173,46 @@ pub fn roadmap_followup(question: &str, answer: &str) -> String {
     )
 }
 
+/// The question the Build/Maintain/Auto Decision Cards lead with once the
+/// CURRENT milestone's exit criteria are met.
+pub const ADVANCE_QUESTION: &str = "Advance to the next milestone?";
+
+/// True when a decision answer question is the milestone advance question —
+/// the decision whose approved follow-up must persist the advance into
+/// `PROJECT_DIRECTION.md` instead of proceeding generically.
+pub fn is_advance_question(question: &str) -> bool {
+    question.trim().to_ascii_lowercase().starts_with(&ADVANCE_QUESTION.to_ascii_lowercase())
+}
+
+/// Format the follow-up prompt for an approved "Advance to the next milestone?"
+/// Decision Card.
+///
+/// Like [`roadmap_followup`], the generic [`format_decision_reply`] is useless here:
+/// approving the advance changes which milestone is CURRENT, so without a concrete
+/// persistence task later Build/Maintain/Auto turns would stay locked to a finished
+/// milestone. This prompt asks the agent to surface exactly ONE task via
+/// `propose_task` whose description rewrites only the two status keywords inside
+/// `### Milestone N (STATUS): Title` headings — marking the milestone just
+/// completed DONE and the next one in document order CURRENT — so every heading
+/// keeps the shape `protocol::milestones::parse` accepts and later turns lock onto
+/// the newly CURRENT milestone.
+pub fn advance_followup(question: &str, answer: &str) -> String {
+    format!(
+        "Advance decision: {question} → {answer}\n\n\
+         The operator approved advancing to the next milestone: the milestone whose exit \
+         criteria are met is finished, and the next milestone in document order becomes \
+         CURRENT. Settle which two milestones flip from the decision above.\n\n\
+         Then immediately call propose_task exactly ONCE with the single task that persists \
+         the advance: its description must tell the approved task to edit PROJECT_DIRECTION.md \
+         at the workspace root, rewriting ONLY the two status keywords inside the \
+         \"### Milestone N (STATUS): Title\" headings — marking the milestone just completed \
+         DONE and the next milestone in document order CURRENT — preserving every title, every \
+         \"Exit criteria:\" line, and the rest of the file, so `protocol::milestones::parse` \
+         still accepts every heading and later Build/Maintain/Auto turns lock onto the newly \
+         CURRENT milestone. Do not write to the workspace or run commands during this planning turn."
+    )
+}
+
 /// Format a 1-click "Dig deeper" prompt for one decision fork.
 pub fn dig_deeper_prompt(question: &str) -> String {
     format!(
@@ -327,6 +367,78 @@ Decision: Where should Settings live?
         );
         assert!(
             followup.contains("Roadmap decision: Approve a milestone roadmap for this workspace? → 3-stage roadmap"),
+            "the approved answer must lead the follow-up: {followup}"
+        );
+    }
+
+    #[test]
+    fn the_advance_detection_matches_only_the_advance_question() {
+        assert!(is_advance_question(ADVANCE_QUESTION));
+        // Detection is tolerant of case and surrounding whitespace, but nothing else.
+        assert!(is_advance_question("  advance to the NEXT milestone?  "));
+
+        assert!(
+            !is_advance_question("Approve a milestone roadmap for this workspace?"),
+            "the roadmap question must not match the advance follow-up"
+        );
+        assert!(
+            !is_advance_question("What is the review view's source of truth?"),
+            "ordinary decisions must keep the generic follow-up"
+        );
+        assert!(
+            !is_advance_question(""),
+            "an empty question never matches"
+        );
+    }
+
+    #[test]
+    fn the_advance_followup_names_the_target_file_and_the_status_flip() {
+        let followup = advance_followup("Advance to the next milestone?", "Advance to Milestone 2");
+
+        assert!(
+            followup.contains("PROJECT_DIRECTION.md"),
+            "the follow-up must persist the advance to PROJECT_DIRECTION.md: {followup}"
+        );
+        assert!(
+            followup.contains("DONE"),
+            "the finished milestone must be marked DONE: {followup}"
+        );
+        assert!(
+            followup.contains("CURRENT"),
+            "the next milestone must be marked CURRENT so later turns lock onto it: {followup}"
+        );
+        assert!(
+            followup.contains("### Milestone N (STATUS): Title"),
+            "the follow-up must name the heading shape protocol::milestones::parse accepts: {followup}"
+        );
+        assert!(
+            followup.contains("protocol::milestones::parse"),
+            "the follow-up must point at the parser that judges the shape: {followup}"
+        );
+    }
+
+    #[test]
+    fn the_advance_followup_preserves_titles_and_scopes_the_task_to_one_edit() {
+        let followup = advance_followup("Advance to the next milestone?", "Advance to Milestone 2");
+
+        assert!(
+            followup.contains("rewriting ONLY the two status keywords"),
+            "only the two status keywords may change inside the headings: {followup}"
+        );
+        assert!(
+            followup.contains("preserving every title"),
+            "the approved task must preserve milestone titles: {followup}"
+        );
+        assert!(
+            followup.contains("propose_task exactly ONCE"),
+            "the follow-up must surface exactly one task: {followup}"
+        );
+        assert!(
+            followup.contains("Do not write to the workspace or run commands during this planning turn"),
+            "the follow-up turn stays read-only discovery: {followup}"
+        );
+        assert!(
+            followup.contains("Advance decision: Advance to the next milestone? → Advance to Milestone 2"),
             "the approved answer must lead the follow-up: {followup}"
         );
     }
