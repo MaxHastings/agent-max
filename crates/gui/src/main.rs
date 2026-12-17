@@ -133,7 +133,8 @@ define_class!(
     unsafe impl NSApplicationDelegate for AppDelegate {
         #[unsafe(method(applicationDidFinishLaunching:))]
         fn did_finish_launching(&self, _notification: &NSNotification) {
-            let root = std::env::current_dir().ok();
+            let root = std::env::current_dir().ok().filter(|p| p != Path::new("/"))
+                .or_else(|| std::env::var_os("HOME").map(PathBuf::from));
             {
                 let mut state = self.ivars().state.borrow_mut();
                 state.workspace = root.clone();
