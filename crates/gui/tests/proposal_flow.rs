@@ -9,8 +9,9 @@ use std::time::Duration;
 use gui::{agent, mock_server, transcript};
 use protocol::Event;
 
-/// How long to wait for one agent update before giving up.
-const TIMEOUT: Duration = Duration::from_secs(30);
+/// How long to wait for one agent update before giving up. A stalled agent fails this test
+/// within a second rather than hanging the suite.
+const TIMEOUT: Duration = Duration::from_secs(1);
 
 const TITLE: &str = "Add changelog";
 const DESCRIPTION: &str = "Write a CHANGELOG.md entry for the release";

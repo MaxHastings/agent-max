@@ -1,5 +1,6 @@
 //! The transcript the window renders: one row per prompt, streamed assistant
-//! text, each tool call or result, any task proposal, and any turn that failed.
+//! text, each tool call or result, any task proposal, the provider settings the agent resolved,
+//! and any turn that failed.
 
 use protocol::Event;
 
@@ -23,6 +24,9 @@ pub enum Row {
     /// The workspace's saved direction, reported by the agent at launch and after
     /// the operator sets a new one.
     Direction(String),
+    /// The provider settings the agent resolved: the endpoint and model its turns drive,
+    /// reported at launch and after the operator saves new ones.
+    Config { base_url: String, model: String },
 }
 
 /// Rows accumulated from the agent's events, in arrival order.
@@ -74,9 +78,12 @@ impl Transcript {
             // transcript itself when it sees this event.
             Event::SessionStarted { .. } => {}
 
-            // The launch's provider report belongs to the window's settings, not a
-            // transcript row: showing it is its own piece of work.
-            Event::Config { .. } => {}
+            // The provider report gets its own row so the window shows the endpoint and
+            // model its turns are driving, both at launch and after a save.
+            Event::Config { base_url, model, .. } => self.rows.push(Row::Config {
+                base_url: base_url.clone(),
+                model: model.clone(),
+            }),
 
             // Its own row: a failure must not fold into surrounding assistant text.
             Event::TurnFailed { error, .. } => self.rows.push(Row::Failure { error: error.clone() }),
@@ -193,6 +200,28 @@ mod tests {
         assert_eq!(
             transcript.rows(),
             [Row::Direction("keep the rewrite minimal".to_string()), Row::Prompt("hello".to_string())]
+        );
+    }
+
+    #[test]
+    fn the_provider_report_gets_its_own_row() {
+        let mut transcript = Transcript::default();
+
+        transcript.apply(&Event::Config {
+            base_url: "http://127.0.0.1:8080/v1".to_string(),
+            model: "strata-local".to_string(),
+        });
+        transcript.apply(&Event::TurnStarted { turn_id: 1, prompt: "hello".to_string() });
+
+        assert_eq!(
+            transcript.rows(),
+            [
+                Row::Config {
+                    base_url: "http://127.0.0.1:8080/v1".to_string(),
+                    model: "strata-local".to_string(),
+                },
+                Row::Prompt("hello".to_string()),
+            ]
         );
     }
 }

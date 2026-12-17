@@ -11,9 +11,12 @@
 //! Every field falls back to its `AGENT_*` variable — `AGENT_BASE_URL`, `AGENT_MODEL`,
 //! `AGENT_API_KEY` — when the file is absent, unreadable, malformed, or simply leaves that
 //! field out, so an environment-only launch keeps working and one workspace can carry its
-//! own provider without touching the environment. A launch resolves once, uses those
-//! values for every turn, and reports what it resolved as a `Config` event; the API key
-//! stays off the wire.
+//! own provider without touching the environment. A launch resolves, uses those values for
+//! every turn, and reports what it resolved as a `Config` event; the API key stays off the wire.
+//!
+//! `SetSettings` from the GUI saves a new endpoint and model back into the same file through
+//! `Settings::save`, leaving the saved API key alone, and the launch resolves again so the turns
+//! after it drive the settings just saved.
 
 use std::path::{Path, PathBuf};
 
@@ -75,6 +78,66 @@ fn path() -> Option<PathBuf> {
     }
 }
 
+/// Persist the workspace provider settings: write `base_url` and `model` into
+/// `.pi/settings.json` beneath the workspace root, keeping every other field the file already
+/// carries — the API key above all — exactly as it was. A blank value is not a setting: the key is
+/// left out of the file, so the environment answers that field on the next resolve.
+pub fn save(base_url: &str, model: &str) -> std::io::Result<()> {
+    save_fields(Some(base_url), Some(model))
+}
+
+/// Write `base_url` and `model` into `.pi/settings.json` beneath the workspace root, keeping
+/// every other field the file already carries — the API key above all — exactly as it was. A
+/// field left blank or absent is left out of the file, so the environment answers it.
+fn save_fields(base_url: Option<&str>, model: Option<&str>) -> std::io::Result<()> {
+    let path = path().ok_or_else(|| std::io::Error::new(std::io::ErrorKind::Other, "no working directory"))?;
+
+    let mut settings = existing_object(&path);
+    set_field(&mut settings, "base_url", base_url);
+    set_field(&mut settings, "model", model);
+
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+
+    let contents = serde_json::to_string_pretty(&settings)
+        .map_err(|err| std::io::Error::new(std::io::ErrorKind::Other, err.to_string()))?;
+    std::fs::write(&path, format!("{contents}\n"))
+}
+
+/// The fields the file at `path` already carries: an object's own keys, empty when there is no
+/// readable file or it holds nothing that reads as an object. A file that cannot be read as an
+/// object is unusable anyway, so replacing it is what a save is for.
+fn existing_object(path: &Path) -> serde_json::Map<String, Value> {
+    let Ok(contents) = std::fs::read_to_string(path) else {
+        return serde_json::Map::new();
+    };
+
+    match serde_json::from_str::<Value>(&contents) {
+        Ok(Value::Object(fields)) => fields,
+        Ok(_) => {
+            eprintln!("agent-core: replacing {}: expected a JSON object of settings", path.display());
+            serde_json::Map::new()
+        }
+        Err(err) => {
+            eprintln!("agent-core: replacing malformed {}: {err}", path.display());
+            serde_json::Map::new()
+        }
+    }
+}
+
+/// One field's saved value: the trimmed string when there is one, the key taken out of the file
+/// otherwise so the environment answers that field instead of a blank one.
+fn set_field(settings: &mut serde_json::Map<String, Value>, name: &str, value: Option<&str>) {
+    match value.map(str::trim).filter(|value| !value.is_empty()) {
+        Some(value) => {
+            settings.insert(name.to_string(), Value::String(value.to_string()));
+        }
+        None => {
+            settings.remove(name);
+        }
+    }
+}
 /// The settings the workspace file carries, all absent when there is no readable one:
 /// a missing file is the ordinary environment-only launch, not a problem worth reporting.
 fn read_file() -> FileSettings {
@@ -172,4 +235,26 @@ mod tests {
         assert_eq!(parse("{not json", Path::new(".pi/settings.json")), FileSettings::default());
         assert_eq!(parse("[\"base_url\"]", Path::new(".pi/settings.json")), FileSettings::default());
     }
+
+    #[test]
+    fn a_saved_field_is_trimmed_and_a_blank_one_leaves_the_key_out() {
+    let mut fields = serde_json::Map::new();
+    set_field(&mut fields, "base_url", Some("  http://127.0.0.1:8080/v1 "));
+    set_field(&mut fields, "model", Some("   "));
+    set_field(&mut fields, "api_key", Some("sk-1"));
+
+    let value = serde_json::to_value(fields).unwrap();
+    assert_eq!(value["base_url"].as_str(), Some("http://127.0.0.1:8080/v1"), "a saved field is trimmed");
+    assert_eq!(value.get("model"), None, "a blank field leaves the key out");
+    assert_eq!(value["api_key"].as_str(), Some("sk-1"), "an untouched field stays as it was");
+}
+
+    #[test]
+    fn a_blank_save_clears_a_field_that_was_already_saved() {
+    let mut fields = serde_json::Map::new();
+    set_field(&mut fields, "model", Some("strata-local"));
+    set_field(&mut fields, "model", None);
+
+    assert_eq!(serde_json::to_value(fields).unwrap().get("model"), None, "the saved model is gone");
+}
 }

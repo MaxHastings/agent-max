@@ -11,8 +11,9 @@ use std::time::Duration;
 use gui::{agent, maintain, mock_server, transcript};
 use protocol::Event;
 
-/// How long to wait for one agent update before giving up.
-const TIMEOUT: Duration = Duration::from_secs(30);
+/// How long to wait for one agent update before giving up. A stalled agent fails this test
+/// within a second rather than hanging the suite.
+const TIMEOUT: Duration = Duration::from_secs(1);
 
 /// The workspace file with the planted defect, and its corrected contents.
 const DEFECT_PATH: &str = "total.py";
@@ -107,8 +108,16 @@ fn a_maintain_turn_surfaces_a_fix_and_accepting_it_reports_the_changed_file() {
         }
     }
 
-    // The review asked for a review and nothing else: one prompt row, framed as maintain.
-    assert_eq!(transcript.rows()[0], transcript::Row::Prompt(maintain::prompt()));
+    // The window opens on the provider the launch resolved, then the maintain-framed
+    // prompt.
+    match &transcript.rows()[0] {
+        transcript::Row::Config { base_url, model } => {
+            assert_eq!(base_url, &server.base_url(), "the row should name the endpoint the turns use");
+            assert_eq!(model, "mock-model", "the row should name the model the turns use");
+        }
+        other => panic!("expected the provider row first, got {other:?}"),
+    }
+    assert_eq!(transcript.rows()[1], transcript::Row::Prompt(maintain::prompt()));
 
     // The accepted fix did real filesystem work: the defect is gone.
     let applied = std::fs::read_to_string(workspace.join(DEFECT_PATH)).expect("total.py should exist");

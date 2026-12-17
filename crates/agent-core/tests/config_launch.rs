@@ -1,7 +1,9 @@
 //! Provider settings resolution: a launch resolves its endpoint, model, and API key from
 //! `.pi/settings.json` under the workspace root, with `AGENT_BASE_URL`/`AGENT_MODEL`/
-//! `AGENT_API_KEY` behind every field, and reports what it settled on as one `config`
-//! event before the first turn — the endpoint and the model only, never the key.
+//! `AGENT_API_KEY` behind every field, and reports what it settled on as one `config` event
+//! before the first turn — the endpoint and the model only, never the key. A `SetSettings` request
+//! is the operator saving a new endpoint and model: the file is written, resolved again, echoed
+//! as a second `config` event, and the turns after it drive that provider.
 //!
 //! The endpoint under test is the live fixture server, and every launch is also handed an
 //! `AGENT_BASE_URL`: either the fixture server's (so a settings file that wins still has a
@@ -107,6 +109,50 @@ fn a_settings_file_missing_a_field_falls_back_to_the_environment_for_that_field(
         Some(&Event::Config { base_url: server.base_url().to_string(), model: ENV_MODEL.to_string() }),
         "the file should answer base_url and the environment model, got {events:?}"
     );
+
+    server.stop();
+}
+
+/// A workspace carrying no settings yet: the operator saves an endpoint and model, the agent
+/// writes `.pi/settings.json`, resolves it again, and echoes the `config` it settled on — and
+/// the next turn is served by that endpoint. Nothing here could come from the environment:
+/// `AGENT_BASE_URL` is a decoy and `AGENT_MODEL` is the harness model.
+#[test]
+fn a_set_settings_request_writes_the_file_echoes_the_config_and_drives_the_next_turn() {
+    let workspace = TempWorkspace::new("config-set-settings");
+    let mut server = FixtureServer::start(&fixture_dir());
+    let contents = std::fs::read(fixture_source()).expect("failed to read the checked-in verification file");
+    std::fs::write(workspace.path().join(FIXTURE_FILE), &contents).expect("failed to seed the workspace");
+
+    let (events, status, stdout) = run_requests(
+        workspace.path(),
+        DECOY_BASE_URL,
+        &[
+            Request::SetSettings { base_url: server.base_url().to_string(), model: SETTINGS_MODEL.to_string() },
+            Request::StartTurn { prompt: "read the file".to_string() },
+        ],
+    );
+
+    assert_eq!(status, Some(0), "agent-core should exit cleanly, got stdout {stdout:?}");
+    assert_eq!(
+        &events[..2],
+        &[
+            Event::Config { base_url: DECOY_BASE_URL.to_string(), model: ENV_MODEL.to_string() },
+            Event::Config { base_url: server.base_url().to_string(), model: SETTINGS_MODEL.to_string() },
+        ],
+        "the launch should report the environment first, then the settings just saved, got {events:?}"
+    );
+    assert!(
+        events.iter().any(|event| matches!(event, Event::TurnCompleted { turn_id: 1 })),
+        "the turn after the save should run against the saved endpoint, got {events:?}"
+    );
+
+    let saved = std::fs::read_to_string(workspace.path().join(".pi").join("settings.json"))
+        .expect("the save should have written .pi/settings.json");
+    let parsed: serde_json::Value = serde_json::from_str(&saved).expect(".pi/settings.json should be JSON");
+    assert_eq!(parsed["base_url"].as_str(), Some(server.base_url()), "the endpoint should be saved, got {saved:?}");
+    assert_eq!(parsed["model"].as_str(), Some(SETTINGS_MODEL), "the model should be saved, got {saved:?}");
+    assert!(!stdout.contains("api_key"), "the API key must never travel on the wire, got {stdout:?}");
 
     server.stop();
 }

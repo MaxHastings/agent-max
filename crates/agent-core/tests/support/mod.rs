@@ -9,8 +9,10 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::mpsc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
+use std::time::{Duration, Instant};
 
 use protocol::{Event, Request};
 
@@ -24,6 +26,11 @@ pub struct Reply {
 /// The `AGENT_MODEL` every harness launch is handed, named by tests that watch which
 /// source a setting resolved from.
 pub const ENV_MODEL: &str = "mock-model";
+
+/// The wall-clock budget one harness launch may take. A launch that outlives it is killed and
+/// the test fails on the elapsed time, so a hung agent fails one test in a second instead of
+/// stalling the whole suite. Every harness run is measured against it.
+pub const RUN_BUDGET: Duration = Duration::from_secs(1);
 
 /// Mock server: serves one streamed SSE completion per request, recording bodies.
 pub struct MockServer {
@@ -298,37 +305,71 @@ pub fn run_requests(workspace: &Path, base_url: &str, requests: &[Request]) -> (
 /// Spawn agent-core in `workspace`, feed `stdin_lines` to its stdin verbatim, close
 /// stdin, and collect the emitted events. Nothing is appended, so a test can leave
 /// out an approval answer or a shutdown and watch how the agent handles the gap.
-///
+
 /// `AGENT_BASE_URL` is set to `base_url` and `AGENT_MODEL`/`AGENT_API_KEY` to the harness
 /// values ([`ENV_MODEL`] and a fixed test key), so a test decides what the workspace's own
 /// `.pi/settings.json` has to win against.
+
+/// The launch is held to [`RUN_BUDGET`]: a watchdog kills an agent still running past it, and
+/// the elapsed time is asserted, so a hung agent fails here instead of stalling the suite.
 pub fn run_stdin(workspace: &Path, base_url: &str, stdin_lines: &[String]) -> (Vec<Event>, Option<i32>, String) {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_agent-core"))
-        .current_dir(workspace)
-        .env("AGENT_BASE_URL", base_url)
-        .env("AGENT_MODEL", ENV_MODEL)
-        .env("AGENT_API_KEY", "test-key")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()
-        .expect("failed to spawn agent-core binary");
+    let started = Instant::now();
+    let child = Arc::new(Mutex::new(
+        Command::new(env!("CARGO_BIN_EXE_agent-core"))
+            .current_dir(workspace)
+            .env("AGENT_BASE_URL", base_url)
+            .env("AGENT_MODEL", ENV_MODEL)
+            .env("AGENT_API_KEY", "test-key")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("failed to spawn agent-core binary"),
+    ));
 
     {
-        let mut stdin = child.stdin.take().expect("stdin should be piped");
+        let mut stdin = child.lock().expect("agent lock").stdin.take().expect("stdin should be piped");
         for line in stdin_lines {
             writeln!(stdin, "{line}").expect("failed to write a stdin line");
         }
         stdin.flush().expect("failed to flush stdin");
     }
 
-    let output = child.wait_with_output().expect("failed to wait on agent-core");
-    let stdout = String::from_utf8(output.stdout).expect("stdout should be valid UTF-8");
-    let events = stdout
+    // The watchdog: past the budget, a still-running agent is killed rather than waited on.
+    // An agent that has already exited is left alone, so a fast launch is never disturbed.
+    let overrun = Arc::new(AtomicBool::new(false));
+    {
+        let watched = Arc::clone(&child);
+        let flagged = Arc::clone(&overrun);
+        thread::spawn(move || {
+            thread::sleep(RUN_BUDGET);
+            let Ok(mut guard) = watched.lock() else {
+                return;
+            };
+            if !guard.try_wait().is_ok_and(|status| status.is_some()) && guard.kill().is_ok() {
+                flagged.store(true, Ordering::SeqCst);
+            }
+        });
+    }
+
+    let mut stdout = child.lock().expect("agent lock").stdout.take().expect("stdout should be piped");
+    let mut collected = String::new();
+    stdout.read_to_string(&mut collected).expect("failed to read agent-core stdout");
+    let status = child.lock().expect("agent lock").wait().ok().and_then(|status| status.code());
+
+    let elapsed = started.elapsed();
+    let killed = overrun.load(Ordering::SeqCst);
+    assert!(
+        elapsed <= RUN_BUDGET,
+        "agent-core should answer within {RUN_BUDGET:?}, took {elapsed:?}{}",
+        if killed { " (it was killed on overrun)" } else { "" }
+    );
+
+    let events = collected
         .lines()
         .map(|line| serde_json::from_str::<Event>(line).unwrap_or_else(|err| panic!("bad event line {line:?}: {err}")))
         .collect();
 
-    (events, output.status.code(), stdout)
+    (events, status, collected)
 }
 
 /// Spawn agent-core in `workspace`, feed `prompts` as consecutive `StartTurn`

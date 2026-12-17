@@ -19,11 +19,16 @@
 //! fresh `.pi/sessions/<id>` directory is minted and appended to, the conversation
 //! history is dropped so the next turn re-seeds the system prompt, and the launch
 //! answers with `SessionStarted`.
+//! `OpenSession` switches back to a recorded session instead: the launch closes the log it
+//! was appending to, re-opens `.pi/sessions/<session-id>/events.ndjson`, replays its lines
+//! into the conversation history, and answers with `SessionStarted` again.
 //!
 //! A launch resolves its provider settings once, from `.pi/settings.json` under the
 //! workspace root with `AGENT_BASE_URL`/`AGENT_MODEL`/`AGENT_API_KEY` behind every field,
 //! drives every turn with them, and reports the endpoint and model it settled on as one
-//! `Config` event before the first turn. The API key stays off the wire.
+//! `Config` event before the first turn. The API key stays off the wire. `SetSettings` saves a
+//! new endpoint and model into that settings file, resolves again, and echoes the same `Config`
+//! event, so the turns after it drive the provider just saved.
 
 use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
@@ -61,7 +66,7 @@ fn main() {
     // Resolve this workspace's provider settings and report what they settled on before
     // any turn, so the window shows the endpoint and model the turns will use. The API key
     // resolves here too and is never written to stdout or the session log.
-    let settings = settings::Settings::load();
+    let mut settings = settings::Settings::load();
     if !write_event(
         &mut stdout,
         &mut event_log,
@@ -178,6 +183,23 @@ fn main() {
                     std::process::exit(1);
                 }
             }
+
+            Request::OpenSession { session_id } => {
+                // Close the log this launch was appending to and re-open the chosen
+                // past session instead: its recorded lines replay into the conversation, so
+                // the next turn continues that session rather than the most recent one.
+                // Turn ids keep counting across the switch.
+                match event_log.open_existing(&session_id) {
+                    Ok(()) => {
+                        history = rebuild_history(event_log.replayed());
+                        let opened = event_log.session_id.clone();
+                        if !write_event(&mut stdout, &mut event_log, &Event::SessionStarted { session_id: opened }) {
+                            std::process::exit(1);
+                        }
+                    }
+                    Err(err) => eprintln!("agent-core: failed to open session {session_id:?}: {err}"),
+                }
+            }
             Request::SetDirection { text } => {
                 // Persist the direction under the workspace and report it back so the
                 // GUI can show the saved direction. A failed write warns on stderr and
@@ -187,6 +209,28 @@ fn main() {
                     continue;
                 }
                 if !write_event(&mut stdout, &mut event_log, &Event::Direction { text }) {
+                    std::process::exit(1);
+                }
+            }
+
+            Request::SetSettings { base_url, model } => {
+                // Save the endpoint and model this workspace's turns should drive, then resolve
+                // again so what is reported is exactly what the next turn uses: the saved file
+                // answers `base_url` and `model`, the environment the API key. A failed write warns
+                // on stderr and leaves the settings this launch already resolved in place.
+                if let Err(err) = settings::save(&base_url, &model) {
+                    eprintln!("agent-core: failed to save the provider settings: {err}");
+                    continue;
+                }
+                settings = settings::Settings::load();
+                if !write_event(
+                    &mut stdout,
+                    &mut event_log,
+                    &Event::Config {
+                        base_url: settings.base_url().unwrap_or_default().to_string(),
+                        model: settings.model().unwrap_or_default().to_string(),
+                    },
+                ) {
                     std::process::exit(1);
                 }
             }
@@ -397,6 +441,15 @@ impl SessionLog {
     fn replayed(&self) -> &[String] {
         &self.replayed
     }
+    /// Close the session this launch is appending to and re-open the chosen past
+    /// session instead: its recorded lines replay into the conversation history, and
+    /// its `events.ndjson` re-opens for appending. Fails when the session directory
+    /// does not exist under `.pi/sessions/` or there is no working directory.
+    fn open_existing(&mut self, session_id: &str) -> Result<(), String> {
+        let sessions_dir = sessions_dir().ok_or_else(|| "no working directory".to_string())?;
+        *self = open_session_dir(&sessions_dir, session_id)?;
+        Ok(())
+    }
 }
 
 /// `.pi/sessions/` beneath the workspace root (the process working directory), or
@@ -409,6 +462,34 @@ fn sessions_dir() -> Option<PathBuf> {
             None
         }
     }
+}
+
+/// Re-open one existing session directory under `sessions_dir`: read back its recorded
+/// lines for replay and open its `events.ndjson` for appending. Fails when the id does
+/// not name a directory under `sessions_dir`, or would escape it.
+fn open_session_dir(sessions_dir: &Path, session_id: &str) -> Result<SessionLog, String> {
+    // The id names one directory under `.pi/sessions/`; a path separator or `..`
+    // would let it escape that directory.
+    if session_id.is_empty() || session_id.contains('/') || session_id.contains("..") {
+        return Err(format!("not a session id: {session_id:?}"));
+    }
+
+    let dir = sessions_dir.join(session_id);
+    if !dir.is_dir() {
+        return Err(format!("no session directory {}", dir.display()));
+    }
+
+    let log = dir.join("events.ndjson");
+    let replayed = read_lines(&log);
+    let file = match std::fs::OpenOptions::new().append(true).open(&log) {
+        Ok(file) => Some(file),
+        Err(err) => {
+            eprintln!("agent-core: session {session_id} event log unavailable: {err}");
+            None
+        }
+    };
+
+    Ok(SessionLog { session_id: session_id.to_string(), resumed: true, file, replayed })
 }
 
 /// Create one fresh session directory under `sessions_dir` and open its log for

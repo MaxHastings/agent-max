@@ -1,5 +1,5 @@
-//! The most recent session log under `.pi/sessions/`, replayed into a
-//! transcript at launch.
+//! The session logs under `.pi/sessions/`: listing them for the window's thread
+//! sidebar, and replaying one chosen session into a transcript.
 //!
 //! `agent-core` resumes the most recent session directory on launch and
 //! replays its recorded events into the conversation, but it never echoes
@@ -29,18 +29,43 @@ pub fn latest_session(root: &Path) -> Option<String> {
     latest_session_dir(&sessions_dir(root)?)
 }
 
-/// Replay the most recent session's recorded events into `transcript`,
-/// oldest line first. Malformed lines are skipped with a warning, mirroring
-/// how the agent ignores them.
+/// The names of every session directory under `.pi/sessions/`, newest first.
+///
+/// Session ids begin with a UTC stamp, so sorting the directory names and reversing
+/// them puts the most recent session on top — the sidebar's listing order.
+pub fn list_sessions(root: &Path) -> Vec<String> {
+    let Some(dir) = sessions_dir(root) else {
+        return Vec::new();
+    };
+
+    let mut names: Vec<String> = fs::read_dir(dir)
+        .ok()
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    names.reverse();
+    names
+}
+
+/// Replay the most recent session's recorded events into `transcript`.
 pub fn replay_latest(root: &Path, transcript: &mut Transcript) {
     let Some(session_id) = latest_session(root) else {
         return;
     };
+    replay_session(root, &session_id, transcript);
+}
 
-    let log = sessions_dir(root)
-        .expect("a session was found under .pi/sessions")
-        .join(&session_id)
-        .join("events.ndjson");
+/// Replay one chosen session's recorded events into `transcript`, oldest line
+/// first. Malformed lines are skipped with a warning, mirroring how the agent
+/// ignores them. An unknown session id replays nothing.
+pub fn replay_session(root: &Path, session_id: &str, transcript: &mut Transcript) {
+    let Some(log) = sessions_dir(root).map(|dir| dir.join(session_id).join("events.ndjson")) else {
+        return;
+    };
 
     let Ok(contents) = fs::read_to_string(&log) else {
         eprintln!("gui: failed to read the session event log {}: replaying nothing", log.display());
@@ -140,6 +165,56 @@ mod tests {
                 Row::Assistant("Hello".to_string()),
             ]
         );
+    }
+
+    #[test]
+    fn replay_session_renders_the_chosen_session_not_the_latest() {
+        let scratch = ScratchRoot::new("chosen");
+        scratch.record(
+            "20260101-000000-000-1",
+            &[
+                r#"{"type":"turn_started","turn_id":1,"prompt":"older thread"}"#,
+                r#"{"type":"assistant_delta","turn_id":1,"text":"older reply"}"#,
+                r#"{"type":"turn_completed","turn_id":1}"#,
+            ],
+        );
+        scratch.record(
+            "20260102-000000-000-1",
+            &[
+                r#"{"type":"turn_started","turn_id":1,"prompt":"newer thread"}"#,
+                r#"{"type":"assistant_delta","turn_id":1,"text":"newer reply"}"#,
+                r#"{"type":"turn_completed","turn_id":1}"#,
+            ],
+        );
+
+        let mut transcript = Transcript::default();
+        replay_session(&scratch.0, "20260101-000000-000-1", &mut transcript);
+
+        // The chosen older session's own rows — not the most recent session's.
+        assert_eq!(
+            transcript.rows(),
+            [Row::Prompt("older thread".to_string()), Row::Assistant("older reply".to_string())]
+        );
+
+        // An unknown session id replays nothing at all.
+        transcript.apply(&Event::TurnStarted { turn_id: 2, prompt: "live turn".to_string() });
+        replay_session(&scratch.0, "20269999-000000-000-9", &mut transcript);
+        assert_eq!(transcript.rows().last().unwrap(), &Row::Prompt("live turn".to_string()));
+    }
+
+    #[test]
+    fn list_sessions_puts_the_newest_session_first() {
+        let scratch = ScratchRoot::new("listed");
+        scratch.record(
+            "20260101-000000-000-1",
+            &[r#"{"type":"turn_started","turn_id":1,"prompt":"older"}"#],
+        );
+        scratch.record(
+            "20260102-000000-000-1",
+            &[r#"{"type":"turn_started","turn_id":1,"prompt":"newer"}"#],
+        );
+
+        assert_eq!(list_sessions(&scratch.0), ["20260102-000000-000-1", "20260101-000000-000-1"]);
     }
 
     #[test]

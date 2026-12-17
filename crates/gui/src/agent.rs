@@ -48,6 +48,13 @@ impl Agent {
         let _ = self.requests.send(Request::NewSession);
     }
 
+    /// Re-open a past session: the agent closes the log it is appending to, re-opens
+    /// `session_id`'s recorded log, replays its events into its conversation history, and
+    /// reports the switch back as `session_started` naming that session.
+    pub fn open_session(&self, session_id: &str) {
+        let _ = self.requests.send(Request::OpenSession { session_id: session_id.to_string() });
+    }
+
     /// Abandon the turn the agent is streaming: the agent stops reading the
     /// endpoint and reports it back as `turn_cancelled`.
     pub fn cancel(&self, turn_id: u64) {
@@ -77,6 +84,17 @@ impl Agent {
         let _ = self.requests.send(Request::SetDirection { text: text.to_string() });
     }
     /// Ask the agent to exit cleanly. The writer thread closes stdin afterwards,
+    /// Persist the workspace provider settings: the agent writes `base_url` and `model` into
+    /// `.pi/settings.json` under the workspace root — leaving the saved API key alone — resolves
+    /// them again, and reports what it settled on as `config`, so every later turn drives the
+    /// endpoint and model just saved.
+    pub fn set_settings(&self, base_url: &str, model: &str) {
+        let _ = self.requests.send(Request::SetSettings {
+            base_url: base_url.to_string(),
+            model: model.to_string(),
+        });
+    }
+
     /// so the agent also exits if it never answers the shutdown.
     pub fn shutdown(&self) {
         let _ = self.requests.send(Request::Shutdown);
@@ -274,6 +292,20 @@ mod tests {
     }
 
     #[test]
+    fn an_open_session_request_is_written_as_ndjson() {
+        let (requests, receiver) = mpsc::channel();
+        requests.send(Request::OpenSession { session_id: "20260101-120000-001-4242".into() }).unwrap();
+        drop(requests);
+
+        let mut written: Vec<u8> = Vec::new();
+        write_requests(&mut written, receiver);
+
+        let written = String::from_utf8(written).unwrap();
+        let lines: Vec<&str> = written.lines().collect();
+        assert_eq!(lines, [r#"{"type":"open_session","session_id":"20260101-120000-001-4242"}"#]);
+    }
+
+    #[test]
     fn a_cancel_request_is_written_as_ndjson() {
         let (requests, receiver) = mpsc::channel();
         requests.send(Request::StartTurn { prompt: "hello".into() }).unwrap();
@@ -337,6 +369,20 @@ mod tests {
         let written = String::from_utf8(written).unwrap();
         let lines: Vec<&str> = written.lines().collect();
         assert_eq!(lines, [r#"{"type":"set_direction","text":"keep the rewrite minimal"}"#]);
+    }
+
+    #[test]
+    fn saved_provider_settings_are_written_as_ndjson() {
+        let (requests, receiver) = mpsc::channel();
+        requests.send(Request::SetSettings { base_url: "http://127.0.0.1:8080/v1".into(), model: "strata-local".into() }).unwrap();
+        drop(requests);
+
+        let mut written: Vec<u8> = Vec::new();
+        write_requests(&mut written, receiver);
+
+        let written = String::from_utf8(written).unwrap();
+        let lines: Vec<&str> = written.lines().collect();
+        assert_eq!(lines, [r#"{"type":"set_settings","base_url":"http://127.0.0.1:8080/v1","model":"strata-local"}"#]);
     }
 
     #[test]

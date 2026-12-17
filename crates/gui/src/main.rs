@@ -1,7 +1,10 @@
 //! The windowed GUI: a minimal AppKit window fed by the `agent-core` child process.
 //!
-//! The window is a transcript — streamed assistant text and tool rows — over a
-//! prompt field with Send, Cancel, Build, Maintain, and New session buttons, plus a status line
+//! A thread sidebar on the left lists every session under `.pi/sessions/`; clicking one
+//! sends `open_session`, and the agent re-opens that session's log, replays it into the
+//! conversation, and answers `session_started`, which repaints the transcript from that
+//! session's own recorded events. The window itself is a transcript — streamed assistant
+//! text and tool rows — over a prompt field with Send, Cancel, Build, Maintain, and New session buttons, plus a status line
 //! for anything the agent reports outside the protocol. A destructive tool call is
 //! gated per call: an `approval_request` raises a modal Allow/Deny dialog and the
 //! choice goes back to the agent, which is waiting on it.
@@ -72,7 +75,14 @@ struct DelegateIvars {
     prompt_field: OnceCell<Retained<NSTextField>>,
     /// The direction field: the text the Save button persists as the workspace direction.
     direction_field: OnceCell<Retained<NSTextField>>,
+    /// The base-URL field: the endpoint the Save settings button persists for this workspace.
+    base_url_field: OnceCell<Retained<NSTextField>>,
+    /// The model field: the model name the Save settings button persists for this workspace.
+    model_field: OnceCell<Retained<NSTextField>>,
     cancel_button: OnceCell<Retained<NSButton>>,
+    /// The thread sidebar's buttons, one per session directory, repainted whenever
+    /// the session list changes: a new session is minted or one is re-opened.
+    session_buttons: RefCell<Vec<Retained<NSButton>>>,
     drain_timer: OnceCell<Retained<NSTimer>>,
 }
 
@@ -95,6 +105,7 @@ define_class!(
         fn did_finish_launching(&self, _notification: &NSNotification) {
             build_window(self);
             replay_prior_session(self);
+            rebuild_session_sidebar(self);
             start_agent(self);
         }
 
@@ -217,6 +228,34 @@ define_class!(
             render(self);
         }
 
+        /// A thread-sidebar button fired: re-open that session. The agent closes the log
+        /// it is appending to, re-opens the chosen session's log, replays its recorded events
+        /// into its conversation history, and answers with `session_started` naming that
+        /// session, which repaints the transcript from that session's own log.
+        // SAFETY: The delegate implements `openSession:`.
+        #[unsafe(method(openSession:))]
+        fn open_session(&self, sender: &AnyObject) {
+            let ivars = self.ivars();
+
+            // The sender is the sidebar button that fired this action, and its title
+            // is the session id it was created with.
+            let Some(button) = sender.downcast_ref::<NSButton>() else {
+                return;
+            };
+            let session_id = button.title().to_string();
+            if session_id.is_empty() {
+                return;
+            }
+
+            let mut state = ivars.state.borrow_mut();
+            match state.agent.clone() {
+                Some(handle) => handle.open_session(&session_id),
+                None => state.status = Some("the agent process is not running".to_string()),
+            }
+            drop(state);
+            render(self);
+        }
+
         /// The Save direction button fired: persist the direction field's text as the
         /// workspace direction. The agent writes `.pi/direction.md` and reports the saved
         /// direction back as `direction`, which lands on the transcript's direction row;
@@ -246,6 +285,35 @@ define_class!(
             render(self);
         }
 
+        /// The Save settings button fired: persist the base-URL and model fields as this
+        /// workspace's provider. The agent writes `.pi/settings.json`, resolves them again, and
+        /// reports what it settled on as `config`, which lands on the transcript's provider row;
+        /// every later turn drives those settings. A field left blank is left to the environment.
+        // SAFETY: The signature is correct.
+        #[unsafe(method(saveSettings:))]
+        fn save_settings(&self, _sender: &AnyObject) {
+            let ivars = self.ivars();
+            let (Some(base_url_field), Some(model_field)) = (ivars.base_url_field.get(), ivars.model_field.get()) else {
+                return;
+            };
+
+            let base_url = base_url_field.stringValue().to_string().trim().to_string();
+            let model = model_field.stringValue().to_string().trim().to_string();
+            if base_url.is_empty() && model.is_empty() {
+                ivars.state.borrow_mut().status = Some("no provider settings to save".to_string());
+                render(self);
+                return;
+            }
+
+            let mut state = ivars.state.borrow_mut();
+            match state.agent.clone() {
+                Some(handle) => handle.set_settings(&base_url, &model),
+                None => state.status = Some("the agent process is not running".to_string()),
+            }
+            drop(state);
+            render(self);
+        }
+
         /// Drain the agent's updates off the channel and repaint what changed.
         // SAFETY: The signature is correct.
         #[unsafe(method(drainUpdates:))]
@@ -259,18 +327,26 @@ define_class!(
             let mut disconnected = false;
             // Tool calls waiting for this window's answer: asked once the queue is empty.
             let mut approvals: Vec<(String, String, String)> = Vec::new();
-            // Task proposals waiting for this window's Accept/Decline choice.
+            // Task proposals awaiting this window's accept/reject choice.
             let mut proposals: Vec<(String, String)> = Vec::new();
+            // Whether a session switch happened and the sidebar must be repainted.
+            let mut session_changed = false;
             loop {
                 match receiver.try_recv() {
                     Ok(agent::Update::Event(event)) => {
                         let mut state = ivars.state.borrow_mut();
                         match &event {
-                            // A session switch shows nothing: the window clears the
-                            // transcript so the fresh log starts from an empty one.
-                            Event::SessionStarted { .. } => {
+                            // A session switch repaints from that session's own recorded log:
+                            // re-opening a past session brings its transcript back, and a
+                            // fresh session's log holds nothing but its boundary, so the
+                            // transcript starts from an empty one.
+                            Event::SessionStarted { session_id } => {
                                 state.transcript = transcript::Transcript::default();
                                 state.streaming_turn = None;
+                                if let Ok(root) = std::env::current_dir() {
+                                    session::replay_session(&root, session_id, &mut state.transcript);
+                                }
+                                session_changed = true;
                             }
                             // The turn just begun is what the Cancel button abandons.
                             Event::TurnStarted { turn_id, .. } => {
@@ -334,6 +410,11 @@ define_class!(
 
             if changed {
                 render(self);
+            }
+
+            // The session list changed: repaint the thread sidebar.
+            if session_changed {
+                rebuild_session_sidebar(self);
             }
 
             // Answer the tool calls the agent is blocked on, one dialog each.
@@ -412,8 +493,9 @@ fn build_window(delegate: &AppDelegate) {
 
     let scroll_view = NSScrollView::new(mtm);
     scroll_view.setHasVerticalScroller(true);
-    // Shortened by the direction row added under it, so nothing overlaps.
-    scroll_view.setFrame(NSRect::new(NSPoint::new(0.0, 76.0), NSSize::new(760.0, 460.0)));
+    // Shortened on the left for the thread sidebar and below by the direction and
+    // provider-settings rows, so nothing overlaps.
+    scroll_view.setFrame(NSRect::new(NSPoint::new(200.0, 104.0), NSSize::new(560.0, 432.0)));
     scroll_view.setAutoresizingMask(
         NSAutoresizingMaskOptions::ViewWidthSizable | NSAutoresizingMaskOptions::ViewHeightSizable,
     );
@@ -422,9 +504,15 @@ fn build_window(delegate: &AppDelegate) {
 
     // The status line: empty until the agent has something to report.
     let status_label = NSTextField::labelWithString(ns_string!(""), mtm);
-    status_label.setFrame(NSRect::new(NSPoint::new(12.0, 540.0), NSSize::new(736.0, 16.0)));
+    status_label.setFrame(NSRect::new(NSPoint::new(200.0, 540.0), NSSize::new(548.0, 16.0)));
     status_label.setAutoresizingMask(NSAutoresizingMaskOptions::ViewWidthSizable);
     content.addSubview(&status_label);
+
+    // The thread sidebar's header: one button per session directory sits under it,
+    // repainted by `rebuild_session_sidebar` whenever the session list changes.
+    let threads_label = NSTextField::labelWithString(ns_string!("Threads"), mtm);
+    threads_label.setFrame(NSRect::new(NSPoint::new(12.0, 514.0), NSSize::new(176.0, 16.0)));
+    content.addSubview(&threads_label);
 
     // The prompt field: Enter fires the same action as the Send button.
     let prompt_field = NSTextField::new(mtm);
@@ -547,6 +635,42 @@ fn build_window(delegate: &AppDelegate) {
     };
     save_direction_button.setFrame(NSRect::new(NSPoint::new(640.0, 42.0), NSSize::new(108.0, 28.0)));
     content.addSubview(&save_direction_button);
+
+    // The provider-settings row: this workspace's endpoint and model, edited here and saved
+    // above the direction row. Save fires `saveSettings:`, which sends `set_settings`; the agent
+    // answers with `config`, which repaints the transcript's provider row.
+    let base_url_field = NSTextField::new(mtm);
+    base_url_field.setEditable(true);
+    base_url_field.setBezeled(true);
+    base_url_field.setBordered(true);
+    base_url_field.setDrawsBackground(true);
+    base_url_field.setPlaceholderString(Some(ns_string!("Provider base URL (saved to .pi/settings.json)")));
+    base_url_field.setFrame(NSRect::new(NSPoint::new(12.0, 74.0), NSSize::new(300.0, 24.0)));
+    base_url_field.setAutoresizingMask(NSAutoresizingMaskOptions::ViewWidthSizable);
+    content.addSubview(&base_url_field);
+
+    let model_field = NSTextField::new(mtm);
+    model_field.setEditable(true);
+    model_field.setBezeled(true);
+    model_field.setBordered(true);
+    model_field.setDrawsBackground(true);
+    model_field.setPlaceholderString(Some(ns_string!("Model")));
+    model_field.setFrame(NSRect::new(NSPoint::new(320.0, 74.0), NSSize::new(304.0, 24.0)));
+    model_field.setAutoresizingMask(NSAutoresizingMaskOptions::ViewWidthSizable);
+    content.addSubview(&model_field);
+
+    // The Save settings button: both fields go to the agent in one `set_settings` request.
+    // SAFETY: The delegate implements `saveSettings:`.
+    let save_settings_button = unsafe {
+        NSButton::buttonWithTitle_target_action(
+            ns_string!("Save settings"),
+            Some(target),
+            Some(sel!(saveSettings:)),
+            mtm,
+        )
+    };
+    save_settings_button.setFrame(NSRect::new(NSPoint::new(640.0, 72.0), NSSize::new(108.0, 28.0)));
+    content.addSubview(&save_settings_button);
     // Keep the window alive and let closing it quit the app.
     window.setDelegate(Some(ProtocolObject::from_ref(delegate)));
     window.makeKeyAndOrderFront(None);
@@ -555,6 +679,8 @@ fn build_window(delegate: &AppDelegate) {
     ivars.status_label.set(status_label).expect("the status label is stored once");
     ivars.prompt_field.set(prompt_field).expect("the prompt field is stored once");
     ivars.direction_field.set(direction_field).expect("the direction field is stored once");
+    ivars.base_url_field.set(base_url_field).expect("the base URL field is stored once");
+    ivars.model_field.set(model_field).expect("the model field is stored once");
     ivars.cancel_button.set(cancel_button).expect("the cancel button is stored once");
 
     let app = NSApplication::sharedApplication(mtm);
@@ -569,6 +695,39 @@ fn build_window(delegate: &AppDelegate) {
 fn replay_prior_session(delegate: &AppDelegate) {
     if let Ok(root) = std::env::current_dir() {
         session::replay_latest(&root, &mut delegate.ivars().state.borrow_mut().transcript);
+    }
+}
+
+/// Repaint the thread sidebar: one button per session directory, newest first, each
+/// labeled with its session id. Firing one sends `open_session`, and the agent answers
+/// with `session_started`, which repaints the transcript from that session's log.
+fn rebuild_session_sidebar(delegate: &AppDelegate) {
+    let mtm = delegate.mtm();
+    let ivars = delegate.ivars();
+
+    // Take down the buttons of the previous listing.
+    for button in ivars.session_buttons.borrow_mut().drain(..) {
+        button.removeFromSuperview();
+    }
+
+    let Some(content) = ivars.window.get().and_then(|window| window.contentView()) else {
+        return;
+    };
+    let Ok(root) = std::env::current_dir() else {
+        return;
+    };
+
+    let target: &AnyObject = delegate;
+    let mut y = 484.0;
+    for session_id in session::list_sessions(&root) {
+        // SAFETY: The signature of `NSButton`'s factory method is correct.
+        let button = unsafe {
+            NSButton::buttonWithTitle_target_action(&NSString::from_str(&session_id), Some(target), Some(sel!(openSession:)), mtm)
+        };
+        button.setFrame(NSRect::new(NSPoint::new(8.0, y), NSSize::new(176.0, 26.0)));
+        content.addSubview(&button);
+        ivars.session_buttons.borrow_mut().push(button);
+        y -= 30.0;
     }
 }
 
@@ -671,6 +830,7 @@ fn transcript_row_text(row: &transcript::Row) -> String {
         transcript::Row::Cancelled => "turn_cancelled".to_string(),
         transcript::Row::Proposal { title, description } => format!("proposal: {title} — {description}"),
         transcript::Row::Direction(text) => format!("direction {text}"),
+        transcript::Row::Config { base_url, model } => format!("config {base_url} {model}"),
     }
 }
 
@@ -730,5 +890,21 @@ mod tests {
         assert!(rendered.starts_with("» read the file and summarise it\n"), "missing prompt row: {rendered}");
         assert!(rendered.contains("tool_call read {\"path\":\"verification-input.txt\"}\n"), "missing tool row: {rendered}");
         assert!(rendered.ends_with("The fixture says the harness reads then writes."), "missing assistant row: {rendered}");
+    }
+
+    /// The window shows which provider it is talking to: the agent's `config` event becomes one
+    /// visible transcript row naming the endpoint and the model the turns drive.
+    #[test]
+    fn a_config_event_renders_the_endpoint_and_model() {
+        let mut transcript = transcript::Transcript::default();
+
+        transcript.apply(&Event::Config {
+            base_url: "http://127.0.0.1:8080/v1".to_string(),
+            model: "strata-local".to_string(),
+        });
+
+        let rendered = transcript_text(transcript.rows());
+        assert!(rendered.contains("http://127.0.0.1:8080/v1"), "the row must show the endpoint: {rendered}");
+        assert!(rendered.contains("strata-local"), "the row must show the model: {rendered}");
     }
 }

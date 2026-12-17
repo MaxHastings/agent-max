@@ -24,10 +24,21 @@ pub enum Request {
     /// closes its event log, mints a fresh session directory, drops the conversation
     /// history, and answers with `SessionStarted`.
     NewSession,
+
+    /// Re-open a past session: the agent closes the log it is appending to, re-opens
+    /// `.pi/sessions/<session_id>/events.ndjson`, rebuilds its conversation history from the
+    /// recorded lines, and answers with `SessionStarted { session_id }` so the window can
+    /// repaint that session's transcript instead of the latest one.
+    OpenSession { session_id: String },
     /// Persist the workspace direction: the agent writes `text` to `.pi/direction.md`
     /// under the workspace root and answers with `Direction`. Every later turn's system
     /// prompt carries it, and relaunches in the same workspace resume it.
     SetDirection { text: String },
+    /// Persist the workspace provider settings: the agent writes `base_url` and `model`
+    /// into `.pi/settings.json` under the workspace root, resolves them again, and answers
+    /// with `Config`, so later turns drive the endpoint and model just saved. The API key is
+    /// never part of this request and stays exactly as the settings file already carried it.
+    SetSettings { base_url: String, model: String },
     /// Ask the agent process to exit cleanly.
     Shutdown,
 }
@@ -176,6 +187,14 @@ mod tests {
     }
 
     #[test]
+    fn open_session_request_round_trips() {
+        let req = Request::OpenSession { session_id: "20260101-120000-001-4242".into() };
+        let line = serde_json::to_string(&req).unwrap();
+        assert_eq!(line, r#"{"type":"open_session","session_id":"20260101-120000-001-4242"}"#);
+        assert_eq!(Request::from_line(&line).unwrap(), req);
+    }
+
+    #[test]
     fn session_started_round_trips_as_one_line() {
         let event = Event::SessionStarted { session_id: "20260101-120000-001-4242".into() };
         let line = event.to_line().unwrap();
@@ -193,6 +212,15 @@ mod tests {
         let line = event.to_line().unwrap();
         assert_eq!(line, r#"{"type":"direction","text":"keep the rewrite minimal"}"#);
         assert_eq!(serde_json::from_str::<Event>(&line).unwrap(), event);
+    }
+
+    #[test]
+    fn settings_request_round_trips_without_an_api_key() {
+        let req = Request::SetSettings { base_url: "http://127.0.0.1:8080/v1".into(), model: "strata-local".into() };
+        let line = serde_json::to_string(&req).unwrap();
+        assert_eq!(line, r#"{"type":"set_settings","base_url":"http://127.0.0.1:8080/v1","model":"strata-local"}"#);
+        assert!(!line.contains("api_key"), "the wire must never carry an API key, got {line:?}");
+        assert_eq!(Request::from_line(&line).unwrap(), req);
     }
 
     #[test]

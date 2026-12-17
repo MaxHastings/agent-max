@@ -11,8 +11,9 @@ use std::time::Duration;
 use gui::{agent, build, mock_server, transcript};
 use protocol::Event;
 
-/// How long to wait for one agent update before giving up.
-const TIMEOUT: Duration = Duration::from_secs(30);
+/// How long to wait for one agent update before giving up. A stalled agent fails this test
+/// within a second rather than hanging the suite.
+const TIMEOUT: Duration = Duration::from_secs(1);
 
 /// The direction the workspace holds when the operator presses Build.
 const DIRECTION: &str = "Keep the harness minimal: build only what a test needs.";
@@ -115,10 +116,17 @@ fn a_build_turn_proposes_against_the_saved_direction_and_writes_no_files() {
         }
     }
 
-    // The window opens on the direction the turn plans against, then the build-framed
-    // prompt, and the proposal is its own row.
-    assert_eq!(transcript.rows()[0], transcript::Row::Direction(DIRECTION.to_string()));
-    assert_eq!(transcript.rows()[1], transcript::Row::Prompt(build::prompt()));
+    // The window opens on the provider the launch resolved, then the direction the turn
+    // plans against, then the build-framed prompt, and the proposal is its own row.
+    match &transcript.rows()[0] {
+        transcript::Row::Config { base_url, model } => {
+            assert_eq!(base_url, &server.base_url(), "the row should name the endpoint the turns use");
+            assert_eq!(model, "mock-model", "the row should name the model the turns use");
+        }
+        other => panic!("expected the provider row first, got {other:?}"),
+    }
+    assert_eq!(transcript.rows()[1], transcript::Row::Direction(DIRECTION.to_string()));
+    assert_eq!(transcript.rows()[2], transcript::Row::Prompt(build::prompt()));
 
     // The accepted step did real filesystem work, and the direction it planned against
     // is untouched.
