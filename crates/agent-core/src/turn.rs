@@ -122,8 +122,8 @@ pub fn run_turn_full(
                 StreamChunk::Text(text) => {
                     emit(Event::AssistantDelta { turn_id, text: text.to_string() });
                 }
-                StreamChunk::ToolProgress { name, bytes } => {
-                    emit(Event::ToolStreaming { turn_id, name: name.to_string(), bytes });
+                StreamChunk::ToolProgress { name, bytes, preview } => {
+                    emit(Event::ToolStreaming { turn_id, name: name.to_string(), bytes, preview });
                 }
             },
         )?;

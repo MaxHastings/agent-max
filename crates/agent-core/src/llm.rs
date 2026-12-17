@@ -49,7 +49,7 @@ pub struct Completion {
 pub enum StreamChunk<'a> {
     Text(&'a str),
     Reasoning(&'a str),
-    ToolProgress { name: &'a str, bytes: usize },
+    ToolProgress { name: &'a str, bytes: usize, preview: String },
 }
 
 pub trait Provider {
@@ -195,12 +195,13 @@ impl Provider for ChatClient {
                 for call in calls {
                     merge_delta(&mut pending, call);
                 }
-                if last_tool_report.elapsed() >= std::time::Duration::from_millis(180) {
+                if last_tool_report.elapsed() >= std::time::Duration::from_millis(120) {
                     if let Some(active) = pending.last() {
                         if !active.name.is_empty() {
                             on_chunk(StreamChunk::ToolProgress {
                                 name: &active.name,
                                 bytes: active.arguments.len(),
+                                preview: live_tool_preview(&active.name, &active.arguments),
                             });
                             last_tool_report = std::time::Instant::now();
                         }
@@ -246,4 +247,86 @@ fn merge_delta(pending: &mut Vec<PendingToolCall>, delta: &Value) {
     if let Some(arguments) = delta["function"]["arguments"].as_str() {
         slot.arguments.push_str(arguments);
     }
+}
+
+/// Extract a live single-line preview from partially streamed tool-call JSON arguments
+/// (e.g. `game.rs · pub fn update(&mut self, dt: f32) {` while streaming a `write`).
+fn live_tool_preview(_name: &str, raw_args: &str) -> String {
+    let path = extract_json_string_field(raw_args, "path");
+    let body = extract_partial_string_tail(raw_args, "content")
+        .or_else(|| extract_partial_string_tail(raw_args, "new_text"))
+        .or_else(|| extract_partial_string_tail(raw_args, "command"))
+        .or_else(|| extract_partial_string_tail(raw_args, "old_text"));
+
+    match (path, body) {
+        (Some(p), Some(line)) if !line.is_empty() => {
+            let short_p = p.rsplit('/').next().unwrap_or(&p);
+            format!("{short_p} · {line}")
+        }
+        (Some(p), _) => p,
+        (None, Some(line)) => line,
+        (None, None) => String::new(),
+    }
+}
+
+fn extract_json_string_field(raw: &str, key: &str) -> Option<String> {
+    let needle = format!("\"{key}\"");
+    let start = raw.find(&needle)? + needle.len();
+    let rest = raw[start..].trim_start().strip_prefix(':')?.trim_start().strip_prefix('"')?;
+    let mut out = String::new();
+    let mut esc = false;
+    for ch in rest.chars() {
+        if esc {
+            out.push(ch);
+            esc = false;
+        } else if ch == '\\' {
+            esc = true;
+        } else if ch == '"' {
+            return Some(out);
+        } else {
+            out.push(ch);
+        }
+    }
+    None
+}
+
+fn extract_partial_string_tail(raw: &str, key: &str) -> Option<String> {
+    let needle = format!("\"{key}\"");
+    let start = raw.find(&needle)? + needle.len();
+    let rest = raw[start..].trim_start().strip_prefix(':')?.trim_start().strip_prefix('"')?;
+    // Decode just the last ~400 bytes of the partially streamed JSON string to grab the latest line.
+    let tail = if rest.len() > 400 {
+        let mut idx = rest.len() - 400;
+        while !rest.is_char_boundary(idx) {
+            idx += 1;
+        }
+        &rest[idx..]
+    } else {
+        rest
+    };
+    let mut decoded = String::with_capacity(tail.len());
+    let mut chars = tail.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' {
+            match chars.next() {
+                Some('n') => decoded.push('\n'),
+                Some('t') => decoded.push(' '),
+                Some('"') => decoded.push('"'),
+                Some('\\') => decoded.push('\\'),
+                Some(other) => decoded.push(other),
+                None => break,
+            }
+        } else if ch == '"' {
+            break;
+        } else {
+            decoded.push(ch);
+        }
+    }
+    let latest = decoded
+        .lines()
+        .rev()
+        .map(str::trim)
+        .find(|l| !l.is_empty())?;
+    let preview: String = latest.chars().take(100).collect();
+    Some(preview)
 }

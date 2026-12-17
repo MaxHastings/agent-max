@@ -838,19 +838,23 @@ fn apply_update(delegate: &AppDelegate, update: agent::Update) {
                     state.plan_steps.clear();
                     state.live_activity = Some("Working…".to_string());
                 }
-                Event::ToolStreaming { name, bytes, .. } => {
+                Event::ToolStreaming { name, bytes, preview, .. } => {
                     let verb = match name.as_str() {
-                        "write" => "Writing file",
-                        "edit" => "Preparing edit",
-                        "exec" => "Preparing command",
-                        _ => "Preparing tool",
+                        "write" => "Writing",
+                        "edit" => "Editing",
+                        "exec" => "Command",
+                        _ => name.as_str(),
                     };
-                    let size = if bytes >= 1024 {
-                        format!("{:.1} KB", bytes as f64 / 1024.0)
+                    if !preview.is_empty() {
+                        state.live_activity = Some(format!("{verb} · {preview}"));
                     } else {
-                        format!("{bytes} B")
-                    };
-                    state.live_activity = Some(format!("{verb}… ({size})"));
+                        let size = if bytes >= 1024 {
+                            format!("{:.1} KB", bytes as f64 / 1024.0)
+                        } else {
+                            format!("{bytes} B")
+                        };
+                        state.live_activity = Some(format!("{verb}… ({size})"));
+                    }
                 }
                 Event::AssistantDelta { .. } | Event::ReasoningDelta { .. } => {
                     state.live_activity = None;
