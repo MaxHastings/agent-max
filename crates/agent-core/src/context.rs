@@ -13,9 +13,9 @@
 
 use serde_json::Value;
 
-/// The byte budget one launch uses when nothing else is configured: 1.5 MiB (~384K tokens),
-/// letting large-context local models (like 512K Qwen on Strata) keep full session context.
-pub const DEFAULT_BYTE_BUDGET: usize = 1536 * 1024;
+/// Leave room for tool schemas and generation on a typical 64K local model.
+/// Operators with larger windows can raise AGENT_CONTEXT_BUDGET.
+pub const DEFAULT_BYTE_BUDGET: usize = 192 * 1024;
 
 /// Environment variable carrying this launch's byte budget, in bytes.
 pub const BUDGET_VARIABLE: &str = "AGENT_CONTEXT_BUDGET";
@@ -41,24 +41,54 @@ pub fn byte_budget() -> usize {
     }
 }
 
-/// The messages to send for one completion: `history` windowed down to `byte_budget`.
-///
-/// The leading run of system messages is always kept, and so is the current user prompt —
-/// the most recent `user` message plus everything the turn has appended since it. Between
-/// them, whole oldest turns are dropped from the front until the serialized window fits the
-/// budget: a turn is one user message and everything up to the next user message, so an
-/// assistant `tool_calls` message never travels without the `tool` results that answer it.
-///
-/// When even the smallest window — system prompt and current prompt — is over budget, that
-/// window is returned as is: the current request is never sent empty of its own prompt.
-///
-/// The input is left exactly as it was; the session log and the in-memory history keep
-/// every turn the window drops.
-pub fn window_for(history: &[Value], byte_budget: usize) -> Vec<Value> {
-    if history.is_empty() {
-        return Vec::new();
-    }
+pub fn wire_size(messages: &[Value]) -> usize {
+    array_size(&messages.iter().map(serialized_length).collect::<Vec<_>>())
+}
 
+/// Preserve diagnostic headers and final lines. Only provider copies are edited.
+fn excerpt(text: &str, limit: usize) -> String {
+    let head = text.floor_char_boundary(limit / 2);
+    let tail = text.ceil_char_boundary(text.len() - limit / 2);
+    format!("{}\n[{} tool output bytes omitted]\n{}", &text[..head], tail-head, &text[tail..])
+}
+
+/// Compact older tool results first, keeping IDs and complete call/result groups.
+/// Drop entire old turns only if excerpts alone cannot fit the request.
+pub fn window_for(history: &[Value], byte_budget: usize) -> Vec<Value> {
+    let mut size = wire_size(history);
+    let mut window = history.to_vec();
+    let target = byte_budget - byte_budget / 5;
+    if size <= target { return window; }
+    let limit = (byte_budget / 32).clamp(128, 4096);
+    for message in &mut window {
+        if size <= target { break; }
+        if message["role"] != "tool" { continue; }
+        if let Some(text) = message["content"].as_str().filter(|s| s.len() > limit + 64) {
+            let before = serialized_length(message);
+            message["content"] = Value::String(excerpt(text, limit));
+            size = size.saturating_sub(before.saturating_sub(serialized_length(message)));
+        }
+    }
+    if size <= byte_budget { return window; }
+    let mut window = whole_turns(&window, byte_budget);
+    // A single long autonomous turn can itself exceed the budget, especially
+    // with large write arguments. Remove old groups only at assistant boundaries.
+    let start = window.iter().rposition(|m| m["role"] == "user").map_or(0, |i| i + 1);
+    let groups: Vec<_> = (start..window.len()).filter(|&i| window[i]["tool_calls"].is_array()).collect();
+    if groups.len() > 1 {
+        let mut remaining = wire_size(&window);
+        let mut cut = start;
+        for &next in groups.iter().skip(1) {
+            if remaining <= byte_budget { break; }
+            remaining = remaining.saturating_sub(wire_size(&window[cut..next]).saturating_sub(1));
+            cut = next;
+        }
+        window.drain(start..cut);
+    }
+    window
+}
+
+fn whole_turns(history: &[Value], byte_budget: usize) -> Vec<Value> {
     let lengths: Vec<usize> = history.iter().map(serialized_length).collect();
     let system_end = leading_system_count(history);
     // The current turn starts at the most recent user message. A history with no user
@@ -287,3 +317,43 @@ mod tests {
     }
 }
 
+
+#[cfg(test)]
+mod compaction_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn compacts_utf8_without_mutating_the_original_or_losing_recent_results() {
+        let log = format!("first{}last", "🦊".repeat(2200));
+        let history = vec![
+            json!({"role":"system","content":"policy"}),
+            json!({"role":"user","content":"task"}),
+            json!({"role":"assistant","tool_calls":[{"id":"a"},{"id":"b"}]}),
+            json!({"role":"tool","tool_call_id":"a","content":log}),
+            json!({"role":"tool","tool_call_id":"b","content":"recent"}),
+        ];
+        let window = window_for(&history, 10_000);
+        assert_eq!(window.len(), history.len());
+        let text = window[3]["content"].as_str().unwrap();
+        assert!(text.starts_with("first") && text.ends_with("last") && text.contains("omitted"));
+        assert_eq!(window[4], history[4]);
+        assert_eq!(history[3]["content"], log);
+    }
+
+    #[test]
+    fn one_long_turn_loses_only_complete_old_groups() {
+        let mut history = vec![json!({"role":"user","content":"keep"})];
+        for id in 0..12 {
+            history.push(json!({"role":"assistant","tool_calls":[{"id":id}]}));
+            history.push(json!({"role":"tool","tool_call_id":id,"content":"result"}));
+        }
+        let window = window_for(&history, 400);
+        assert!(wire_size(&window) <= 400);
+        assert_eq!(window[0], history[0]);
+        assert_eq!(window.last(), history.last());
+        for pair in window[1..].chunks(2) {
+            assert_eq!(pair[0]["tool_calls"][0]["id"], pair[1]["tool_call_id"]);
+        }
+    }
+}

@@ -201,7 +201,7 @@ pub fn read_request(stream: &mut TcpStream) -> std::io::Result<String> {
 }
 
 /// Write one streamed SSE completion, flushing every event as it goes out.
-fn write_sse(stream: &mut TcpStream, reply: &Reply, chunked: bool) -> std::io::Result<()> {
+pub fn write_sse(stream: &mut TcpStream, reply: &Reply, chunked: bool) -> std::io::Result<()> {
     let mut payload = String::new();
 
     if let Some((name, arguments)) = reply.tool_call {
@@ -252,7 +252,7 @@ fn event(value: &serde_json::Value) -> String {
 
 /// Write one plain HTTP error response. The client only reads the status code,
 /// so the reason phrase stays generic.
-fn write_error(stream: &mut TcpStream, status: u16, body: &str) -> std::io::Result<()> {
+pub fn write_error(stream: &mut TcpStream, status: u16, body: &str) -> std::io::Result<()> {
     stream.write_all(
         format!(
             "HTTP/1.1 {status} Error\r\nContent-Type: text/plain\r\nContent-Length: {}\r\n\r\n{}",

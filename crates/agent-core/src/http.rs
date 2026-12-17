@@ -35,6 +35,19 @@ pub enum HttpError {
     Status { code: u16, body: String },
 }
 
+impl HttpError {
+    pub fn context_overflow(&self) -> bool {
+        let Self::Status { code, body } = self else { return false };
+        if matches!(code, 401 | 403 | 429) { return false; }
+        let text = body.to_ascii_lowercase().replace(['_', '-'], " ");
+        ["context length exceeded", "maximum context length", "context window exceeded",
+         "exceeds the available context", "exceeds the context", "context size exceeded",
+         "prompt is too long", "prompt too long", "too many input tokens",
+         "exceed context size", "exceeds model context", "input length exceeds"]
+            .iter().any(|phrase| text.contains(phrase))
+    }
+}
+
 impl std::fmt::Display for HttpError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {

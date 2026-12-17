@@ -176,6 +176,9 @@ impl Provider for ChatClient {
                 }
             };
 
+            if let Some(error) = chunk.get("error").filter(|e| !e.is_null()) {
+                return Err(HttpError::Status { code: 200, body: error.to_string() });
+            }
             let choice = &chunk["choices"][0];
             if let Some(reasoning) = choice["delta"]["reasoning_content"]
                 .as_str()

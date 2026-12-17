@@ -80,16 +80,20 @@ pub fn run_turn(
     // Files this turn changed with successful `write`/`edit` calls, reported as
     // `FilesChanged` when the turn completes.
     let mut changed_files: Vec<String> = Vec::new();
+    let mut budget = byte_budget;
     loop {
         let specs = tools.specs_for(read_only);
         // The provider only reads a window of the history: whole oldest turns fall away
         // until the serialized messages fit the budget. The history itself stays whole.
-        let window = crate::context::window_for(messages, byte_budget);
-        let completion = client.stream_events(
+        let window = crate::context::window_for(messages, budget);
+        let mut streamed = false;
+        let result = client.stream_events(
             &window,
             &specs,
             cancel,
-            &mut |chunk| match chunk {
+            &mut |chunk| {
+                streamed = true;
+                match chunk {
                 StreamChunk::Reasoning(text) => {
                     emit(Event::ReasoningDelta { turn_id, text: text.to_string() });
                 }
@@ -99,8 +103,26 @@ pub fn run_turn(
                 StreamChunk::ToolProgress { name, bytes, preview } => {
                     emit(Event::ToolStreaming { turn_id, name: name.to_string(), bytes, preview });
                 }
+                }
             },
-        )?;
+        );
+        let completion = match result {
+            Ok(completion) => completion,
+            Err(err) if !streamed && err.context_overflow() && !cancel.load(Ordering::SeqCst) => {
+                let size = crate::context::wire_size(&window);
+                // Never repeat an identical request or replay a partially streamed response.
+                let mut smaller = size.min(budget) / 2;
+                loop {
+                    let retry = crate::context::window_for(messages, smaller);
+                    if crate::context::wire_size(&retry) < size { break; }
+                    if smaller == 0 { return Err(err); }
+                    smaller /= 2;
+                }
+                budget = smaller;
+                continue;
+            }
+            Err(err) => return Err(err),
+        };
 
         if completion.tool_calls.is_empty() {
             if !completion.content.is_empty() {
