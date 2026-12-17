@@ -89,10 +89,12 @@ fn a_build_turn_proposes_against_the_saved_direction_and_writes_no_files() {
                 transcript.apply(&Event::Proposal { turn_id, title: title.clone(), description: description.clone() });
                 saw_proposal = true;
             }
-            // A tool needing an answer before the planning turn ends means it tried to
-            // change the workspace, which the build framing forbids.
-            Ok(agent::Update::Event(Event::ApprovalRequest { name, .. })) => {
-                panic!("the planning turn should run nothing that changes the workspace, got {name}");
+            // The one question the flow may answer is the accepted turn's write: the
+            // planning turn must not change the workspace, so an answer on any other
+            // turn fails the test, and that write is allowed to run.
+            Ok(agent::Update::Event(Event::ApprovalRequest { turn_id, call_id, name, .. })) => {
+                assert_eq!(turn_id, 2, "only the accepted turn may ask to change the workspace, got {name} on turn {turn_id}");
+                agent.answer_approval(&call_id, true);
             }
             Ok(agent::Update::Event(Event::TurnCompleted { turn_id: 1 })) => {
                 // The plan is over: nothing was written, so accept the step, the way the

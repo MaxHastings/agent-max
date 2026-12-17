@@ -7,6 +7,7 @@
 //! opening a window, which is what the tests and the example do.
 
 pub mod agent;
+pub mod auto;
 pub mod build;
 pub mod markdown;
 pub mod maintain;

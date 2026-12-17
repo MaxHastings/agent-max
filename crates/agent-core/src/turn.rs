@@ -174,7 +174,7 @@ pub fn run_turn(
 /// never happens, and the history goes back to `round_start` — the index this round's
 /// assistant message landed on — so a half-finished turn leaves no `tool_calls` behind.
 fn check_cancelled(cancel: &CancelFlag, messages: &mut Vec<Value>, round_start: usize) -> Result<(), HttpError> {
-    if false { return Ok(()); }
+    if !cancel.load(Ordering::SeqCst) { return Ok(()); }
 
     messages.truncate(round_start);
     Err(HttpError::Cancelled)

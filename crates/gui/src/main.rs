@@ -4,7 +4,7 @@
 //! sends `open_session`, and the agent re-opens that session's log, replays it into the
 //! conversation, and answers `session_started`, which repaints the transcript from that
 //! session's own recorded events. The window itself is a transcript — streamed assistant
-//! conversation, and tool rows — over a prompt field with Send, Cancel, Build, Maintain, and New session buttons, plus a status line
+//! conversation, and tool rows — over a prompt field with Send, Auto, Cancel, Build, Maintain, and New session buttons, plus a status line
 //! for anything the agent reports outside the protocol. Assistant text is rendered as markdown:
 //! `gui::markdown` turns the rows into HTML and the window loads them into a `WKWebView` pane, so
 //! headings, bold text, and fenced code blocks arrive styled rather than as literal markers.
@@ -25,6 +25,10 @@
 //! land on the status line.
 //! Maintain is the one button that needs no typing: it sends a turn asking the agent to
 //! review the workspace and surface each fix through that same proposal tool.
+//! Auto runs that loop without the presses: it sends the same planning turn and sets the auto
+//! flag, so `drain_updates` accepts every proposal and allows every gated call on its own — the
+//! window standing in for the operator — until a failed turn, a cancelled turn, a Cancel press,
+//! a session switch, or a workspace switch clears the flag.
 //! Open Workspace… takes on another directory: a directory-only `NSOpenPanel` pick shuts the
 //! current child down, respawns it with that directory as its working directory, and clears the
 //! transcript, the thread sidebar, and the direction and provider-settings fields, so the window
@@ -60,7 +64,7 @@ use objc2_foundation::{
     NSRect, NSString, NSSize, NSTimer,
 };
 
-use gui::{agent, build, maintain, markdown, session, terminal, transcript};
+use gui::{agent, auto, build, maintain, markdown, session, terminal, transcript};
 use protocol::Event;
 
 /// How often the main thread drains agent updates off the channel.
@@ -111,6 +115,11 @@ struct UiState {
     agent: Option<agent::Agent>,
     /// The turn currently streaming, if any: what the Cancel button abandons.
     streaming_turn: Option<u64>,
+    /// Auto mode: while it is set the window answers every Decision Card itself, so a
+    /// proposal is accepted and its step runs, and a gated tool call is allowed, with no
+    /// operator press in between. A failed turn, a cancelled turn, a Cancel press, a
+    /// session switch, and a workspace switch all clear it.
+    auto: bool,
     /// Agent updates waiting to be drained onto the main thread.
     updates: Option<Receiver<agent::Update>>,
     /// Something worth showing that is not protocol traffic.
@@ -227,7 +236,12 @@ define_class!(
             let mut state = ivars.state.borrow_mut();
             match state.agent.clone() {
                 Some(handle) => match state.streaming_turn {
-                    Some(turn_id) => handle.cancel(turn_id),
+                    // Cancelling is the operator taking the wheel back: the window stops
+                    // answering cards on its own from here on.
+                    Some(turn_id) => {
+                        state.auto = false;
+                        handle.cancel(turn_id);
+                    },
                     None => state.status = Some("no turn is running".to_string()),
                 },
                 None => state.status = Some("the agent process is not running".to_string()),
@@ -269,6 +283,30 @@ define_class!(
             let mut state = ivars.state.borrow_mut();
             match state.agent.clone() {
                 Some(handle) => handle.start_turn(&maintain::prompt()),
+                None => state.status = Some("the agent process is not running".to_string()),
+            }
+            drop(state);
+            render(self);
+        }
+
+        /// The Auto button fired: start one auto-framed turn and let the window answer
+        // its cards.
+        //
+        // The turn is framed like the Build turn — plan the next step against the saved
+        // direction and surface it through `propose_task` — but pressing Auto also sets the
+        // auto flag, so `drain_updates` accepts the proposal and answers every gated call
+        // itself, with no operator press in between. The flag is cleared by a failed turn,
+        // a cancelled turn, a Cancel press, a session switch, or a workspace switch.
+        // SAFETY: The delegate implements `autoFlow:`.
+        #[unsafe(method(autoFlow:))]
+        fn auto_turn(&self, _sender: &AnyObject) {
+            let ivars = self.ivars();
+            let mut state = ivars.state.borrow_mut();
+            match state.agent.clone() {
+                Some(handle) => {
+                    state.auto = true;
+                    handle.start_turn(&auto::prompt());
+                }
                 None => state.status = Some("the agent process is not running".to_string()),
             }
             drop(state);
@@ -479,6 +517,9 @@ define_class!(
                                 // loaded from scratch, which is also what scrolls it to its newest row.
                                 state.painted = markdown::Painted::default();
                                 state.streaming_turn = None;
+                                // A session switch shows another conversation: nothing it
+                                // proposes belongs to this auto loop.
+                                state.auto = false;
                                 // The workspace this child works in, which is not necessarily the
                                 // directory this process was launched in.
                                 if let Some(root) = state.workspace.clone() {
@@ -491,12 +532,43 @@ define_class!(
                                 state.streaming_turn = Some(*turn_id);
                                 state.transcript.apply(&event);
                             }
-                            // Whatever ends the turn retires the Cancel button.
-                            Event::TurnCompleted { .. }
-                            | Event::TurnFailed { .. }
-                            | Event::TurnCancelled { .. } => {
+                            // Whatever ends the turn retires the Cancel button, and a turn
+                            // that failed or was abandoned ends the auto loop as well: a turn
+                            // that completed leaves the flag on, so the step it started is
+                            // followed by the next proposal the agent surfaces.
+                            Event::TurnCompleted { .. } => {
                                 state.streaming_turn = None;
                                 state.transcript.apply(&event);
+                            }
+                            Event::TurnFailed { .. } | Event::TurnCancelled { .. } => {
+                                state.streaming_turn = None;
+                                state.auto = false;
+                                state.transcript.apply(&event);
+                            }
+                            // The card the agent waits on: recorded on the transcript first, so
+                            // a repaint shows what was chosen rather than buttons that can be
+                            // pressed again, then answered.
+                            Event::ApprovalRequest { call_id, .. } => {
+                                state.transcript.apply(&event);
+                                // Auto mode answers the card itself: the call is allowed and
+                                // the agent is told, with no operator press.
+                                if state.auto && state.transcript.decide_approval(call_id, true) {
+                                    if let Some(handle) = state.agent.clone() {
+                                        handle.answer_approval(call_id, true);
+                                    }
+                                }
+                            }
+                            // The proposal the agent raised: the same card, accepted the same
+                            // way here — the window is what the Accept button would be.
+                            Event::Proposal { turn_id, title, description } => {
+                                state.transcript.apply(&event);
+                                if state.auto && state.transcript.decide_proposal(*turn_id, title, description, true) {
+                                    // Accepting runs the step in a fresh context, exactly as
+                                    // the Accept button does.
+                                    if let Some(handle) = state.agent.clone() {
+                                        handle.start_task(title, description);
+                                    }
+                                }
                             }
                             // A destructive tool waits on its Allow/Deny card, and the
                             // proposal on its Accept/Decline one: both fold into the
@@ -753,8 +825,8 @@ fn build_window(delegate: &AppDelegate) {
     prompt_field.setBordered(true);
     prompt_field.setDrawsBackground(true);
     prompt_field.setPlaceholderString(Some(ns_string!("Ask the agent…")));
-    // Narrowed to leave room for the Build and Maintain buttons beside it.
-    prompt_field.setFrame(NSRect::new(NSPoint::new(12.0, 12.0), NSSize::new(196.0, 24.0)));
+    // Narrowed to leave room for the Auto, Build, and Maintain buttons beside it.
+    prompt_field.setFrame(NSRect::new(NSPoint::new(12.0, 12.0), NSSize::new(176.0, 24.0)));
     prompt_field.setAutoresizingMask(NSAutoresizingMaskOptions::ViewWidthSizable);
     let target: &AnyObject = delegate;
     // SAFETY: The delegate implements `submitPrompt:`.
@@ -774,8 +846,24 @@ fn build_window(delegate: &AppDelegate) {
             mtm,
         )
     };
-    send_button.setFrame(NSRect::new(NSPoint::new(624.0, 10.0), NSSize::new(124.0, 28.0)));
+    send_button.setFrame(NSRect::new(NSPoint::new(648.0, 10.0), NSSize::new(100.0, 28.0)));
     content.addSubview(&send_button);
+
+    // The Auto button: start one auto-framed turn and let the window answer its cards.
+    // Pressing it sets the auto flag, so `drain_updates` accepts the proposal the agent
+    // surfaces and allows its gated calls with no operator press — until a failed turn,
+    // a cancelled turn, a Cancel press, a session switch, or a workspace switch clears it.
+    // SAFETY: The delegate implements `autoFlow:`.
+    let auto_button = unsafe {
+        NSButton::buttonWithTitle_target_action(
+            ns_string!("Auto"),
+            Some(target),
+            Some(sel!(autoFlow:)),
+            mtm,
+        )
+    };
+    auto_button.setFrame(NSRect::new(NSPoint::new(196.0, 10.0), NSSize::new(68.0, 28.0)));
+    content.addSubview(&auto_button);
 
     // The Build button: start one turn framed as a plan against the saved direction.
     // The agent surfaces each step as a task proposal, which renders an Accept/Decline
@@ -790,7 +878,7 @@ fn build_window(delegate: &AppDelegate) {
             mtm,
         )
     };
-    build_button.setFrame(NSRect::new(NSPoint::new(216.0, 10.0), NSSize::new(76.0, 28.0)));
+    build_button.setFrame(NSRect::new(NSPoint::new(272.0, 10.0), NSSize::new(76.0, 28.0)));
     content.addSubview(&build_button);
 
     // The Cancel button: enabled only while a turn is streaming, set in render.
@@ -803,7 +891,7 @@ fn build_window(delegate: &AppDelegate) {
             mtm,
         )
     };
-    cancel_button.setFrame(NSRect::new(NSPoint::new(308.0, 10.0), NSSize::new(76.0, 28.0)));
+    cancel_button.setFrame(NSRect::new(NSPoint::new(356.0, 10.0), NSSize::new(76.0, 28.0)));
     cancel_button.setEnabled(false);
     content.addSubview(&cancel_button);
 
@@ -820,7 +908,7 @@ fn build_window(delegate: &AppDelegate) {
             mtm,
         )
     };
-    maintain_button.setFrame(NSRect::new(NSPoint::new(392.0, 10.0), NSSize::new(92.0, 28.0)));
+    maintain_button.setFrame(NSRect::new(NSPoint::new(440.0, 10.0), NSSize::new(92.0, 28.0)));
     content.addSubview(&maintain_button);
 
     // The New session button: the agent answers with `session_started`, which
@@ -834,7 +922,7 @@ fn build_window(delegate: &AppDelegate) {
             mtm,
         )
     };
-    new_session_button.setFrame(NSRect::new(NSPoint::new(492.0, 10.0), NSSize::new(124.0, 28.0)));
+    new_session_button.setFrame(NSRect::new(NSPoint::new(540.0, 10.0), NSSize::new(100.0, 28.0)));
     content.addSubview(&new_session_button);
 
     // The terminal row: one line typed to the workspace shell, sent by the Run button or by
@@ -1078,6 +1166,9 @@ fn switch_workspace(delegate: &AppDelegate, root: &Path) {
             // Nothing is left to drain from the child that just went away.
             state.updates = Some(received);
             state.streaming_turn = None;
+            // Another workspace is another loop: nothing carries over from the one that
+            // just went away.
+            state.auto = false;
             state.transcript = transcript::Transcript::default();
             // A new workspace shows a different transcript, not a grown one: the pane is
             // loaded from scratch, which is also what scrolls it to its newest row.
