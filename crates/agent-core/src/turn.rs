@@ -110,7 +110,7 @@ pub fn run_turn_full(
         let specs = tools.specs_for(read_only);
         // The provider only reads a window of the history: whole oldest turns fall away
         // until the serialized messages fit the budget. The history itself stays whole.
-        let window = crate::context::window_for(&messages, byte_budget);
+        let window = crate::context::window_for(messages, byte_budget);
         let completion = client.stream_events(
             &window,
             &specs,

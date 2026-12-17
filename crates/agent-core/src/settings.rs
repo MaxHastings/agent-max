@@ -118,7 +118,7 @@ pub fn save_all(
     api_key: Option<&str>,
     auto_commit: Option<bool>,
 ) -> std::io::Result<()> {
-    let path = path().ok_or_else(|| std::io::Error::new(std::io::ErrorKind::Other, "no working directory"))?;
+    let path = path().ok_or_else(|| std::io::Error::other("no working directory"))?;
 
     let mut settings = existing_object(&path);
     set_field(&mut settings, "base_url", Some(base_url));
@@ -135,7 +135,7 @@ pub fn save_all(
     }
 
     let contents = serde_json::to_string_pretty(&settings)
-        .map_err(|err| std::io::Error::new(std::io::ErrorKind::Other, err.to_string()))?;
+        .map_err(|err| std::io::Error::other(err.to_string()))?;
     std::fs::write(&path, format!("{contents}\n"))
 }
 

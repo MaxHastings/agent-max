@@ -45,7 +45,7 @@ fn main() {
     let app = NSApplication::sharedApplication(mtm);
 
     // SAFETY: `NSAppearanceNameDarkAqua` is an immutable AppKit constant.
-    let appearance = unsafe { NSAppearance::appearanceNamed(&NSAppearanceNameDarkAqua) }
+    let appearance = unsafe { NSAppearance::appearanceNamed(NSAppearanceNameDarkAqua) }
         .expect("AppKit dark appearance must be available");
     app.setAppearance(Some(&appearance));
 

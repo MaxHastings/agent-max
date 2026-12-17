@@ -29,7 +29,7 @@ pub fn read() -> Option<String> {
 /// Persist `text` as the workspace direction, creating `.pi/` if needed.
 pub fn write(text: &str) -> std::io::Result<()> {
     let path =
-        path().ok_or_else(|| std::io::Error::new(std::io::ErrorKind::Other, "no working directory"))?;
+        path().ok_or_else(|| std::io::Error::other("no working directory"))?;
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }

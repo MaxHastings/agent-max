@@ -1,0 +1,71 @@
+# Pi-Max (Native Rust)
+
+A fast, lightweight, native macOS Codex-style desktop coding agent built in Rust (`~6.8 MB` `.app` bundle — zero Electron, zero Node.js, zero Chromium).
+
+Works out of the box with **local OpenAI-compatible servers** (Strata, llama.cpp, Ollama, LM Studio, vLLM) as well as **hosted providers** (OpenAI, OpenRouter, etc.).
+
+## Why Pi-Max?
+
+Most coding-agent UIs either bury you in raw terminal logs or run off silently making 3,000 lines of assumptions you regret later. Pi-Max is built around a **Director-driven workflow**:
+
+- **Project Direction (`.pi/direction.md`)** — Standing goals, architecture bets, and engineering philosophy shared across every turn.
+- **Decision Cards** — When a next step involves an unsettled one-way-door choice (stack, architecture, data model, product scope), **Build** pauses and surfaces an executive-brief Decision Card (`1 of N` stepper, collapsed evidence, `Rule:` callout, `Dig deeper`, `Let Pi decide`, and optional `Add choices to Project Direction`) instead of silently guessing.
+- **Build / Maintain / Auto Loop** — Read-only, fresh-context discovery proposes **one** concrete next step at a time. **Auto** runs bounded Autopilot-until-Fork (up to 5 steps with periodic Maintain), pausing automatically on any Decision Card, failure, or `Stop`.
+- **Live Observability Without Log Exhaust** — Consecutive tool/thinking steps collapse into compact **Activity Groups**, a single-line **Thinking** & **live code-streaming ticker** shows what the model is writing right now, and an optional **`update_plan` checklist** tracks plain-English progress above the composer.
+- **Full Native Workbench** — `Chat` | `Review` (single-column scrollable git diff feed with `Stage`/`Unstage`, `Commit`, `Undo commit`, `Discard`, `Reviewed`) | `Files` (instant lazy folder tree + line-numbered viewer) + toggleable **Terminal drawer (`⌘J`)**, **Multi-workspace sidebar**, **Settings presets**, **Screenshot paste (`⌘V`)**, and **safe local auto-commit** on verified tasks.
+
+## Architecture
+
+Three small Rust crates with zero JS build toolchain:
+
+- `crates/protocol` — Additive, provider-agnostic NDJSON wire protocol shared between the GUI and `agent-core`.
+- `crates/agent-core` — Local Rust agent runtime: streaming OpenAI-compatible SSE client (with `reasoning_content` + live tool-call streaming previews), workspace-jailed tools (`read`, `ls`, `grep`, `find`, `edit`, `write`, `exec` with process-group cancellation, `update_plan`, `propose_task`), crash-safe append-only JSONL session transcripts (`.pi/sessions/<id>/events.ndjson`), PTY terminal, and bounded git worktree helpers.
+- `crates/gui` — Thin native macOS AppKit shell (`objc2`, `NSWindow`, dark appearance, native App/Edit menu for `⌘C/V/X/A/Z/Q`, `NSOpenPanel`) hosting a single full-window `WKWebView` with embedded HTML/CSS/vanilla JS compiled straight into the binary.
+
+## Quick Start (macOS)
+
+### Download a Prebuilt Release
+Grab `Pi-Max-macOS-arm64.dmg` (or `.zip`) from the [Releases](../../releases) page, drag **`Pi-Max.app`** into `/Applications`, and launch it.
+
+> **Note:** Prebuilt preview bundles are ad-hoc signed. If macOS Gatekeeper warns on first launch, right-click `Pi-Max.app` → **Open**, or run:
+> ```bash
+> xattr -dr com.apple.quarantine /Applications/Pi-Max.app
+> ```
+
+### Build From Source
+
+Requires Rust (`rustup`) on macOS 13+:
+
+```bash
+git clone <repo-url>
+cd AgenticSoftwareHarness
+
+# Run the full test suite
+cargo test --workspace
+
+# Build a self-contained ~6.8 MB release bundle at target/release/Pi-Max.app
+./scripts/bundle-macos.sh
+open target/release/Pi-Max.app
+```
+
+### Configure a Provider
+
+1. Click **Settings** (bottom-left) or the top-right provider pill.
+2. Enter your OpenAI-compatible **Provider Base URL** (e.g. `http://127.0.0.1:11434/v1` for Ollama, `http://127.0.0.1:1234/v1` for LM Studio, `https://api.openai.com/v1`, or your local Strata endpoint), **Model**, and optional **API Key**.
+3. Optionally save named **Presets** to switch between local and hosted models in one click.
+
+Settings are saved per-workspace in `.pi/settings.json` with a global fallback at `~/.pi/settings.json` (and `AGENT_BASE_URL` / `AGENT_MODEL` / `AGENT_API_KEY` env vars).
+
+### Offline Smoke Test (No Model Needed)
+
+```bash
+# Terminal 1 — starts a local recorded SSE fixture server and prints its URL
+cargo run -p agent-core --bin fixture_server
+
+# Terminal 2 — launch the GUI against the printed URL
+AGENT_BASE_URL=http://127.0.0.1:<port> AGENT_MODEL=fixture-model cargo run -p gui
+```
+
+## License
+
+MIT — see [LICENSE](LICENSE).

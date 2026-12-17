@@ -55,7 +55,7 @@ impl std::error::Error for HttpError {}
 
 impl From<ReqwestError> for HttpError {
     fn from(err: ReqwestError) -> Self {
-        HttpError::Io(std::io::Error::new(std::io::ErrorKind::Other, err))
+        HttpError::Io(std::io::Error::other(err))
     }
 }
 

@@ -61,7 +61,7 @@ fn main() {
     // so later chat-completions requests carry the full context. A resumed
     // session starts from the history its recorded events rebuild.
     let mut event_log = SessionLog::open();
-    let mut history = rebuild_history(&event_log.replayed());
+    let mut history = rebuild_history(event_log.replayed());
     if event_log.resumed {
         seed_system_prompt(&mut history);
     }

@@ -148,8 +148,8 @@ pub fn list_dir_entries(root: &Path, rel_dir: &str) -> Vec<DirEntryItem> {
             files.push(item);
         }
     }
-    dirs.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
-    files.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    dirs.sort_by_key(|a| a.name.to_lowercase());
+    files.sort_by_key(|a| a.name.to_lowercase());
     dirs.extend(files);
     dirs
 }

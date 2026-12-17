@@ -81,7 +81,7 @@ pub fn window_for(history: &[Value], byte_budget: usize) -> Vec<Value> {
     }
 
     let mut window = history[..system_end].to_vec();
-    window.extend(tail_from(&history, cut).iter().cloned());
+    window.extend(tail_from(history, cut).iter().cloned());
     window
 }
 
