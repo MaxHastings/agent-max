@@ -54,6 +54,22 @@ impl Agent {
         let _ = self.requests.send(Request::Cancel { turn_id });
     }
 
+    /// Answer one `approval_request`: the agent is blocked on `call_id` and runs the
+    /// tool only when `approved` is true. Anything else is reported to the model as a
+    /// denial.
+    pub fn answer_approval(&self, call_id: &str, approved: bool) {
+        let _ = self.requests.send(Request::ApprovalResponse { call_id: call_id.to_string(), approved });
+    }
+
+    /// Accept one task proposal: the agent runs `title` + `description` as a turn
+    /// in a fresh context, without the session's conversation history.
+    pub fn start_task(&self, title: &str, description: &str) {
+        let _ = self.requests.send(Request::AcceptProposal {
+            title: title.to_string(),
+            description: description.to_string(),
+        });
+    }
+
     /// Ask the agent to exit cleanly. The writer thread closes stdin afterwards,
     /// so the agent also exits if it never answers the shutdown.
     pub fn shutdown(&self) {
@@ -266,6 +282,40 @@ mod tests {
         assert_eq!(lines, [
             r#"{"type":"start_turn","prompt":"hello"}"#,
             r#"{"type":"cancel","turn_id":3}"#
+        ]);
+    }
+
+    #[test]
+    fn an_approval_answer_is_written_as_ndjson() {
+        let (requests, receiver) = mpsc::channel();
+        requests.send(Request::StartTurn { prompt: "write a note".into() }).unwrap();
+        requests.send(Request::ApprovalResponse { call_id: "call_write_1".into(), approved: false }).unwrap();
+        drop(requests);
+
+        let mut written: Vec<u8> = Vec::new();
+        write_requests(&mut written, receiver);
+
+        let written = String::from_utf8(written).unwrap();
+        let lines: Vec<&str> = written.lines().collect();
+        assert_eq!(lines, [
+            r#"{"type":"start_turn","prompt":"write a note"}"#,
+            r#"{"type":"approval_response","call_id":"call_write_1","approved":false}"#
+        ]);
+    }
+
+    #[test]
+    fn an_accept_proposal_is_written_as_ndjson() {
+        let (requests, receiver) = mpsc::channel();
+        requests.send(Request::AcceptProposal { title: "Add changelog".into(), description: "Write a CHANGELOG entry".into() }).unwrap();
+        drop(requests);
+
+        let mut written: Vec<u8> = Vec::new();
+        write_requests(&mut written, receiver);
+
+        let written = String::from_utf8(written).unwrap();
+        let lines: Vec<&str> = written.lines().collect();
+        assert_eq!(lines, [
+            r#"{"type":"accept_proposal","title":"Add changelog","description":"Write a CHANGELOG entry"}"#
         ]);
     }
 

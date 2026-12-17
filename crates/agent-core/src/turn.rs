@@ -4,12 +4,15 @@
 use serde_json::{json, Value};
 
 use crate::http::{CancelFlag, HttpError};
-use crate::llm::Provider;
-use crate::tools::ToolRegistry;
+use crate::llm::{Provider, ToolCall};
+use crate::tools::{is_destructive, ToolRegistry};
 use protocol::Event;
 
 /// Upper bound on tool-call rounds in one turn, so a chatty model cannot spin.
 const MAX_TOOL_ROUNDS: usize = 16;
+
+/// What the model is told when the operator denies a destructive tool call.
+const DENIED_OUTPUT: &str = "denied by user";
 
 /// Run one turn against `prompt`, pushing every event to `emit` as it happens.
 ///
@@ -20,6 +23,9 @@ const MAX_TOOL_ROUNDS: usize = 16;
 /// `cancel` is the shared cancellation flag: when it is set mid-stream the turn
 /// stops and returns [`HttpError::Cancelled`] without recording the half-finished
 /// assistant reply in the history.
+///
+/// `decide` is the approval gate for destructive tools: the turn emits an
+/// `ApprovalRequest` and asks it, and the tool runs only when the answer is true.
 pub fn run_turn(
     turn_id: u64,
     prompt: &str,
@@ -28,6 +34,7 @@ pub fn run_turn(
     tools: &ToolRegistry,
     cancel: &CancelFlag,
     emit: &mut dyn FnMut(Event),
+    decide: &mut dyn FnMut(&str) -> bool,
 ) -> Result<(), HttpError> {
     emit(Event::TurnStarted { turn_id, prompt: prompt.to_string() });
 
@@ -35,6 +42,10 @@ pub fn run_turn(
         messages.push(json!({ "role": "system", "content": system_prompt(tools) }));
     }
     messages.push(json!({ "role": "user", "content": prompt }));
+
+    // Files this turn changed with successful `write` calls, reported as
+    // `FilesChanged` when the turn completes.
+    let mut changed_files: Vec<String> = Vec::new();
     for _round in 1..=MAX_TOOL_ROUNDS {
         let specs = tools.specs();
         let completion = client.stream(&messages, &specs, cancel, &mut |delta: &str| {
@@ -44,6 +55,9 @@ pub fn run_turn(
         if completion.tool_calls.is_empty() {
             if !completion.content.is_empty() {
                 messages.push(json!({ "role": "assistant", "content": completion.content }));
+            }
+            if !changed_files.is_empty() {
+                emit(Event::FilesChanged { turn_id, files: changed_files.clone() });
             }
             emit(Event::TurnCompleted { turn_id });
             return Ok(());
@@ -66,12 +80,30 @@ pub fn run_turn(
                 input: call.arguments.clone(),
             });
 
-            let output = match tools.execute(&call.name, &call.arguments_value()) {
-                Ok(output) => output,
-                Err(reason) => {
-                    eprintln!("agent-core: tool {} failed: {reason}", call.name);
-                    format!("error: {reason}")
+            // A proposal is shown to the operator as an Accept/Decline dialog;
+            // the model only hears that it was delivered (the tool's result).
+            if call.name == "propose_task" {
+                if let Some((title, description)) = proposal_of(&call.arguments_value()) {
+                    emit(Event::Proposal { turn_id, title, description });
                 }
+            }
+
+            let output = if is_destructive(&call.name) {
+                emit(Event::ApprovalRequest {
+                    turn_id,
+                    call_id: call.id.clone(),
+                    name: call.name.clone(),
+                    input: call.arguments.clone(),
+                });
+
+                if decide(&call.id) {
+                    run_tool(tools, call)
+                } else {
+                    eprintln!("agent-core: tool {} was denied", call.name);
+                    DENIED_OUTPUT.to_string()
+                }
+            } else {
+                run_tool(tools, call)
             };
 
             emit(Event::ToolResult { turn_id, call_id: call.id.clone(), name: call.name.clone(), output: output.clone() });
@@ -80,12 +112,48 @@ pub fn run_turn(
                 "tool_call_id": call.id,
                 "content": output,
             }));
+
+            // Track successful writes so the turn can report what it changed.
+            if call.name == "write" && output.starts_with("wrote ") {
+                if let Some(path) = call.arguments_value().get("path").and_then(Value::as_str) {
+                    if !changed_files.iter().any(|seen| seen == path) {
+                        changed_files.push(path.to_string());
+                    }
+                }
+            }
         }
     }
 
     eprintln!("agent-core: turn {turn_id} hit the {MAX_TOOL_ROUNDS}-round tool limit");
+    if !changed_files.is_empty() {
+        emit(Event::FilesChanged { turn_id, files: changed_files.clone() });
+    }
     emit(Event::TurnCompleted { turn_id });
     Ok(())
+}
+
+/// Run one tool call, returning its output or the error the model is told about.
+fn run_tool(tools: &ToolRegistry, call: &ToolCall) -> String {
+    match tools.execute(&call.name, &call.arguments_value()) {
+        Ok(output) => output,
+        Err(reason) => {
+            eprintln!("agent-core: tool {} failed: {reason}", call.name);
+            format!("error: {reason}")
+        }
+    }
+}
+
+/// The `title` and `description` of a `propose_task` call, when both are present
+/// and non-empty. Missing or blank fields mean no proposal is shown.
+fn proposal_of(arguments: &Value) -> Option<(String, String)> {
+    let title = arguments.get("title")?.as_str()?.trim();
+    let description = arguments.get("description")?.as_str()?.trim();
+
+    if title.is_empty() || description.is_empty() {
+        return None;
+    }
+
+    Some((title.to_string(), description.to_string()))
 }
 
 pub fn system_prompt(tools: &ToolRegistry) -> String {

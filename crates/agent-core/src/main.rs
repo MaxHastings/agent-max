@@ -7,6 +7,11 @@
 //! Every emitted event is also mirrored, in the same order, as one NDJSON line per
 //! line to `.pi/sessions/<session-id>/events.ndjson` under the workspace root.
 //!
+//! Destructive tools (`write`, `exec`) are gated per call: the turn emits an
+//! `ApprovalRequest` and blocks until a matching `ApprovalResponse` arrives on the
+//! approval channel, so a call runs only when the GUI answers that it is allowed.
+//! A missing or mismatched answer denies it and the model is told "denied by user".
+//!
 //! A launch resumes the most recent session directory instead of minting a new one:
 //! its recorded lines are replayed back into the conversation history before the
 //! first turn, so relaunching in the same workspace continues the prior chat.
@@ -49,7 +54,10 @@ fn main() {
     // this flag and the streaming reader re-checks it between socket reads.
     let cancel = Arc::new(AtomicBool::new(false));
     let (requests, received) = mpsc::channel::<Request>();
-    spawn_request_reader(requests, Arc::clone(&cancel));
+    // Tool approvals travel on their own channel so the stdin reader can hand a
+    // running turn its answer without queueing behind the request loop.
+    let (approvals, answers) = mpsc::channel::<Request>();
+    spawn_request_reader(requests, approvals, Arc::clone(&cancel));
 
     // stdin closing ends the reader thread, which drops the sender and ends this loop.
     for request in received {
@@ -62,6 +70,67 @@ fn main() {
                 // The reader thread raises the flag itself and never forwards a
                 // `Cancel`, so this arm only keeps the match exhaustive.
                 eprintln!("agent-core: turn {turn_id} already marked cancelled");
+            }
+
+            Request::ApprovalResponse { call_id, .. } => {
+                // The reader thread answers approvals on their own channel and never
+                // forwards one here, so this arm only keeps the match exhaustive.
+                eprintln!("agent-core: approval for {call_id} arrived with nothing waiting");
+            }
+
+            Request::AcceptProposal { title, description } => {
+                // The accepted task runs in a fresh context: an empty message
+                // vector, so the turn sees only the system prompt and the task
+                // itself — never the session's conversation history. Its events
+                // still go to the GUI and the session log like any other turn.
+                let turn_id = next_turn_id;
+                next_turn_id += 1;
+
+                let client = match ChatClient::from_env() {
+                    Ok(client) => client,
+                    Err(err) => {
+                        eprintln!("agent-core: turn {turn_id} not started: {err}");
+                        continue;
+                    }
+                };
+                let tools = ToolRegistry::new();
+
+                // A stale cancellation must not abort the accepted turn.
+                cancel.store(false, Ordering::SeqCst);
+
+                let prompt = format!("{title}: {description}");
+                let mut fresh_context: Vec<Value> = Vec::new();
+                let outcome = turn::run_turn(
+                    turn_id,
+                    &prompt,
+                    &mut fresh_context,
+                    &client,
+                    &tools,
+                    &cancel,
+                    &mut |event| {
+                        if !write_event(&mut stdout, &mut event_log, &event) {
+                            std::process::exit(1);
+                        }
+                    },
+                    // A destructive tool inside the task still waits for the GUI.
+                    &mut |call_id: &str| -> bool { await_approval(&answers, call_id) }
+                );
+
+                match outcome {
+                    Err(HttpError::Cancelled) => {
+                        eprintln!("agent-core: turn {turn_id} cancelled");
+                        if !write_event(&mut stdout, &mut event_log, &Event::TurnCancelled { turn_id }) {
+                            std::process::exit(1);
+                        }
+                    }
+                    Err(err) => {
+                        eprintln!("agent-core: turn {turn_id} failed: {err}");
+                        if !write_event(&mut stdout, &mut event_log, &Event::TurnFailed { turn_id, error: err.to_string() }) {
+                            std::process::exit(1);
+                        }
+                    }
+                    Ok(()) => {}
+                }
             }
 
             Request::NewSession => {
@@ -104,7 +173,9 @@ fn main() {
                         if !write_event(&mut stdout, &mut event_log, &event) {
                             std::process::exit(1);
                         }
-                    }
+                    },
+                    // A destructive tool blocks here until the GUI answers its call.
+                    &mut |call_id: &str| -> bool { await_approval(&answers, call_id) }
                 );
 
                 match outcome {
@@ -130,10 +201,12 @@ fn main() {
 }
 
 /// Read NDJSON requests from stdin on its own thread so a turn in flight cannot
-/// block the next request: `Cancel` raises `cancel`, every other request is
-/// forwarded over the channel. Closing stdin ends the thread, which drops the
-/// sender and lets the caller's receive loop finish.
-fn spawn_request_reader(requests: mpsc::Sender<Request>, cancel: Arc<AtomicBool>) {
+/// block the next request: `Cancel` raises `cancel`, an `ApprovalResponse` goes to
+/// `approvals` for the turn that is waiting on it, and every other request is
+/// forwarded over the channel. Closing stdin ends the thread, which drops both
+/// senders: the receive loop finishes, and a tool still waiting for its answer is
+/// denied.
+fn spawn_request_reader(requests: mpsc::Sender<Request>, approvals: mpsc::Sender<Request>, cancel: Arc<AtomicBool>) {
     thread::spawn(move || {
         let stdin = io::stdin();
         for line in stdin.lock().lines() {
@@ -154,6 +227,13 @@ fn spawn_request_reader(requests: mpsc::Sender<Request>, cancel: Arc<AtomicBool>
                     eprintln!("agent-core: cancelling turn {turn_id}");
                     cancel.store(true, Ordering::SeqCst);
                 }
+                Ok(request @ Request::ApprovalResponse { .. }) => {
+                    // The waiting turn takes this off `approvals`; a send failing means it
+                    // already stopped waiting, so nothing is left to answer.
+                    if approvals.send(request).is_err() {
+                        return;
+                    }
+                }
                 Ok(request) => {
                     if requests.send(request).is_err() {
                         return;
@@ -163,6 +243,22 @@ fn spawn_request_reader(requests: mpsc::Sender<Request>, cancel: Arc<AtomicBool>
             }
         }
     });
+}
+
+/// Wait for the answer to one tool call: `true` only when a matching
+/// `ApprovalResponse` says it is approved. Anything else denies it — an answer for a
+/// different call, or stdin closing while the GUI never answered — so a tool cannot
+/// run on the strength of a guess.
+fn await_approval(answers: &mpsc::Receiver<Request>, call_id: &str) -> bool {
+    match answers.recv() {
+        Ok(Request::ApprovalResponse { call_id: answered, approved }) if answered == call_id => approved,
+        Ok(other) => {
+            eprintln!("agent-core: ignoring an answer that does not match {call_id:?}: {other:?}");
+            false
+        }
+        // stdin closed with the question unanswered.
+        Err(_) => false,
+    }
 }
 
 /// Write one event as a newline-delimited JSON line and flush it immediately,
@@ -403,6 +499,14 @@ fn rebuild_history(lines: &[String]) -> Vec<Value> {
             // half-finished turn does not.
             Event::TurnCancelled { .. } | Event::TurnFailed { .. } => turn = None,
 
+            // An approval question carries no conversation either: the call and its
+            // result around it are what the history needs.
+            Event::ApprovalRequest { .. } => {}
+
+            // A proposal question and a changed-files report carry no conversation
+            // either: they belong to the window, not the chat history.
+            Event::Proposal { .. } | Event::FilesChanged { .. } => {}
+
             // A session boundary carries no conversation: the log it opens is the one
             // being rebuilt, so replaying it adds nothing.
             Event::SessionStarted { .. } => {}
@@ -518,5 +622,24 @@ mod tests {
         assert_eq!(parts[2].len(), 3, "expected millisecond precision");
         assert!(parts.iter().all(|part| part.chars().all(|c| c.is_ascii_digit())));
         assert_eq!(parts[3], std::process::id().to_string());
+    }
+
+    #[test]
+    fn a_matching_answer_decides_the_tool() {
+        let (sent, answers) = mpsc::channel::<Request>();
+        sent.send(Request::ApprovalResponse { call_id: "call_write_1".into(), approved: true }).unwrap();
+        assert!(await_approval(&answers, "call_write_1"));
+
+        // An answer for a different call is not this call's approval.
+        sent.send(Request::ApprovalResponse { call_id: "call_write_2".into(), approved: true }).unwrap();
+        assert!(!await_approval(&answers, "call_write_1"), "an answer for another call denies");
+    }
+
+    #[test]
+    fn a_closed_stdin_denies_the_tool() {
+        let (sent, answers) = mpsc::channel::<Request>();
+        drop(sent);
+
+        assert!(!await_approval(&answers, "call_write_1"), "no answer means no run");
     }
 }

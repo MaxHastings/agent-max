@@ -1,5 +1,5 @@
 //! The transcript the window renders: one row per prompt, streamed assistant
-//! text, each tool call or result, and any turn that failed.
+//! text, each tool call or result, any task proposal, and any turn that failed.
 
 use protocol::Event;
 
@@ -18,6 +18,8 @@ pub enum Row {
     Failure { error: String },
     /// A turn abandoned on request (`turn_cancelled`), distinct from a failure.
     Cancelled,
+    /// A task the model proposed, shown with Accept/Decline buttons.
+    Proposal { title: String, description: String },
 }
 
 /// Rows accumulated from the agent's events, in arrival order.
@@ -45,6 +47,19 @@ impl Transcript {
             Event::ToolResult { name, output, .. } => {
                 self.rows.push(Row::ToolResult { name: name.clone(), output: output.clone() });
             }
+
+            // The approval question itself is the window's Allow/Deny dialog: the
+            // transcript already shows the tool call it asks about.
+            Event::ApprovalRequest { .. } => {},
+
+            // The proposal gets its own row, then the window's Accept/Decline dialog.
+            Event::Proposal { title, description, .. } => self.rows.push(Row::Proposal {
+                title: title.clone(),
+                description: description.clone(),
+            }),
+
+            // The changed-files report is the window's status line, not a row.
+            Event::FilesChanged { .. } => {},
 
             Event::TurnCompleted { .. } => {}
 

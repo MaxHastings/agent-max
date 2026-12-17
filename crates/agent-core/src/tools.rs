@@ -1,4 +1,4 @@
-//! Workspace tools exposed to the model: `read`, `write`, `exec`.
+//! Workspace tools exposed to the model: `read`, `write`, `exec`, `propose_task`.
 //!
 //! Each tool is declared once as an OpenAI function spec and executed against
 //! the agent process's workspace root (the directory the agent was started in).
@@ -77,10 +77,27 @@ impl ToolRegistry {
                     },
                 },
             }),
+            json!({
+                "type": "function",
+                "function": {
+                    "name": "propose_task",
+                    "description": "Propose a task to the operator. The window shows an Accept/Decline dialog; accepting runs the task in a fresh context.",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "title": { "type": "string", "description": "Short task title." },
+                            "description": { "type": "string", "description": "What the task should do." },
+                        },
+                        "required": ["title", "description"],
+                    },
+                },
+            }),
         ]
     }
 
     /// Run one tool, returning either its output or a reason it could not run.
+    ///
+    /// Callers gate destructive tools first: see [`is_destructive`].
     pub fn execute(&self, name: &str, arguments: &Value) -> Result<String, String> {
         match name {
             "read" => {
@@ -95,6 +112,15 @@ impl ToolRegistry {
             "exec" => {
                 let command = required_str(arguments, "command")?;
                 self.exec(&command)
+            }
+            "propose_task" => {
+                let title = required_str(arguments, "title")?;
+                // Validated here so a proposal without both fields fails as a tool error;
+                // the turn loop reads the fields itself for the `Proposal` event.
+                let _description = required_str(arguments, "description")?;
+                // The turn loop turns this into a `Proposal` event for the GUI;
+                // the model is simply told the proposal was delivered.
+                Ok(format!("proposed {title:?} to the operator; awaiting their decision"))
             }
             other => Err(format!("unknown tool {other:?}")),
         }
@@ -169,6 +195,13 @@ impl ToolRegistry {
     }
 }
 
+/// Whether a tool changes the workspace or runs a command, and therefore waits for
+/// the operator's approval before it runs. `read` only looks at the workspace, so
+/// it is never gated.
+pub fn is_destructive(name: &str) -> bool {
+    matches!(name, "write" | "exec")
+}
+
 fn required_str(arguments: &Value, key: &str) -> Result<String, String> {
     arguments
         .get(key)
@@ -217,14 +250,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn specs_declare_the_three_tools_as_openai_functions() {
+    fn specs_declare_the_four_tools_as_openai_functions() {
         let registry = ToolRegistry::new();
         let specs = registry.specs();
         let names: Vec<&str> = specs
             .iter()
             .map(|spec| spec["function"]["name"].as_str().unwrap())
             .collect();
-        assert_eq!(names, ["read", "write", "exec"]);
+        assert_eq!(names, ["read", "write", "exec", "propose_task"]);
         assert!(specs.iter().all(|spec| spec["type"] == json!("function")));
     }
 
@@ -233,5 +266,13 @@ mod tests {
         let registry = ToolRegistry { root: PathBuf::from("/tmp/workspace") };
         assert!(registry.resolve("../outside.txt").is_err());
         assert_eq!(registry.resolve("notes.txt").unwrap(), PathBuf::from("/tmp/workspace/notes.txt"));
+    }
+
+    #[test]
+    fn only_the_workspace_changing_tools_need_approval() {
+        assert!(is_destructive("write"));
+        assert!(is_destructive("exec"));
+        assert!(!is_destructive("read"));
+        assert!(!is_destructive(""));
     }
 }

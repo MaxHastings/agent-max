@@ -1,0 +1,3 @@
+pi verification fixture
+line two: the harness reads then writes
+line three: end of fixture

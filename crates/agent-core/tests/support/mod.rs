@@ -233,6 +233,19 @@ pub fn request_from(server: &mut MockServer) -> serde_json::Value {
 /// shutdown, and collect the emitted events. Requests are served in the order
 /// they are written, so a test can mix turns with other requests in one launch.
 pub fn run_requests(workspace: &Path, base_url: &str, requests: &[Request]) -> (Vec<Event>, Option<i32>, String) {
+    let mut lines: Vec<String> = requests
+        .iter()
+        .map(|request| serde_json::to_string(request).expect("request serialization"))
+        .collect();
+    lines.push(r#"{"type":"shutdown"}"#.to_string());
+
+    run_stdin(workspace, base_url, &lines)
+}
+
+/// Spawn agent-core in `workspace`, feed `stdin_lines` to its stdin verbatim, close
+/// stdin, and collect the emitted events. Nothing is appended, so a test can leave
+/// out an approval answer or a shutdown and watch how the agent handles the gap.
+pub fn run_stdin(workspace: &Path, base_url: &str, stdin_lines: &[String]) -> (Vec<Event>, Option<i32>, String) {
     let mut child = Command::new(env!("CARGO_BIN_EXE_agent-core"))
         .current_dir(workspace)
         .env("AGENT_BASE_URL", base_url)
@@ -245,11 +258,9 @@ pub fn run_requests(workspace: &Path, base_url: &str, requests: &[Request]) -> (
 
     {
         let mut stdin = child.stdin.take().expect("stdin should be piped");
-        for request in requests {
-            writeln!(stdin, "{}", serde_json::to_string(request).expect("request serialization"))
-                .expect("failed to write request");
+        for line in stdin_lines {
+            writeln!(stdin, "{line}").expect("failed to write a stdin line");
         }
-        writeln!(stdin, "{}", r#"{"type":"shutdown"}"#).expect("failed to write shutdown");
         stdin.flush().expect("failed to flush stdin");
     }
 

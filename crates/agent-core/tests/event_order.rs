@@ -1,14 +1,25 @@
 //! Integration tests: spin up the mock OpenAI-compatible chat-completions
 //! server (shared via `support`) on a `std::net::TcpListener`, point agent-core
 //! at it with `AGENT_*` env vars, spawn the real binary, and assert the emitted
-//! event order, the clean exit, and that `write`/`exec` do real filesystem work
-//! in a temp workspace.
-
+//! event order, the clean exit, and that an approved `write`/`exec` does real
+//! filesystem work in a temp workspace. `write` and `exec` wait for an approval, so
+//! each test feeds the answer its tool call needs.
 mod support;
 
-use protocol::Event;
+use protocol::{Event, Request};
 
-use support::{request_from, run_turn, MockServer, Reply, TempWorkspace};
+use support::{request_from, run_requests, MockServer, Reply, TempWorkspace};
+
+/// The call id the mock server gives every tool call it scripts.
+const CALL_ID: &str = "call_write_1";
+
+/// Start one turn and answer the approval the mock's tool call raises.
+fn start_and_approve(prompt: &str) -> Vec<Request> {
+    vec![
+        Request::StartTurn { prompt: prompt.to_string() },
+        Request::ApprovalResponse { call_id: CALL_ID.to_string(), approved: true },
+    ]
+}
 
 #[test]
 fn tool_call_then_assistant_text_then_turn_completed() {
@@ -21,7 +32,7 @@ fn tool_call_then_assistant_text_then_turn_completed() {
         true,
     );
 
-    let (events, status, stdout) = run_turn(workspace.path(), &server.base_url, "write a note");
+    let (events, status, stdout) = run_requests(workspace.path(), &server.base_url, &start_and_approve("write a note"));
 
     assert_eq!(status, Some(0), "agent-core should exit cleanly, got stdout {stdout:?}");
 
@@ -33,8 +44,15 @@ fn tool_call_then_assistant_text_then_turn_completed() {
             name: "write".to_string(),
             input: r#"{"path":"notes.txt","content":"hello from agent"}"#.to_string(),
         },
+        Event::ApprovalRequest {
+            turn_id: 1,
+            call_id: "call_write_1".to_string(),
+            name: "write".to_string(),
+            input: r#"{"path":"notes.txt","content":"hello from agent"}"#.to_string(),
+        },
         Event::ToolResult { turn_id: 1, call_id: "call_write_1".to_string(), name: "write".to_string(), output: "wrote 16 bytes to notes.txt".to_string() },
         Event::AssistantDelta { turn_id: 1, text: "wrote notes.txt".to_string() },
+        Event::FilesChanged { turn_id: 1, files: vec!["notes.txt".to_string()] },
         Event::TurnCompleted { turn_id: 1 },
     ];
     assert_eq!(events, expected, "unexpected event sequence");
@@ -77,15 +95,16 @@ fn exec_tool_round_trips_a_real_command() {
         false,
     );
 
-    let (events, status, stdout) = run_turn(workspace.path(), &server.base_url, "show me the file");
+    let (events, status, stdout) = run_requests(workspace.path(), &server.base_url, &start_and_approve("show me the file"));
 
     assert_eq!(status, Some(0), "agent-core should exit cleanly, got stdout {stdout:?}");
     assert_eq!(
         events,
         [
             Event::TurnStarted { turn_id: 1, prompt: "show me the file".to_string() },
-            Event::ToolCall { turn_id: 1, call_id: "call_write_1".to_string(), name: "exec".to_string(), input: r#"{"command":"cat seed.txt"}"#.to_string() },
-            Event::ToolResult { turn_id: 1, call_id: "call_write_1".to_string(), name: "exec".to_string(), output: "seeded contents".to_string() },
+            Event::ToolCall { turn_id: 1, call_id: CALL_ID.to_string(), name: "exec".to_string(), input: r#"{"command":"cat seed.txt"}"#.to_string() },
+            Event::ApprovalRequest { turn_id: 1, call_id: CALL_ID.to_string(), name: "exec".to_string(), input: r#"{"command":"cat seed.txt"}"#.to_string() },
+            Event::ToolResult { turn_id: 1, call_id: CALL_ID.to_string(), name: "exec".to_string(), output: "seeded contents".to_string() },
             Event::AssistantDelta { turn_id: 1, text: "read the file".to_string() },
             Event::TurnCompleted { turn_id: 1 },
         ],

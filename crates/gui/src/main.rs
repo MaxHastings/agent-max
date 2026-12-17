@@ -1,9 +1,15 @@
 //! The windowed GUI: a minimal AppKit window fed by the `agent-core` child process.
 //!
 //! The window is a transcript — streamed assistant text and tool rows — over a
-//! prompt field, plus a status line for anything the agent reports outside the
-//! protocol. Agent events arrive from the child's stdout reader thread and are
-//! drained onto the main thread by a timer. At launch the transcript is
+//! prompt field with Send, Cancel, and New session buttons, plus a status line
+//! for anything the agent reports outside the protocol. A destructive tool call is
+//! gated per call: an `approval_request` raises a modal Allow/Deny dialog and the
+//! choice goes back to the agent, which is waiting on it.
+//! A task proposal raises a modal Accept/Decline dialog the same way; Accept runs the
+//! task in a fresh context, and the files the turn changed land on the status line.
+//!
+//! Agent events arrive from the child's stdout reader thread and are drained onto the
+//! main thread by a timer. At launch the transcript is
 //! repainted from the most recent `.pi/sessions/<id>/events.ndjson`, the same
 //! log `agent-core` resumes from, so a relaunch continues the prior chat.
 
@@ -15,9 +21,9 @@ use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, ProtocolObject};
 use objc2::{define_class, msg_send, sel, DefinedClass, MainThreadOnly};
 use objc2_app_kit::{
-    NSApplication, NSApplicationActivationPolicy, NSApplicationDelegate, NSAutoresizingMaskOptions,
-    NSBackingStoreType, NSButton, NSScrollView, NSTextField, NSTextView, NSWindow, NSWindowDelegate,
-    NSWindowStyleMask,
+    NSAlert, NSAlertFirstButtonReturn, NSApplication, NSApplicationActivationPolicy, NSApplicationDelegate,
+    NSAutoresizingMaskOptions, NSBackingStoreType, NSButton, NSScrollView, NSTextField, NSTextView, NSWindow,
+    NSWindowDelegate, NSWindowStyleMask,
 };
 use objc2_foundation::{
     ns_string, MainThreadMarker, NSNotification, NSObject, NSObjectProtocol, NSPoint, NSRange,
@@ -25,6 +31,7 @@ use objc2_foundation::{
 };
 
 use gui::{agent, session, transcript};
+use protocol::Event;
 
 /// How often the main thread drains agent updates off the channel.
 const DRAIN_INTERVAL: f64 = 0.05;
@@ -45,6 +52,8 @@ struct UiState {
     transcript: transcript::Transcript,
     /// The agent child process, once it is up.
     agent: Option<agent::Agent>,
+    /// The turn currently streaming, if any: what the Cancel button abandons.
+    streaming_turn: Option<u64>,
     /// Agent updates waiting to be drained onto the main thread.
     updates: Option<Receiver<agent::Update>>,
     /// Something worth showing that is not protocol traffic.
@@ -59,6 +68,7 @@ struct DelegateIvars {
     transcript_view: OnceCell<Retained<NSTextView>>,
     status_label: OnceCell<Retained<NSTextField>>,
     prompt_field: OnceCell<Retained<NSTextField>>,
+    cancel_button: OnceCell<Retained<NSButton>>,
     drain_timer: OnceCell<Retained<NSTimer>>,
 }
 
@@ -131,6 +141,39 @@ define_class!(
             render(self);
         }
 
+        /// The Cancel button fired: abandon the turn that is streaming.
+        // SAFETY: The signature is correct.
+        #[unsafe(method(cancelTurn:))]
+        fn cancel_turn(&self, _sender: &AnyObject) {
+            let ivars = self.ivars();
+            let mut state = ivars.state.borrow_mut();
+            match state.agent.clone() {
+                Some(handle) => match state.streaming_turn {
+                    Some(turn_id) => handle.cancel(turn_id),
+                    None => state.status = Some("no turn is running".to_string()),
+                },
+                None => state.status = Some("the agent process is not running".to_string()),
+            }
+            drop(state);
+            render(self);
+        }
+
+        /// The New session button fired: the agent closes the session log this
+        /// launch was appending to, mints a fresh one, and reports it back as
+        /// `session_started`, which clears the transcript.
+        // SAFETY: The signature is correct.
+        #[unsafe(method(newSession:))]
+        fn new_session(&self, _sender: &AnyObject) {
+            let ivars = self.ivars();
+            let mut state = ivars.state.borrow_mut();
+            match state.agent.clone() {
+                Some(handle) => handle.new_session(),
+                None => state.status = Some("the agent process is not running".to_string()),
+            }
+            drop(state);
+            render(self);
+        }
+
         /// Drain the agent's updates off the channel and repaint what changed.
         // SAFETY: The signature is correct.
         #[unsafe(method(drainUpdates:))]
@@ -142,10 +185,56 @@ define_class!(
 
             let mut changed = false;
             let mut disconnected = false;
+            // Tool calls waiting for this window's answer: asked once the queue is empty.
+            let mut approvals: Vec<(String, String, String)> = Vec::new();
+            // Task proposals waiting for this window's Accept/Decline choice.
+            let mut proposals: Vec<(String, String)> = Vec::new();
             loop {
                 match receiver.try_recv() {
                     Ok(agent::Update::Event(event)) => {
-                        ivars.state.borrow_mut().transcript.apply(&event);
+                        let mut state = ivars.state.borrow_mut();
+                        match &event {
+                            // A session switch shows nothing: the window clears the
+                            // transcript so the fresh log starts from an empty one.
+                            Event::SessionStarted { .. } => {
+                                state.transcript = transcript::Transcript::default();
+                                state.streaming_turn = None;
+                            }
+                            // The turn just begun is what the Cancel button abandons.
+                            Event::TurnStarted { turn_id, .. } => {
+                                state.streaming_turn = Some(*turn_id);
+                                state.transcript.apply(&event);
+                            }
+                            // Whatever ends the turn retires the Cancel button.
+                            Event::TurnCompleted { .. }
+                            | Event::TurnFailed { .. }
+                            | Event::TurnCancelled { .. } => {
+                                state.streaming_turn = None;
+                                state.transcript.apply(&event);
+                            }
+                            // A destructive tool is waiting for this window's answer.
+                            Event::ApprovalRequest { call_id, name, input, .. } => {
+                                state.transcript.apply(&event);
+                                approvals.push((call_id.clone(), name.clone(), input.clone()));
+                            }
+
+                            // The model proposed a task: ask Accept/Decline once the queue drains.
+                            Event::Proposal { title, description, .. } => {
+                                state.transcript.apply(&event);
+                                proposals.push((title.clone(), description.clone()));
+                            }
+                            // The turn reported the files it changed: show them as status.
+                            Event::FilesChanged { files, .. } => {
+                                state.transcript.apply(&event);
+                                state.status = Some(if files.is_empty() {
+                                    "no files changed".to_string()
+                                } else {
+                                    format!("changed files: {}", files.join(", "))
+                                });
+                            }
+
+                            _ => state.transcript.apply(&event),
+                        }
                         changed = true;
                     }
                     Ok(agent::Update::Exited(status)) => {
@@ -173,6 +262,29 @@ define_class!(
 
             if changed {
                 render(self);
+            }
+
+            // Answer the tool calls the agent is blocked on, one dialog each.
+            for (call_id, name, input) in approvals {
+                let approved = ask_approval(self.mtm(), &name, &input);
+
+                let handle = ivars.state.borrow().agent.clone();
+                if let Some(handle) = handle {
+                    handle.answer_approval(&call_id, approved);
+                }
+            }
+
+            // Ask about the task proposals the agent reported, one dialog each.
+            for (title, description) in proposals {
+                let accepted = ask_proposal(self.mtm(), &title, &description);
+
+                match ivars.state.borrow().agent.clone() {
+                    // Accept starts a fresh-context turn running the task.
+                    Some(handle) if accepted => handle.start_task(&title, &description),
+                    // Decline changes nothing: the agent is not waiting on it.
+                    Some(_) => ivars.state.borrow_mut().status = Some(format!("declined proposal: {title}")),
+                    None => {}
+                }
             }
         }
     }
@@ -248,7 +360,7 @@ fn build_window(delegate: &AppDelegate) {
     prompt_field.setBordered(true);
     prompt_field.setDrawsBackground(true);
     prompt_field.setPlaceholderString(Some(ns_string!("Ask the agent…")));
-    prompt_field.setFrame(NSRect::new(NSPoint::new(12.0, 12.0), NSSize::new(620.0, 24.0)));
+    prompt_field.setFrame(NSRect::new(NSPoint::new(12.0, 12.0), NSSize::new(368.0, 24.0)));
     prompt_field.setAutoresizingMask(NSAutoresizingMaskOptions::ViewWidthSizable);
     let target: &AnyObject = delegate;
     // SAFETY: The delegate implements `submitPrompt:`.
@@ -271,6 +383,33 @@ fn build_window(delegate: &AppDelegate) {
     send_button.setFrame(NSRect::new(NSPoint::new(640.0, 10.0), NSSize::new(108.0, 28.0)));
     content.addSubview(&send_button);
 
+    // The Cancel button: enabled only while a turn is streaming, set in render.
+    // SAFETY: The delegate implements `cancelTurn:`.
+    let cancel_button = unsafe {
+        NSButton::buttonWithTitle_target_action(
+            ns_string!("Cancel"),
+            Some(target),
+            Some(sel!(cancelTurn:)),
+            mtm,
+        )
+    };
+    cancel_button.setFrame(NSRect::new(NSPoint::new(388.0, 10.0), NSSize::new(104.0, 28.0)));
+    cancel_button.setEnabled(false);
+    content.addSubview(&cancel_button);
+
+    // The New session button: the agent answers with `session_started`, which
+    // clears the transcript and starts appending to a fresh session log.
+    // SAFETY: The delegate implements `newSession:`.
+    let new_session_button = unsafe {
+        NSButton::buttonWithTitle_target_action(
+            ns_string!("New session"),
+            Some(target),
+            Some(sel!(newSession:)),
+            mtm,
+        )
+    };
+    new_session_button.setFrame(NSRect::new(NSPoint::new(500.0, 10.0), NSSize::new(128.0, 28.0)));
+    content.addSubview(&new_session_button);
     // Keep the window alive and let closing it quit the app.
     window.setDelegate(Some(ProtocolObject::from_ref(delegate)));
     window.makeKeyAndOrderFront(None);
@@ -278,6 +417,7 @@ fn build_window(delegate: &AppDelegate) {
     ivars.transcript_view.set(transcript_view).expect("the transcript view is stored once");
     ivars.status_label.set(status_label).expect("the status label is stored once");
     ivars.prompt_field.set(prompt_field).expect("the prompt field is stored once");
+    ivars.cancel_button.set(cancel_button).expect("the cancel button is stored once");
 
     let app = NSApplication::sharedApplication(mtm);
     app.setActivationPolicy(NSApplicationActivationPolicy::Regular);
@@ -328,6 +468,34 @@ fn start_agent(delegate: &AppDelegate) {
     render(delegate);
 }
 
+
+/// Ask the operator to allow one tool call, blocking until the dialog is answered.
+///
+/// Allow is the first button, so it is also the default; anything else — Deny, or a
+/// dialog dismissed without a choice — counts as no.
+fn ask_approval(mtm: MainThreadMarker, name: &str, input: &str) -> bool {
+    let alert = NSAlert::new(mtm);
+    alert.setMessageText(&NSString::from_str(&format!("Allow the {name} tool?")));
+    alert.setInformativeText(&NSString::from_str(input));
+    alert.addButtonWithTitle(ns_string!("Allow"));
+    alert.addButtonWithTitle(ns_string!("Deny"));
+
+    alert.runModal() == NSAlertFirstButtonReturn
+}
+
+/// Ask the operator to accept one proposed task, blocking until the dialog is answered.
+///
+/// Accept is the first button, so it is also the default; anything else — Decline, or a
+/// dialog dismissed without a choice — counts as no.
+fn ask_proposal(mtm: MainThreadMarker, title: &str, description: &str) -> bool {
+    let alert = NSAlert::new(mtm);
+    alert.setMessageText(&NSString::from_str("Accept the task proposal?"));
+    alert.setInformativeText(&NSString::from_str(&format!("{title}\n\n{description}")));
+    alert.addButtonWithTitle(ns_string!("Accept"));
+    alert.addButtonWithTitle(ns_string!("Decline"));
+
+    alert.runModal() == NSAlertFirstButtonReturn
+}
 /// Repaint the transcript and the status line from the current state.
 fn render(delegate: &AppDelegate) {
     let ivars = delegate.ivars();
@@ -341,6 +509,11 @@ fn render(delegate: &AppDelegate) {
 
     if let Some(label) = ivars.status_label.get() {
         label.setStringValue(&NSString::from_str(state.status.as_deref().unwrap_or("")));
+    }
+
+    // The Cancel button lives only while a turn is streaming.
+    if let Some(button) = ivars.cancel_button.get() {
+        button.setEnabled(state.streaming_turn.is_some());
     }
 }
 
@@ -358,6 +531,7 @@ fn transcript_row_text(row: &transcript::Row) -> String {
         transcript::Row::ToolResult { name, output } => format!("tool_result {name} {output}"),
         transcript::Row::Failure { error } => format!("turn_failed {error}"),
         transcript::Row::Cancelled => "turn_cancelled".to_string(),
+        transcript::Row::Proposal { title, description } => format!("proposal: {title} — {description}"),
     }
 }
 

@@ -13,6 +13,13 @@ pub enum Request {
     StartTurn { prompt: String },
     /// Abandon the in-flight turn: the agent stops streaming and reports it as cancelled.
     Cancel { turn_id: u64 },
+    /// Answer one pending tool approval. `call_id` names the tool call the agent
+    /// asked about and `approved` is the operator's choice: the agent runs the tool
+    /// only when it is true, and treats a missing or mismatched answer as a denial.
+    ApprovalResponse { call_id: String, approved: bool },
+    /// Accept one task proposal: run `title` + `description` as a turn in a fresh
+    /// context, without the session's conversation history.
+    AcceptProposal { title: String, description: String },
     /// Close the session this launch is appending to and start a new one: the agent
     /// closes its event log, mints a fresh session directory, drops the conversation
     /// history, and answers with `SessionStarted`.
@@ -31,6 +38,16 @@ pub enum Event {
     /// One tool the model asked for; `call_id` is the provider's tool-call id so a
     /// resumed session can pair the call with its result and rebuild `tool_calls`.
     ToolCall { turn_id: u64, call_id: String, name: String, input: String },
+    /// A destructive tool call (`write`, `exec`) waits for the operator's decision
+    /// before it runs: `call_id` pairs it with the [`Request::ApprovalResponse`] that
+    /// answers it, and `input` carries the arguments the dialog shows.
+    ApprovalRequest { turn_id: u64, call_id: String, name: String, input: String },
+    /// The model proposed a task to the operator: the GUI asks Accept/Decline, and
+    /// [`Request::AcceptProposal`] runs the task in a fresh context.
+    Proposal { turn_id: u64, title: String, description: String },
+    /// Files one turn changed in the workspace (successful `write` calls), so the
+    /// GUI can report them once the turn is over.
+    FilesChanged { turn_id: u64, files: Vec<String> },
     /// The output of one tool call, tagged with the `call_id` it answers.
     ToolResult { turn_id: u64, call_id: String, name: String, output: String },
     TurnCompleted { turn_id: u64 },
@@ -109,6 +126,34 @@ mod tests {
         assert_eq!(line, r#"{"type":"tool_result","turn_id":3,"call_id":"call_write_1","name":"write","output":"wrote 2 bytes"}"#);
         assert_eq!(serde_json::from_str::<Event>(&line).unwrap(), result);
     }
+
+    #[test]
+    fn approval_events_round_trip_on_their_call_id() {
+        let request = Event::ApprovalRequest { turn_id: 3, call_id: "call_write_1".into(), name: "write".into(), input: "{}".into() };
+        let line = request.to_line().unwrap();
+        assert_eq!(line, r#"{"type":"approval_request","turn_id":3,"call_id":"call_write_1","name":"write","input":"{}"}"#);
+        assert_eq!(serde_json::from_str::<Event>(&line).unwrap(), request);
+
+        let answer = Request::ApprovalResponse { call_id: "call_write_1".into(), approved: true };
+        let line = serde_json::to_string(&answer).unwrap();
+        assert_eq!(line, r#"{"type":"approval_response","call_id":"call_write_1","approved":true}"#);
+        assert_eq!(Request::from_line(&line).unwrap(), answer);
+    }
+
+    #[test]
+    fn proposal_and_files_changed_round_trip_on_their_turn() {
+        let proposal = Event::Proposal { turn_id: 2, title: "Add changelog".into(), description: "Write a CHANGELOG entry".into() };
+        let line = proposal.to_line().unwrap();
+        assert_eq!(serde_json::from_str::<Event>(&line).unwrap(), proposal);
+
+        let changed = Event::FilesChanged { turn_id: 2, files: vec!["notes.txt".to_string()] };
+        let line = changed.to_line().unwrap();
+        assert_eq!(serde_json::from_str::<Event>(&line).unwrap(), changed);
+
+        let accept = Request::AcceptProposal { title: "Add changelog".into(), description: "Write a CHANGELOG entry".into() };
+        let line = serde_json::to_string(&accept).unwrap();
+        assert_eq!(Request::from_line(&line).unwrap(), accept);
+}
 
     #[test]
     fn new_session_request_round_trips() {
