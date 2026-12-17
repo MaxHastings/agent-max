@@ -348,12 +348,16 @@ pub fn run_stdin_with_env(
 
     // The watchdog: past the budget, a still-running agent is killed rather than waited on.
     // An agent that has already exited is left alone, so a fast launch is never disturbed.
+    // Approved tasks launch Git and a real verification subprocess.
+    let budget = if stdin_lines.iter().any(|line| line.contains("run_approved_task") || line.contains("accept_proposal")) {
+        Duration::from_secs(10)
+    } else { RUN_BUDGET };
     let overrun = Arc::new(AtomicBool::new(false));
     {
         let watched = Arc::clone(&child);
         let flagged = Arc::clone(&overrun);
         thread::spawn(move || {
-            thread::sleep(RUN_BUDGET);
+            thread::sleep(budget);
             let Ok(mut guard) = watched.lock() else {
                 return;
             };
@@ -371,8 +375,8 @@ pub fn run_stdin_with_env(
     let elapsed = started.elapsed();
     let killed = overrun.load(Ordering::SeqCst);
     assert!(
-        elapsed <= RUN_BUDGET,
-        "agent-core should answer within {RUN_BUDGET:?}, took {elapsed:?}{}",
+        elapsed <= budget,
+        "agent-core should answer within {budget:?}, took {elapsed:?}{}",
         if killed { " (it was killed on overrun)" } else { "" }
     );
 

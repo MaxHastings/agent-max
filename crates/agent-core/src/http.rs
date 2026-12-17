@@ -28,6 +28,7 @@ const READ_TIMEOUT: Duration = Duration::from_millis(50);
 /// Anything that can go wrong while talking to the model endpoint.
 #[derive(Debug)]
 pub enum HttpError {
+    Stalled,
     Io(std::io::Error),
     UnsupportedUrl(String),
     /// The turn was cancelled while the response body was still streaming.
@@ -51,6 +52,7 @@ impl HttpError {
 impl std::fmt::Display for HttpError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            HttpError::Stalled => write!(f, "Verification repeated without observed progress. Review the failure before resuming."),
             HttpError::Io(err) => write!(f, "network error: {err}"),
             HttpError::UnsupportedUrl(msg) => write!(f, "{msg}"),
             HttpError::Cancelled => write!(f, "turn cancelled"),

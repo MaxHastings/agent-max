@@ -1,0 +1,126 @@
+use super::*;
+use std::collections::HashSet;
+
+#[derive(Debug, Default)]
+pub(super) struct AutoState {
+    pub active: bool,
+    pub step: usize,
+    pub phase: String,
+    pub scope: Option<String>,
+    pub running: bool,
+    pub progress: bool,
+    pub pending_proposal: Option<(u64, String, String)>,
+    pub seen: HashSet<String>,
+}
+
+impl AutoState {
+    fn next(&mut self) -> Result<Option<(u64, String, String)>, &'static str> {
+        if self.running {
+            if !self.progress {
+                return Err("No file changes observed.");
+            }
+            self.running = false;
+            self.progress = false;
+            self.step += 1;
+            return Ok(None);
+        }
+        let proposal = self
+            .pending_proposal
+            .take()
+            .ok_or("No next task proposed.")?;
+        let key = proposal
+            .2
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .to_lowercase();
+        if !self.seen.insert(key) {
+            return Err("Repeated task. Review progress.");
+        }
+        self.running = true;
+        self.progress = false;
+        Ok(Some(proposal))
+    }
+}
+
+pub(super) fn advance_auto_loop(state: &mut WorkspaceRuntime) {
+    if !state.auto.active {
+        return;
+    }
+    let Some(handle) = state.agent.clone() else {
+        state.auto.active = false;
+        return;
+    };
+    let milestone = active_milestone_summary(state);
+    let action = if active_decision(state).is_some() {
+        Err("Decision needed.")
+    } else if milestone != state.auto.scope {
+        Err("Milestone changed.")
+    } else {
+        state.auto.next()
+    };
+    match action {
+        Err(reason) => {
+            state.auto.active = false;
+            state.status = Some(format!("Auto paused · {reason}"));
+        }
+        Ok(Some((id, title, description))) => {
+            state
+                .transcript
+                .decide_proposal(id, &title, &description, true);
+            state.auto.phase = format!("Step {} · Running: {title}", state.auto.step);
+            handle.run_approved_task(&title, &description);
+        }
+        Ok(None) => {
+            let maintenance = (state.auto.step - 1).is_multiple_of(3);
+            let (label, prompt) = if maintenance {
+                ("Periodic Maintain", maintain::prompt(milestone.as_deref()))
+            } else {
+                ("Discovering next step", auto::prompt(milestone.as_deref()))
+            };
+            state.auto.phase = format!("Step {} · {label}…", state.auto.step);
+            handle.start_discovery(&prompt, true);
+        }
+    }
+}
+
+pub(super) fn advance_card(state: &WorkspaceRuntime) -> Option<Value> {
+    let (row, forks) = active_decision(state)?;
+    let fork = forks
+        .iter()
+        .find(|f| decision::is_advance_question(&f.question))?;
+    let root = state.workspace.as_ref()?;
+    let source = std::fs::read_to_string(root.join("PROJECT_DIRECTION.md")).unwrap_or_default();
+    let plan = protocol::milestones::parse(&source);
+    let valid = protocol::milestones::advance(&source).is_some() && forks.len() == 1;
+    let label = if valid {
+        let current = plan.active()?;
+        let mut label = format!("Complete M{} · {}", current.number, current.title);
+        if let Some(next) = plan.next() {
+            label.push_str(&format!(" and start M{} · {}", next.number, next.title));
+        }
+        label
+    } else {
+        "Check roadmap and request a single advance decision".into()
+    };
+    Some(
+        json!({"source":source,"row":row,"valid":valid,"label":label,"root":root,
+        "session":state.active_session,"evidence":fork.evidence.as_deref().unwrap_or("Review the exit criteria before continuing.")}),
+    )
+}
+
+#[test]
+fn progress_not_round_count_controls_auto() {
+    let mut state = AutoState::default();
+    for n in 0..12 {
+        state.pending_proposal = Some((n, "task".into(), format!("Change {n}")));
+        assert!(state.next().unwrap().is_some());
+        state.progress = true;
+        assert!(state.next().unwrap().is_none());
+    }
+    assert!(state.next().is_err());
+    state.pending_proposal = Some((20, "renamed".into(), "change   1".into()));
+    assert!(state.next().is_err());
+    state.running = true;
+    assert!(state.next().is_err());
+}

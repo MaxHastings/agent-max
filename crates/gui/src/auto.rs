@@ -7,7 +7,7 @@
 //! on its own. What follows the proposal is the difference: while auto mode is on
 //! the window answers the proposal itself, so the accepted step runs in a fresh
 //! context without an operator press — the Build→Accept loop — until a failed
-//! turn, a cancel, or a workspace switch pauses it.
+//! turn, a cancel, a decision or lack of progress pauses it.
 //!
 //! When the workspace declares a CURRENT milestone in `PROJECT_DIRECTION.md`, the
 //! loop narrows: the only steps proposed must directly advance that milestone,

@@ -59,7 +59,7 @@
     state.stickToBottom = true;
     $("transcript").replaceChildren();
     renderAttachments();
-    renderDecisionHost(p.decision_forks || []);
+    renderDecisionHost(p.decision_forks || [], p.advance_card);
   }
 
   const escapeHtml = (s) =>
@@ -854,8 +854,22 @@
       .join("");
   }
 
-  function renderDecisionHost(forks) {
+  function renderDecisionHost(forks, card) {
     const host = $("decision-host");
+    const old = state.advance;
+    state.advance = card;
+    if (card) {
+      if (JSON.stringify(old) === JSON.stringify(card)) return;
+      state.forks = forks;
+      state.lastDecisionKey = "";
+      host.innerHTML = '<div class="decision-card"><p>' + escapeHtml(card.evidence) +
+        '</p><button class="btn-primary" id="advance-confirm">' + escapeHtml(card.label) +
+        '</button> <button class="btn-ghost" id="advance-stay">Stay here</button></div>';
+      $("advance-confirm").disabled = !card.valid;
+      $("advance-confirm").onclick = () => post({kind:"advance_milestone", card, approved:true});
+      $("advance-stay").onclick = () => post({kind:"advance_milestone", card, approved:false});
+      return;
+    }
     if (!forks || forks.length === 0) {
       host.innerHTML = "";
       state.forks = [];
@@ -1175,7 +1189,7 @@
         renderFileContent(p.file_view_path, p.file_view_content, p.file_view_error);
       }
 
-      if (JSON.stringify(p.decision_forks || []) !== JSON.stringify(state.forks)) renderDecisionHost(p.decision_forks || []);
+      if (p.advance_card || state.advance || JSON.stringify(p.decision_forks || []) !== JSON.stringify(state.forks)) renderDecisionHost(p.decision_forks || [], p.advance_card);
     },
 
     patchTranscript(rows) {

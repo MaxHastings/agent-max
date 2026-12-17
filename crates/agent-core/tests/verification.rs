@@ -136,3 +136,32 @@ fn failing_override_blocks_commit_when_repair_provider_disconnects() {
         .status
         .success());
 }
+
+#[test]
+fn identical_failure_without_changes_pauses() {
+    let work = TempWorkspace::new("stall");
+    std::fs::write(
+        work.path().join("PROJECT_DIRECTION.md"),
+        "## Verify Command\nfalse",
+    )
+    .unwrap();
+    let server = MockServer::start(
+        vec![
+            Reply {
+                text: Some("Ready"),
+                tool_call: None
+            };
+            2
+        ],
+        false,
+    );
+    let (events, _, _) = run_requests(
+        work.path(),
+        &server.base_url,
+        &[Request::RunApprovedTask {
+            title: "test".into(),
+            description: "check".into(),
+        }],
+    );
+    assert!(events.iter().any(|e|matches!(e,Event::TurnFailed{error,..} if error.contains("without observed progress"))),"{events:?}");
+}

@@ -56,6 +56,15 @@ pub fn run_turn(
     // Snapshot the gate before any model edits to the direction file.
     let verify = approved.then(crate::direction::verify_command).flatten();
     let mut attempt = 0;
+    let mut failed_at = std::collections::HashSet::new();
+    let mut originals = std::collections::BTreeMap::new();
+    let digest = |path:&str| {
+        use std::hash::{Hash,Hasher,DefaultHasher};
+        let mut h=DefaultHasher::new();
+        let bytes=std::fs::read(tools.resolve(path).ok()?).ok()?;
+        bytes.hash(&mut h);
+        Some(h.finish())
+    };
     emit(Event::TurnStarted { turn_id, prompt: prompt.to_string() });
     // Every turn carries the workspace's current direction: seed the system prompt
     // when the history has none, and refresh it otherwise so a changed or resumed
@@ -144,13 +153,18 @@ pub fn run_turn(
                     return Err(HttpError::Cancelled);
                 }
                 if !passed {
+                    let snapshot:Vec<_>=originals.keys().map(|p:&String| (p.clone(),digest(p))).collect();
+                    if !failed_at.insert((output.clone(),snapshot)) {
+                        return Err(HttpError::Stalled);
+                    }
                     messages.push(json!({
                         "role": "user",
-                        "content": format!("Verification failed: {command}\n{output}\nFix the cause. The harness will rerun verification before committing.")
+                        "content": format!("Original task: {prompt}\nVerification failed: {command}\n{output}\nFix the cause. The harness will rerun verification before committing.")
                     }));
                     continue;
                 }
             }
+            if approved {changed_files.retain(|p|originals.get(p)!=Some(&digest(p)));}
             if !changed_files.is_empty() {
                 emit(Event::FilesChanged { turn_id, files: changed_files.clone() });
             }
@@ -242,6 +256,7 @@ pub fn run_turn(
                     .and_then(|p| tools.resolve(p).ok()).map(|p| tools.display(&p))
             } else { None };
             if let (Some(task), Some(path)) = (task.as_deref_mut(), &path) {
+                originals.entry(path.clone()).or_insert_with(||digest(path));
                 task.before_write(path);
             }
             let outcome = if allowed {
@@ -350,10 +365,10 @@ pub fn system_prompt(tools: &ToolRegistry, direction: Option<&str>) -> String {
 /// is working toward. A workspace without a `CURRENT` milestone yields just the
 /// direction, unchanged.
 fn direction_with_milestone() -> Option<String> {
-    let direction = crate::direction::read()?;
+    let direction = crate::direction::read().unwrap_or_default();
     match crate::direction::active_milestone_note() {
         Some(note) => Some(format!("{direction}\n\n{note}")),
-        None => Some(direction),
+        None => (!direction.is_empty()).then_some(direction),
     }
 }
 

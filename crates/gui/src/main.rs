@@ -37,7 +37,7 @@ use protocol::milestones::MilestonePlan;
 use protocol::{Event, PlanStep, WorktreeChange};
 
 const DRAIN_INTERVAL: f64 = 0.05;
-const MAX_AUTO_STEPS: u32 = 5;
+
 
 const INDEX_HTML: &str = include_str!("ui/index.html");
 const STYLES_CSS: &str = include_str!("ui/styles.css");
@@ -57,14 +57,8 @@ fn main() {
     app.run();
 }
 
-#[derive(Debug, Default)]
-struct AutoState {
-    active: bool,
-    step: u32,
-    builds_since_maintain: u32,
-    phase: String,
-    pending_proposal: Option<(u64, String, String)>,
-}
+use workflow::{AutoState, advance_auto_loop, advance_card};
+mod workflow;
 
 #[derive(Debug)]
 struct WorkspaceRuntime {
@@ -646,11 +640,14 @@ fn handle_ui_message(delegate: &AppDelegate, msg: &Value) {
                 state.auto = AutoState {
                     active: true,
                     step: 1,
-                    builds_since_maintain: 0,
-                    phase: format!("Step 1/{MAX_AUTO_STEPS} · Discovering next step…"),
-                    pending_proposal: None,
+                    scope: milestone.clone(),
+                    phase: "Step 1 · Discovering next step…".into(),
+                    ..Default::default()
                 };
-                handle.start_discovery(&auto::prompt(milestone.as_deref()), true);
+                if milestone.is_none() && read_milestone_plan(&state).is_some_and(|p| !p.milestones.is_empty()) {
+                    state.auto.active = false;
+                    state.status = Some("Auto needs a CURRENT milestone.".into());
+                } else { handle.start_discovery(&auto::prompt(milestone.as_deref()), true); }
             }
         }
         "pause_auto" => {
@@ -768,7 +765,24 @@ fn handle_ui_message(delegate: &AppDelegate, msg: &Value) {
                 }
             }
         }
+        "advance_milestone" => {
+            let mut state = ivars.state.borrow_mut();
+            let Some(card) = advance_card(&state) else { return };
+            if card != msg["card"] { state.status = Some("Roadmap changed. Review again.".into()); }
+            else if msg["approved"] == true && card["valid"] == true {
+                let root = state.workspace.as_deref().unwrap();
+                match protocol::milestones::persist_advance(root, card["source"].as_str().unwrap_or("")) {
+                    Ok(()) => {
+                        state.status = Some("Milestone completed. Review PROJECT_DIRECTION.md.".into());
+                        state.dismissed_decision_row = Some(state.transcript.rows().len());
+                        if let Some(handle) = &state.agent { handle.list_changes(); }
+                    }
+                    Err(e) => state.status = Some(e.to_string()),
+                }
+            } else { state.dismissed_decision_row = Some(state.transcript.rows().len()); }
+        }
         "decision_continue" => {
+            if advance_card(&ivars.state.borrow()).is_some() {return;}
             let answers: Vec<(String, String)> = msg["answers"]
                 .as_array()
                 .map(|arr| {
@@ -793,14 +807,8 @@ fn handle_ui_message(delegate: &AppDelegate, msg: &Value) {
                     state.direction = updated.clone();
                     handle.set_direction(&updated);
                 }
-                // Approved roadmap/advance decisions need PROJECT_DIRECTION.md updated
-                // (roadmap persisted / milestone statuses flipped), which a generic
-                // discovery reply can only propose; the follow-up settles the text and
-                // surfaces the single task that writes it. Ordinary decisions keep their reply.
                 let followup = if let Some((q, a)) = answers.iter().find(|(q, _)| decision::is_roadmap_question(q)) {
                     decision::roadmap_followup(q, a)
-                } else if let Some((q, a)) = answers.iter().find(|(q, _)| decision::is_advance_question(q)) {
-                    decision::advance_followup(q, a)
                 } else {
                     decision::format_decision_reply(&answers)
                 };
@@ -1081,6 +1089,7 @@ fn apply_update(state: &mut WorkspaceRuntime, update: agent::Update) {
                     state.dismissed_decision_row = None;
                 }
                 Event::FilesChanged { files, .. } => {
+                    state.auto.progress |= !files.is_empty();
                     state.status = Some(format!("Changed: {}", files.join(", ")));
                     if let Some(handle) = state.agent.clone() {
                         handle.list_changes();
@@ -1088,6 +1097,7 @@ fn apply_update(state: &mut WorkspaceRuntime, update: agent::Update) {
                 }
                 Event::CommitResult { hash, subject, error } => {
                     if let Some(err) = error {
+                        state.auto.active = false;
                         state.status = Some(format!("Commit skipped: {err}"));
                     } else if let (Some(h), Some(s)) = (hash, subject) {
                         state.status = Some(format!("Committed {h} · {s}"));
@@ -1118,7 +1128,7 @@ fn apply_update(state: &mut WorkspaceRuntime, update: agent::Update) {
                     }
                 }
                 Event::Proposal { turn_id, title, description } => {
-                    if state.auto.active {
+                    if state.auto.active && !state.auto.running {
                         state.auto.pending_proposal = Some((turn_id, title, description));
                     }
                 }
@@ -1163,49 +1173,6 @@ fn apply_update(state: &mut WorkspaceRuntime, update: agent::Update) {
             state.auto.active = false;
             state.status = Some(format!("agent-core exited ({status})"));
         }
-    }
-}
-
-fn advance_auto_loop(state: &mut WorkspaceRuntime) {
-    if !state.auto.active {
-        return;
-    }
-
-    if active_decision(state).is_some() {
-        state.auto.active = false;
-        state.status = Some("Auto paused — decision needed.".to_string());
-        return;
-    }
-
-    let Some(handle) = state.agent.clone() else {
-        state.auto.active = false;
-        return;
-    };
-
-    if let Some((turn_id, title, description)) = state.auto.pending_proposal.take() {
-        state.transcript.decide_proposal(turn_id, &title, &description, true);
-        state.auto.phase = format!("Step {}/{MAX_AUTO_STEPS} · Running: {title}", state.auto.step);
-        handle.run_approved_task(&title, &description);
-        return;
-    }
-
-    if state.auto.step >= MAX_AUTO_STEPS {
-        state.auto.active = false;
-        state.status = Some(format!("Auto completed {MAX_AUTO_STEPS}/{MAX_AUTO_STEPS} steps."));
-        return;
-    }
-
-    state.auto.step += 1;
-    state.auto.builds_since_maintain += 1;
-    if state.auto.builds_since_maintain >= 3 {
-        state.auto.builds_since_maintain = 0;
-        state.auto.phase = format!("Step {}/{MAX_AUTO_STEPS} · Periodic Maintain…", state.auto.step);
-        let milestone = active_milestone_summary(state);
-        handle.start_discovery(&maintain::prompt(milestone.as_deref()), true);
-    } else {
-        state.auto.phase = format!("Step {}/{MAX_AUTO_STEPS} · Discovering next step…", state.auto.step);
-        let milestone = active_milestone_summary(state);
-        handle.start_discovery(&auto::prompt(milestone.as_deref()), true);
     }
 }
 
@@ -1417,6 +1384,7 @@ fn paint(delegate: &AppDelegate) {
             "file_view_path": state.file_view_path,
             "file_view_content": state.file_view_content,
             "file_view_error": state.file_view_error,
+            "advance_card": advance_card(&state),
             "decision_forks": decision::forks_to_json(&forks),
         });
 

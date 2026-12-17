@@ -71,6 +71,82 @@ impl MilestonePlan {
     }
 }
 
+/// Strict write path. A malformed roadmap remains readable but cannot be advanced.
+pub fn advance(document: &str) -> Option<String> {
+    use MilestoneStatus::*;
+    let mut result = String::new();
+    let (mut inside, mut seen, mut advanced, mut promoted) = (false, false, false, false);
+    let mut previous = None;
+    for line in document.split_inclusive('\n') {
+        if let Some(header) = line.strip_prefix("## ") {
+            inside = header.trim() == "Milestones";
+            if inside && seen { return None; }
+            seen |= inside;
+        }
+        if inside && line.starts_with("### ") && line[4..].trim_start().starts_with("Milestone") {
+            let item = parse_heading(&line[4..])?;
+            if previous.is_some_and(|n| n >= item.number) { return None; }
+            previous = Some(item.number);
+            match item.status {
+                Current if !advanced => {
+                    advanced = true;
+                    result.push_str(&line.replacen("CURRENT", "DONE", 1));
+                    continue;
+                }
+                Upcoming if advanced && !promoted => {
+                    promoted = true;
+                    result.push_str(&line.replacen("UPCOMING", "CURRENT", 1));
+                    continue;
+                }
+                Done if !advanced => {}
+                Upcoming if promoted => {}
+                _ => return None,
+            }
+        }
+        result.push_str(line);
+    }
+    advanced.then_some(result)
+}
+
+/// Reject stale Decision Cards and replace the file in its own directory.
+pub fn persist_advance(root: &Path, expected: &str) -> std::io::Result<()> {
+    use std::{fs, io::{Error, Write}};
+    let path = root.join("PROJECT_DIRECTION.md");
+    let meta = path.symlink_metadata()?;
+    if !meta.is_file() { return Err(Error::other("Expected a regular direction file")); }
+    let next = advance(expected).ok_or_else(|| Error::other("Check the milestone order"))?;
+    let tmp = root.join(format!(".direction-{}.tmp", std::process::id()));
+    let mut file = fs::File::create_new(&tmp)?;
+    let result = (|| {
+        file.set_permissions(meta.permissions())?;
+        file.write_all(next.as_bytes())?;
+        file.sync_all()?;
+        if fs::read_to_string(&path)? != expected { return Err(Error::other("Roadmap changed. Review again.")); }
+        fs::rename(&tmp, path)
+    })();
+    if result.is_err() { let _ = fs::remove_file(tmp); }
+    result
+}
+
+#[test]
+fn strict_transition_preserves_document_bytes_and_rejects_stale_cards() {
+    let doc = "## Milestones\r\n### Milestone 1 (CURRENT): CURRENT\r\n### Milestone 2 (UPCOMING): B\n## Other\n(CURRENT)";
+    let next = advance(doc).unwrap();
+    assert_eq!(next, doc.replacen("CURRENT","DONE",1).replacen("UPCOMING","CURRENT",1));
+    assert!(advance(&advance(&next).unwrap()).is_none());
+    for invalid in [doc.replace("UPCOMING","CURRENT"), doc.replace("2 ", "1 "), doc.replace("UPCOMING","BAD")] {
+        assert!(advance(&invalid).is_none());
+    }
+    let root = std::env::temp_dir().join(format!("advance-{}",std::process::id()));
+    std::fs::create_dir_all(&root).unwrap();
+    let path = root.join("PROJECT_DIRECTION.md");
+    std::fs::write(&path,doc).unwrap();
+    persist_advance(&root,doc).unwrap();
+    assert!(persist_advance(&root,doc).is_err());
+    assert_eq!(std::fs::read_to_string(path).unwrap(),next);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
 /// Parse a direction document's text into a milestone roadmap.
 ///
 /// Tolerant by construction: text without a `## Milestones` section, headings
