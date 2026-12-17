@@ -1,7 +1,8 @@
 //! The HTML the window's web view pane renders: one transcript document in which
 //! assistant text is parsed as markdown, a replaced file's diff is rendered as a tinted
 //! single-column review block, every Decision Card the agent asked the operator to answer
-//! carries its own buttons, and every other row is escaped plain text.
+//! carries its own buttons, tool rows are collapsible cards, and every other row is escaped
+//! plain text.
 //!
 //! A card's buttons post their choice to the window through the `decision` script-message
 //! handler, which answers the agent; once answered, the card shows the choice instead of
@@ -51,9 +52,10 @@ const DOCUMENT_TAIL: &str = concat!(
     "}\n",
     "window.scrollTo(0, document.body.scrollHeight)\n",
     "</script>\n</body>\n</html>\n");
-/// The pane's stylesheet, in one dark palette: markdown elements get real typography, the
-/// non-assistant rows get a quiet monospace line each, and pre-wrapping keeps multi-line tool
-/// output readable without inserting `<br>` tags.
+/// The pane's stylesheet, in one dark palette: markdown elements get real typography, tool rows
+/// collapse into cards — a pip, name, and status header over a monospace body — and every other
+/// row gets a quiet line. Pre-wrapping keeps multi-line tool output readable without inserting
+/// `<br>` tags.
 ///
 /// Every surface here is dark, matching the dark AppKit appearance the window is launched in
 /// (`NSAppearanceNameDarkAqua`), so the pane and the native widgets around it agree on one
@@ -79,8 +81,25 @@ const STYLE: &str = concat!(
     ".card-answer{margin:0;color:#8b949e;font-size:12px;}",
     ".failure{color:#f85149;margin:2px 0;}",
     ".cancelled{color:#8b949e;margin:2px 0;}",
-    ".meta{color:#8b949e;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;",
-    "font-size:12px;white-space:pre-wrap;word-break:break-word;margin:2px 0;}",
+    // The tool card: a quiet header row — a status pip, the tool name, the status word — over a
+    // bordered monospace body, collapsed by default through the pane's own <details> state. The
+    // chevron is a ::before that rotates once the card opens, like the Pi-Max timeline's tool rows.
+    ".tool-card{margin:2px 0 6px;}",
+    ".tool-card>summary{display:flex;align-items:center;gap:6px;cursor:pointer;list-style:none;padding:2px 0;}",
+    ".tool-card>summary::-webkit-details-marker{display:none;}",
+    ".tool-card>summary::before{content:\"▸\";display:inline-block;width:12px;flex-shrink:0;",
+        "color:#8b949e;transition:transform 0.15s ease-out;}",
+    ".tool-card[open]>summary::before{transform:rotate(90deg);}",
+    ".tool-card-pip{width:6px;height:6px;border-radius:50%;flex-shrink:0;}",
+    ".tool-card-pip--running{background:#539bf5;animation:tool-pip-pulse 1.4s ease-in-out infinite;}",
+    ".tool-card-pip--done{background:#3fb950;}",
+    "@keyframes tool-pip-pulse{0%,100%{opacity:1;}50%{opacity:0.3;}}",
+    ".tool-card-name{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:#9aa3af;}",
+    ".tool-card-status{color:#8b949e;font-size:12px;flex-shrink:0;}",
+    ".tool-card-body{margin:4px 0 0;border:1px solid #2b3038;border-radius:6px;background:#1b1f26;",
+        "max-height:400px;overflow-y:auto;}",
+    ".tool-card-pre{margin:0;padding:8px 12px;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;",
+        "font-size:12px;line-height:1.5;white-space:pre-wrap;word-break:break-word;color:#d7dce3;}",
     ".assistant{margin:6px 0 10px;}",
     ".assistant h1,.assistant h2,.assistant h3{margin:10px 0 6px;line-height:1.25;}",
     ".assistant h1{font-size:19px;}.assistant h2{font-size:16px;}.assistant h3{font-size:14px;}",
@@ -150,18 +169,15 @@ fn row_kind(row: &Row) -> &'static str {
     }
 }
 
-/// One transcript row as HTML: assistant text parsed as markdown, everything else
-/// escaped as plain text in its own styled block.
+/// One transcript row as HTML: assistant text parsed as markdown, tool rows as collapsible
+/// cards, and everything else escaped as plain text in its own styled block.
 pub fn row_html(row: &Row) -> String {
     match row {
         Row::Assistant(markdown) => format!("<section class=\"assistant\">{}</section>", assistant_html(markdown)),
         Row::Prompt(prompt) => format!("<p class=\"prompt\">» {}</p>", escaped(prompt)),
-        Row::ToolCall { name, input } => {
-            format!("<p class=\"meta\">tool_call {} {}</p>", escaped(name), escaped(input))
-        }
-        Row::ToolResult { name, output } => {
-            format!("<p class=\"meta\">tool_result {} {}</p>", escaped(name), escaped(output))
-        }
+        // A call is in flight until its result row arrives below it; the result reports done.
+        Row::ToolCall { name, input } => tool_card_html(name, "running", "tool-card-pip--running", input),
+        Row::ToolResult { name, output } => tool_card_html(name, "done", "tool-card-pip--done", output),
         Row::Diff { path, diff } => diff_html(path, diff),
         Row::Failure { error } => format!("<p class=\"failure\">turn_failed {}</p>", escaped(error)),
         Row::Cancelled => "<p class=\"cancelled\">turn_cancelled</p>".to_string(),
@@ -260,6 +276,21 @@ fn answer_label(decision: Decision) -> &'static str {
         Decision::Allow => "allowed",
         Decision::Deny => "denied",
     }
+}
+
+/// One tool row as a collapsible card: a header row carrying a status pip, the tool name, and
+/// the status word, over a body holding the call's input or the result's output.
+
+/// The body starts collapsed — the `<details>` element carries no `open` — and its collapse state
+/// is the pane's own DOM state: the append-only transcript never rewrites a tool row, so a
+/// repaint leaves the element alone and whatever the operator expanded stays expanded. The text
+/// is escaped, so tool input or output can never inject markup into the pane.
+fn tool_card_html(name: &str, status: &str, pip_class: &str, body: &str) -> String {
+    format!(
+        "<details class=\"tool-card\"><summary class=\"tool-card-header\"><span class=\"tool-card-pip {pip_class}\"></span><span class=\"tool-card-name\">{}</span><span class=\"tool-card-status\">{status}</span></summary><div class=\"tool-card-body\"><pre class=\"tool-card-pre\">{}</pre></div></details>",
+        escaped(name),
+        escaped(body)
+    )
 }
 
 /// Assistant text as an HTML fragment: markdown headings, emphasis, lists, inline
@@ -662,10 +693,101 @@ mod tests {
                 assert!(replacements.is_empty(), "nothing already painted changed: {replacements:?}");
                 assert_eq!(appends.len(), 1, "exactly the new row is appended: {appends:?}");
                 assert_eq!(appends[0].id, "r3-tool-result", "the appended row is the tool result: {appends:?}");
-                assert!(appends[0].html.contains("tool_result read"), "the row carries its text: {}", appends[0].html);
+                assert!(appends[0].html.contains("tool-card"), "the appended row is a tool card: {}", appends[0].html);
+                assert!(appends[0].html.contains(">done<"), "the result card reports its status: {}", appends[0].html);
             }
             Update::Load(_) => panic!("a transcript that only grew patches, never reloads"),
         }
+    }
+
+    /// The fixture turn's tool pair: the `read` call the agent asked for, then what the tool
+    /// returned — the same rows `fixtures/read_turn` records.
+    fn tool_pair_rows() -> Vec<Row> {
+        vec![
+            Row::ToolCall { name: "read".to_string(), input: r#"{"path":"verification-input.txt"}"#.to_string() },
+            Row::ToolResult {
+                name: "read".to_string(),
+                output: "pi verification fixture\nline two: the harness reads then writes\n".to_string(),
+            },
+        ]
+    }
+
+    #[test]
+    fn a_tool_call_renders_a_collapsed_card_naming_its_tool_and_status() {
+        let rows = tool_pair_rows();
+        let document = transcript_html(&rows);
+
+        assert!(document.contains("<details class=\"tool-card\">"), "the call should be a collapsible card: {document}");
+        assert!(!document.contains("<details class=\"tool-card\" open"), "a card starts collapsed: {document}");
+        assert_eq!(
+            row_html(&rows[0]),
+            "<details class=\"tool-card\"><summary class=\"tool-card-header\"><span class=\"tool-card-pip tool-card-pip--running\"></span><span class=\"tool-card-name\">read</span><span class=\"tool-card-status\">running</span></summary><div class=\"tool-card-body\"><pre class=\"tool-card-pre\">{&quot;path&quot;:&quot;verification-input.txt&quot;}</pre></div></details>"
+        );
+        assert!(document.contains("<span class=\"tool-card-name\">read</span>"), "the header must name the tool: {document}");
+        assert!(document.contains("<span class=\"tool-card-status\">running</span>"), "the header must show the status: {document}");
+        assert!(document.contains("&quot;verification-input.txt&quot;"), "the collapsed body must carry the escaped input: {document}");
+    }
+
+    #[test]
+    fn a_tool_result_renders_its_output_in_a_collapsed_done_card() {
+        let rows = tool_pair_rows();
+        let document = transcript_html(&rows);
+
+        assert!(document.contains("<details class=\"tool-card\">"), "the result is a card too: {document}");
+        assert!(!document.contains("<details class=\"tool-card\" open"), "a card starts collapsed: {document}");
+        assert!(document.contains("tool-card-pip--done"), "the done status carries its own pip: {document}");
+        assert!(document.contains("<span class=\"tool-card-status\">done</span>"), "the header must report done: {document}");
+        assert!(document.contains("harness reads then writes"), "the collapsed body must carry the output: {document}");
+    }
+
+    #[test]
+    fn an_expanded_tool_card_survives_a_repaint_that_touches_other_rows() {
+        let mut transcript = Transcript::default();
+        transcript.apply(&Event::TurnStarted { turn_id: 1, prompt: "read the file".to_string() });
+        transcript.apply(&Event::ToolCall {
+            turn_id: 1,
+            call_id: "call_read_1".to_string(),
+            name: "read".to_string(),
+            input: r#"{"path":"verification-input.txt"}"#.to_string(),
+        });
+        transcript.apply(&Event::ToolResult {
+            turn_id: 1,
+            call_id: "call_read_1".to_string(),
+            name: "read".to_string(),
+            output: "the fixture".to_string(),
+        });
+
+        let mut painted = Painted::default();
+        assert!(matches!(update(&mut painted, transcript.rows()), Update::Load(_)));
+
+        // The operator expanded a card in the pane: the <details> element holds the open state.
+        // The next assistant message streams into its own new row, and the repaint must name
+        // only that row — the tool cards' elements are never replaced, so their open state
+        // survives the repaint.
+        transcript.apply(&Event::AssistantDelta { turn_id: 2, text: "done".to_string() });
+
+        match update(&mut painted, transcript.rows()) {
+            Update::Patch { appends, replacements } => {
+                assert!(replacements.is_empty(), "nothing already painted changed: {replacements:?}");
+                assert_eq!(appends.len(), 1, "only the assistant row arrived: {appends:?}");
+                assert_eq!(appends[0].id, "r3-assistant", "the appended row is the streaming one: {appends:?}");
+                assert!(
+                    !replacements.iter().any(|delta| delta.id == "r1-tool-call"),
+                    "the expanded call card must not be repainted: {replacements:?}"
+                );
+                assert!(
+                    !replacements.iter().any(|delta| delta.id == "r2-tool-result"),
+                    "the expanded result card must not be repainted: {replacements:?}"
+                );
+            }
+            Update::Load(_) => panic!("a transcript that grew patches, never reloads"),
+        }
+
+        // Painting the same transcript again asks the pane for nothing at all.
+        assert_eq!(
+            update(&mut painted, transcript.rows()),
+            Update::Patch { appends: Vec::new(), replacements: Vec::new() }
+        );
     }
 
     #[test]

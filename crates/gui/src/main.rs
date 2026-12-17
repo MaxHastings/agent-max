@@ -33,6 +33,10 @@
 //! current child down, respawns it with that directory as its working directory, and clears the
 //! transcript, the thread sidebar, and the direction and provider-settings fields, so the window
 //! shows what that workspace holds rather than what the last one did.
+//! The provider settings live behind Settings…: a button beside Save direction opens a modal
+//! window holding this workspace's endpoint and model, and its Save sends the very same
+//! `set_settings` request the agent writes into `.pi/settings.json`, while Cancel leaves both
+//! alone. Nothing provider-shaped sits inline in the main window any more.
 //! The whole window is dark: the app's appearance is forced to `NSAppearanceNameDarkAqua` at
 //! launch, and `markdown` and `terminal` paint their panes in the same dark palette, so the native
 //! chrome, the transcript, and the terminal read as one surface on a light-mode Mac too.
@@ -53,7 +57,8 @@ use objc2::{define_class, msg_send, sel, DefinedClass, MainThreadOnly};
 use objc2_app_kit::{
     NSAppearance, NSApplication, NSApplicationActivationPolicy, NSApplicationDelegate,
     NSAppearanceNameDarkAqua, NSAutoresizingMaskOptions, NSBackingStoreType, NSButton,
-    NSModalResponse, NSModalResponseOK, NSOpenPanel, NSTextField, NSWindow, NSWindowDelegate,
+    NSModalResponse, NSModalResponseCancel, NSModalResponseOK, NSOpenPanel, NSTextField, NSWindow,
+    NSWindowDelegate,
     NSWindowStyleMask,
 };
 use objc2_web_kit::{
@@ -143,10 +148,14 @@ struct DelegateIvars {
     terminal_field: OnceCell<Retained<NSTextField>>,
     /// The direction field: the text the Save button persists as the workspace direction.
     direction_field: OnceCell<Retained<NSTextField>>,
-    /// The base-URL field: the endpoint the Save settings button persists for this workspace.
-    base_url_field: OnceCell<Retained<NSTextField>>,
-    /// The model field: the model name the Save settings button persists for this workspace.
-    model_field: OnceCell<Retained<NSTextField>>,
+    /// The provider-settings modal: the window `Settings…` runs modally, holding this
+    /// workspace's endpoint and model. Built once at launch and kept out of the main window's
+    /// content view, so the inline provider-settings row is gone and only the way in is on screen.
+    settings_window: OnceCell<Retained<NSWindow>>,
+    /// The modal's base-URL field: the endpoint its Save button persists for this workspace.
+    settings_base_url_field: OnceCell<Retained<NSTextField>>,
+    /// The modal's model field: the model name its Save button persists for this workspace.
+    settings_model_field: OnceCell<Retained<NSTextField>>,
     cancel_button: OnceCell<Retained<NSButton>>,
     /// The thread sidebar's buttons, one per session directory, repainted whenever
     /// the session list changes: a new session is minted or one is re-opened.
@@ -425,21 +434,60 @@ define_class!(
             render(self);
         }
 
-        /// The Save settings button fired: persist the base-URL and model fields as this
-        /// workspace's provider. The agent writes `.pi/settings.json`, resolves them again, and
-        /// reports what it settled on as `config`, which lands on the transcript's provider row;
-        /// every later turn drives those settings. A field left blank is left to the environment.
-        // SAFETY: The signature is correct.
+        /// The Settings… button fired: open the provider-settings modal.
+        //
+        // The modal runs on the main thread's modal loop, so the operator answers it before
+        // anything else happens: Save persists the pair and ends the session with OK, Cancel ends
+        // it with Cancel and leaves both settings as they were.
+        // SAFETY: The delegate implements `openSettings:`.
+        #[unsafe(method(openSettings:))]
+        fn open_settings(&self, _sender: &AnyObject) {
+            let ivars = self.ivars();
+            let Some(window) = ivars.settings_window.get() else {
+                return;
+            };
+
+            // The modal loop runs here: this returns only once the operator answered it.
+            let response: NSModalResponse = NSApplication::sharedApplication(self.mtm()).runModalForWindow(window);
+
+            // A saved pair comes back from the agent as `config`, which repaints the provider row;
+            // a cancelled one changes nothing, so the status line says so rather than leaving the
+            // operator wondering whether the modal did anything.
+            if response == NSModalResponseCancel {
+                ivars.state.borrow_mut().status = Some("provider settings unchanged".to_string());
+            }
+            render(self);
+        }
+
+        /// The Cancel button in the provider-settings modal: close it without saving.
+        // SAFETY: The delegate implements `cancelSettings:`.
+        #[unsafe(method(cancelSettings:))]
+        fn cancel_settings(&self, _sender: &AnyObject) {
+            close_modal(self, NSModalResponseCancel);
+        }
+
+        /// The Save button in the provider-settings modal: persist its base-URL and model fields
+        /// as this workspace's provider, then close the modal.
+        //
+        // The agent writes `.pi/settings.json`, resolves them again, and reports what it settled
+        // on as `config`, which lands on the transcript's provider row; every later turn drives
+        // those settings. A field left blank is left to the environment, so this sends exactly the
+        // `set_settings` request the inline row used to send.
+        // SAFETY: The delegate implements `saveSettings:`.
         #[unsafe(method(saveSettings:))]
         fn save_settings(&self, _sender: &AnyObject) {
             let ivars = self.ivars();
-            let (Some(base_url_field), Some(model_field)) = (ivars.base_url_field.get(), ivars.model_field.get()) else {
+            let (Some(base_url_field), Some(model_field)) = (
+                ivars.settings_base_url_field.get(),
+                ivars.settings_model_field.get(),
+            ) else {
                 return;
             };
 
             let base_url = base_url_field.stringValue().to_string().trim().to_string();
             let model = model_field.stringValue().to_string().trim().to_string();
             if base_url.is_empty() && model.is_empty() {
+                // Nothing to send: the modal stays open so the operator can still fill a field.
                 ivars.state.borrow_mut().status = Some("no provider settings to save".to_string());
                 render(self);
                 return;
@@ -451,6 +499,9 @@ define_class!(
                 None => state.status = Some("the agent process is not running".to_string()),
             }
             drop(state);
+
+            // The pair is on its way to the agent: the modal's question is answered.
+            close_modal(self, NSModalResponseOK);
             render(self);
         }
 
@@ -759,7 +810,8 @@ fn build_window(delegate: &AppDelegate) {
         );
     };
     // Shortened on the left for the thread sidebar, and below by the terminal pane and the
-    // terminal, direction, and provider-settings rows, so nothing overlaps.
+    // terminal and direction rows, so nothing overlaps: the provider settings moved into the
+    // modal `Settings…` opens, leaving this column with room to spare below the direction row.
     // SAFETY: The signature of `WKWebView`'s designated initializer is correct.
     let transcript_view = unsafe {
         WKWebView::initWithFrame_configuration(
@@ -988,41 +1040,25 @@ fn build_window(delegate: &AppDelegate) {
     save_direction_button.setFrame(NSRect::new(NSPoint::new(640.0, 72.0), NSSize::new(108.0, 28.0)));
     content.addSubview(&save_direction_button);
 
-    // The provider-settings row: this workspace's endpoint and model, edited here and saved
-    // above the direction row. Save fires `saveSettings:`, which sends `set_settings`; the agent
-    // answers with `config`, which repaints the transcript's provider row.
-    let base_url_field = NSTextField::new(mtm);
-    base_url_field.setEditable(true);
-    base_url_field.setBezeled(true);
-    base_url_field.setBordered(true);
-    base_url_field.setDrawsBackground(true);
-    base_url_field.setPlaceholderString(Some(ns_string!("Provider base URL (saved to .pi/settings.json)")));
-    base_url_field.setFrame(NSRect::new(NSPoint::new(12.0, 106.0), NSSize::new(300.0, 24.0)));
-    base_url_field.setAutoresizingMask(NSAutoresizingMaskOptions::ViewWidthSizable);
-    content.addSubview(&base_url_field);
-
-    let model_field = NSTextField::new(mtm);
-    model_field.setEditable(true);
-    model_field.setBezeled(true);
-    model_field.setBordered(true);
-    model_field.setDrawsBackground(true);
-    model_field.setPlaceholderString(Some(ns_string!("Model")));
-    model_field.setFrame(NSRect::new(NSPoint::new(320.0, 106.0), NSSize::new(304.0, 24.0)));
-    model_field.setAutoresizingMask(NSAutoresizingMaskOptions::ViewWidthSizable);
-    content.addSubview(&model_field);
-
-    // The Save settings button: both fields go to the agent in one `set_settings` request.
-    // SAFETY: The delegate implements `saveSettings:`.
-    let save_settings_button = unsafe {
+    // The Settings… button, above the Save direction button: the provider settings are no longer
+    // edited inline here, so the window carries the way in rather than the endpoint and model.
+    // Firing it runs `openSettings:`, which shows the modal window and blocks on the operator.
+    // SAFETY: The delegate implements `openSettings:`.
+    let settings_button = unsafe {
         NSButton::buttonWithTitle_target_action(
-            ns_string!("Save settings"),
+            ns_string!("Settings…"),
             Some(target),
-            Some(sel!(saveSettings:)),
+            Some(sel!(openSettings:)),
             mtm,
         )
     };
-    save_settings_button.setFrame(NSRect::new(NSPoint::new(640.0, 104.0), NSSize::new(108.0, 28.0)));
-    content.addSubview(&save_settings_button);
+    settings_button.setFrame(NSRect::new(NSPoint::new(640.0, 104.0), NSSize::new(108.0, 28.0)));
+    content.addSubview(&settings_button);
+
+    // The provider-settings modal: built here but never added to this window's content view, so
+    // it stays offscreen until `Settings…` runs it modally.
+    let settings_window = build_settings_window(delegate);
+    ivars.settings_window.set(settings_window).expect("the settings window is stored once");
     // Keep the window alive and let closing it quit the app.
     window.setDelegate(Some(ProtocolObject::from_ref(delegate)));
     window.makeKeyAndOrderFront(None);
@@ -1033,8 +1069,6 @@ fn build_window(delegate: &AppDelegate) {
     ivars.prompt_field.set(prompt_field).expect("the prompt field is stored once");
     ivars.terminal_field.set(terminal_field).expect("the terminal field is stored once");
     ivars.direction_field.set(direction_field).expect("the direction field is stored once");
-    ivars.base_url_field.set(base_url_field).expect("the base URL field is stored once");
-    ivars.model_field.set(model_field).expect("the model field is stored once");
     ivars.cancel_button.set(cancel_button).expect("the cancel button is stored once");
 
     let app = NSApplication::sharedApplication(mtm);
@@ -1042,6 +1076,101 @@ fn build_window(delegate: &AppDelegate) {
     // Activating is required when launching unbundled (as is done with Cargo).
     #[allow(deprecated)]
     app.activateIgnoringOtherApps(true);
+}
+
+/// Build the provider-settings modal: a titled window holding this workspace's endpoint and
+/// model, with Cancel and Save beside it. Nothing is added to it here — `Settings…` runs it
+/// modally with `runModalForWindow:`, and its buttons close the modal session.
+///
+/// The window is an `NSWindow` rather than an `NSPanel` because the AppKit bindings expose only
+/// `NSPanel`'s own methods: `setTitle`, `contentView`, and `center` would all have to go through
+/// `msg_send!`. `runModalForWindow:` takes an `NSWindow`, so the modal is the same window class
+/// the main window already is, and every call stays typed.
+fn build_settings_window(delegate: &AppDelegate) -> Retained<NSWindow> {
+    let mtm = delegate.mtm();
+    let ivars = delegate.ivars();
+
+    // SAFETY: The signature of `NSWindow`'s designated initializer is correct.
+    let window = unsafe {
+        NSWindow::initWithContentRect_styleMask_backing_defer(
+            NSWindow::alloc(mtm),
+            NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(420.0, 112.0)),
+            // Titled only: the modal is answered by its own Save and Cancel buttons, so there is
+            // nothing to close, minimise, or resize around them.
+            NSWindowStyleMask::Titled,
+            NSBackingStoreType::Buffered,
+            false,
+        )
+    };
+    // SAFETY: The window is kept alive by the delegate, not by an autoclose.
+    unsafe { window.setReleasedWhenClosed(false) };
+    window.setTitle(ns_string!("Provider settings"));
+    window.center();
+
+    let content = window.contentView().expect("the settings window must have content view");
+    let target: &AnyObject = delegate;
+
+    // The endpoint, saved to `.pi/settings.json` alongside the model.
+    let base_url_field = NSTextField::new(mtm);
+    base_url_field.setEditable(true);
+    base_url_field.setBezeled(true);
+    base_url_field.setBordered(true);
+    base_url_field.setDrawsBackground(true);
+    base_url_field.setPlaceholderString(Some(ns_string!("Provider base URL (saved to .pi/settings.json)")));
+    base_url_field.setFrame(NSRect::new(NSPoint::new(16.0, 76.0), NSSize::new(388.0, 24.0)));
+    content.addSubview(&base_url_field);
+
+    // The model, under the endpoint.
+    let model_field = NSTextField::new(mtm);
+    model_field.setEditable(true);
+    model_field.setBezeled(true);
+    model_field.setBordered(true);
+    model_field.setDrawsBackground(true);
+    model_field.setPlaceholderString(Some(ns_string!("Model")));
+    model_field.setFrame(NSRect::new(NSPoint::new(16.0, 44.0), NSSize::new(388.0, 24.0)));
+    content.addSubview(&model_field);
+
+    // Cancel: the modal closes and neither setting is touched.
+    // SAFETY: The delegate implements `cancelSettings:`.
+    let cancel_button = unsafe {
+        NSButton::buttonWithTitle_target_action(
+            ns_string!("Cancel"),
+            Some(target),
+            Some(sel!(cancelSettings:)),
+            mtm,
+        )
+    };
+    cancel_button.setFrame(NSRect::new(NSPoint::new(152.0, 8.0), NSSize::new(120.0, 28.0)));
+    content.addSubview(&cancel_button);
+
+    // Save: both fields go to the agent in one `set_settings` request, exactly as the inline row
+    // sent them, and the modal closes with the operator's answer.
+    // SAFETY: The delegate implements `saveSettings:`.
+    let save_button = unsafe {
+        NSButton::buttonWithTitle_target_action(
+            ns_string!("Save"),
+            Some(target),
+            Some(sel!(saveSettings:)),
+            mtm,
+        )
+    };
+    save_button.setFrame(NSRect::new(NSPoint::new(284.0, 8.0), NSSize::new(120.0, 28.0)));
+    content.addSubview(&save_button);
+
+    // The fields belong to the modal, and a workspace switch clears them like it clears the
+    // direction and the half-typed shell line.
+    ivars.settings_base_url_field.set(base_url_field).expect("the modal's base URL field is stored once");
+    ivars.settings_model_field.set(model_field).expect("the modal's model field is stored once");
+
+    window
+}
+
+/// End the modal session `Settings…` started, with the operator's answer.
+fn close_modal(delegate: &AppDelegate, response: NSModalResponse) {
+    let app = NSApplication::sharedApplication(delegate.mtm());
+    // SAFETY: The signature of `stopModalWithCode:` is correct, and `NSModalResponse` is the
+    // integer code that ends the modal session `runModalForWindow:` is running.
+    app.stopModalWithCode(response);
 }
 
 /// Repaint the transcript from the most recent session's recorded events in the workspace
@@ -1195,8 +1324,8 @@ fn switch_workspace(delegate: &AppDelegate, root: &Path) {
     // workspace that just went away: cleared here so none of them lands in the new one.
     for field in [
         ivars.direction_field.get(),
-        ivars.base_url_field.get(),
-        ivars.model_field.get(),
+        ivars.settings_base_url_field.get(),
+        ivars.settings_model_field.get(),
         ivars.terminal_field.get(),
     ] {
         if let Some(field) = field {
