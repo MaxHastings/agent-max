@@ -9,9 +9,6 @@ use crate::llm::{Provider, StreamChunk, ToolCall};
 use crate::tools::{is_destructive, ToolOutcome, ToolRegistry};
 use protocol::{Event, PlanStep};
 
-/// Safety ceiling on tool-call rounds in one turn (effectively unlimited; Stop/Cancel ends any run immediately).
-const MAX_TOOL_ROUNDS: usize = 10_000;
-
 /// What the model is told when the operator denies a destructive tool call.
 const DENIED_OUTPUT: &str = "denied by user";
 
@@ -36,51 +33,28 @@ const DENIED_OUTPUT: &str = "denied by user";
 /// `byte_budget` bounds what each completion is shown: the messages handed to the provider are
 /// windowed to that many serialized bytes ([`crate::context::window_for`]), while `messages`
 /// itself — the session history the log records — keeps every turn the window drops.
+pub struct Turn<'a> {
+    pub turn_id: u64,
+    pub prompt: &'a str,
+    pub images: &'a [String],
+    pub messages: &'a mut Vec<Value>,
+    pub byte_budget: usize,
+    pub client: &'a dyn Provider,
+    pub tools: &'a ToolRegistry,
+    pub cancel: &'a CancelFlag,
+    pub read_only: bool,
+    pub approved: bool,
+}
+
 pub fn run_turn(
-    turn_id: u64,
-    prompt: &str,
-    messages: &mut Vec<Value>,
-    byte_budget: usize,
-    client: &dyn Provider,
-    tools: &ToolRegistry,
-    cancel: &CancelFlag,
+    turn: Turn<'_>,
     emit: &mut dyn FnMut(Event),
     decide: &mut dyn FnMut(&str) -> bool,
 ) -> Result<(), HttpError> {
-    run_turn_with_mode(turn_id, prompt, messages, byte_budget, client, tools, cancel, false, emit, decide)
-}
-
-/// Run one turn, optionally enforcing `read_only` tool mode (strips `write`/`edit`/`exec`
-/// from the schema and blocks any hallucinated destructive call without prompting).
-pub fn run_turn_with_mode(
-    turn_id: u64,
-    prompt: &str,
-    messages: &mut Vec<Value>,
-    byte_budget: usize,
-    client: &dyn Provider,
-    tools: &ToolRegistry,
-    cancel: &CancelFlag,
-    read_only: bool,
-    emit: &mut dyn FnMut(Event),
-    decide: &mut dyn FnMut(&str) -> bool,
-) -> Result<(), HttpError> {
-    run_turn_full(turn_id, prompt, &[], messages, byte_budget, client, tools, cancel, read_only, emit, decide)
-}
-
-/// Run one turn with optional image attachments (base64 data URLs) and `read_only` mode.
-pub fn run_turn_full(
-    turn_id: u64,
-    prompt: &str,
-    images: &[String],
-    messages: &mut Vec<Value>,
-    byte_budget: usize,
-    client: &dyn Provider,
-    tools: &ToolRegistry,
-    cancel: &CancelFlag,
-    read_only: bool,
-    emit: &mut dyn FnMut(Event),
-    decide: &mut dyn FnMut(&str) -> bool,
-) -> Result<(), HttpError> {
+    let Turn { turn_id, prompt, images, messages, byte_budget, client, tools, cancel, read_only, approved } = turn;
+    // Snapshot the gate before any model edits to the direction file.
+    let verify = approved.then(crate::direction::verify_command).flatten();
+    let mut attempt = 0;
     emit(Event::TurnStarted { turn_id, prompt: prompt.to_string() });
     // Every turn carries the workspace's current direction: seed the system prompt
     // when the history has none, and refresh it otherwise so a changed or resumed
@@ -106,7 +80,7 @@ pub fn run_turn_full(
     // Files this turn changed with successful `write`/`edit` calls, reported as
     // `FilesChanged` when the turn completes.
     let mut changed_files: Vec<String> = Vec::new();
-    for _round in 1..=MAX_TOOL_ROUNDS {
+    loop {
         let specs = tools.specs_for(read_only);
         // The provider only reads a window of the history: whole oldest turns fall away
         // until the serialized messages fit the budget. The history itself stays whole.
@@ -131,6 +105,28 @@ pub fn run_turn_full(
         if completion.tool_calls.is_empty() {
             if !completion.content.is_empty() {
                 messages.push(json!({ "role": "assistant", "content": completion.content }));
+            }
+            if let Some(command) = &verify {
+                attempt += 1;
+                let call_id = format!("verify-{turn_id}-{attempt}");
+                emit(Event::ToolCall {
+                    turn_id, call_id: call_id.clone(), name: "verify".into(), input: command.clone(),
+                });
+                let (passed, output) = tools.run_command(command, cancel)
+                    .unwrap_or_else(|err| (false, err));
+                emit(Event::ToolResult {
+                    turn_id, call_id, name: "verify".into(), output: output.clone(),
+                });
+                if cancel.load(Ordering::SeqCst) {
+                    return Err(HttpError::Cancelled);
+                }
+                if !passed {
+                    messages.push(json!({
+                        "role": "user",
+                        "content": format!("Verification failed: {command}\n{output}\nFix the cause. The harness will rerun verification before committing.")
+                    }));
+                    continue;
+                }
             }
             if !changed_files.is_empty() {
                 emit(Event::FilesChanged { turn_id, files: changed_files.clone() });
@@ -254,11 +250,6 @@ pub fn run_turn_full(
         }
     }
 
-    eprintln!("agent-core: turn {turn_id} hit the {MAX_TOOL_ROUNDS}-round tool limit");
-    if !changed_files.is_empty() {
-        emit(Event::FilesChanged { turn_id, files: changed_files.clone() });
-    }
-    Err(HttpError::TurnLimit(MAX_TOOL_ROUNDS))
 }
 
 /// Stop a turn whose cancel flag has been raised: the step the loop was about to take

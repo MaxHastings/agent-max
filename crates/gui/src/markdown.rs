@@ -298,7 +298,7 @@ fn answer_label(decision: Decision) -> &'static str {
 
 /// One tool row as a collapsible card: a header row carrying a status pip, the tool name, and
 /// the status word, over a body holding the call's input or the result's output.
-
+///
 /// The body starts collapsed — the `<details>` element carries no `open` — and its collapse state
 /// is the pane's own DOM state: the append-only transcript never rewrites a tool row, so a
 /// repaint leaves the element alone and whatever the operator expanded stays expanded. The text

@@ -46,7 +46,7 @@ impl Worktree {
     /// addition. Returns `Err` with the reason when git is missing, fails, or overruns
     /// [`GIT_TIMEOUT`] — it never hangs.
     pub fn changes(root: &Path) -> Result<Vec<WorktreeFileChange>, String> {
-        let porcelain = run_git(root, &["status", "--porcelain=v1", "-z", "-uall"])?;
+        let porcelain = run_git(root, &["status", "--porcelain=v1", "-z", "-uall", "--", ".", ":(exclude).pi"])?;
         let entries = parse_porcelain(&porcelain);
         let has_head = run_git(root, &["rev-parse", "--verify", "HEAD"]).is_ok();
 
@@ -101,7 +101,7 @@ impl Worktree {
 
     /// Stage all working-tree changes.
     pub fn stage_all(root: &Path) -> Result<(), String> {
-        run_git(root, &["add", "-A"])?;
+        run_git(root, &["add", "-A", "--", ".", ":(exclude).pi"])?;
         Ok(())
     }
 
@@ -163,12 +163,12 @@ impl Worktree {
             }
         }
 
-        let status = run_git(root, &["status", "--porcelain=v1", "-z"])?;
+        let status = run_git(root, &["status", "--porcelain=v1", "-z", "--", ".", ":(exclude).pi"])?;
         if status.is_empty() {
             return Ok(None);
         }
 
-        run_git(root, &["add", "-A"])?;
+        run_git(root, &["add", "-A", "--", ".", ":(exclude).pi"])?;
         run_git(root, &["commit", "-m", &subject])?;
         let hash_bytes = run_git(root, &["rev-parse", "--short", "HEAD"])?;
         let hash = String::from_utf8_lossy(&hash_bytes).trim().to_string();

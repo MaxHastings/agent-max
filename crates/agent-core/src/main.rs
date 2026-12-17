@@ -143,6 +143,7 @@ fn main() {
                 continue;
             }
         };
+        let autonomous = matches!(request, Request::RunApprovedTask { .. });
         match request {
             Request::Shutdown => {
                 let _ = stdout.flush();
@@ -160,7 +161,7 @@ fn main() {
                 eprintln!("agent-core: approval for {call_id} arrived with nothing waiting");
             }
 
-            Request::AcceptProposal { title, description } => {
+            Request::AcceptProposal { title, description } | Request::RunApprovedTask { title, description } => {
                 // The accepted task runs in a fresh context: an empty message
                 // vector, so the turn sees only the system prompt and the task
                 // itself — never the session's conversation history. Its events
@@ -191,20 +192,18 @@ fn main() {
                 let prompt = format!("{title}: {description}");
                 let mut fresh_context: Vec<Value> = Vec::new();
                 let outcome = turn::run_turn(
-                    turn_id,
-                    &prompt,
-                    &mut fresh_context,
-                    byte_budget,
-                    &client,
-                    &tools,
-                    &cancel,
+                    turn::Turn {
+                        turn_id, prompt: &prompt, images: &[], messages: &mut fresh_context,
+                        byte_budget, client: &client, tools: &tools, cancel: &cancel,
+                        read_only: false, approved: true,
+                    },
                     &mut |event| {
+                        if autonomous && matches!(event, Event::ApprovalRequest { .. }) { return; }
                         if !write_event(&mut stdout, &mut event_log, &event) {
                             std::process::exit(1);
                         }
                     },
-                    // A destructive tool inside the task still waits for the GUI.
-                    &mut |call_id: &str| -> bool { await_approval(&answers, call_id) }
+                    &mut |call_id| autonomous || await_approval(&answers, call_id)
                 );
 
                 match outcome {
@@ -308,17 +307,20 @@ fn main() {
                 }
             }
 
-            Request::UpdatePreferences { api_key, auto_commit } => {
-                let base_url = settings.base_url().unwrap_or_default().to_string();
-                let model = settings.model().unwrap_or_default().to_string();
-                if let Err(err) = settings::save_all(&base_url, &model, api_key.as_deref(), auto_commit) {
-                    eprintln!("agent-core: failed to save preferences: {err}");
-                    continue;
+            Request::GetPreferences | Request::UpdatePreferences { .. } => {
+                if let Request::UpdatePreferences { api_key, auto_commit, verify_command } = request {
+                    let base_url = settings.base_url().unwrap_or_default().to_string();
+                    let model = settings.model().unwrap_or_default().to_string();
+                    if let Err(err) = settings::save_all(&base_url, &model, api_key.as_deref(), auto_commit, verify_command.as_deref()) {
+                        eprintln!("agent-core: failed to save preferences: {err}");
+                        continue;
+                    }
+                    settings = settings::Settings::load();
                 }
-                settings = settings::Settings::load();
                 if !write_live_event(
                     &mut stdout,
                     &Event::Preferences {
+                        verify_command: settings::workspace_field("verify_command").unwrap_or_default(),
                         has_api_key: settings.api_key().is_some(),
                         auto_commit: settings.auto_commit(),
                     },
@@ -529,15 +531,12 @@ fn main() {
                     history.clear();
                 }
 
-                let outcome = turn::run_turn_with_mode(
-                    turn_id,
-                    &prompt,
-                    &mut history,
-                    byte_budget,
-                    &client,
-                    &tools,
-                    &cancel,
-                    true,
+                let outcome = turn::run_turn(
+                    turn::Turn {
+                        turn_id, prompt: &prompt, images: &[], messages: &mut history,
+                        byte_budget, client: &client, tools: &tools, cancel: &cancel,
+                        read_only: true, approved: false,
+                    },
                     &mut |event| {
                         if !write_event(&mut stdout, &mut event_log, &event) {
                             std::process::exit(1);
@@ -558,82 +557,6 @@ fn main() {
                         }
                     }
                     Ok(()) => {}
-                }
-            }
-
-            Request::RunApprovedTask { title, description } => {
-                let turn_id = next_turn_id;
-                next_turn_id += 1;
-
-                let client = match ChatClient::from_settings(&settings) {
-                    Ok(client) => client,
-                    Err(err) => {
-                        eprintln!("agent-core: turn {turn_id} not started: {err}");
-                        if !write_event(
-                            &mut stdout,
-                            &mut event_log,
-                            &Event::TurnFailed { turn_id, error: err.to_string() },
-                        ) {
-                            std::process::exit(1);
-                        }
-                        continue;
-                    }
-                };
-                let tools = ToolRegistry::new();
-                cancel.store(false, Ordering::SeqCst);
-
-                let prompt = format!("{title}: {description}");
-                let mut fresh: Vec<Value> = Vec::new();
-                let outcome = turn::run_turn_with_mode(
-                    turn_id,
-                    &prompt,
-                    &mut fresh,
-                    byte_budget,
-                    &client,
-                    &tools,
-                    &cancel,
-                    false,
-                    &mut |event| {
-                        // Autonomous approved task: never stall on per-call approval popups.
-                        if matches!(event, Event::ApprovalRequest { .. }) {
-                            return;
-                        }
-                        if !write_event(&mut stdout, &mut event_log, &event) {
-                            std::process::exit(1);
-                        }
-                    },
-                    &mut |_| true,
-                );
-
-                match outcome {
-                    Err(HttpError::Cancelled) => {
-                        if !write_event(&mut stdout, &mut event_log, &Event::TurnCancelled { turn_id }) {
-                            std::process::exit(1);
-                        }
-                    }
-                    Err(err) => {
-                        if !write_event(&mut stdout, &mut event_log, &Event::TurnFailed { turn_id, error: err.to_string() }) {
-                            std::process::exit(1);
-                        }
-                    }
-                    Ok(()) => {
-                        if settings.auto_commit() {
-                            if let Ok(root) = std::env::current_dir() {
-                                if let Ok(Some((hash, subject))) = git::Worktree::commit_all(&root, &title) {
-                                    if !write_live_event(
-                                        &mut stdout,
-                                        &Event::CommitResult {
-                                            hash: Some(hash),
-                                            subject: Some(subject),
-                                            error: None,
-                                        },
-                                    ) {
-                                        std::process::exit(1);
-                                    }
-                                }
-                            }
-                        }
-                    }
                 }
             }
 
@@ -658,16 +581,12 @@ fn main() {
                 let tools = ToolRegistry::new();
                 cancel.store(false, Ordering::SeqCst);
 
-                let outcome = turn::run_turn_full(
-                    turn_id,
-                    &prompt,
-                    &images,
-                    &mut history,
-                    byte_budget,
-                    &client,
-                    &tools,
-                    &cancel,
-                    false,
+                let outcome = turn::run_turn(
+                    turn::Turn {
+                        turn_id, prompt: &prompt, images: &images, messages: &mut history,
+                        byte_budget, client: &client, tools: &tools, cancel: &cancel,
+                        read_only: false, approved: false,
+                    },
                     &mut |event| {
                         if !write_event(&mut stdout, &mut event_log, &event) {
                             std::process::exit(1);
@@ -717,13 +636,11 @@ fn main() {
                 cancel.store(false, Ordering::SeqCst);
 
                 let outcome = turn::run_turn(
-                    turn_id,
-                    &prompt,
-                    &mut history,
-                    byte_budget,
-                    &client,
-                    &tools,
-                    &cancel,
+                    turn::Turn {
+                        turn_id, prompt: &prompt, images: &[], messages: &mut history,
+                        byte_budget, client: &client, tools: &tools, cancel: &cancel,
+                        read_only: false, approved: false,
+                    },
                     &mut |event| {
                         if !write_event(&mut stdout, &mut event_log, &event) {
                             std::process::exit(1);

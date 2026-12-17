@@ -129,11 +129,16 @@ impl Agent {
         let _ = self.requests.send(Request::TerminalInput { text: text.to_string() });
     }
 
+    pub fn get_preferences(&self) {
+        let _ = self.requests.send(Request::GetPreferences);
+    }
+
     /// Update optional workspace preferences (API key and auto-commit toggle).
-    pub fn update_preferences(&self, api_key: Option<&str>, auto_commit: Option<bool>) {
+    pub fn update_preferences(&self, api_key: Option<&str>, auto_commit: Option<bool>, verify_command: Option<String>) {
         let _ = self.requests.send(Request::UpdatePreferences {
             api_key: api_key.map(str::to_string),
             auto_commit,
+            verify_command,
         });
     }
 

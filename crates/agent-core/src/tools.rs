@@ -255,7 +255,7 @@ impl ToolRegistry {
             }
             "exec" => {
                 let command = required_str(arguments, "command")?;
-                self.exec(&command, cancel).map(ToolOutcome::new)
+                self.run_command(&command, cancel).map(|(_, output)| ToolOutcome::new(clamp(&output)))
             }
             "update_plan" => {
                 let count = arguments
@@ -413,7 +413,7 @@ impl ToolRegistry {
         })
     }
 
-    fn exec(&self, command: &str, cancel: &CancelFlag) -> Result<String, String> {
+    pub fn run_command(&self, command: &str, cancel: &CancelFlag) -> Result<(bool, String), String> {
         if cancel.load(Ordering::SeqCst) {
             return Err("command cancelled".to_string());
         }
@@ -496,7 +496,7 @@ impl ToolRegistry {
             text.push_str("[stderr]\n");
             text.push_str(stderr.trim_end());
         }
-        Ok(clamp(&text))
+        Ok((status.success(), text))
     }
 
     /// Resolve a model-supplied path inside the workspace, refusing escapes.

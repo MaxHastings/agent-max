@@ -305,11 +305,11 @@ pub fn run_requests(workspace: &Path, base_url: &str, requests: &[Request]) -> (
 /// Spawn agent-core in `workspace`, feed `stdin_lines` to its stdin verbatim, close
 /// stdin, and collect the emitted events. Nothing is appended, so a test can leave
 /// out an approval answer or a shutdown and watch how the agent handles the gap.
-
+///
 /// `AGENT_BASE_URL` is set to `base_url` and `AGENT_MODEL`/`AGENT_API_KEY` to the harness
 /// values ([`ENV_MODEL`] and a fixed test key), so a test decides what the workspace's own
 /// `.pi/settings.json` has to win against.
-
+///
 /// The launch is held to [`RUN_BUDGET`]: a watchdog kills an agent still running past it, and
 /// the elapsed time is asserted, so a hung agent fails here instead of stalling the suite.
 pub fn run_stdin(workspace: &Path, base_url: &str, stdin_lines: &[String]) -> (Vec<Event>, Option<i32>, String) {

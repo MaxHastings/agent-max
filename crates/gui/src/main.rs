@@ -79,6 +79,7 @@ struct UiState {
     model: String,
     has_api_key: bool,
     auto_commit: bool,
+    verify_command: String,
     direction: String,
     status: Option<String>,
     terminal_status: String,
@@ -117,6 +118,7 @@ impl Default for UiState {
             model: String::new(),
             has_api_key: false,
             auto_commit: true,
+            verify_command: String::new(),
             direction: String::new(),
             status: None,
             terminal_status: "idle".to_string(),
@@ -364,6 +366,7 @@ fn start_agent(delegate: &AppDelegate) {
         let mut state = ivars.state.borrow_mut();
         match started {
             Ok(handle) => {
+                handle.get_preferences();
                 handle.list_changes();
                 state.agent = Some(handle);
                 state.updates = Some(rx);
@@ -588,7 +591,7 @@ fn handle_ui_message(delegate: &AppDelegate, msg: &Value) {
             }
             if let Some(handle) = state.agent.clone() {
                 handle.set_settings(&base_url, &model);
-                handle.update_preferences(api_key, auto_commit);
+                handle.update_preferences(api_key, auto_commit, msg["verify_command"].as_str().map(String::from));
                 state.status = Some("Settings saved.".to_string());
             }
         }
@@ -608,7 +611,7 @@ fn handle_ui_message(delegate: &AppDelegate, msg: &Value) {
                     let mut state = ivars.state.borrow_mut();
                     if let Some(handle) = state.agent.clone() {
                         handle.set_settings(&base_url, &model);
-                        handle.update_preferences(api_key.as_deref(), None);
+                        handle.update_preferences(api_key.as_deref(), None, None);
                         state.status = Some(format!("Switched preset: {name}"));
                     }
                 }
@@ -887,7 +890,8 @@ fn apply_update(delegate: &AppDelegate, update: agent::Update) {
                     state.base_url = base_url;
                     state.model = model;
                 }
-                Event::Preferences { has_api_key, auto_commit } => {
+                Event::Preferences { has_api_key, auto_commit, verify_command } => {
+                    state.verify_command = verify_command;
                     state.has_api_key = has_api_key;
                     state.auto_commit = auto_commit;
                 }
@@ -1210,6 +1214,7 @@ fn paint(delegate: &AppDelegate) {
             "model": state.model,
             "has_api_key": state.has_api_key,
             "auto_commit": state.auto_commit,
+            "verify_command": state.verify_command,
             "presets": presets,
             "direction": state.direction,
             "milestone_label": milestone_label,

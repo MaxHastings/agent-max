@@ -33,8 +33,6 @@ pub enum HttpError {
     /// The turn was cancelled while the response body was still streaming.
     Cancelled,
     Status { code: u16, body: String },
-    /// The turn hit the per-turn tool round ceiling without producing a final reply.
-    TurnLimit(usize),
 }
 
 impl std::fmt::Display for HttpError {
@@ -46,7 +44,6 @@ impl std::fmt::Display for HttpError {
             HttpError::Status { code, body } => {
                 write!(f, "endpoint returned status {code}: {body}")
             }
-            HttpError::TurnLimit(limit) => write!(f, "reached the {limit}-round tool limit"),
         }
     }
 }

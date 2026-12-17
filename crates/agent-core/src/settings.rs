@@ -106,7 +106,7 @@ fn path() -> Option<PathBuf> {
 /// carries — the API key above all — exactly as it was. A blank value is not a setting: the key is
 /// left out of the file, so the environment answers that field on the next resolve.
 pub fn save(base_url: &str, model: &str) -> std::io::Result<()> {
-    save_all(base_url, model, None, None)
+    save_all(base_url, model, None, None, None)
 }
 
 /// Persist workspace provider settings including optional `api_key` and `auto_commit`.
@@ -117,6 +117,7 @@ pub fn save_all(
     model: &str,
     api_key: Option<&str>,
     auto_commit: Option<bool>,
+    verify_command: Option<&str>,
 ) -> std::io::Result<()> {
     let path = path().ok_or_else(|| std::io::Error::other("no working directory"))?;
 
@@ -126,6 +127,7 @@ pub fn save_all(
     if let Some(key) = api_key.map(str::trim).filter(|k| !k.is_empty()) {
         settings.insert("api_key".to_string(), Value::String(key.to_string()));
     }
+    if verify_command.is_some() { set_field(&mut settings, "verify_command", verify_command); }
     if let Some(enabled) = auto_commit {
         settings.insert("auto_commit".to_string(), Value::Bool(enabled));
     }
@@ -304,4 +306,10 @@ mod tests {
 
     assert_eq!(serde_json::to_value(fields).unwrap().get("model"), None, "the saved model is gone");
 }
+}
+
+pub fn workspace_field(name: &str) -> Option<String> {
+    let fields = existing_object(&path()?);
+    let value = fields.get(name)?.as_str()?.trim();
+    (!value.is_empty()).then(|| value.to_string())
 }

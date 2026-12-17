@@ -63,6 +63,7 @@
       base_url: $("settings-base-url").value.trim(),
       model: $("settings-model").value.trim(),
       api_key: $("settings-api-key").value.trim(),
+      verify_command: $("settings-verify").value.trim(),
       auto_commit: $("settings-auto-commit").checked,
     });
     $("settings-api-key").value = "";
@@ -801,6 +802,7 @@
       $("config-pill").textContent = p.config_label || "Not configured";
       if ($("settings-modal").classList.contains("hidden")) {
         $("settings-base-url").value = p.base_url || "";
+        $("settings-verify").value = p.verify_command || "";
         $("settings-model").value = p.model || "";
         $("settings-auto-commit").checked = p.auto_commit !== false;
         $("settings-key-hint").textContent = p.has_api_key ? "(key saved)" : "(optional for local)";
