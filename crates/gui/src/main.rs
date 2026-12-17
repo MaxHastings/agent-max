@@ -1,292 +1,397 @@
-//! The windowed GUI: an iced transcript fed by the `agent-core` child process.
+//! The windowed GUI: a minimal AppKit window fed by the `agent-core` child process.
+//!
+//! The window is a transcript — streamed assistant text and tool rows — over a
+//! prompt field, plus a status line for anything the agent reports outside the
+//! protocol. Agent events arrive from the child's stdout reader thread and are
+//! drained onto the main thread by a timer. At launch the transcript is
+//! repainted from the most recent `.pi/sessions/<id>/events.ndjson`, the same
+//! log `agent-core` resumes from, so a relaunch continues the prior chat.
 
-use std::thread;
+use std::cell::OnceCell;
+use std::cell::RefCell;
+use std::sync::mpsc::{channel, Receiver, TryRecvError};
 
-use iced::widget::{button, column, container, row, scrollable, text, text_input};
-use iced::{Element, Length, Subscription, Task};
+use objc2::rc::Retained;
+use objc2::runtime::{AnyObject, ProtocolObject};
+use objc2::{define_class, msg_send, sel, DefinedClass, MainThreadOnly};
+use objc2_app_kit::{
+    NSApplication, NSApplicationActivationPolicy, NSApplicationDelegate, NSAutoresizingMaskOptions,
+    NSBackingStoreType, NSButton, NSScrollView, NSTextField, NSTextView, NSWindow, NSWindowDelegate,
+    NSWindowStyleMask,
+};
+use objc2_foundation::{
+    ns_string, MainThreadMarker, NSNotification, NSObject, NSObjectProtocol, NSPoint, NSRange,
+    NSRect, NSString, NSSize, NSTimer,
+};
 
-use gui::{agent, transcript};
-use protocol::Event;
+use gui::{agent, session, transcript};
 
-fn main() -> iced::Result {
-    iced::application(State::default, update, view)
-        .title("Pi agent")
-        .window_size(iced::Size::new(760.0, 560.0))
-        .centered()
-        .exit_on_close_request(false)
-        .subscription(subscriptions)
-        .run()
+/// How often the main thread drains agent updates off the channel.
+const DRAIN_INTERVAL: f64 = 0.05;
+
+fn main() {
+    let mtm = MainThreadMarker::new().expect("the GUI must run on the main thread");
+
+    let app = NSApplication::sharedApplication(mtm);
+    let delegate = AppDelegate::new(mtm);
+    app.setDelegate(Some(ProtocolObject::from_ref(&*delegate)));
+
+    app.run();
 }
 
-/// What the window shows and what has been typed but not submitted yet.
-#[derive(Debug, Clone, Default)]
-struct State {
+/// What the window shows and what the agent child has reported.
+#[derive(Debug, Default)]
+struct UiState {
     transcript: transcript::Transcript,
-    prompt: String,
-    /// The turn currently streaming, if any: what Escape cancels.
-    active_turn: Option<u64>,
+    /// The agent child process, once it is up.
     agent: Option<agent::Agent>,
+    /// Agent updates waiting to be drained onto the main thread.
+    updates: Option<Receiver<agent::Update>>,
+    /// Something worth showing that is not protocol traffic.
     status: Option<String>,
 }
 
-/// Everything the window reacts to.
-#[derive(Debug, Clone)]
-enum Message {
-    /// The agent child process is up and ready for requests.
-    AgentReady(agent::Agent),
-    /// One agent event, forwarded in arrival order.
-    AgentEvent(Event),
-    /// Something worth showing that is not protocol traffic.
-    AgentNote(String),
-    /// The prompt draft changed.
-    PromptChanged(String),
-    /// Enter was pressed in the prompt field.
-    Submit,
-    /// "New chat" was pressed: ask the agent for a fresh session.
-    NewChat,
-    /// Escape was pressed: abandon the turn the agent is streaming.
-    CancelTurn,
-    /// The window is going away: shut the agent down, then exit.
-    WindowClosed,
+/// The delegate's long-lived handles, set while the window is built.
+#[derive(Default)]
+struct DelegateIvars {
+    state: RefCell<UiState>,
+    window: OnceCell<Retained<NSWindow>>,
+    transcript_view: OnceCell<Retained<NSTextView>>,
+    status_label: OnceCell<Retained<NSTextField>>,
+    prompt_field: OnceCell<Retained<NSTextField>>,
+    drain_timer: OnceCell<Retained<NSTimer>>,
 }
 
-fn update(state: &mut State, message: Message) -> Task<Message> {
-    match message {
-        Message::AgentReady(handle) => state.agent = Some(handle),
+define_class!(
+    // SAFETY:
+    // - The superclass NSObject does not have any subclassing requirements.
+    // - `AppDelegate` does not implement `Drop`.
+    #[unsafe(super = NSObject)]
+    #[thread_kind = MainThreadOnly]
+    #[ivars = DelegateIvars]
+    struct AppDelegate;
 
-        Message::AgentEvent(event) => track_turn(state, &event),
+    // SAFETY: `NSObjectProtocol` has no safety requirements.
+    unsafe impl NSObjectProtocol for AppDelegate {}
 
-        // Escape abandons the in-flight turn; the agent answers `turn_cancelled`.
-        Message::CancelTurn => {
-            if let (Some(handle), Some(turn_id)) = (state.agent.as_ref(), state.active_turn) {
-                handle.cancel(turn_id);
-            }
+    // SAFETY: `NSApplicationDelegate` has no safety requirements.
+    unsafe impl NSApplicationDelegate for AppDelegate {
+        // SAFETY: The signature is correct.
+        #[unsafe(method(applicationDidFinishLaunching:))]
+        fn did_finish_launching(&self, _notification: &NSNotification) {
+            build_window(self);
+            replay_prior_session(self);
+            start_agent(self);
         }
 
-        Message::AgentNote(note) => state.status = Some(note),
+        // SAFETY: The signature is correct.
+        #[unsafe(method(applicationWillTerminate:))]
+        fn will_terminate(&self, _notification: &NSNotification) {
+            // Quitting means shutdown: ask the agent to exit cleanly.
+            if let Some(handle) = &self.ivars().state.borrow().agent {
+                handle.shutdown();
+            }
+        }
+    }
 
-        Message::PromptChanged(value) => state.prompt = value,
+    // SAFETY: `NSWindowDelegate` has no safety requirements.
+    unsafe impl NSWindowDelegate for AppDelegate {
+        // SAFETY: The signature is correct.
+        #[unsafe(method(windowWillClose:))]
+        fn window_will_close(&self, _notification: &NSNotification) {
+            // Quit the application when the window is closed.
+            NSApplication::sharedApplication(self.mtm()).terminate(None);
+        }
+    }
 
-        Message::Submit => {
-            let prompt = state.prompt.trim().to_string();
+    impl AppDelegate {
+        /// The prompt field or the Send button fired: start a turn.
+        // SAFETY: The signature is correct.
+        #[unsafe(method(submitPrompt:))]
+        fn submit_prompt(&self, _sender: &AnyObject) {
+            let ivars = self.ivars();
+            let Some(field) = ivars.prompt_field.get() else {
+                return;
+            };
+
+            let prompt = field.stringValue().to_string().trim().to_string();
             if prompt.is_empty() {
-                return Task::none();
+                return;
             }
 
+            let mut state = ivars.state.borrow_mut();
             match state.agent.clone() {
                 Some(handle) => {
                     handle.start_turn(&prompt);
-                    state.prompt.clear();
+                    field.setStringValue(ns_string!(""));
                 }
                 None => state.status = Some("the agent process is not running".to_string()),
             }
+            drop(state);
+            render(self);
         }
 
-        // A new chat asks the agent for a fresh session; the window clears itself
-        // when the agent answers `session_started`, so the old transcript stays
-        // visible until the switch actually lands.
-        Message::NewChat => match state.agent.clone() {
-            Some(handle) => handle.new_session(),
-            None => state.status = Some("the agent process is not running".to_string()),
-        }
+        /// Drain the agent's updates off the channel and repaint what changed.
+        // SAFETY: The signature is correct.
+        #[unsafe(method(drainUpdates:))]
+        fn drain_updates(&self, _timer: &NSTimer) {
+            let ivars = self.ivars();
+            let Some(receiver) = ivars.state.borrow_mut().updates.take() else {
+                return;
+            };
 
-        Message::WindowClosed => {
-            if let Some(handle) = state.agent.as_ref() {
-                handle.shutdown();
+            let mut changed = false;
+            let mut disconnected = false;
+            loop {
+                match receiver.try_recv() {
+                    Ok(agent::Update::Event(event)) => {
+                        ivars.state.borrow_mut().transcript.apply(&event);
+                        changed = true;
+                    }
+                    Ok(agent::Update::Exited(status)) => {
+                        ivars.state.borrow_mut().status = Some(format!("agent exited: {status}"));
+                        changed = true;
+                    }
+                    Ok(agent::Update::Failed(message)) => {
+                        ivars.state.borrow_mut().status = Some(message);
+                        changed = true;
+                    }
+                    Err(TryRecvError::Empty) => break,
+                    Err(TryRecvError::Disconnected) => {
+                        // The agent is gone: nothing more will arrive.
+                        disconnected = true;
+                        break;
+                    }
+                }
             }
-            return iced::exit();
+
+            if disconnected {
+                ivars.state.borrow_mut().updates = None;
+            } else {
+                ivars.state.borrow_mut().updates = Some(receiver);
+            }
+
+            if changed {
+                render(self);
+            }
+        }
+    }
+);
+
+impl AppDelegate {
+    fn new(mtm: MainThreadMarker) -> Retained<Self> {
+        let this = Self::alloc(mtm).set_ivars(DelegateIvars::default());
+        // SAFETY: The signature of `NSObject`'s `init` method is correct.
+        unsafe { msg_send![super(this), init] }
+    }
+}
+
+/// Build the window and its widgets, then show it.
+fn build_window(delegate: &AppDelegate) {
+    let mtm = delegate.mtm();
+    let ivars = delegate.ivars();
+
+    // SAFETY: The signature of `NSWindow`'s initializer is correct.
+    let window = unsafe {
+        NSWindow::initWithContentRect_styleMask_backing_defer(
+            NSWindow::alloc(mtm),
+            NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(760.0, 560.0)),
+            NSWindowStyleMask::Titled
+                | NSWindowStyleMask::Closable
+                | NSWindowStyleMask::Miniaturizable
+                | NSWindowStyleMask::Resizable,
+            NSBackingStoreType::Buffered,
+            false,
+        )
+    };
+    // SAFETY: The window is kept alive by the delegate, not by an autoclose.
+    unsafe { window.setReleasedWhenClosed(false) };
+    window.setTitle(ns_string!("Pi agent"));
+    window.center();
+
+    let content = window.contentView().expect("window must have content view");
+
+    // The transcript: a non-editable text view that scrolls and wraps.
+    let transcript_view = NSTextView::new(mtm);
+    transcript_view.setEditable(false);
+    transcript_view.setVerticallyResizable(true);
+    transcript_view.setHorizontallyResizable(false);
+    transcript_view.setMinSize(NSSize::new(0.0, 0.0));
+    transcript_view.setMaxSize(NSSize::new(1.0e9, 1.0e9));
+    transcript_view.setTextContainerInset(NSSize::new(8.0, 8.0));
+    // Wrap long rows at the view's width.
+    if let Some(layout_manager) = unsafe { transcript_view.layoutManager() } {
+        if let Some(container) = layout_manager.textContainers().firstObject() {
+            container.setWidthTracksTextView(true);
         }
     }
 
-    Task::none()
+    let scroll_view = NSScrollView::new(mtm);
+    scroll_view.setHasVerticalScroller(true);
+    scroll_view.setFrame(NSRect::new(NSPoint::new(0.0, 48.0), NSSize::new(760.0, 488.0)));
+    scroll_view.setAutoresizingMask(
+        NSAutoresizingMaskOptions::ViewWidthSizable | NSAutoresizingMaskOptions::ViewHeightSizable,
+    );
+    scroll_view.setDocumentView(Some(&transcript_view));
+    content.addSubview(&scroll_view);
+
+    // The status line: empty until the agent has something to report.
+    let status_label = NSTextField::labelWithString(ns_string!(""), mtm);
+    status_label.setFrame(NSRect::new(NSPoint::new(12.0, 540.0), NSSize::new(736.0, 16.0)));
+    status_label.setAutoresizingMask(NSAutoresizingMaskOptions::ViewWidthSizable);
+    content.addSubview(&status_label);
+
+    // The prompt field: Enter fires the same action as the Send button.
+    let prompt_field = NSTextField::new(mtm);
+    prompt_field.setEditable(true);
+    prompt_field.setBezeled(true);
+    prompt_field.setBordered(true);
+    prompt_field.setDrawsBackground(true);
+    prompt_field.setPlaceholderString(Some(ns_string!("Ask the agent…")));
+    prompt_field.setFrame(NSRect::new(NSPoint::new(12.0, 12.0), NSSize::new(620.0, 24.0)));
+    prompt_field.setAutoresizingMask(NSAutoresizingMaskOptions::ViewWidthSizable);
+    let target: &AnyObject = delegate;
+    // SAFETY: The delegate implements `submitPrompt:`.
+    unsafe {
+        prompt_field.setTarget(Some(target));
+        prompt_field.setAction(Some(sel!(submitPrompt:)));
+    }
+    content.addSubview(&prompt_field);
+
+    // The Send button.
+    // SAFETY: The delegate implements `submitPrompt:`.
+    let send_button = unsafe {
+        NSButton::buttonWithTitle_target_action(
+            ns_string!("Send"),
+            Some(target),
+            Some(sel!(submitPrompt:)),
+            mtm,
+        )
+    };
+    send_button.setFrame(NSRect::new(NSPoint::new(640.0, 10.0), NSSize::new(108.0, 28.0)));
+    content.addSubview(&send_button);
+
+    // Keep the window alive and let closing it quit the app.
+    window.setDelegate(Some(ProtocolObject::from_ref(delegate)));
+    window.makeKeyAndOrderFront(None);
+    ivars.window.set(window).expect("the window is stored once");
+    ivars.transcript_view.set(transcript_view).expect("the transcript view is stored once");
+    ivars.status_label.set(status_label).expect("the status label is stored once");
+    ivars.prompt_field.set(prompt_field).expect("the prompt field is stored once");
+
+    let app = NSApplication::sharedApplication(mtm);
+    app.setActivationPolicy(NSApplicationActivationPolicy::Regular);
+    // Activating is required when launching unbundled (as is done with Cargo).
+    #[allow(deprecated)]
+    app.activateIgnoringOtherApps(true);
 }
 
-/// Fold one agent event into the transcript, keeping track of the turn that is
-/// streaming so Escape knows what to cancel, and clearing the window when the agent
-/// reports a session switch.
-fn track_turn(state: &mut State, event: &Event) {
-    match event {
-        // A fresh session starts an empty window: nothing from the session being
-        // switched away from is still showing, and no turn of that session is live.
-        Event::SessionStarted { .. } => {
-            state.transcript = transcript::Transcript::default();
-            state.active_turn = None;
-        }
+/// Repaint the transcript from the most recent session's recorded events, the
+/// same log `agent-core` resumes from, so a relaunch continues the prior chat.
+fn replay_prior_session(delegate: &AppDelegate) {
+    if let Ok(root) = std::env::current_dir() {
+        session::replay_latest(&root, &mut delegate.ivars().state.borrow_mut().transcript);
+    }
+}
 
-        Event::TurnStarted { turn_id, .. } => state.active_turn = Some(*turn_id),
-        Event::TurnCompleted { turn_id, .. }
-        | Event::TurnFailed { turn_id, .. }
-        | Event::TurnCancelled { turn_id, .. } => {
-            state.active_turn = state.active_turn.filter(|active| active != turn_id);
+/// Spawn the agent child process and start draining its updates.
+fn start_agent(delegate: &AppDelegate) {
+    let ivars = delegate.ivars();
+
+    match agent::resolve_binary() {
+        None => ivars.state.borrow_mut().status = Some(agent::MISSING_BINARY.to_string()),
+        Some(binary) => {
+            let (updates, received) = channel::<agent::Update>();
+            match agent::start(&binary, updates) {
+                Ok(handle) => {
+                    let mut state = ivars.state.borrow_mut();
+                    state.agent = Some(handle);
+                    state.updates = Some(received);
+                }
+                Err(error) => ivars.state.borrow_mut().status = Some(error),
+            }
         }
-        _ => {}
     }
 
-    state.transcript.apply(event);
+    // SAFETY: The delegate implements `drainUpdates:`.
+    let timer = unsafe {
+        NSTimer::scheduledTimerWithTimeInterval_target_selector_userInfo_repeats(
+            DRAIN_INTERVAL,
+            delegate,
+            sel!(drainUpdates:),
+            None,
+            true,
+        )
+    };
+    ivars.drain_timer.set(timer).expect("the drain timer is scheduled once");
+
+    render(delegate);
 }
 
-fn view(state: &State) -> Element<'_, Message> {
-    let rows: Vec<Element<'_, Message>> = state.transcript.rows().iter().map(transcript_row).collect();
+/// Repaint the transcript and the status line from the current state.
+fn render(delegate: &AppDelegate) {
+    let ivars = delegate.ivars();
+    let state = ivars.state.borrow();
 
-    let history = container(scrollable(column(rows).spacing(8)).height(Length::Fill))
-        .padding(16)
-        .width(Length::Fill);
-
-    // The prompt field and the switch that abandons it sit side by side, so the
-    // button never competes with the transcript for room.
-    let input = container(
-        row![
-            text_input("Ask the agent…", &state.prompt)
-                .on_input(Message::PromptChanged)
-                .on_submit(Message::Submit)
-                .padding(10)
-                .width(Length::Fill),
-            button("New chat")
-                .on_press(Message::NewChat)
-                .padding(10),
-        ]
-        .spacing(8)
-    )
-    .padding(12)
-    .width(Length::Fill);
-
-    let mut body = column![history, input];
-
-    if let Some(status) = &state.status {
-        body = body.push(container(text(status.clone())).padding(12).width(Length::Fill));
+    if let Some(view) = ivars.transcript_view.get() {
+        view.setString(&NSString::from_str(&transcript_text(state.transcript.rows())));
+        // Scroll to the newest row.
+        view.scrollRangeToVisible(NSRange::new(view.string().length(), 0));
     }
 
-    container(body).width(Length::Fill).height(Length::Fill).into()
+    if let Some(label) = ivars.status_label.get() {
+        label.setStringValue(&NSString::from_str(state.status.as_deref().unwrap_or("")));
+    }
 }
 
-/// One transcript row as a widget.
-fn transcript_row(row: &transcript::Row) -> Element<'_, Message> {
+/// Render the transcript rows as one line per row, oldest at the top.
+fn transcript_text(rows: &[transcript::Row]) -> String {
+    rows.iter().map(transcript_row_text).collect::<Vec<_>>().join("\n")
+}
+
+/// One transcript row as one line of text.
+fn transcript_row_text(row: &transcript::Row) -> String {
     match row {
-        transcript::Row::Prompt(prompt) => text(format!("» {prompt}")).into(),
-        transcript::Row::Assistant(reply) => text(reply.clone()).into(),
-        transcript::Row::ToolCall { name, input } => {
-            text(format!("tool_call {name} {input}")).into()
-        }
-        transcript::Row::ToolResult { name, output } => {
-            text(format!("tool_result {name} {output}")).into()
-        }
-        transcript::Row::Failure { error } => text(format!("turn_failed {error}")).into(),
-        transcript::Row::Cancelled => text("turn_cancelled").into()
+        transcript::Row::Prompt(prompt) => format!("» {prompt}"),
+        transcript::Row::Assistant(reply) => reply.clone(),
+        transcript::Row::ToolCall { name, input } => format!("tool_call {name} {input}"),
+        transcript::Row::ToolResult { name, output } => format!("tool_result {name} {output}"),
+        transcript::Row::Failure { error } => format!("turn_failed {error}"),
+        transcript::Row::Cancelled => "turn_cancelled".to_string(),
     }
-}
-
-/// The agent worker plus the window events that mean "leave".
-fn subscriptions(_state: &State) -> Subscription<Message> {
-    Subscription::batch([Subscription::run(agent_worker), iced::event::listen_with(window_message)])
-}
-
-/// Turns window events into messages.
-fn window_message(
-    event: iced::Event,
-    _status: iced::event::Status,
-    _window: iced::window::Id,
-) -> Option<Message> {
-    match event {
-        iced::Event::Keyboard(iced::keyboard::Event::KeyPressed {
-            key: iced::keyboard::Key::Named(iced::keyboard::key::Named::Escape),
-            ..
-        }) => Some(Message::CancelTurn),
-        iced::Event::Window(iced::window::Event::CloseRequested)
-        | iced::Event::Window(iced::window::Event::Closed) => Some(Message::WindowClosed),
-        _ => None,
-    }
-}
-
-/// Spawns the agent child process and forwards what it reports.
-fn agent_worker() -> impl iced::futures::Stream<Item = Message> {
-    iced::stream::channel(64, async move |mut out| {
-        use iced::futures::{SinkExt, StreamExt};
-
-        let (sender, mut receiver) = iced::futures::channel::mpsc::unbounded::<Message>();
-        let (updates, received) = std::sync::mpsc::channel::<agent::Update>();
-
-        let binary = match agent::resolve_binary() {
-            Some(path) => path,
-            None => {
-                let _ = out.send(Message::AgentNote(agent::MISSING_BINARY.to_string())).await;
-                return;
-            }
-        };
-
-        match agent::start(&binary, updates) {
-            Ok(handle) => {
-                if out.send(Message::AgentReady(handle)).await.is_err() {
-                    return;
-                }
-            }
-            Err(error) => {
-                let _ = out.send(Message::AgentNote(error)).await;
-                return;
-            }
-        }
-
-        thread::spawn(move || {
-            for update in received {
-                let message = match update {
-                    agent::Update::Event(event) => Message::AgentEvent(event),
-                    agent::Update::Exited(status) => Message::AgentNote(format!("agent exited: {status}")),
-                    agent::Update::Failed(message) => Message::AgentNote(message),
-                };
-
-                if sender.unbounded_send(message).is_err() {
-                    return;
-                }
-            }
-        });
-
-        while let Some(message) = receiver.next().await {
-            if out.send(message).await.is_err() {
-                break;
-            }
-        }
-    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// One key press, enough for `window_message` to look at.
-    fn key_press(key: iced::keyboard::Key) -> iced::Event {
-        iced::Event::Keyboard(iced::keyboard::Event::KeyPressed {
-            key: key.clone(),
-            modified_key: key,
-            physical_key: iced::keyboard::key::Physical::Unidentified(iced::keyboard::key::NativeCode::Unidentified),
-            location: iced::keyboard::Location::Standard,
-            modifiers: iced::keyboard::Modifiers::NONE,
-            text: None,
-            repeat: false,
-        })
-    }
-
     #[test]
-    fn escape_becomes_a_cancel_turn_message() {
-        let escape = key_press(iced::keyboard::Key::Named(iced::keyboard::key::Named::Escape));
-        let message = window_message(escape, iced::event::Status::Ignored, iced::window::Id::unique());
-        assert!(matches!(message, Some(Message::CancelTurn)), "Escape should cancel the turn, got {message:?}");
+    fn rows_render_one_per_line_in_arrival_order() {
+        let rows = [
+            transcript::Row::Prompt("write a note".to_string()),
+            transcript::Row::ToolCall {
+                name: "write".to_string(),
+                input: r#"{"path":"notes.txt"}"#.to_string(),
+            },
+            transcript::Row::ToolResult {
+                name: "write".to_string(),
+                output: "wrote 16 bytes".to_string(),
+            },
+            transcript::Row::Assistant("done".to_string()),
+            transcript::Row::Failure { error: "endpoint returned status 500".to_string() },
+            transcript::Row::Cancelled,
+        ];
 
-        // Any other key leaves the running turn alone.
-        let other = key_press(iced::keyboard::Key::Named(iced::keyboard::key::Named::Enter));
-        assert!(window_message(other, iced::event::Status::Ignored, iced::window::Id::unique()).is_none());
+        assert_eq!(
+            transcript_text(&rows),
+            concat!(
+                "» write a note\n",
+                "tool_call write {\"path\":\"notes.txt\"}\n",
+                "tool_result write wrote 16 bytes\n",
+                "done\n",
+                "turn_failed endpoint returned status 500\n",
+                "turn_cancelled",
+            )
+        );
     }
-
-    #[test]
-    fn a_session_switch_clears_the_window_and_its_live_turn() {
-        let mut state = State::default();
-
-        // The previous session leaves a prompt row and a turn it never finished.
-        track_turn(&mut state, &Event::TurnStarted { turn_id: 4, prompt: "old session".to_string() });
-        assert_eq!(state.transcript.rows().len(), 1);
-        assert_eq!(state.active_turn, Some(4));
-
-        track_turn(&mut state, &Event::SessionStarted { session_id: "fresh".to_string() });
-
-        assert!(state.transcript.rows().is_empty(), "a new session should show an empty transcript");
-        assert_eq!(state.active_turn, None, "the previous session's turn is no longer live");
-}
 }
