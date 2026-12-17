@@ -283,7 +283,8 @@ fn render_row(idx: usize, row: &transcript::Row, strip_decision: bool) -> Option
                 "kind": "assistant",
                 "sig": format!("a:{idx}:{}:{strip_decision}", visible.len()),
                 "html": format!(
-                    "<div class=\"assistant-body\">{html}</div><div class=\"msg-actions\"><button class=\"msg-action-btn\" data-action=\"copy-msg\">Copy</button></div>"
+                    "<div class=\"assistant-body\">{}</div><div class=\"msg-actions\"><button class=\"msg-action-btn\" data-action=\"copy-msg\">Copy</button></div>",
+                    wrap_code_blocks(&html)
                 ),
             })
         }
@@ -453,6 +454,32 @@ fn render_diff_html(diff: &str) -> String {
         .collect()
 }
 
+/// Wrap each fenced-code `<pre>…</pre>` block in a `.code-block` container with a small
+/// Copy button. Only assistant-markdown `<pre>` blocks are touched (classless ones);
+/// tool bodies use `class="tool-body"` and are skipped.
+pub fn wrap_code_blocks(html: &str) -> String {
+    const OPEN: &str = "<div class=\"code-block\"><button class=\"code-copy-btn\" data-action=\"copy-code\">Copy</button>";
+    const CLOSE: &str = "</div>";
+    let mut out = String::with_capacity(html.len());
+    let mut rest = html;
+    loop {
+        let Some(idx) = rest.find("<pre>") else {
+            out.push_str(rest);
+            break;
+        };
+        let Some(end) = rest[idx..].find("</pre>") else {
+            out.push_str(rest);
+            break;
+        };
+        out.push_str(&rest[..idx]);
+        out.push_str(OPEN);
+        out.push_str(&rest[idx..idx + end + "</pre>".len()]);
+        out.push_str(CLOSE);
+        rest = &rest[idx + end + "</pre>".len()..];
+    }
+    out
+}
+
 pub fn escape_html(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for ch in s.chars() {
@@ -508,5 +535,43 @@ mod tests {
     fn strips_raw_decision_block_when_decision_card_is_active() {
         let raw = "Context line.\n\nDecision: Pick stack?\n- Rust (Recommended) — fast.\nRule: Pick Rust.";
         assert_eq!(strip_decision_blocks(raw), "Context line.");
+    }
+
+    /// A reply containing a fenced code block, used to verify copy buttons and escaping.
+    const REPLY: &str = concat!(
+        "Here is an example:\n\n",
+        "```rust\nfn main() {\n    println!(\"<hi> & bye\");\n}\n```\n",
+    );
+
+    fn assistant_row_html(text: &str) -> String {
+        let rows = vec![transcript::Row::Assistant(text.to_string())];
+        let rendered = render_rows(&rows, &HashMap::new(), false, None);
+        rendered[0]["html"].as_str().unwrap().to_string()
+    }
+
+    #[test]
+    fn fenced_code_block_gets_a_copy_code_button() {
+        let html = assistant_row_html(REPLY);
+        assert!(
+            html.contains("<div class=\"code-block\"><button class=\"code-copy-btn\" data-action=\"copy-code\">Copy</button><pre>"),
+            "fenced block should be wrapped with a copy button: {html}"
+        );
+        assert!(html.contains("</pre></div>"), "the wrapper should close after the pre: {html}");
+    }
+
+    #[test]
+    fn fenced_code_block_keeps_escaped_code_text() {
+        let html = assistant_row_html(REPLY);
+        assert!(
+            html.contains("println!(\"&lt;hi&gt; &amp; bye\");"),
+            "code text must survive with HTML escaping intact: {html}"
+        );
+    }
+
+    #[test]
+    fn reply_without_code_block_gets_no_copy_button() {
+        let html = assistant_row_html("Just text and `inline code`.");
+        assert!(!html.contains("copy-code"), "no fenced block means no copy button: {html}");
+        assert!(html.contains("copy-msg"), "the message-level Copy button remains: {html}");
     }
 }

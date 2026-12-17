@@ -306,6 +306,14 @@
         btn.textContent = "Copied";
         setTimeout(() => { btn.textContent = "Copy"; }, 1200);
       }
+    } else if (action === "copy-code") {
+      const block = btn.closest(".code-block");
+      const pre = block?.querySelector("pre");
+      if (pre && navigator.clipboard) {
+        navigator.clipboard.writeText(pre.innerText || "").catch(() => {});
+        btn.textContent = "Copied";
+        setTimeout(() => { btn.textContent = "Copy"; }, 1200);
+      }
     }
   });
 

@@ -463,6 +463,32 @@ html, body {
   line-height: 1.5;
 }
 
+/* Fenced code block with per-block Copy button */
+.code-block {
+  position: relative;
+  margin: 8px 0 10px;
+}
+.code-block pre { margin: 0; }
+.code-copy-btn {
+  position: absolute;
+  top: 6px;
+  right: 6px;
+  border: 1px solid var(--border);
+  background: #232932;
+  color: #8b949e;
+  font-family: inherit;
+  font-size: 10.5px;
+  line-height: 1;
+  padding: 3px 8px;
+  border-radius: 5px;
+  cursor: pointer;
+  opacity: 0;
+  transition: opacity 0.12s, color 0.12s;
+  z-index: 1;
+}
+.code-block:hover .code-copy-btn { opacity: 1; }
+.code-copy-btn:hover { color: #d7dce3; border-color: var(--border-strong); }
+
 .msg-actions {
   display: flex;
   gap: 8px;
