@@ -16,8 +16,9 @@ use objc2::runtime::ProtocolObject;
 use objc2::{define_class, msg_send, sel, DefinedClass, MainThreadOnly};
 use objc2_app_kit::{
     NSAppearance, NSAppearanceNameDarkAqua, NSApplication, NSApplicationActivationPolicy,
-    NSApplicationDelegate, NSAutoresizingMaskOptions, NSBackingStoreType, NSModalResponse,
-    NSModalResponseOK, NSOpenPanel, NSWindow, NSWindowDelegate, NSWindowStyleMask,
+    NSApplicationDelegate, NSAutoresizingMaskOptions, NSBackingStoreType, NSEventModifierFlags,
+    NSMenu, NSMenuItem, NSModalResponse, NSModalResponseOK, NSOpenPanel, NSWindow,
+    NSWindowDelegate, NSWindowStyleMask,
 };
 use objc2_foundation::{
     ns_string, MainThreadMarker, NSNotification, NSObject, NSObjectProtocol, NSPoint, NSRect,
@@ -285,9 +286,64 @@ fn build_window(delegate: &AppDelegate) {
     let _ = ivars.webview.set(webview);
 
     let app = NSApplication::sharedApplication(mtm);
+    setup_main_menu(mtm, &app);
     app.setActivationPolicy(NSApplicationActivationPolicy::Regular);
     #[allow(deprecated)]
     app.activateIgnoringOtherApps(true);
+}
+
+/// Install a standard macOS App + Edit menu so Cmd+C/V/X/A/Z/Q route through the responder chain
+/// into WKWebView inputs, transcript selections, and modals.
+fn setup_main_menu(mtm: MainThreadMarker, app: &NSApplication) {
+    let main_menu = NSMenu::new(mtm);
+
+    // App menu (Quit Cmd+Q)
+    let app_menu_item = NSMenuItem::new(mtm);
+    let app_menu = NSMenu::initWithTitle(NSMenu::alloc(mtm), ns_string!("Pi-Max"));
+    let quit_item = unsafe {
+        NSMenuItem::initWithTitle_action_keyEquivalent(
+            NSMenuItem::alloc(mtm),
+            ns_string!("Quit Pi-Max"),
+            Some(sel!(terminate:)),
+            ns_string!("q"),
+        )
+    };
+    app_menu.addItem(&quit_item);
+    app_menu_item.setSubmenu(Some(&app_menu));
+    main_menu.addItem(&app_menu_item);
+
+    // Edit menu (Undo, Redo, Cut, Copy, Paste, Select All)
+    let edit_menu_item = NSMenuItem::new(mtm);
+    let edit_menu = NSMenu::initWithTitle(NSMenu::alloc(mtm), ns_string!("Edit"));
+
+    let items: [(&str, objc2::runtime::Sel, &str, bool); 6] = [
+        ("Undo", sel!(undo:), "z", false),
+        ("Redo", sel!(redo:), "z", true),
+        ("Cut", sel!(cut:), "x", false),
+        ("Copy", sel!(copy:), "c", false),
+        ("Paste", sel!(paste:), "v", false),
+        ("Select All", sel!(selectAll:), "a", false),
+    ];
+    for (title, action, key, shift) in items {
+        let item = unsafe {
+            NSMenuItem::initWithTitle_action_keyEquivalent(
+                NSMenuItem::alloc(mtm),
+                &NSString::from_str(title),
+                Some(action),
+                &NSString::from_str(key),
+            )
+        };
+        if shift {
+            item.setKeyEquivalentModifierMask(
+                NSEventModifierFlags::Command | NSEventModifierFlags::Shift,
+            );
+        }
+        edit_menu.addItem(&item);
+    }
+
+    edit_menu_item.setSubmenu(Some(&edit_menu));
+    main_menu.addItem(&edit_menu_item);
+    app.setMainMenu(Some(&main_menu));
 }
 
 fn start_agent(delegate: &AppDelegate) {

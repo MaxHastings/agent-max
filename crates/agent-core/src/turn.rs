@@ -9,8 +9,8 @@ use crate::llm::{Provider, ToolCall};
 use crate::tools::{is_destructive, ToolOutcome, ToolRegistry};
 use protocol::Event;
 
-/// Upper bound on tool-call rounds in one turn, so a chatty model cannot spin.
-const MAX_TOOL_ROUNDS: usize = 16;
+/// Safety ceiling on tool-call rounds in one turn (high enough to never abort real coding tasks).
+const MAX_TOOL_ROUNDS: usize = 200;
 
 /// What the model is told when the operator denies a destructive tool call.
 const DENIED_OUTPUT: &str = "denied by user";

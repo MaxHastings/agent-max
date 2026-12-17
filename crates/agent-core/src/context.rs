@@ -13,9 +13,9 @@
 
 use serde_json::Value;
 
-/// The byte budget one launch uses when nothing else is configured: about 32 KiB of
-/// serialized messages, the same ceiling the tool results are held to.
-pub const DEFAULT_BYTE_BUDGET: usize = 32 * 1024;
+/// The byte budget one launch uses when nothing else is configured: 512 KiB (~128K tokens),
+/// fitting comfortably inside modern local and hosted context windows.
+pub const DEFAULT_BYTE_BUDGET: usize = 512 * 1024;
 
 /// Environment variable carrying this launch's byte budget, in bytes.
 pub const BUDGET_VARIABLE: &str = "AGENT_CONTEXT_BUDGET";

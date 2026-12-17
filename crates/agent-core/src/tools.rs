@@ -19,11 +19,12 @@ use similar::{ChangeTag, TextDiff};
 
 use crate::http::CancelFlag;
 
-/// Default wall-clock ceiling for one `exec` tool invocation (overridable via `AGENT_EXEC_TIMEOUT_MS`).
-const DEFAULT_EXEC_TIMEOUT_MS: u64 = 120_000;
+/// Default wall-clock ceiling for one `exec` tool invocation (10 min; overridable via `AGENT_EXEC_TIMEOUT_MS`).
+/// Cold Rust/wgpu builds can exceed 2 minutes; pressing Stop/Cancel still kills the process group immediately.
+const DEFAULT_EXEC_TIMEOUT_MS: u64 = 600_000;
 
 /// Largest tool output handed back to the model, in bytes.
-const MAX_OUTPUT_BYTES: usize = 32 * 1024;
+const MAX_OUTPUT_BYTES: usize = 128 * 1024;
 
 /// Tools bound to one workspace root.
 pub struct ToolRegistry {
