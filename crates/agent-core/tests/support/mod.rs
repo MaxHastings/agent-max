@@ -21,6 +21,10 @@ pub struct Reply {
     pub tool_call: Option<(&'static str, &'static str)>,
 }
 
+/// The `AGENT_MODEL` every harness launch is handed, named by tests that watch which
+/// source a setting resolved from.
+pub const ENV_MODEL: &str = "mock-model";
+
 /// Mock server: serves one streamed SSE completion per request, recording bodies.
 pub struct MockServer {
     pub base_url: String,
@@ -294,11 +298,15 @@ pub fn run_requests(workspace: &Path, base_url: &str, requests: &[Request]) -> (
 /// Spawn agent-core in `workspace`, feed `stdin_lines` to its stdin verbatim, close
 /// stdin, and collect the emitted events. Nothing is appended, so a test can leave
 /// out an approval answer or a shutdown and watch how the agent handles the gap.
+///
+/// `AGENT_BASE_URL` is set to `base_url` and `AGENT_MODEL`/`AGENT_API_KEY` to the harness
+/// values ([`ENV_MODEL`] and a fixed test key), so a test decides what the workspace's own
+/// `.pi/settings.json` has to win against.
 pub fn run_stdin(workspace: &Path, base_url: &str, stdin_lines: &[String]) -> (Vec<Event>, Option<i32>, String) {
     let mut child = Command::new(env!("CARGO_BIN_EXE_agent-core"))
         .current_dir(workspace)
         .env("AGENT_BASE_URL", base_url)
-        .env("AGENT_MODEL", "mock-model")
+        .env("AGENT_MODEL", ENV_MODEL)
         .env("AGENT_API_KEY", "test-key")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())

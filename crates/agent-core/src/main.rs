@@ -19,6 +19,11 @@
 //! fresh `.pi/sessions/<id>` directory is minted and appended to, the conversation
 //! history is dropped so the next turn re-seeds the system prompt, and the launch
 //! answers with `SessionStarted`.
+//!
+//! A launch resolves its provider settings once, from `.pi/settings.json` under the
+//! workspace root with `AGENT_BASE_URL`/`AGENT_MODEL`/`AGENT_API_KEY` behind every field,
+//! drives every turn with them, and reports the endpoint and model it settled on as one
+//! `Config` event before the first turn. The API key stays off the wire.
 
 use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
@@ -32,6 +37,7 @@ mod direction;
 mod http;
 mod llm;
 mod tools;
+mod settings;
 mod turn;
 
 use crate::http::HttpError;
@@ -50,6 +56,21 @@ fn main() {
     let mut history = rebuild_history(&event_log.replayed());
     if event_log.resumed {
         seed_system_prompt(&mut history);
+    }
+
+    // Resolve this workspace's provider settings and report what they settled on before
+    // any turn, so the window shows the endpoint and model the turns will use. The API key
+    // resolves here too and is never written to stdout or the session log.
+    let settings = settings::Settings::load();
+    if !write_event(
+        &mut stdout,
+        &mut event_log,
+        &Event::Config {
+            base_url: settings.base_url().unwrap_or_default().to_string(),
+            model: settings.model().unwrap_or_default().to_string(),
+        },
+    ) {
+        std::process::exit(1);
     }
 
     // Report the workspace's saved direction, if any, so the GUI can show the
@@ -96,7 +117,8 @@ fn main() {
                 let turn_id = next_turn_id;
                 next_turn_id += 1;
 
-                let client = match ChatClient::from_env() {
+                // The launch's resolved settings drive the accepted task's turn.
+                let client = match ChatClient::from_settings(&settings) {
                     Ok(client) => client,
                     Err(err) => {
                         eprintln!("agent-core: turn {turn_id} not started: {err}");
@@ -173,7 +195,9 @@ fn main() {
                 let turn_id = next_turn_id;
                 next_turn_id += 1;
 
-                let client = match ChatClient::from_env() {
+                // The launch's resolved settings drive this turn, the ones the launch
+                // reported before the first turn went out.
+                let client = match ChatClient::from_settings(&settings) {
                     Ok(client) => client,
                     Err(err) => {
                         eprintln!("agent-core: turn {turn_id} not started: {err}");
@@ -540,6 +564,10 @@ fn rebuild_history(lines: &[String]) -> Vec<Value> {
             // The saved direction belongs to the window's display, not the chat
             // history: the system prompt carries it into every turn.
             Event::Direction { .. } => {}
+
+            // The launch's provider report belongs to the window's settings, not the
+            // conversation: replaying it adds no message.
+            Event::Config { .. } => {}
         }
     }
 

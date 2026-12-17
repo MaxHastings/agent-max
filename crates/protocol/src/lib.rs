@@ -66,6 +66,11 @@ pub enum Event {
     /// A new session directory is being appended to, in answer to `Request::NewSession`:
     /// the window drops what it was showing and `session_id` names the fresh log.
     SessionStarted { session_id: String },
+    /// The provider settings one launch resolved at startup, before any turn: `base_url`
+    /// and `model` name the endpoint and model the turns drive, so the window can show which
+    /// provider it is talking to. The API key never travels on the wire, and an empty field
+    /// means that value could not be resolved from `.pi/settings.json` or the environment.
+    Config { base_url: String, model: String },
 }
 
 impl Request {
@@ -187,6 +192,15 @@ mod tests {
         let event = Event::Direction { text: "keep the rewrite minimal".into() };
         let line = event.to_line().unwrap();
         assert_eq!(line, r#"{"type":"direction","text":"keep the rewrite minimal"}"#);
+        assert_eq!(serde_json::from_str::<Event>(&line).unwrap(), event);
+    }
+
+    #[test]
+    fn config_event_round_trips_without_an_api_key() {
+        let event = Event::Config { base_url: "http://127.0.0.1:8080/v1".into(), model: "strata-local".into() };
+        let line = event.to_line().unwrap();
+        assert_eq!(line, r#"{"type":"config","base_url":"http://127.0.0.1:8080/v1","model":"strata-local"}"#);
+        assert!(!line.contains("api_key"), "the wire must never carry an API key, got {line:?}");
         assert_eq!(serde_json::from_str::<Event>(&line).unwrap(), event);
     }
 }

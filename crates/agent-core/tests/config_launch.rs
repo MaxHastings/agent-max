@@ -1,0 +1,133 @@
+//! Provider settings resolution: a launch resolves its endpoint, model, and API key from
+//! `.pi/settings.json` under the workspace root, with `AGENT_BASE_URL`/`AGENT_MODEL`/
+//! `AGENT_API_KEY` behind every field, and reports what it settled on as one `config`
+//! event before the first turn — the endpoint and the model only, never the key.
+//!
+//! The endpoint under test is the live fixture server, and every launch is also handed an
+//! `AGENT_BASE_URL`: either the fixture server's (so a settings file that wins still has a
+//! real endpoint to serve) or a decoy nothing listens on (so a launch resolving from the
+//! environment instead of the file cannot serve a turn at all).
+
+mod support;
+
+use std::path::{Path, PathBuf};
+
+use protocol::{Event, Request};
+
+use support::{run_requests, run_stdin, ENV_MODEL, FixtureServer, TempWorkspace};
+
+/// The model `.pi/settings.json` names in these tests, unlike the harness's `AGENT_MODEL`.
+const SETTINGS_MODEL: &str = "settings-model";
+
+/// The API key `.pi/settings.json` carries: it must never appear on the wire.
+const SETTINGS_API_KEY: &str = "settings-key-never-on-the-wire";
+
+/// A base URL nothing listens on, handed to the launch as `AGENT_BASE_URL` so a launch that
+/// resolved from the environment instead of the settings file could not reach a provider.
+const DECOY_BASE_URL: &str = "http://127.0.0.1:9";
+
+/// The file the checked-in recording asks the agent to read.
+const FIXTURE_FILE: &str = "verification-input.txt";
+
+/// A workspace carrying `.pi/settings.json` for the fixture server, turned against it: the
+/// launch reports the file's endpoint and model, and the turn is served by that endpoint.
+#[test]
+fn a_settings_file_names_the_endpoint_and_model_the_launch_reports() {
+    let contents = std::fs::read(fixture_source()).expect("failed to read the checked-in verification file");
+    let workspace = TempWorkspace::new("config-settings-file");
+    let mut server = FixtureServer::start(&fixture_dir());
+    write_settings(
+        workspace.path(),
+        &serde_json::json!({
+            "base_url": server.base_url(),
+            "model": SETTINGS_MODEL,
+            "api_key": SETTINGS_API_KEY,
+        }),
+    );
+    std::fs::write(workspace.path().join(FIXTURE_FILE), &contents).expect("failed to seed the workspace");
+
+    // `AGENT_BASE_URL` is the decoy, so the file has to win for the turn to be served.
+    let (events, status, stdout) =
+        run_requests(workspace.path(), DECOY_BASE_URL, &[Request::StartTurn { prompt: "read the file".to_string() }]);
+
+    assert_eq!(status, Some(0), "agent-core should exit cleanly, got stdout {stdout:?}");
+    assert_eq!(
+        events.first(),
+        Some(&Event::Config { base_url: server.base_url().to_string(), model: SETTINGS_MODEL.to_string() }),
+        "the launch should report the settings file's endpoint and model before any turn, got {events:?}"
+    );
+    assert!(
+        events.iter().any(|event| matches!(event, Event::TurnCompleted { turn_id: 1 })),
+        "the turn should run against the settings file's endpoint, not the environment's, got {events:?}"
+    );
+    assert!(
+        stdout.lines().next().is_some_and(|line| line.starts_with(r#"{"type":"config""#)),
+        "the config report should be the first stdout line, got {stdout:?}"
+    );
+    assert!(!stdout.contains(SETTINGS_API_KEY), "the API key must never travel on the wire, got {stdout:?}");
+
+    server.stop();
+}
+
+/// A workspace with no `.pi/settings.json` falls back wholesale to the environment it was
+/// handed, and still reports the endpoint and model it resolved.
+#[test]
+fn a_workspace_without_a_settings_file_reports_the_environment() {
+    let workspace = TempWorkspace::new("config-environment");
+    let mut server = FixtureServer::start(&fixture_dir());
+
+    // Stdin carries no requests: the launch reports its settings and exits.
+    let (events, status, stdout) = run_stdin(workspace.path(), server.base_url(), &[]);
+
+    assert_eq!(status, Some(0), "agent-core should exit cleanly, got stdout {stdout:?}");
+    assert_eq!(
+        events,
+        [Event::Config { base_url: server.base_url().to_string(), model: ENV_MODEL.to_string() }],
+        "with no settings file the launch should report its environment, got {events:?}"
+    );
+
+    server.stop();
+}
+
+/// A file that leaves a field out has that field answered by the environment, so one field
+/// of the file resolves and the other does not in the same launch.
+#[test]
+fn a_settings_file_missing_a_field_falls_back_to_the_environment_for_that_field() {
+    let workspace = TempWorkspace::new("config-partial-file");
+    let mut server = FixtureServer::start(&fixture_dir());
+    write_settings(workspace.path(), &serde_json::json!({ "base_url": server.base_url() }));
+
+    // The decoy base URL is in the environment, so the reported endpoint can only come from
+    // the file while the reported model can only come from the environment.
+    let (events, status, stdout) = run_stdin(workspace.path(), DECOY_BASE_URL, &[]);
+
+    assert_eq!(status, Some(0), "agent-core should exit cleanly, got stdout {stdout:?}");
+    assert_eq!(
+        events.first(),
+        Some(&Event::Config { base_url: server.base_url().to_string(), model: ENV_MODEL.to_string() }),
+        "the file should answer base_url and the environment model, got {events:?}"
+    );
+
+    server.stop();
+}
+
+/// The checked-in recordings the fixture server serves by default.
+fn fixture_dir() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/read_turn")
+}
+
+/// The workspace's checked-in verification file the recordings read.
+fn fixture_source() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../verification-input.txt")
+}
+
+/// Write `.pi/settings.json` under `workspace`, creating `.pi/` if it is not there yet.
+fn write_settings(workspace: &Path, settings: &serde_json::Value) {
+    let dir = workspace.join(".pi");
+    std::fs::create_dir_all(&dir).expect("failed to create .pi under the temp workspace");
+    std::fs::write(
+        dir.join("settings.json"),
+        serde_json::to_string_pretty(settings).expect("settings serialization"),
+    )
+    .expect("failed to write .pi/settings.json");
+}

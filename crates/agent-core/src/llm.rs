@@ -4,6 +4,7 @@
 use serde_json::{json, Value};
 
 use crate::http::{post_stream, CancelFlag, Endpoint, HttpError};
+use crate::settings::Settings;
 
 /// One tool call the model asked for, with raw argument text still attached.
 #[derive(Debug, Clone)]
@@ -39,7 +40,6 @@ pub struct Completion {
     pub tool_calls: Vec<ToolCall>,
 }
 
-/// Streaming chat client configured from `AGENT_*` environment variables.
 /// A model backend the turn loop can drive: it turns the conversation into one
 /// streamed completion, and shapes the tool list into its own wire dialect.
 ///
@@ -64,6 +64,7 @@ pub trait Provider {
         on_delta: &mut dyn FnMut(&str),
     ) -> Result<Completion, HttpError>;
 }
+/// Streaming chat client driven by the workspace's resolved provider settings.
 pub struct ChatClient {
     endpoint: Endpoint,
     model: String,
@@ -79,24 +80,20 @@ struct PendingToolCall {
 }
 
 impl ChatClient {
-    /// Read `AGENT_BASE_URL`, `AGENT_MODEL` and `AGENT_API_KEY` from the environment.
-    pub fn from_env() -> Result<Self, HttpError> {
-        let base_url = std::env::var("AGENT_BASE_URL").unwrap_or_default();
-        if base_url.trim().is_empty() {
-            return Err(HttpError::UnsupportedUrl(
-                "AGENT_BASE_URL is not set; point it at an OpenAI-compatible endpoint".into(),
-            ));
-        }
-        let model = std::env::var("AGENT_MODEL").unwrap_or_default();
-        if model.trim().is_empty() {
-            return Err(HttpError::UnsupportedUrl("AGENT_MODEL is not set".into()));
-        }
-        let api_key = std::env::var("AGENT_API_KEY").ok().map(|key| key.trim().to_string());
+    /// Build the client from the settings one launch resolved: the endpoint and the model
+    /// must be there, whichever source carried them, or the turn cannot be started.
+    pub fn from_settings(settings: &Settings) -> Result<Self, HttpError> {
+        let base_url = settings.base_url().ok_or_else(|| {
+            HttpError::UnsupportedUrl("no provider base URL configured; set base_url in .pi/settings.json or AGENT_BASE_URL".into())
+        })?;
+        let model = settings.model().ok_or_else(|| {
+            HttpError::UnsupportedUrl("no model configured; set model in .pi/settings.json or AGENT_MODEL".into())
+        })?;
 
         Ok(ChatClient {
-            endpoint: Endpoint::parse(base_url.trim())?,
-            model,
-            api_key: api_key.filter(|key| !key.is_empty()),
+            endpoint: Endpoint::parse(base_url)?,
+            model: model.to_string(),
+            api_key: settings.api_key().map(str::to_string),
         })
     }
 }

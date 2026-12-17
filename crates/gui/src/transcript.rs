@@ -74,6 +74,10 @@ impl Transcript {
             // transcript itself when it sees this event.
             Event::SessionStarted { .. } => {}
 
+            // The launch's provider report belongs to the window's settings, not a
+            // transcript row: showing it is its own piece of work.
+            Event::Config { .. } => {}
+
             // Its own row: a failure must not fold into surrounding assistant text.
             Event::TurnFailed { error, .. } => self.rows.push(Row::Failure { error: error.clone() }),
 

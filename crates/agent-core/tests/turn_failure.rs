@@ -20,11 +20,11 @@ fn http_error_emits_turn_failed_before_the_process_exits() {
     assert_eq!(status, Some(0), "agent-core should exit cleanly, got stdout {stdout:?}");
     server.stop();
 
-    // The turn starts and then fails: no tool rows, no completion.
-    assert_eq!(events.len(), 2, "expected turn_started then turn_failed, got {events:?}");
-    assert_eq!(events[0], Event::TurnStarted { turn_id: 1, prompt: "boom".to_string() });
+    // The launch reports its settings, then the turn starts and fails: no tool rows, no completion.
+    assert_eq!(events.len(), 3, "expected config, turn_started then turn_failed, got {events:?}");
+    assert_eq!(events[1], Event::TurnStarted { turn_id: 1, prompt: "boom".to_string() });
 
-    match &events[1] {
+    match &events[2] {
         Event::TurnFailed { turn_id, error } => {
             assert_eq!(*turn_id, 1, "the failure should name the turn that failed");
             assert!(error.contains("500"), "the failure should name the status, got {error:?}");

@@ -8,7 +8,7 @@ mod support;
 
 use protocol::{Event, Request};
 
-use support::{request_from, run_requests, MockServer, Reply, TempWorkspace};
+use support::{request_from, run_requests, ENV_MODEL, MockServer, Reply, TempWorkspace};
 
 /// The call id the mock server gives every tool call it scripts.
 const CALL_ID: &str = "call_write_1";
@@ -37,6 +37,8 @@ fn tool_call_then_assistant_text_then_turn_completed() {
     assert_eq!(status, Some(0), "agent-core should exit cleanly, got stdout {stdout:?}");
 
     let expected = [
+        // Every launch reports the provider settings it resolved before its first turn.
+        Event::Config { base_url: server.base_url.to_string(), model: ENV_MODEL.to_string() },
         Event::TurnStarted { turn_id: 1, prompt: "write a note".to_string() },
         Event::ToolCall {
             turn_id: 1,
@@ -101,6 +103,7 @@ fn exec_tool_round_trips_a_real_command() {
     assert_eq!(
         events,
         [
+            Event::Config { base_url: server.base_url.to_string(), model: ENV_MODEL.to_string() },
             Event::TurnStarted { turn_id: 1, prompt: "show me the file".to_string() },
             Event::ToolCall { turn_id: 1, call_id: CALL_ID.to_string(), name: "exec".to_string(), input: r#"{"command":"cat seed.txt"}"#.to_string() },
             Event::ApprovalRequest { turn_id: 1, call_id: CALL_ID.to_string(), name: "exec".to_string(), input: r#"{"command":"cat seed.txt"}"#.to_string() },

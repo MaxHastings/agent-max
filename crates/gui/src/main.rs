@@ -1,12 +1,14 @@
 //! The windowed GUI: a minimal AppKit window fed by the `agent-core` child process.
 //!
 //! The window is a transcript — streamed assistant text and tool rows — over a
-//! prompt field with Send, Cancel, and New session buttons, plus a status line
+//! prompt field with Send, Cancel, Build, Maintain, and New session buttons, plus a status line
 //! for anything the agent reports outside the protocol. A destructive tool call is
 //! gated per call: an `approval_request` raises a modal Allow/Deny dialog and the
 //! choice goes back to the agent, which is waiting on it.
 //! A task proposal raises a modal Accept/Decline dialog the same way; Accept runs the
 //! task in a fresh context, and the files the turn changed land on the status line.
+//! Maintain is the one button that needs no typing: it sends a turn asking the agent to
+//! review the workspace and surface each fix through that same proposal tool.
 //!
 //! Agent events arrive from the child's stdout reader thread and are drained onto the
 //! main thread by a timer. At launch the transcript is
@@ -30,7 +32,7 @@ use objc2_foundation::{
     NSRect, NSString, NSSize, NSTimer,
 };
 
-use gui::{agent, session, transcript};
+use gui::{agent, build, maintain, session, transcript};
 use protocol::Event;
 
 /// How often the main thread drains agent updates off the channel.
@@ -154,6 +156,45 @@ define_class!(
                     Some(turn_id) => handle.cancel(turn_id),
                     None => state.status = Some("no turn is running".to_string()),
                 },
+                None => state.status = Some("the agent process is not running".to_string()),
+            }
+            drop(state);
+            render(self);
+        }
+        /// The Build button fired: start one turn framed as a plan against the saved direction.
+        //
+        // The agent is asked to read `.pi/direction.md` and to surface each next step
+        // through the `propose_task` tool rather than building anything itself, so the
+        // flow ends in the same Accept/Decline dialog every other proposal raises: Accept
+        // runs the accepted step in a fresh context, and the files that turn changed land
+        // on the status line.
+        // SAFETY: The delegate implements `buildWorkspace:`.
+        #[unsafe(method(buildWorkspace:))]
+        fn build_workspace(&self, _sender: &AnyObject) {
+            let ivars = self.ivars();
+            let mut state = ivars.state.borrow_mut();
+            match state.agent.clone() {
+                Some(handle) => handle.start_turn(&build::prompt()),
+                None => state.status = Some("the agent process is not running".to_string()),
+            }
+            drop(state);
+            render(self);
+        }
+
+        /// The Maintain button fired: start one turn framed as a workspace review.
+        //
+        // The agent is asked to look for defects and to surface each fix through the
+        // `propose_task` tool rather than editing anything itself, so the flow ends in
+        // the same Accept/Decline dialog every other proposal raises: Accept runs the
+        // accepted fix in a fresh context, and the files that turn changed land on the
+        // status line.
+        // SAFETY: The signature is correct.
+        #[unsafe(method(maintainWorkspace:))]
+        fn maintain_workspace(&self, _sender: &AnyObject) {
+            let ivars = self.ivars();
+            let mut state = ivars.state.borrow_mut();
+            match state.agent.clone() {
+                Some(handle) => handle.start_turn(&maintain::prompt()),
                 None => state.status = Some("the agent process is not running".to_string()),
             }
             drop(state);
@@ -392,7 +433,8 @@ fn build_window(delegate: &AppDelegate) {
     prompt_field.setBordered(true);
     prompt_field.setDrawsBackground(true);
     prompt_field.setPlaceholderString(Some(ns_string!("Ask the agent…")));
-    prompt_field.setFrame(NSRect::new(NSPoint::new(12.0, 12.0), NSSize::new(368.0, 24.0)));
+    // Narrowed to leave room for the Build and Maintain buttons beside it.
+    prompt_field.setFrame(NSRect::new(NSPoint::new(12.0, 12.0), NSSize::new(196.0, 24.0)));
     prompt_field.setAutoresizingMask(NSAutoresizingMaskOptions::ViewWidthSizable);
     let target: &AnyObject = delegate;
     // SAFETY: The delegate implements `submitPrompt:`.
@@ -412,8 +454,24 @@ fn build_window(delegate: &AppDelegate) {
             mtm,
         )
     };
-    send_button.setFrame(NSRect::new(NSPoint::new(640.0, 10.0), NSSize::new(108.0, 28.0)));
+    send_button.setFrame(NSRect::new(NSPoint::new(624.0, 10.0), NSSize::new(124.0, 28.0)));
     content.addSubview(&send_button);
+
+    // The Build button: start one turn framed as a plan against the saved direction.
+    // The agent surfaces each step as a task proposal, which raises the Accept/Decline
+    // dialog; Accept runs the step in a fresh context and its changed files land on the
+    // status line.
+    // SAFETY: The delegate implements `buildWorkspace:`.
+    let build_button = unsafe {
+        NSButton::buttonWithTitle_target_action(
+            ns_string!("Build"),
+            Some(target),
+            Some(sel!(buildWorkspace:)),
+            mtm,
+        )
+    };
+    build_button.setFrame(NSRect::new(NSPoint::new(216.0, 10.0), NSSize::new(76.0, 28.0)));
+    content.addSubview(&build_button);
 
     // The Cancel button: enabled only while a turn is streaming, set in render.
     // SAFETY: The delegate implements `cancelTurn:`.
@@ -425,9 +483,25 @@ fn build_window(delegate: &AppDelegate) {
             mtm,
         )
     };
-    cancel_button.setFrame(NSRect::new(NSPoint::new(388.0, 10.0), NSSize::new(104.0, 28.0)));
+    cancel_button.setFrame(NSRect::new(NSPoint::new(308.0, 10.0), NSSize::new(76.0, 28.0)));
     cancel_button.setEnabled(false);
     content.addSubview(&cancel_button);
+
+    // The Maintain button: start one turn framed as a workspace review. The agent
+    // surfaces each fix as a task proposal, which raises the Accept/Decline dialog;
+    // Accept runs the fix in a fresh context and its changed files land on the
+    // status line.
+    // SAFETY: The delegate implements `maintainWorkspace:`.
+    let maintain_button = unsafe {
+        NSButton::buttonWithTitle_target_action(
+            ns_string!("Maintain"),
+            Some(target),
+            Some(sel!(maintainWorkspace:)),
+            mtm,
+        )
+    };
+    maintain_button.setFrame(NSRect::new(NSPoint::new(392.0, 10.0), NSSize::new(92.0, 28.0)));
+    content.addSubview(&maintain_button);
 
     // The New session button: the agent answers with `session_started`, which
     // clears the transcript and starts appending to a fresh session log.
@@ -440,7 +514,7 @@ fn build_window(delegate: &AppDelegate) {
             mtm,
         )
     };
-    new_session_button.setFrame(NSRect::new(NSPoint::new(500.0, 10.0), NSSize::new(128.0, 28.0)));
+    new_session_button.setFrame(NSRect::new(NSPoint::new(492.0, 10.0), NSSize::new(124.0, 28.0)));
     content.addSubview(&new_session_button);
 
     // The direction row: the workspace's standing instructions, edited here and saved

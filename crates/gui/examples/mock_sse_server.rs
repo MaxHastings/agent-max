@@ -12,23 +12,35 @@ use std::thread;
 use std::time::Duration;
 
 fn main() {
-    // Every prompt gets the same script: the model proposes a task, then closes
-    // the turn, so the window's Accept/Decline dialog appears on each send.
+    // Every turn gets the same script: a fix is proposed, the turn closes, then the
+    // accepted turn writes it and closes. Press Maintain in the window and accept the
+    // dialog to see the fix land on the FilesChanged status line.
     let server = gui::mock_server::MockServer::start_scripted(vec![
+        // The review turn: propose the fix it found.
         gui::mock_server::ScriptedReply {
             text: None,
             tool_call: Some((
                 "call_propose_1",
                 "propose_task",
-                r#"{"title":"Add changelog","description":"Write a CHANGELOG.md entry for the release"}"#
+                r#"{"title":"Fix the off-by-one in total","description":"Rewrite total.py so sum() covers every value"}"#
             )),
         },
-        gui::mock_server::ScriptedReply { text: Some("I proposed the task — accept or decline it in the window."), tool_call: None },
+        gui::mock_server::ScriptedReply { text: Some("I proposed a fix — accept or decline it in the window."), tool_call: None },
+        // The accepted turn: apply the fix, so its files reach the status line.
+        gui::mock_server::ScriptedReply {
+            text: None,
+            tool_call: Some((
+                "call_fix_1",
+                "write",
+                r#"{"path":"total.py","content":"def total(values):\n    return sum(values)\n"}"#
+            )),
+        },
+        gui::mock_server::ScriptedReply { text: Some("Applied the fix."), tool_call: None },
     ]);
 
     println!("AGENT_BASE_URL={}", server.base_url());
     println!("AGENT_MODEL=mock-model");
-    println!("serving the task-proposal script; press Ctrl+C to stop");
+    println!("serving the maintain-flow script; press Ctrl+C to stop");
 
     loop {
         thread::sleep(Duration::from_secs(3600));

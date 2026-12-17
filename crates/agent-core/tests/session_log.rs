@@ -10,7 +10,7 @@ use std::path::Path;
 
 use protocol::{Event, Request};
 
-use support::{request_from, run_requests, MockServer, Reply, TempWorkspace};
+use support::{request_from, run_requests, ENV_MODEL, MockServer, Reply, TempWorkspace};
 
 #[test]
 fn a_new_session_request_starts_a_second_session_log_in_one_launch() {
@@ -47,8 +47,8 @@ fn a_new_session_request_starts_a_second_session_log_in_one_launch() {
     };
     assert_eq!(
         events.len(),
-        7,
-        "the switch should not disturb the turn events around it, got {events:?}"
+        8,
+        "the launch's settings report plus the turn events and the switch, got {events:?}"
     );
 
     let sessions = list_sessions(workspace.path());
@@ -71,6 +71,8 @@ fn a_new_session_request_starts_a_second_session_log_in_one_launch() {
     assert_eq!(
         read_session_events(workspace.path(), first_session),
         vec![
+            // The launch reports its settings into the session it opened at launch.
+            Event::Config { base_url: server.base_url.to_string(), model: ENV_MODEL.to_string() },
             Event::TurnStarted { turn_id: 1, prompt: "logged in the first session".to_string() },
             Event::AssistantDelta { turn_id: 1, text: "first session reply".to_string() },
             Event::TurnCompleted { turn_id: 1 },

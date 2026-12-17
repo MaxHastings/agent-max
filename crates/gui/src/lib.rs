@@ -7,6 +7,8 @@
 //! opening a window, which is what the tests and the example do.
 
 pub mod agent;
+pub mod build;
+pub mod maintain;
 pub mod mock_server;
 pub mod session;
 pub mod transcript;

@@ -15,7 +15,7 @@ use std::path::Path;
 
 use protocol::{Event, Request};
 
-use support::{request_from, run_requests, MockServer, Reply, TempWorkspace};
+use support::{request_from, run_requests, ENV_MODEL, MockServer, Reply, TempWorkspace};
 
 /// The direction the tests save.
 const DIRECTION: &str = "keep the rewrite minimal";
@@ -49,6 +49,7 @@ fn saving_a_direction_reports_the_event_and_writes_the_workspace_file() {
     assert_eq!(
         events,
         [
+            Event::Config { base_url: server.base_url.to_string(), model: ENV_MODEL.to_string() },
             Event::Direction { text: DIRECTION.to_string() },
             Event::TurnStarted { turn_id: 1, prompt: PROMPT.to_string() },
             Event::AssistantDelta { turn_id: 1, text: REPLY.to_string() },
@@ -78,7 +79,16 @@ fn a_relaunch_seeds_the_saved_direction_into_the_next_turn_system_prompt() {
         &[Request::SetDirection { text: DIRECTION.to_string() }],
     );
     assert_eq!(status, Some(0), "agent-core should exit cleanly, got stdout {stdout:?}");
-    assert_eq!(saved, [Event::Direction { text: DIRECTION.to_string() }], "unexpected events from the saving launch");
+    assert_eq!(
+            saved.first(),
+            Some(&Event::Config { base_url: server.base_url.to_string(), model: ENV_MODEL.to_string() }),
+            "the saving launch should report its provider settings first, got {saved:?}"
+        );
+    assert_eq!(
+        saved.get(1),
+        Some(&Event::Direction { text: DIRECTION.to_string() }),
+        "the saved direction should follow the launch's settings report, got {saved:?}"
+    );
 
     // Relaunch in the same workspace: the saved direction is reported at launch...
     let (relaunched, status, stdout) = run_requests(
@@ -89,8 +99,13 @@ fn a_relaunch_seeds_the_saved_direction_into_the_next_turn_system_prompt() {
     assert_eq!(status, Some(0), "the relaunched agent-core should exit cleanly, got stdout {stdout:?}");
     assert_eq!(
         relaunched.first(),
+        Some(&Event::Config { base_url: server.base_url.to_string(), model: ENV_MODEL.to_string() }),
+        "the relaunch should report its provider settings first, got {relaunched:?}"
+    );
+    assert_eq!(
+        relaunched.get(1),
         Some(&Event::Direction { text: DIRECTION.to_string() }),
-        "the relaunch should report the saved direction first, got {relaunched:?}"
+        "the relaunch should then report the saved direction, got {relaunched:?}"
     );
 
     // ...and that same direction is the system prompt the turn sends the provider.

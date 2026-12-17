@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 
 use protocol::Event;
 
-use support::{run_turn, run_turns, FixtureServer, TempWorkspace};
+use support::{run_turn, run_turns, ENV_MODEL, FixtureServer, TempWorkspace};
 
 /// The file the recording asks the agent to read.
 const FIXTURE_FILE: &str = "verification-input.txt";
@@ -56,6 +56,8 @@ fn one_turn_reads_a_file_and_ends_with_the_assistant_message() {
     assert_eq!(
         events,
         [
+            // Every launch reports the provider settings it resolved before its first turn.
+            Event::Config { base_url: server.base_url().to_string(), model: ENV_MODEL.to_string() },
             Event::TurnStarted { turn_id: 1, prompt: "read the file and summarise it".to_string() },
             Event::ToolCall {
                 turn_id: 1,
@@ -105,6 +107,7 @@ fn a_second_prompt_replays_the_recordings_under_the_next_turn_id() {
     assert_eq!(
         events,
         [
+            Event::Config { base_url: server.base_url().to_string(), model: ENV_MODEL.to_string() },
             Event::TurnStarted { turn_id: 1, prompt: "read the file".to_string() },
             Event::ToolCall { turn_id: 1, call_id: CALL_ID.to_string(), name: "read".to_string(), input: TOOL_INPUT.to_string() },
             Event::ToolResult { turn_id: 1, call_id: CALL_ID.to_string(), name: "read".to_string(), output: output.clone() },
