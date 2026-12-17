@@ -161,6 +161,21 @@ fn closing_text(pair: usize) -> &'static str {
     }
 }
 
+/// The assistant text that answers every turn of [`markdown_script`]: a heading, bold
+/// text, and a fenced code block, so the window's markdown rendering can be seen styled
+/// rather than as literal `#`, `**`, and backticks.
+pub const MARKDOWN_REPLY: &str = concat!(
+    "# Turn complete\n\n",
+    "This turn **read the manifest** and wrote a note.\n\n",
+    "```rust\nfn main() {\n    println!(\"done\");\n}\n```\n",
+);
+
+/// The scripted replies for a markdown check: every turn answers with [`MARKDOWN_REPLY`],
+/// so a prompt typed in the window comes back as styled markdown.
+pub fn markdown_script() -> Vec<ScriptedReply> {
+    vec![ScriptedReply { text: Some(MARKDOWN_REPLY), tool_call: None }]
+}
+
 fn chunk(value: &Value) -> String {
     format!("data: {}\n\n", serde_json::to_string(value).expect("chunk serialization"))
 }

@@ -8,6 +8,7 @@
 
 pub mod agent;
 pub mod build;
+pub mod markdown;
 pub mod maintain;
 pub mod mock_server;
 pub mod session;

@@ -4,8 +4,11 @@
 //! sends `open_session`, and the agent re-opens that session's log, replays it into the
 //! conversation, and answers `session_started`, which repaints the transcript from that
 //! session's own recorded events. The window itself is a transcript — streamed assistant
-//! text and tool rows — over a prompt field with Send, Cancel, Build, Maintain, and New session buttons, plus a status line
-//! for anything the agent reports outside the protocol. A destructive tool call is
+//! conversation, and tool rows — over a prompt field with Send, Cancel, Build, Maintain, and New session buttons, plus a status line
+//! for anything the agent reports outside the protocol. Assistant text is rendered as markdown:
+//! `gui::markdown` turns the rows into HTML and the window loads them into a `WKWebView` pane, so
+//! headings, bold text, and fenced code blocks arrive styled rather than as literal markers.
+//! A destructive tool call is
 //! gated per call: an `approval_request` raises a modal Allow/Deny dialog and the
 //! choice goes back to the agent, which is waiting on it.
 //! A task proposal raises a modal Accept/Decline dialog the same way; Accept runs the
@@ -27,15 +30,16 @@ use objc2::runtime::{AnyObject, ProtocolObject};
 use objc2::{define_class, msg_send, sel, DefinedClass, MainThreadOnly};
 use objc2_app_kit::{
     NSAlert, NSAlertFirstButtonReturn, NSApplication, NSApplicationActivationPolicy, NSApplicationDelegate,
-    NSAutoresizingMaskOptions, NSBackingStoreType, NSButton, NSScrollView, NSTextField, NSTextView, NSWindow,
-    NSWindowDelegate, NSWindowStyleMask,
+    NSAutoresizingMaskOptions, NSBackingStoreType, NSButton, NSTextField, NSWindow, NSWindowDelegate,
+    NSWindowStyleMask,
 };
+use objc2_web_kit::WKWebView;
 use objc2_foundation::{
-    ns_string, MainThreadMarker, NSNotification, NSObject, NSObjectProtocol, NSPoint, NSRange,
+    ns_string, MainThreadMarker, NSNotification, NSObject, NSObjectProtocol, NSPoint,
     NSRect, NSString, NSSize, NSTimer,
 };
 
-use gui::{agent, build, maintain, session, transcript};
+use gui::{agent, build, maintain, markdown, session, transcript};
 use protocol::Event;
 
 /// How often the main thread drains agent updates off the channel.
@@ -70,7 +74,9 @@ struct UiState {
 struct DelegateIvars {
     state: RefCell<UiState>,
     window: OnceCell<Retained<NSWindow>>,
-    transcript_view: OnceCell<Retained<NSTextView>>,
+    /// The transcript pane: a web view showing every row, with assistant text rendered
+    /// as markdown by `gui::markdown`.
+    transcript_view: OnceCell<Retained<WKWebView>>,
     status_label: OnceCell<Retained<NSTextField>>,
     prompt_field: OnceCell<Retained<NSTextField>>,
     /// The direction field: the text the Save button persists as the workspace direction.
@@ -476,31 +482,17 @@ fn build_window(delegate: &AppDelegate) {
 
     let content = window.contentView().expect("window must have content view");
 
-    // The transcript: a non-editable text view that scrolls and wraps.
-    let transcript_view = NSTextView::new(mtm);
-    transcript_view.setEditable(false);
-    transcript_view.setVerticallyResizable(true);
-    transcript_view.setHorizontallyResizable(false);
-    transcript_view.setMinSize(NSSize::new(0.0, 0.0));
-    transcript_view.setMaxSize(NSSize::new(1.0e9, 1.0e9));
-    transcript_view.setTextContainerInset(NSSize::new(8.0, 8.0));
-    // Wrap long rows at the view's width.
-    if let Some(layout_manager) = unsafe { transcript_view.layoutManager() } {
-        if let Some(container) = layout_manager.textContainers().firstObject() {
-            container.setWidthTracksTextView(true);
-        }
-    }
-
-    let scroll_view = NSScrollView::new(mtm);
-    scroll_view.setHasVerticalScroller(true);
+    // The transcript pane: a web view that scrolls on its own, showing every row.
+    // Assistant text arrives as markdown-rendered HTML from `gui::markdown`.
+    // SAFETY: The signature of `WKWebView`'s `new` method is correct.
+    let transcript_view = unsafe { WKWebView::new(mtm) };
     // Shortened on the left for the thread sidebar and below by the direction and
     // provider-settings rows, so nothing overlaps.
-    scroll_view.setFrame(NSRect::new(NSPoint::new(200.0, 104.0), NSSize::new(560.0, 432.0)));
-    scroll_view.setAutoresizingMask(
+    transcript_view.setFrame(NSRect::new(NSPoint::new(200.0, 104.0), NSSize::new(560.0, 432.0)));
+    transcript_view.setAutoresizingMask(
         NSAutoresizingMaskOptions::ViewWidthSizable | NSAutoresizingMaskOptions::ViewHeightSizable,
     );
-    scroll_view.setDocumentView(Some(&transcript_view));
-    content.addSubview(&scroll_view);
+    content.addSubview(&transcript_view);
 
     // The status line: empty until the agent has something to report.
     let status_label = NSTextField::labelWithString(ns_string!(""), mtm);
@@ -799,9 +791,12 @@ fn render(delegate: &AppDelegate) {
     let state = ivars.state.borrow();
 
     if let Some(view) = ivars.transcript_view.get() {
-        view.setString(&NSString::from_str(&transcript_text(state.transcript.rows())));
-        // Scroll to the newest row.
-        view.scrollRangeToVisible(NSRange::new(view.string().length(), 0));
+        // The transcript is loaded as HTML: assistant rows arrive as markdown-rendered
+        // markup, every other row as escaped text. The document scrolls itself to the
+        // newest row.
+        let html = markdown::transcript_html(state.transcript.rows());
+        // SAFETY: The signature of `loadHTMLString:baseURL:` is correct.
+        unsafe { view.loadHTMLString_baseURL(&NSString::from_str(&html), None) };
     }
 
     if let Some(label) = ivars.status_label.get() {
@@ -814,25 +809,6 @@ fn render(delegate: &AppDelegate) {
     }
 }
 
-/// Render the transcript rows as one line per row, oldest at the top.
-fn transcript_text(rows: &[transcript::Row]) -> String {
-    rows.iter().map(transcript_row_text).collect::<Vec<_>>().join("\n")
-}
-
-/// One transcript row as one line of text.
-fn transcript_row_text(row: &transcript::Row) -> String {
-    match row {
-        transcript::Row::Prompt(prompt) => format!("» {prompt}"),
-        transcript::Row::Assistant(reply) => reply.clone(),
-        transcript::Row::ToolCall { name, input } => format!("tool_call {name} {input}"),
-        transcript::Row::ToolResult { name, output } => format!("tool_result {name} {output}"),
-        transcript::Row::Failure { error } => format!("turn_failed {error}"),
-        transcript::Row::Cancelled => "turn_cancelled".to_string(),
-        transcript::Row::Proposal { title, description } => format!("proposal: {title} — {description}"),
-        transcript::Row::Direction(text) => format!("direction {text}"),
-        transcript::Row::Config { base_url, model } => format!("config {base_url} {model}"),
-    }
-}
 
 #[cfg(test)]
 mod tests {
@@ -856,7 +832,7 @@ mod tests {
         ];
 
         assert_eq!(
-            transcript_text(&rows),
+            markdown::rows_text(&rows),
             concat!(
                 "» write a note\n",
                 "tool_call write {\"path\":\"notes.txt\"}\n",
@@ -886,7 +862,7 @@ mod tests {
             transcript::Row::Assistant("The fixture says the harness reads then writes.".to_string()),
         ];
 
-        let rendered = transcript_text(&rows);
+        let rendered = markdown::rows_text(&rows);
         assert!(rendered.starts_with("» read the file and summarise it\n"), "missing prompt row: {rendered}");
         assert!(rendered.contains("tool_call read {\"path\":\"verification-input.txt\"}\n"), "missing tool row: {rendered}");
         assert!(rendered.ends_with("The fixture says the harness reads then writes."), "missing assistant row: {rendered}");
@@ -903,7 +879,7 @@ mod tests {
             model: "strata-local".to_string(),
         });
 
-        let rendered = transcript_text(transcript.rows());
+        let rendered = markdown::rows_text(transcript.rows());
         assert!(rendered.contains("http://127.0.0.1:8080/v1"), "the row must show the endpoint: {rendered}");
         assert!(rendered.contains("strata-local"), "the row must show the model: {rendered}");
     }
