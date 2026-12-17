@@ -25,6 +25,7 @@ pub fn prompt(active_milestone: Option<&str>) -> String {
      dead post-pivot code, bottleneck, or structural friction (missing features belong to Build). \
      Do not write to the workspace and do not run commands during this review; the operator decides \
      what runs.\n\n\
+     Inspect the Verify Command and UI smoke coverage. Include real user-flow checks in the proposed fix so the harness runs them on approval. \
      If the workspace is healthy, say so briefly and stop without calling propose_task.\n\
      If fixing the issue would lock in an unsettled architectural choice, do NOT call propose_task \
      — output 1 Decision block instead (Decision:, Evidence:, - <label> (Recommended) — <tradeoff>, Rule:).\n\

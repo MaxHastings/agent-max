@@ -148,15 +148,18 @@
     reader.readAsDataURL(file);
   }
 
-  $("image-file-input").addEventListener("change", (e) => {
-    Array.from(e.target.files || []).forEach(addImageFile);
-    e.target.value = "";
+  $("btn-attach").addEventListener("click", () => post({ kind: "attach_images" }));
+  document.addEventListener("dragover", e => e.preventDefault());
+  document.addEventListener("drop", e => {
+    e.preventDefault();
+    Array.from(e.dataTransfer?.files || []).forEach(addImageFile);
   });
 
   $("prompt-input").addEventListener("paste", (e) => {
     const items = e.clipboardData?.items || [];
     for (const item of items) {
       if (item.type.startsWith("image/")) {
+        e.preventDefault();
         addImageFile(item.getAsFile());
       }
     }
@@ -746,6 +749,10 @@
   }
 
   window.piApp = {
+    attachImages(images) {
+      state.pendingImages.push(...images);
+      renderAttachments();
+    },
     applyState(p) {
       state.streaming = Boolean(p.streaming);
       $("workspace-name").textContent = p.workspace_name || "Pi-Max";

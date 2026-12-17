@@ -202,6 +202,9 @@ define_class!(
         fn did_finish_navigation(&self, _view: &WKWebView, _nav: Option<&WKNavigation>) {
             self.ivars().state.borrow_mut().web_loaded = true;
             paint(self);
+            if std::env::var_os("AGENT_MAX_SMOKE").is_some() {
+                evaluate(self, include_str!("ui/smoke.js"));
+            }
         }
     }
 
@@ -447,11 +450,61 @@ fn open_workspace_dialog(delegate: &AppDelegate) {
     }
 }
 
+fn evaluate(delegate: &AppDelegate, script: &str) {
+    if let Some(view) = delegate.ivars().webview.get() {
+        unsafe { view.evaluateJavaScript_completionHandler(&NSString::from_str(script), None) };
+    }
+}
+
+fn attach_images(delegate: &AppDelegate) {
+    use base64::Engine;
+    let paths = if std::env::var("AGENT_MAX_SMOKE").as_deref() == Ok("auto") {
+        vec![PathBuf::from("sample.png")]
+    } else {
+        let panel = NSOpenPanel::openPanel(delegate.mtm());
+        panel.setCanChooseFiles(true);
+        panel.setCanChooseDirectories(false);
+        panel.setAllowsMultipleSelection(true);
+        let types = ["png", "jpeg", "jpg", "gif", "webp"].map(NSString::from_str);
+        #[allow(deprecated)]
+        panel.setAllowedFileTypes(Some(&objc2_foundation::NSArray::from_retained_slice(&types)));
+        if panel.runModal() != NSModalResponseOK { return; }
+        panel.URLs().iter().filter_map(|url| url.path().map(|p| PathBuf::from(p.to_string()))).collect()
+    };
+    let mut images = Vec::new();
+    for path in paths {
+        let mime = match path.extension().and_then(|v| v.to_str()).unwrap_or("").to_lowercase().as_str() {
+            "jpeg" | "jpg" => "jpeg",
+            "png" => "png",
+            "gif" => "gif",
+            "webp" => "webp",
+            _ => continue,
+        };
+        match std::fs::read(&path) {
+            Ok(bytes) => {
+                let data = base64::engine::general_purpose::STANDARD.encode(bytes);
+                images.push(format!("data:image/{mime};base64,{data}"));
+            }
+            Err(err) => delegate.ivars().state.borrow_mut().status = Some(err.to_string()),
+        }
+    }
+    evaluate(delegate, &format!("window.piApp.attachImages({})", json!(images)));
+}
+
 fn handle_ui_message(delegate: &AppDelegate, msg: &Value) {
     let kind = msg["kind"].as_str().unwrap_or("");
     let ivars = delegate.ivars();
 
     match kind {
+        "attach_images" => attach_images(delegate),
+        "smoke_result" if std::env::var_os("AGENT_MAX_SMOKE").is_some() => {
+            let error = msg["error"].as_str().unwrap_or("missing result");
+            if !error.is_empty() {
+                eprintln!("WKWebView smoke failure: {error}");
+                std::process::exit(1);
+            }
+            NSApplication::sharedApplication(delegate.mtm()).terminate(None);
+        }
         "open_workspace" => {
             open_workspace_dialog(delegate);
             return;

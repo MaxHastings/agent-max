@@ -1,0 +1,58 @@
+#!/usr/bin/env python3
+"""Exercise the embedded UI and real Rust bridge using an isolated local provider."""
+import http.server
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+
+ROOT = Path(__file__).resolve().parents[1]
+APP = ROOT / "target/release/gui"
+requests = []
+
+
+class Provider(http.server.BaseHTTPRequestHandler):
+    def do_POST(self):
+        body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        requests.append(body)
+        time.sleep(1)
+        text = """Decision: Which file should we review?
+Evidence: The workspace contains sample.rs.
+- sample.rs (Recommended) — Small example
+- Another file — Broader review
+Rule: Prefer the smallest example."""
+        event = {"choices": [{"delta": {"content": text}, "finish_reason": "stop"}]}
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.end_headers()
+        self.wfile.write(f"data: {json.dumps(event)}\n\ndata: [DONE]\n\n".encode())
+
+
+with tempfile.TemporaryDirectory() as tmp, http.server.ThreadingHTTPServer(("127.0.0.1", 0), Provider) as server:
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    home = Path(tmp).resolve()
+    work = home / "alpha"
+    other = home / "beta"
+    other.mkdir()
+    (home / ".pi").mkdir()
+    (home / ".pi/workspaces.json").write_text(json.dumps([str(other)]))
+    subprocess.run(["git", "init", "-q", work], check=True)
+    (work / "sample.rs").write_text("fn sample() {}\n")
+    subprocess.run(["sips", "-Z", "32", ROOT / "assets/icon.png", "--out", work / "sample.png"], check=True)
+    env = dict(os.environ, HOME=str(home), AGENT_MODEL="smoke-builder", AGENT_API_KEY="test",
+               AGENT_BASE_URL=f"http://127.0.0.1:{server.server_port}/v1",
+               AGENT_MAX_SMOKE="manual" if "--manual" in sys.argv else "auto")
+    env.pop("AGENT_CORE_BIN", None)
+    if "--bundle" in sys.argv:
+        APP = APP.parent / "Agent Max.app/Contents/MacOS/Agent Max"
+    print("Image fixture", work / "sample.png", flush=True)
+    subprocess.run([APP], cwd=work, env=env, check=True, timeout=240 if "--manual" in sys.argv else 60)
+    assert requests, "No model request"
+    parts = requests[0]["messages"][-1]["content"]
+    assert parts[0]["text"] == "Review sample.rs"
+    assert len(parts) == 4 and all(p["image_url"]["url"].startswith("data:image/png;base64,") for p in parts[1:])
+    print("macOS smoke passed")
