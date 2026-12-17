@@ -53,19 +53,6 @@ impl ToolRegistry {
             json!({
                 "type": "function",
                 "function": {
-                    "name": "ls",
-                    "description": "List files and directories inside a workspace-relative directory (read-only).",
-                    "parameters": {
-                        "type": "object",
-                        "properties": {
-                            "path": { "type": "string", "description": "Directory path relative to workspace root (default '.')." },
-                        },
-                    },
-                },
-            }),
-            json!({
-                "type": "function",
-                "function": {
                     "name": "read",
                     "description": format!(
                         "Read a UTF-8 text file from the workspace at {}. Paths are relative to the workspace root.",
@@ -77,6 +64,19 @@ impl ToolRegistry {
                             "path": { "type": "string", "description": "File path to read." },
                         },
                         "required": ["path"],
+                    },
+                },
+            }),
+            json!({
+                "type": "function",
+                "function": {
+                    "name": "ls",
+                    "description": "List files and directories inside a workspace-relative directory (read-only).",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "path": { "type": "string", "description": "Directory path relative to workspace root (default '.')." },
+                        },
                     },
                 },
             }),
@@ -633,13 +633,13 @@ mod tests {
             .iter()
             .map(|spec| spec["function"]["name"].as_str().unwrap())
             .collect();
-        assert_eq!(names, ["ls", "read", "grep", "find", "edit", "write", "exec", "propose_task"]);
+        assert_eq!(names, ["read", "ls", "grep", "find", "edit", "write", "exec", "propose_task"]);
         let ro_specs = registry.specs_for(true);
         let ro_names: Vec<&str> = ro_specs
             .iter()
             .map(|spec| spec["function"]["name"].as_str().unwrap())
             .collect();
-        assert_eq!(ro_names, ["ls", "read", "grep", "find", "propose_task"]);
+        assert_eq!(ro_names, ["read", "ls", "grep", "find", "propose_task"]);
         assert!(specs.iter().all(|spec| spec["type"] == json!("function")));
     }
 
