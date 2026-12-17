@@ -459,7 +459,7 @@ html, body {
 }
 .msg-action-btn:hover { color: var(--text); }
 
-/* Thinking disclosure */
+/* Thinking single-line live ticker + optional expand */
 .row.reasoning details {
   border: 1px solid var(--border);
   border-radius: var(--radius);
@@ -467,11 +467,52 @@ html, body {
   background: rgba(255, 255, 255, 0.02);
 }
 
-.row.reasoning summary {
+.row.reasoning summary.thinking-summary {
   cursor: pointer;
-  color: var(--text-muted);
+  list-style: none;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
   font-size: 12px;
-  font-weight: 500;
+}
+
+.row.reasoning summary.thinking-summary::-webkit-details-marker {
+  display: none;
+}
+
+.thinking-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--accent);
+  flex-shrink: 0;
+  opacity: 0.7;
+}
+
+.row.reasoning:last-child .thinking-dot {
+  animation: pulse 1.3s ease-in-out infinite;
+  opacity: 1;
+}
+
+.thinking-label {
+  color: var(--text-muted);
+  font-weight: 600;
+  flex-shrink: 0;
+}
+
+.thinking-preview {
+  color: var(--text-dim);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  min-width: 0;
+  flex: 1;
+  font-style: italic;
+}
+
+.row.reasoning details[open] .thinking-preview {
+  display: none;
 }
 
 .row.reasoning pre {

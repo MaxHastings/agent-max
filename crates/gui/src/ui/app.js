@@ -672,10 +672,15 @@
       rows.forEach((row, i) => {
         let el = root.children[i];
         if (!el || el.dataset.sig !== row.sig) {
+          const wasOpen = el?.querySelector("details")?.open;
           const next = document.createElement("div");
           next.className = "row " + row.kind;
           next.dataset.sig = row.sig;
           next.innerHTML = row.html;
+          if (wasOpen) {
+            const det = next.querySelector("details");
+            if (det) det.open = true;
+          }
           if (el) root.replaceChild(next, el);
           else root.appendChild(next);
         }

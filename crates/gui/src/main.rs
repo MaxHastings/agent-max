@@ -1136,14 +1136,18 @@ fn render_row(idx: usize, row: &transcript::Row) -> Value {
                 ),
             })
         }
-        transcript::Row::Reasoning(text) => json!({
-            "kind": "reasoning",
-            "sig": format!("r:{idx}:{}", text.len()),
-            "html": format!(
-                "<details><summary>Thinking</summary><pre>{}</pre></details>",
-                escape_html(text)
-            ),
-        }),
+        transcript::Row::Reasoning(text) => {
+            let latest = latest_thought_line(text);
+            json!({
+                "kind": "reasoning",
+                "sig": format!("r:{idx}:{}", text.len()),
+                "html": format!(
+                    "<details><summary class=\"thinking-summary\"><span class=\"thinking-dot\"></span><span class=\"thinking-label\">Thinking</span><span class=\"thinking-preview\">{}</span></summary><pre>{}</pre></details>",
+                    escape_html(&latest),
+                    escape_html(text)
+                ),
+            })
+        }
         transcript::Row::ToolCall { name, input } => json!({
             "kind": "tool_call",
             "sig": format!("tc:{idx}:{name}:{}", input.len()),
@@ -1247,6 +1251,23 @@ fn render_diff_html(diff: &str) -> String {
             format!("<span class=\"diff-line {cls}\">{}</span>", escape_html(line))
         })
         .collect()
+}
+
+fn latest_thought_line(text: &str) -> String {
+    let line = text
+        .lines()
+        .rev()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or("");
+    let normalized: String = line.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut chars = normalized.chars();
+    let preview: String = chars.by_ref().take(120).collect();
+    if chars.next().is_some() {
+        format!("{preview}…")
+    } else {
+        preview
+    }
 }
 
 fn escape_html(s: &str) -> String {
