@@ -827,13 +827,7 @@ fn render(delegate: &AppDelegate) {
             "decision_forks": decision::forks_to_json(&forks),
         });
 
-        let rows: Vec<Value> = state
-            .transcript
-            .rows()
-            .iter()
-            .enumerate()
-            .map(|(idx, row)| render_row(idx, row))
-            .collect();
+        let rows = render_rows(state.transcript.rows());
 
         (payload.to_string(), Value::Array(rows).to_string())
     };
@@ -843,6 +837,59 @@ fn render(delegate: &AppDelegate) {
     unsafe {
         webview.evaluateJavaScript_completionHandler(&ns_js, None);
     }
+}
+
+/// Render transcript rows, pairing adjacent `ToolCall` + `ToolResult` with the same tool name
+/// into one clean collapsible card so finished tools never leave a stale `running` row behind.
+fn render_rows(rows: &[transcript::Row]) -> Vec<Value> {
+    let mut out = Vec::with_capacity(rows.len());
+    let mut i = 0;
+    while i < rows.len() {
+        if let (
+            transcript::Row::ToolCall { name, input },
+            Some(transcript::Row::ToolResult { name: res_name, output }),
+        ) = (&rows[i], rows.get(i + 1))
+        {
+            if name == res_name {
+                let target = tool_arg_preview(input);
+                let label = if target.is_empty() {
+                    escape_html(name)
+                } else {
+                    format!("{} <span class=\"muted\">{}</span>", escape_html(name), escape_html(&target))
+                };
+                out.push(json!({
+                    "kind": "tool_result",
+                    "sig": format!("tp:{i}:{name}:{}:{}", input.len(), output.len()),
+                    "html": format!(
+                        "<details><summary><span class=\"tool-dot done\"></span>{label}</summary><pre class=\"tool-body\">{}\n\n{}</pre></details>",
+                        escape_html(input),
+                        escape_html(output)
+                    ),
+                }));
+                i += 2;
+                continue;
+            }
+        }
+        out.push(render_row(i, &rows[i]));
+        i += 1;
+    }
+    out
+}
+
+fn tool_arg_preview(input: &str) -> String {
+    let Ok(val) = serde_json::from_str::<Value>(input) else {
+        return String::new();
+    };
+    for key in ["path", "command", "title"] {
+        if let Some(s) = val.get(key).and_then(Value::as_str) {
+            let trimmed = s.trim();
+            if !trimmed.is_empty() {
+                let preview: String = trimmed.chars().take(60).collect();
+                return preview;
+            }
+        }
+    }
+    String::new()
 }
 
 fn render_row(idx: usize, row: &transcript::Row) -> Value {
