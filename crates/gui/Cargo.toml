@@ -1,0 +1,17 @@
+[package]
+name = "gui"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+name = "gui"
+path = "src/lib.rs"
+
+[[bin]]
+name = "gui"
+path = "src/main.rs"
+
+[dependencies]
+iced = { version = "0.14", features = ["wgpu"] }
+protocol = { path = "../protocol" }
+serde_json = "1"

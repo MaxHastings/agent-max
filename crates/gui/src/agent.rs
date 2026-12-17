@@ -1,0 +1,287 @@
+//! Supervision for the `agent-core` child process.
+//!
+//! The GUI never talks to the model itself: it spawns the `agent-core` binary,
+//! writes NDJSON [`Request`]s to its stdin, and forwards the NDJSON
+//! [`Event`]s read from its stdout to the caller through [`Update`].
+
+use std::io::{BufRead, BufReader, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdin, ChildStdout, Command, ExitStatus, Stdio};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Mutex};
+use std::thread;
+
+use protocol::{Event, Request};
+
+/// Shown when the `agent-core` binary cannot be located.
+pub const MISSING_BINARY: &str = "agent-core binary not found: run `cargo build -p agent-core`, \
+or set AGENT_CORE_BIN to the path of the binary";
+
+/// What the agent process reported back to the GUI.
+#[derive(Debug, PartialEq)]
+pub enum Update {
+    /// One protocol event, in the order it arrived on stdout.
+    Event(Event),
+    /// The child process exited; carries its exit status.
+    Exited(ExitStatus),
+    /// Something went wrong outside the protocol (unreadable stdout, ...).
+    Failed(String),
+}
+
+/// A running `agent-core` child process.
+#[derive(Debug, Clone)]
+pub struct Agent {
+    requests: Sender<Request>,
+    pid: u32,
+}
+
+impl Agent {
+    /// Ask the agent to run one turn against `prompt`.
+    pub fn start_turn(&self, prompt: &str) {
+        let _ = self.requests.send(Request::StartTurn { prompt: prompt.to_string() });
+    }
+
+    /// Abandon the turn the agent is streaming: the agent stops reading the
+    /// endpoint and reports it back as `turn_cancelled`.
+    pub fn cancel(&self, turn_id: u64) {
+        let _ = self.requests.send(Request::Cancel { turn_id });
+    }
+
+    /// Ask the agent to exit cleanly. The writer thread closes stdin afterwards,
+    /// so the agent also exits if it never answers the shutdown.
+    pub fn shutdown(&self) {
+        let _ = self.requests.send(Request::Shutdown);
+    }
+
+    /// The child process id.
+    pub fn pid(&self) -> u32 {
+        self.pid
+    }
+}
+
+/// Spawn `binary` with piped stdin/stdout and start the stdin writer and
+/// stdout reader threads. Both threads report through `updates`.
+pub fn start(binary: &Path, updates: Sender<Update>) -> Result<Agent, String> {
+    let child = Command::new(binary)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .map_err(|err| format!("failed to spawn {}: {err}", binary.display()))?;
+
+    let pid = child.id();
+    let child = Arc::new(Mutex::new(Some(child)));
+
+    let (requests, received) = mpsc::channel::<Request>();
+    let stdin = take_stdin(&child)?;
+    let writer_child = Arc::clone(&child);
+    let writer_updates = updates.clone();
+    thread::spawn(move || {
+        write_requests(stdin, received);
+        report_exit(&writer_child, &writer_updates);
+    });
+
+    let stdout = BufReader::new(take_stdout(&child)?);
+    thread::spawn(move || {
+        read_events(stdout, &updates);
+        report_exit(&child, &updates);
+    });
+
+    Ok(Agent { requests, pid })
+}
+
+/// Take the child's piped stdin, if it has one.
+fn take_stdin(child: &Arc<Mutex<Option<Child>>>) -> Result<ChildStdin, String> {
+    let mut guard = child.lock().map_err(|_| "agent child lock poisoned")?;
+    let child = guard.as_mut().ok_or("agent child is already gone")?;
+
+    child
+        .stdin
+        .take()
+        .ok_or_else(|| "agent-core stdin was not piped".to_string())
+}
+
+/// Take the child's piped stdout, if it has one.
+fn take_stdout(child: &Arc<Mutex<Option<Child>>>) -> Result<ChildStdout, String> {
+    let mut guard = child.lock().map_err(|_| "agent child lock poisoned")?;
+    let child = guard.as_mut().ok_or("agent child is already gone")?;
+
+    child
+        .stdout
+        .take()
+        .ok_or_else(|| "agent-core stdout was not piped".to_string())
+}
+
+/// Write one NDJSON request per received [`Request`], stopping at shutdown.
+fn write_requests(mut stdin: impl Write, requests: Receiver<Request>) {
+    for request in requests {
+        let line = match serde_json::to_string(&request) {
+            Ok(line) => line,
+            Err(err) => {
+                eprintln!("gui: failed to serialize request: {err}");
+                continue;
+            }
+        };
+
+        if writeln!(stdin, "{line}").is_err() || stdin.flush().is_err() {
+            break;
+        }
+        if matches!(request, Request::Shutdown) {
+            break;
+        }
+    }
+
+    // `stdin` is dropped here: closing the pipe lets the agent exit even if it
+    // never received a `Shutdown`.
+}
+
+/// Forward every parseable event line until the agent closes stdout.
+fn read_events(mut stdout: impl BufRead, updates: &Sender<Update>) {
+    let mut line = String::new();
+
+    loop {
+        line.clear();
+        match stdout.read_line(&mut line) {
+            Ok(0) => return,
+            Ok(_) => {}
+            Err(err) => {
+                let _ = updates.send(Update::Failed(format!("failed to read agent stdout: {err}")));
+                return;
+            }
+        }
+
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+
+        match serde_json::from_str::<Event>(trimmed) {
+            Ok(event) => {
+                if updates.send(Update::Event(event)).is_err() {
+                    return;
+                }
+            }
+            Err(err) => eprintln!("gui: ignoring malformed agent line {trimmed:?}: {err}"),
+        }
+    }
+}
+
+/// Reap the child exactly once, whichever thread gets there first.
+fn report_exit(child: &Arc<Mutex<Option<Child>>>, updates: &Sender<Update>) {
+    let mut guard = match child.lock() {
+        Ok(guard) => guard,
+        Err(_) => return,
+    };
+
+    let status = match guard.as_mut() {
+        Some(child) => match child.wait() {
+            Ok(status) => status,
+            Err(_) => return,
+        },
+        None => return,
+    };
+
+    let _ = updates.send(Update::Exited(status));
+}
+
+/// Locate the `agent-core` binary.
+///
+/// `AGENT_CORE_BIN` wins, then the `agent-core` next to the current executable,
+/// then `target/{debug,release}/agent-core` in this workspace.
+pub fn resolve_binary() -> Option<PathBuf> {
+    if let Ok(path) = std::env::var("AGENT_CORE_BIN") {
+        if !path.trim().is_empty() {
+            return Some(PathBuf::from(path));
+        }
+    }
+
+    let mut candidates = Vec::new();
+
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            candidates.push(dir.join(agent_binary_name()));
+        }
+    }
+
+    // `crates/gui` -> workspace root.
+    if let Some(root) = Path::new(env!("CARGO_MANIFEST_DIR")).parent().and_then(Path::parent) {
+        let profile = if cfg!(debug_assertions) { "debug" } else { "release" };
+        candidates.push(root.join("target").join(profile).join(agent_binary_name()));
+    }
+
+    candidates.into_iter().find(|path| path.is_file())
+}
+
+/// The platform-specific name of the `agent-core` executable.
+fn agent_binary_name() -> String {
+    if cfg!(windows) {
+        "agent-core.exe".to_string()
+    } else {
+        "agent-core".to_string()
+    }
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn requests_are_written_as_ndjson_lines_and_stop_at_shutdown() {
+        let (requests, receiver) = mpsc::channel();
+        requests.send(Request::StartTurn { prompt: "hello".into() }).unwrap();
+        requests.send(Request::Shutdown).unwrap();
+        drop(requests);
+
+        let mut written: Vec<u8> = Vec::new();
+        write_requests(&mut written, receiver);
+
+        let written = String::from_utf8(written).unwrap();
+        let lines: Vec<&str> = written.lines().collect();
+        assert_eq!(lines, [
+            r#"{"type":"start_turn","prompt":"hello"}"#,
+            r#"{"type":"shutdown"}"#,
+        ]);
+    }
+
+    #[test]
+    fn a_cancel_request_is_written_as_ndjson() {
+        let (requests, receiver) = mpsc::channel();
+        requests.send(Request::StartTurn { prompt: "hello".into() }).unwrap();
+        requests.send(Request::Cancel { turn_id: 3 }).unwrap();
+        drop(requests);
+
+        let mut written: Vec<u8> = Vec::new();
+        write_requests(&mut written, receiver);
+
+        let written = String::from_utf8(written).unwrap();
+        let lines: Vec<&str> = written.lines().collect();
+        assert_eq!(lines, [
+            r#"{"type":"start_turn","prompt":"hello"}"#,
+            r#"{"type":"cancel","turn_id":3}"#
+        ]);
+    }
+
+    #[test]
+    fn events_keep_their_order_and_malformed_lines_are_skipped() {
+        let (updates, received) = mpsc::channel();
+        let stdout = concat!(
+            r#"{"type":"turn_started","turn_id":1,"prompt":"hi"}"#,
+            "\nnot json\n",
+            r#"{"type":"assistant_delta","turn_id":1,"text":"there"}"#,
+            "\n\n",
+        );
+
+        read_events(stdout.as_bytes(), &updates);
+        drop(updates);
+
+        let updates: Vec<Update> = received.try_iter().collect();
+        assert_eq!(
+            updates,
+            [
+                Update::Event(Event::TurnStarted { turn_id: 1, prompt: "hi".into() }),
+                Update::Event(Event::AssistantDelta { turn_id: 1, text: "there".into() }),
+            ]
+        );
+    }
+}

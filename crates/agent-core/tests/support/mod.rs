@@ -1,0 +1,268 @@
+//! Shared integration-test harness: the mock OpenAI-compatible SSE server,
+//! the temp workspace, and the agent-core process runner. Not a test binary
+//! itself (it lives in a subdirectory), so each `tests/*.rs` file pulls in only
+//! what it uses.
+
+#![allow(dead_code)]
+
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::mpsc;
+use std::thread;
+
+use protocol::{Event, Request};
+
+/// One scripted completion: assistant text and/or a tool call the model asks for.
+#[derive(Clone)]
+pub struct Reply {
+    pub text: Option<&'static str>,
+    pub tool_call: Option<(&'static str, &'static str)>,
+}
+
+/// Mock server: serves one streamed SSE completion per request, recording bodies.
+pub struct MockServer {
+    pub base_url: String,
+    pub requests: mpsc::Receiver<String>,
+    handle: Option<thread::JoinHandle<()>>,
+}
+
+impl MockServer {
+    /// Bind an ephemeral port and serve `replies` in order.
+    pub fn start(replies: Vec<Reply>, chunked: bool) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("failed to bind mock server");
+        let base_url = format!("http://{}", listener.local_addr().expect("local addr"));
+
+        let (sender, requests) = mpsc::channel();
+        let handle = thread::spawn(move || {
+            for reply in replies {
+                let (mut stream, _) = match listener.accept() {
+                    Ok(pair) => pair,
+                    Err(_) => return,
+                };
+                let body = match read_request(&mut stream) {
+                    Ok(body) => body,
+                    Err(_) => return,
+                };
+                let _ = sender.send(body);
+                let _ = write_sse(&mut stream, &reply, chunked);
+            }
+        });
+
+        MockServer { base_url, requests, handle: Some(handle) }
+    }
+
+    /// Bind an ephemeral port and answer the next request with a plain HTTP error
+    /// status instead of a streamed completion. The server thread returns after that
+    /// one response, so [`MockServer::stop`] still joins it.
+    pub fn start_failing(status: u16, body: &str) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("failed to bind mock server");
+        let base_url = format!("http://{}", listener.local_addr().expect("local addr"));
+        // Owned so the body can move into the server thread.
+        let body = body.to_string();
+
+        let (sender, requests) = mpsc::channel();
+        let handle = thread::spawn(move || {
+            let (mut stream, _) = match listener.accept() {
+                Ok(pair) => pair,
+                Err(_) => return,
+            };
+            let _ = sender.send(read_request(&mut stream).unwrap_or_default());
+            let _ = write_error(&mut stream, status, &body);
+        });
+
+        MockServer { base_url, requests, handle: Some(handle) }
+    }
+
+    pub fn stop(&mut self) {
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+/// Temp workspace the agent runs against, removed when dropped.
+pub struct TempWorkspace(PathBuf);
+
+impl TempWorkspace {
+    pub fn new(label: &str) -> Self {
+        let path = std::env::temp_dir().join(format!(
+            "agent-core-event-order-{label}-{}-{}",
+            std::process::id(),
+            nanos()
+        ));
+        std::fs::create_dir_all(&path).expect("failed to create temp workspace");
+        TempWorkspace(path)
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempWorkspace {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn nanos() -> u128 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or(0)
+}
+
+/// Read one HTTP request, returning its JSON body. Shared with tests that drive
+/// the agent interactively (for example `cancel.rs`) instead of `run_turns`.
+pub fn read_request(stream: &mut TcpStream) -> std::io::Result<String> {
+    let mut reader = BufReader::new(stream.try_clone()?);
+    let mut line = String::new();
+    let mut content_length = 0usize;
+
+    loop {
+        line.clear();
+        if reader.read_line(&mut line)? == 0 {
+            break;
+        }
+        let trimmed = line.trim_end();
+        if trimmed.is_empty() {
+            break;
+        }
+        if let Some(value) = trimmed.to_ascii_lowercase().strip_prefix("content-length:") {
+            content_length = value.trim().parse().unwrap_or(0);
+        }
+    }
+
+    let mut body = vec![0u8; content_length];
+    reader.read_exact(&mut body)?;
+    Ok(String::from_utf8_lossy(&body).into_owned())
+}
+
+/// Write one streamed SSE completion, flushing every event as it goes out.
+fn write_sse(stream: &mut TcpStream, reply: &Reply, chunked: bool) -> std::io::Result<()> {
+    let mut payload = String::new();
+
+    if let Some((name, arguments)) = reply.tool_call {
+        let first = serde_json::json!({
+            "choices": [{ "delta": { "tool_calls": [{ "index": 0, "id": "call_write_1", "type": "function",
+                "function": { "name": name, "arguments": "" } }] } }],
+        });
+        let rest = serde_json::json!({
+            "choices": [{ "delta": { "tool_calls": [{ "index": 0, "function": { "arguments": arguments } }] },
+                "finish_reason": "tool_calls" }],
+        });
+        payload.push_str(&event(&first));
+        payload.push_str(&event(&rest));
+    }
+
+    if let Some(text) = reply.text {
+        let chunk = serde_json::json!({ "choices": [{ "delta": { "content": text }, "finish_reason": "stop" }] });
+        payload.push_str(&event(&chunk));
+    }
+    payload.push_str("data: [DONE]\n\n");
+
+    if chunked {
+        stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n")?;
+        for chunk in split_chunks(&payload) {
+            stream.write_all(format!("{:x}\r\n{}\r\n", chunk.len(), chunk).as_bytes())?;
+            stream.flush()?;
+        }
+        stream.write_all(b"0\r\n\r\n")?;
+    } else {
+        stream.write_all(
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\n\r\n{}",
+                payload.len(),
+                payload
+            )
+            .as_bytes(),
+        )?;
+        stream.flush()?;
+    }
+    stream.flush()?;
+    let _ = stream.shutdown(std::net::Shutdown::Write);
+    Ok(())
+}
+
+fn event(value: &serde_json::Value) -> String {
+    format!("data: {}\n\n", serde_json::to_string(value).expect("chunk serialization"))
+}
+
+/// Write one plain HTTP error response. The client only reads the status code,
+/// so the reason phrase stays generic.
+fn write_error(stream: &mut TcpStream, status: u16, body: &str) -> std::io::Result<()> {
+    stream.write_all(
+        format!(
+            "HTTP/1.1 {status} Error\r\nContent-Type: text/plain\r\nContent-Length: {}\r\n\r\n{}",
+            body.len(),
+            body,
+        )
+        .as_bytes(),
+    )?;
+    stream.flush()?;
+    let _ = stream.shutdown(std::net::Shutdown::Write);
+    Ok(())
+}
+
+/// Split a payload so chunks never exceed 256 bytes, exercising partial reads.
+fn split_chunks(payload: &str) -> Vec<String> {
+    let mut chunks = Vec::new();
+    let bytes = payload.as_bytes();
+    let mut start = 0;
+    while start < bytes.len() {
+        let end = (start + 256).min(bytes.len());
+        let mut end = end;
+        while !payload.is_char_boundary(end) {
+            end -= 1;
+        }
+        chunks.push(payload[start..end].to_string());
+        start = end;
+    }
+    chunks
+}
+
+/// Pull the next recorded request body out of the mock server.
+pub fn request_from(server: &mut MockServer) -> serde_json::Value {
+    let body = server.requests.recv().expect("expected another chat-completions request");
+    serde_json::from_str(&body).unwrap_or_else(|err| panic!("request JSON ({err}): {body}"))
+}
+
+/// Spawn agent-core in `workspace`, feed `prompts` as consecutive `StartTurn`
+/// requests plus a shutdown, and collect the emitted events.
+pub fn run_turns(workspace: &Path, base_url: &str, prompts: &[&str]) -> (Vec<Event>, Option<i32>, String) {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_agent-core"))
+        .current_dir(workspace)
+        .env("AGENT_BASE_URL", base_url)
+        .env("AGENT_MODEL", "mock-model")
+        .env("AGENT_API_KEY", "test-key")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("failed to spawn agent-core binary");
+
+    {
+        let mut stdin = child.stdin.take().expect("stdin should be piped");
+        for prompt in prompts {
+            writeln!(stdin, "{}", serde_json::to_string(&Request::StartTurn { prompt: (*prompt).to_string() }).unwrap())
+                .expect("failed to write request");
+        }
+        writeln!(stdin, "{}", r#"{"type":"shutdown"}"#).expect("failed to write shutdown");
+        stdin.flush().expect("failed to flush stdin");
+    }
+
+    let output = child.wait_with_output().expect("failed to wait on agent-core");
+    let stdout = String::from_utf8(output.stdout).expect("stdout should be valid UTF-8");
+    let events = stdout
+        .lines()
+        .map(|line| serde_json::from_str::<Event>(line).unwrap_or_else(|err| panic!("bad event line {line:?}: {err}")))
+        .collect();
+
+    (events, output.status.code(), stdout)
+}
+
+/// Spawn agent-core in `workspace`, feed one turn plus a shutdown, and collect events.
+pub fn run_turn(workspace: &Path, base_url: &str, prompt: &str) -> (Vec<Event>, Option<i32>, String) {
+    run_turns(workspace, base_url, &[prompt])
+}
