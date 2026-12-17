@@ -20,6 +20,9 @@ pub enum Row {
     Cancelled,
     /// A task the model proposed, shown with Accept/Decline buttons.
     Proposal { title: String, description: String },
+    /// The workspace's saved direction, reported by the agent at launch and after
+    /// the operator sets a new one.
+    Direction(String),
 }
 
 /// Rows accumulated from the agent's events, in arrival order.
@@ -57,6 +60,10 @@ impl Transcript {
                 title: title.clone(),
                 description: description.clone(),
             }),
+
+            // The saved direction gets its own row so the window shows the direction
+            // every turn works under.
+            Event::Direction { text, .. } => self.rows.push(Row::Direction(text.clone())),
 
             // The changed-files report is the window's status line, not a row.
             Event::FilesChanged { .. } => {},
@@ -170,5 +177,18 @@ mod tests {
         // A later turn still streams into a fresh row.
         transcript.apply(&Event::AssistantDelta { turn_id: 2, text: "next turn".to_string() });
         assert_eq!(transcript.rows().last().unwrap(), &Row::Assistant("next turn".to_string()));
+    }
+
+    #[test]
+    fn a_saved_direction_gets_its_own_row() {
+        let mut transcript = Transcript::default();
+
+        transcript.apply(&Event::Direction { text: "keep the rewrite minimal".to_string() });
+        transcript.apply(&Event::TurnStarted { turn_id: 1, prompt: "hello".to_string() });
+
+        assert_eq!(
+            transcript.rows(),
+            [Row::Direction("keep the rewrite minimal".to_string()), Row::Prompt("hello".to_string())]
+        );
     }
 }

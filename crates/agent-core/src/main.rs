@@ -27,6 +27,8 @@ use std::sync::mpsc;
 use std::sync::Arc;
 use std::thread;
 
+mod direction;
+
 mod http;
 mod llm;
 mod tools;
@@ -48,6 +50,14 @@ fn main() {
     let mut history = rebuild_history(&event_log.replayed());
     if event_log.resumed {
         seed_system_prompt(&mut history);
+    }
+
+    // Report the workspace's saved direction, if any, so the GUI can show the
+    // direction this launch's turns work under — fresh and resumed alike.
+    if let Some(direction_text) = direction::read() {
+        if !write_event(&mut stdout, &mut event_log, &Event::Direction { text: direction_text }) {
+            std::process::exit(1);
+        }
     }
 
     // Cancellation never queues behind a running turn: the stdin reader raises
@@ -146,6 +156,19 @@ fn main() {
                     std::process::exit(1);
                 }
             }
+            Request::SetDirection { text } => {
+                // Persist the direction under the workspace and report it back so the
+                // GUI can show the saved direction. A failed write warns on stderr and
+                // leaves the previously saved direction in place.
+                if let Err(err) = direction::write(&text) {
+                    eprintln!("agent-core: failed to save the direction: {err}");
+                    continue;
+                }
+                if !write_event(&mut stdout, &mut event_log, &Event::Direction { text }) {
+                    std::process::exit(1);
+                }
+            }
+
             Request::StartTurn { prompt } => {
                 let turn_id = next_turn_id;
                 next_turn_id += 1;
@@ -442,7 +465,10 @@ fn seed_system_prompt(history: &mut Vec<Value>) {
         return;
     }
 
-    history.insert(0, json!({ "role": "system", "content": turn::system_prompt(&ToolRegistry::new()) }));
+    history.insert(0, json!({
+        "role": "system",
+        "content": turn::system_prompt(&ToolRegistry::new(), direction::read().as_deref()),
+    }));
 }
 
 /// Rebuild the conversation history a session's recorded event lines describe.
@@ -510,6 +536,10 @@ fn rebuild_history(lines: &[String]) -> Vec<Value> {
             // A session boundary carries no conversation: the log it opens is the one
             // being rebuilt, so replaying it adds nothing.
             Event::SessionStarted { .. } => {}
+
+            // The saved direction belongs to the window's display, not the chat
+            // history: the system prompt carries it into every turn.
+            Event::Direction { .. } => {}
         }
     }
 

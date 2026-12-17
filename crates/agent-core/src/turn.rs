@@ -16,9 +16,10 @@ const DENIED_OUTPUT: &str = "denied by user";
 
 /// Run one turn against `prompt`, pushing every event to `emit` as it happens.
 ///
-/// `messages` is the session conversation history: it is seeded with the system
-/// prompt on first use and every user prompt, assistant reply, tool call, and
-/// tool result is appended so later turns see the full conversation.
+/// `messages` is the session conversation history: it always carries the system
+/// prompt at the front — refreshed every turn with the workspace's current direction
+/// — and every user prompt, assistant reply, tool call, and tool result is appended
+/// so later turns see the full conversation.
 ///
 /// `cancel` is the shared cancellation flag: when it is set mid-stream the turn
 /// stops and returns [`HttpError::Cancelled`] without recording the half-finished
@@ -37,9 +38,16 @@ pub fn run_turn(
     decide: &mut dyn FnMut(&str) -> bool,
 ) -> Result<(), HttpError> {
     emit(Event::TurnStarted { turn_id, prompt: prompt.to_string() });
-
-    if messages.is_empty() {
-        messages.push(json!({ "role": "system", "content": system_prompt(tools) }));
+    // Every turn carries the workspace's current direction: seed the system prompt
+    // when the history has none, and refresh it otherwise so a changed or resumed
+    // direction reaches the model on the next turn.
+    let system = json!({
+        "role": "system",
+        "content": system_prompt(tools, crate::direction::read().as_deref()),
+    });
+    match messages.first_mut() {
+        Some(first) if first["role"] == "system" => *first = system,
+        _ => messages.insert(0, system),
     }
     messages.push(json!({ "role": "user", "content": prompt }));
 
@@ -156,18 +164,27 @@ fn proposal_of(arguments: &Value) -> Option<(String, String)> {
     Some((title.to_string(), description.to_string()))
 }
 
-pub fn system_prompt(tools: &ToolRegistry) -> String {
+pub fn system_prompt(tools: &ToolRegistry, direction: Option<&str>) -> String {
     let specs = tools.specs();
     let names: Vec<String> = specs
         .iter()
         .filter_map(|spec| spec["function"]["name"].as_str())
         .map(str::to_string)
         .collect();
-    format!(
+    let base = format!(
         "You are a coding agent working in the workspace at {}.\n\
          Use the available tools ({}) to inspect and change the workspace instead of guessing.\n\
          When the work is done, reply with a short final message and no further tool calls.",
         tools.root().display(),
         names.join(", "),
-    )
+    );
+
+    match direction {
+        Some(text) => format!(
+            "{base}\n\
+             The operator saved a direction for this workspace in .pi/direction.md. \
+             Follow it on this and every later turn:\n{text}",
+        ),
+        None => base,
+    }
 }

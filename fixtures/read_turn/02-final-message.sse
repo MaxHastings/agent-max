@@ -1,0 +1,5 @@
+data: {"id":"chatcmpl-fixture-read-2","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"content":"The fixture says"},"finish_reason":null}]}
+
+data: {"id":"chatcmpl-fixture-read-2","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"content":" the harness reads then writes."},"finish_reason":"stop"}]}
+
+data: [DONE]

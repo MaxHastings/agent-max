@@ -532,6 +532,7 @@ fn transcript_row_text(row: &transcript::Row) -> String {
         transcript::Row::Failure { error } => format!("turn_failed {error}"),
         transcript::Row::Cancelled => "turn_cancelled".to_string(),
         transcript::Row::Proposal { title, description } => format!("proposal: {title} — {description}"),
+        transcript::Row::Direction(text) => format!("direction {text}"),
     }
 }
 
@@ -567,5 +568,29 @@ mod tests {
                 "turn_cancelled",
             )
         );
+    }
+
+    /// The rows one recorded turn produces: the prompt, the read tool's line and its
+    /// result, and the closing assistant message — what the window shows after one
+    /// completed turn against the fixtures in `fixtures/read_turn`.
+    #[test]
+    fn a_completed_read_turn_shows_the_prompt_the_tool_line_and_the_message() {
+        let rows = [
+            transcript::Row::Prompt("read the file and summarise it".to_string()),
+            transcript::Row::ToolCall {
+                name: "read".to_string(),
+                input: r#"{"path":"verification-input.txt"}"#.to_string(),
+            },
+            transcript::Row::ToolResult {
+                name: "read".to_string(),
+                output: "pi verification fixture\nline two: the harness reads then writes\nline three: end of fixture\n".to_string(),
+            },
+            transcript::Row::Assistant("The fixture says the harness reads then writes.".to_string()),
+        ];
+
+        let rendered = transcript_text(&rows);
+        assert!(rendered.starts_with("» read the file and summarise it\n"), "missing prompt row: {rendered}");
+        assert!(rendered.contains("tool_call read {\"path\":\"verification-input.txt\"}\n"), "missing tool row: {rendered}");
+        assert!(rendered.ends_with("The fixture says the harness reads then writes."), "missing assistant row: {rendered}");
     }
 }

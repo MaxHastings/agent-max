@@ -82,6 +82,55 @@ impl MockServer {
     }
 }
 
+/// The live fixture-server binary: the same one a human runs to launch the GUI
+/// against the checked-in recordings.
+pub struct FixtureServer {
+    base_url: String,
+    child: Option<std::process::Child>,
+}
+
+impl FixtureServer {
+    /// Start `fixture-server` on the recordings in `dir` and read the base URL it
+    /// prints before it begins serving.
+    pub fn start(dir: &Path) -> Self {
+        let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_fixture_server"))
+            .arg(dir)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .expect("failed to spawn the fixture-server binary");
+
+        let base_url = read_base_url(child.stdout.as_mut().expect("fixture-server stdout should be piped"));
+
+        FixtureServer { base_url, child: Some(child) }
+    }
+
+    /// The base URL to point `AGENT_BASE_URL` at.
+    pub fn base_url(&self) -> &str {
+        &self.base_url
+    }
+
+    pub fn stop(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+/// Read the `AGENT_BASE_URL=...` line the fixture server prints first.
+fn read_base_url(stdout: &mut impl Read) -> String {
+    let mut line = String::new();
+    BufReader::new(stdout)
+        .read_line(&mut line)
+        .expect("failed to read the fixture server's base URL line");
+
+    line.trim()
+        .strip_prefix("AGENT_BASE_URL=")
+        .map(str::to_string)
+        .unwrap_or_else(|| panic!("fixture server should print its base URL first, got {line:?}"))
+}
+
 /// Temp workspace the agent runs against, removed when dropped.
 pub struct TempWorkspace(PathBuf);
 
