@@ -158,12 +158,9 @@ pub fn let_pi_decide_prompt(questions: &[String]) -> String {
 }
 
 fn strip_ci_prefix<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
-    if s.len() < prefix.len() {
-        return None;
-    }
-    let head = &s[..prefix.len()];
+    let head = s.get(..prefix.len())?;
     if head.eq_ignore_ascii_case(prefix) {
-        Some(&s[prefix.len()..])
+        s.get(prefix.len()..)
     } else {
         None
     }
@@ -224,5 +221,11 @@ Decision: Where should Settings live?
         assert_eq!(forks[0].options[0].label, "Git worktree review");
         assert!(forks[0].rule.as_deref().unwrap().contains("git CLI"));
         assert_eq!(forks[1].options.len(), 2);
+    }
+
+    #[test]
+    fn handles_multibyte_utf8_lines_without_panicking() {
+        let reply = "✅ Done!\n• —→ multi-byte line\n🎯 **Goal** met\n";
+        assert!(parse_decisions(reply).is_empty());
     }
 }

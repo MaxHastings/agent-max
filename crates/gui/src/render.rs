@@ -389,7 +389,7 @@ pub fn strip_decision_blocks(text: &str) -> String {
     for line in text.lines() {
         let trimmed = line.trim().strip_prefix("<function=").unwrap_or(line.trim());
         let cleaned = trimmed.trim_start_matches("**").trim();
-        if cleaned.len() >= 9 && cleaned[..9].eq_ignore_ascii_case("decision:") {
+        if cleaned.get(..9).is_some_and(|head| head.eq_ignore_ascii_case("decision:")) {
             break;
         }
         kept.push(line);
