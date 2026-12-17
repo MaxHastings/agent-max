@@ -4,7 +4,7 @@
 Build a timeless, native macOS coding workbench around Structured Intent, Ground Truth, and Human Forks.
 
 ## Verify Command
-cargo build -p agent-core && cargo test --workspace && cargo build --release && ./scripts/smoke-macos.py
+cargo build -p agent-core && cargo test --workspace && cargo clippy --workspace --all-targets -- -D warnings && cargo build --release && ./scripts/smoke-macos.py
 
 ## Milestones
 
@@ -22,3 +22,6 @@ Exit criteria: Settings persists both model slots, agent-core routes discovery v
 
 ### Milestone 5 (DONE): Daily-driver polish
 Exit criteria: Interactive terminal, drafts, shortcuts, search, branch and context indicators, file links and highlighting work in the bundled app. Threads support filtering and persistent inline names. Refocusing refreshes Review and the open file tree and contents.
+
+### Milestone 6 (DONE): Reliable task execution and recovery
+Exit criteria: Automatic commits isolate observed writes, Undo checks the recorded tip, and Auto pauses when progress stops. Roadmap updates require a current human decision. Interrupted tasks can resume through read-only inspection. Context limits and provider usage inform lightweight trimming. Unbundled launches keep notification indicators without invoking the notification center.

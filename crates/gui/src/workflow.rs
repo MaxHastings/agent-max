@@ -90,9 +90,9 @@ pub(super) fn advance_card(state: &WorkspaceRuntime) -> Option<Value> {
         .iter()
         .find(|f| decision::is_advance_question(&f.question))?;
     let root = state.workspace.as_ref()?;
-    let source = std::fs::read_to_string(root.join("PROJECT_DIRECTION.md")).unwrap_or_default();
-    let plan = protocol::milestones::parse(&source);
-    let valid = protocol::milestones::advance(&source).is_some() && forks.len() == 1;
+    let source = state.roadmap_at_start.as_deref()?;
+    let plan = protocol::milestones::parse(source);
+    let valid = protocol::milestones::advance(source).is_some() && forks.len() == 1;
     let label = if valid {
         let current = plan.active()?;
         let mut label = format!("Complete M{} · {}", current.number, current.title);
@@ -103,10 +103,8 @@ pub(super) fn advance_card(state: &WorkspaceRuntime) -> Option<Value> {
     } else {
         "Check roadmap and request a single advance decision".into()
     };
-    Some(
-        json!({"source":source,"row":row,"valid":valid,"label":label,"root":root,
-        "session":state.active_session,"evidence":fork.evidence.as_deref().unwrap_or("Review the exit criteria before continuing.")}),
-    )
+    Some(json!({"row":row,"valid":valid,"label":label,"root":root,
+        "session":state.active_session,"evidence":fork.evidence.as_deref().unwrap_or("Review the exit criteria before continuing.")}))
 }
 
 pub(super) fn load_pending(state: &mut WorkspaceRuntime) {
@@ -131,4 +129,16 @@ fn progress_not_round_count_controls_auto() {
     assert!(state.next().is_err());
     state.running = true;
     assert!(state.next().is_err());
+}
+
+#[test]
+fn replay_cannot_advance_a_newer_milestone() {
+    let mut state = WorkspaceRuntime {
+        workspace: Some(PathBuf::from(".")),
+        ..Default::default()
+    };
+    state.transcript.apply(&Event::AssistantDelta{turn_id:1,text:"Decision: Advance to the next milestone?\nEvidence: Ready.\n- Advance (Recommended) — Start\n- Stay — Review\nRule: Check".into()});
+    assert!(active_decision(&state).is_none());
+    state.roadmap_at_start = Some("## Milestones\n### Milestone 1 (CURRENT): First".into());
+    assert_eq!(advance_card(&state).unwrap()["valid"], true);
 }

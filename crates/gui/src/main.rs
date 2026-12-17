@@ -24,8 +24,7 @@ use objc2_foundation::{
     ns_string, MainThreadMarker, NSNotification, NSObject, NSObjectProtocol, NSPoint, NSRect,
     NSSize, NSString, NSTimer,
 };
-#[allow(deprecated)]
-use objc2_foundation::NSUserNotificationCenterDelegate;
+mod notifications;
 use objc2_web_kit::{
     WKNavigation, WKNavigationDelegate, WKScriptMessage, WKScriptMessageHandler,
     WKUserContentController, WKWebView, WKWebViewConfiguration,
@@ -75,6 +74,7 @@ struct WorkspaceRuntime {
     base_url: String,
     model: String,
     has_api_key: bool,
+    roadmap_at_start: Option<String>,
     pending: Option<protocol::recovery::Pending>,
     usage: Option<Value>,
     auto_commit: bool,
@@ -119,6 +119,7 @@ impl Default for WorkspaceRuntime {
             base_url: String::new(),
             model: String::new(),
             has_api_key: false,
+            roadmap_at_start: None,
             pending: None,
             usage: None,
             auto_commit: true,
@@ -166,16 +167,6 @@ define_class!(
 
     unsafe impl NSObjectProtocol for AppDelegate {}
 
-    #[allow(deprecated)]
-    unsafe impl NSUserNotificationCenterDelegate for AppDelegate {
-        // In-app background workspaces also need a banner when the app is frontmost.
-        #[unsafe(method(userNotificationCenter:shouldPresentNotification:))]
-        fn present_background_notification(
-            &self, _center: &objc2_foundation::NSUserNotificationCenter,
-            _notification: &objc2_foundation::NSUserNotification,
-        ) -> bool { true }
-    }
-
     unsafe impl NSApplicationDelegate for AppDelegate {
         #[unsafe(method(applicationDidFinishLaunching:))]
         fn did_finish_launching(&self, _notification: &NSNotification) {
@@ -215,6 +206,7 @@ define_class!(
     unsafe impl NSWindowDelegate for AppDelegate {
         #[unsafe(method(windowDidBecomeKey:))]
         fn window_did_become_key(&self, _notification: &NSNotification) {
+            notifications::clear(self.mtm());
             evaluate(self, "window.piApp?.refreshWorkspace()");
         }
 
@@ -445,6 +437,7 @@ fn switch_workspace(delegate: &AppDelegate, new_root: PathBuf) {
                 ..Default::default()
             }
         });
+        notifications::clear(delegate.mtm());
         next.notice = None;
         next.web_loaded = active.web_loaded;
         next.recent_workspaces = std::mem::take(&mut active.recent_workspaces);
@@ -599,6 +592,7 @@ fn handle_ui_message(delegate: &AppDelegate, msg: &Value) {
             let mut state = ivars.state.borrow_mut();
             state.dismissed_decision_row = Some(state.transcript.rows().len());
             if let Some(handle) = state.agent.clone() {
+                state.auto.active=false;
                 handle.start_turn(&prompt);
             } else {
                 state.status = Some("agent-core is not running".to_string());
@@ -616,6 +610,7 @@ fn handle_ui_message(delegate: &AppDelegate, msg: &Value) {
             let mut state = ivars.state.borrow_mut();
             state.dismissed_decision_row = Some(state.transcript.rows().len());
             if let Some(handle) = state.agent.clone() {
+                state.auto.active=false;
                 handle.start_turn_with_images(&prompt, images);
             }
         }
@@ -652,6 +647,7 @@ fn handle_ui_message(delegate: &AppDelegate, msg: &Value) {
         }
         "auto" => {
             let mut state = ivars.state.borrow_mut();
+            if state.streaming_turn.is_some() || state.auto.active {return;}
             state.dismissed_decision_row = Some(state.transcript.rows().len());
             if let Some(handle) = state.agent.clone() {
                 let milestone = active_milestone_summary(&state);
@@ -789,7 +785,7 @@ fn handle_ui_message(delegate: &AppDelegate, msg: &Value) {
             if card != msg["card"] { state.status = Some("Roadmap changed. Review again.".into()); }
             else if msg["approved"] == true && card["valid"] == true {
                 let root = state.workspace.as_deref().unwrap();
-                match protocol::milestones::persist_advance(root, card["source"].as_str().unwrap_or("")) {
+                match protocol::milestones::persist_advance(root, state.roadmap_at_start.as_deref().unwrap_or_default()) {
                     Ok(()) => {
                         state.status = Some("Milestone completed. Review PROJECT_DIRECTION.md.".into());
                         state.dismissed_decision_row = Some(state.transcript.rows().len());
@@ -988,33 +984,8 @@ fn drain_updates(delegate: &AppDelegate) {
     }
     if dirty { paint(delegate); }
     for (workspace, notice) in notices {
-        notify(delegate, &workspace, notice);
+        notifications::notify(delegate.mtm(), &workspace, notice);
     }
-}
-
-// Use the Foundation bindings already linked by the AppKit shell. No helper
-// process or notification sound, and no prompt or file content on the lock screen.
-#[allow(deprecated)]
-fn notify(delegate: &AppDelegate, root: &Path, notice: &str) {
-    use objc2_foundation::{NSBundle, NSUserNotification, NSUserNotificationCenter};
-    let workspace = root.file_name().unwrap_or_default().to_string_lossy();
-    if std::env::var_os("AGENT_MAX_SMOKE").is_some() {
-        println!("Notification: {workspace} {notice}");
-        if std::env::var_os("AGENT_MAX_SMOKE_NOTIFY").is_none() { return; }
-    }
-    if NSBundle::mainBundle().bundleIdentifier().is_none() { return; }
-    let center = NSUserNotificationCenter::defaultUserNotificationCenter();
-    // The main function retains the delegate through the application's run loop.
-    unsafe { center.setDelegate(Some(ProtocolObject::from_ref(delegate))) };
-    let notification = NSUserNotification::new();
-    notification.setTitle(Some(&NSString::from_str(&workspace)));
-    notification.setInformativeText(Some(&NSString::from_str(match notice {
-        "Decision" => "Decision needed",
-        "Failed" => "Turn failed",
-        _ => "Turn finished",
-    })));
-    notification.setSoundName(None);
-    center.deliverNotification(&notification);
 }
 
 fn drain_runtime(state: &mut WorkspaceRuntime, background: bool, focused: bool,
@@ -1044,6 +1015,8 @@ fn apply_update(state: &mut WorkspaceRuntime, update: agent::Update) {
             let reload=matches!(event,Event::Config{..}|Event::SessionStarted{..}|Event::TurnCompleted{..}|Event::TurnFailed{..}|Event::TurnCancelled{..});
             match event {
                 Event::TurnStarted { turn_id, .. } => {
+                    state.roadmap_at_start=state.workspace.as_ref().map(|root|
+                        std::fs::read_to_string(root.join("PROJECT_DIRECTION.md")).unwrap_or_default());
                     state.notice = None;
                     state.streaming_turn = Some(turn_id);
                     state.turn_started_at = Some(Instant::now());
@@ -1101,6 +1074,7 @@ fn apply_update(state: &mut WorkspaceRuntime, update: agent::Update) {
                     state.direction = text;
                 }
                 Event::SessionStarted { session_id } => {
+                    state.roadmap_at_start=None;
                     state.usage=None;
                     state.active_session = Some(session_id.clone());
                     state.transcript = transcript::Transcript::default();
@@ -1289,6 +1263,10 @@ fn active_decision(state: &WorkspaceRuntime) -> Option<(usize, Vec<decision::Dec
         return None;
     };
     let forks = decision::parse_decisions(text);
+    // A replayed answer cannot authorize the next transition on a newer roadmap.
+    if state.roadmap_at_start.is_none() && forks.iter().any(|f|decision::is_advance_question(&f.question)) {
+        return None;
+    }
     if forks.is_empty() { None } else { Some((idx, forks)) }
 }
 

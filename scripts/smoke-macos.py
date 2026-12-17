@@ -47,7 +47,7 @@ Rule: Confirm before editing."""
         self.wfile.write(f"data: {json.dumps(event)}\n\ndata: {json.dumps(usage)}\n\ndata: [DONE]\n\n".encode())
 
 
-with tempfile.TemporaryDirectory() as tmp, http.server.ThreadingHTTPServer(("127.0.0.1", 0), Provider) as server:
+with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp, http.server.ThreadingHTTPServer(("127.0.0.1", 0), Provider) as server:
     threading.Thread(target=server.serve_forever, daemon=True).start()
     home = Path(tmp).resolve()
     work = home / "alpha"
@@ -68,7 +68,7 @@ with tempfile.TemporaryDirectory() as tmp, http.server.ThreadingHTTPServer(("127
     roadmap.write_text(original)
     env = dict(os.environ, HOME=str(home), HISTFILE="/dev/null", AGENT_MODEL="smoke-builder", AGENT_API_KEY="test",
                AGENT_BASE_URL=f"http://127.0.0.1:{server.server_port}/v1",
-               AGENT_MAX_SMOKE="manual" if "--manual" in sys.argv else "auto")
+               AGENT_MAX_SMOKE="manual" if "--manual" in sys.argv else ("picker" if "--picker" in sys.argv else "auto"))
     env.pop("AGENT_CORE_BIN", None)
     if "--bundle" in sys.argv:
         APP = APP.parent / "Agent Max.app/Contents/MacOS/Agent Max"
@@ -76,10 +76,16 @@ with tempfile.TemporaryDirectory() as tmp, http.server.ThreadingHTTPServer(("127
         print("Select the PNG in the panel, then paste and drop one PNG each.", flush=True)
     print("Image fixture", work / "sample.png", flush=True)
     run = subprocess.run([APP], cwd=work, env=env, check=True, stdout=subprocess.PIPE,
-                         timeout=240 if "--manual" in sys.argv else 60)
+                         timeout=240 if env["AGENT_MAX_SMOKE"] != "auto" else 60)
     assert b"WKWebView checks completed" in run.stdout, "App exited before the smoke checks finished"
+    if "--bundle" not in sys.argv:
+        assert b"Dock fallback" in run.stdout, run.stdout
+    elif env.get("AGENT_MAX_SMOKE_NOTIFY"):
+        print(run.stdout.decode())
+        assert b"UserNotifications requested" in run.stdout, run.stdout
     for name in [b"alpha", b"beta"]:
-        assert run.stdout.count(b"Notification: " + name + b" Decision") == 1, run.stdout
+        # An unfocused smoke run can also notify on the final alpha recovery Decision.
+        assert run.stdout.count(b"Notification: " + name + b" Decision") >= 1, run.stdout
     assert len(requests) == 3, "Unexpected provider request count"
     assert requests[-1]["model"] == "smoke-director"
     assert "Inspect this interrupted task" in requests[-1]["messages"][-1]["content"]

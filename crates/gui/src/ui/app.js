@@ -1139,6 +1139,7 @@
       } else {
         liveEl.classList.add("hidden");
       }
+      $("btn-auto").disabled = state.streaming || Boolean(p.auto_active);
       $("btn-auto").classList.toggle("active", Boolean(p.auto_active));
       $("auto-banner").classList.toggle("hidden", !p.auto_active);
       if (p.auto_label) $("auto-banner-text").textContent = p.auto_label;

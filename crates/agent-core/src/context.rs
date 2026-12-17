@@ -90,7 +90,7 @@ pub fn window_for(history: &[Value], byte_budget: usize) -> Vec<Value> {
     let first = leading_system_count(history);
     if let Some(intent) = history.get(first).filter(|m| m["role"]=="user") {
         if window.get(first)!=Some(intent) && serialized_length(intent)<=2048
-            && wire_size(&window)+serialized_length(intent)+1<=byte_budget {
+            && wire_size(&window) + serialized_length(intent) < byte_budget {
             window.insert(first,intent.clone());
         }
     }
