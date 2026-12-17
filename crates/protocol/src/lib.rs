@@ -11,6 +11,18 @@ use serde::{Deserialize, Serialize};
 pub enum Request {
     /// Ask the agent to run one turn against a user prompt.
     StartTurn { prompt: String },
+    /// Run a read-only discovery turn (Build/Maintain/Auto/Decision follow-up).
+    /// Strips destructive tools (`write`/`edit`/`exec`) at the harness level so discovery
+    /// never triggers approval prompts, and optionally runs in a fresh context.
+    StartDiscovery {
+        prompt: String,
+        #[serde(default)]
+        fresh_context: bool,
+    },
+    /// Run an operator-approved task in a fresh context with autonomous workspace tool
+    /// execution (`write`/`edit`/`exec` run without per-call approval popups) and optional
+    /// local auto-commit on completion.
+    RunApprovedTask { title: String, description: String },
     /// Abandon the in-flight turn: the agent stops streaming and reports it as cancelled.
     Cancel { turn_id: u64 },
     /// Answer one pending tool approval. `call_id` names the tool call the agent

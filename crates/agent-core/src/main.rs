@@ -414,6 +414,139 @@ fn main() {
                 }
             }
 
+            Request::StartDiscovery { prompt, fresh_context } => {
+                let turn_id = next_turn_id;
+                next_turn_id += 1;
+
+                let client = match ChatClient::from_settings(&settings) {
+                    Ok(client) => client,
+                    Err(err) => {
+                        eprintln!("agent-core: turn {turn_id} not started: {err}");
+                        if !write_event(
+                            &mut stdout,
+                            &mut event_log,
+                            &Event::TurnFailed { turn_id, error: err.to_string() },
+                        ) {
+                            std::process::exit(1);
+                        }
+                        continue;
+                    }
+                };
+                let tools = ToolRegistry::new();
+                cancel.store(false, Ordering::SeqCst);
+
+                if fresh_context {
+                    history.clear();
+                }
+
+                let outcome = turn::run_turn_with_mode(
+                    turn_id,
+                    &prompt,
+                    &mut history,
+                    byte_budget,
+                    &client,
+                    &tools,
+                    &cancel,
+                    true,
+                    &mut |event| {
+                        if !write_event(&mut stdout, &mut event_log, &event) {
+                            std::process::exit(1);
+                        }
+                    },
+                    &mut |_| false,
+                );
+
+                match outcome {
+                    Err(HttpError::Cancelled) => {
+                        if !write_event(&mut stdout, &mut event_log, &Event::TurnCancelled { turn_id }) {
+                            std::process::exit(1);
+                        }
+                    }
+                    Err(err) => {
+                        if !write_event(&mut stdout, &mut event_log, &Event::TurnFailed { turn_id, error: err.to_string() }) {
+                            std::process::exit(1);
+                        }
+                    }
+                    Ok(()) => {}
+                }
+            }
+
+            Request::RunApprovedTask { title, description } => {
+                let turn_id = next_turn_id;
+                next_turn_id += 1;
+
+                let client = match ChatClient::from_settings(&settings) {
+                    Ok(client) => client,
+                    Err(err) => {
+                        eprintln!("agent-core: turn {turn_id} not started: {err}");
+                        if !write_event(
+                            &mut stdout,
+                            &mut event_log,
+                            &Event::TurnFailed { turn_id, error: err.to_string() },
+                        ) {
+                            std::process::exit(1);
+                        }
+                        continue;
+                    }
+                };
+                let tools = ToolRegistry::new();
+                cancel.store(false, Ordering::SeqCst);
+
+                let prompt = format!("{title}: {description}");
+                let mut fresh: Vec<Value> = Vec::new();
+                let outcome = turn::run_turn_with_mode(
+                    turn_id,
+                    &prompt,
+                    &mut fresh,
+                    byte_budget,
+                    &client,
+                    &tools,
+                    &cancel,
+                    false,
+                    &mut |event| {
+                        // Autonomous approved task: never stall on per-call approval popups.
+                        if matches!(event, Event::ApprovalRequest { .. }) {
+                            return;
+                        }
+                        if !write_event(&mut stdout, &mut event_log, &event) {
+                            std::process::exit(1);
+                        }
+                    },
+                    &mut |_| true,
+                );
+
+                match outcome {
+                    Err(HttpError::Cancelled) => {
+                        if !write_event(&mut stdout, &mut event_log, &Event::TurnCancelled { turn_id }) {
+                            std::process::exit(1);
+                        }
+                    }
+                    Err(err) => {
+                        if !write_event(&mut stdout, &mut event_log, &Event::TurnFailed { turn_id, error: err.to_string() }) {
+                            std::process::exit(1);
+                        }
+                    }
+                    Ok(()) => {
+                        if settings.auto_commit() {
+                            if let Ok(root) = std::env::current_dir() {
+                                if let Ok(Some((hash, subject))) = git::Worktree::commit_all(&root, &title) {
+                                    if !write_live_event(
+                                        &mut stdout,
+                                        &Event::CommitResult {
+                                            hash: Some(hash),
+                                            subject: Some(subject),
+                                            error: None,
+                                        },
+                                    ) {
+                                        std::process::exit(1);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
             Request::StartTurn { prompt } => {
                 let turn_id = next_turn_id;
                 next_turn_id += 1;

@@ -44,7 +44,12 @@ impl ToolRegistry {
 
     /// OpenAI `tools` array for the chat-completions request.
     pub fn specs(&self) -> Vec<Value> {
-        vec![
+        self.specs_for(false)
+    }
+
+    /// OpenAI `tools` array, optionally restricted to read-only inspection + `propose_task`.
+    pub fn specs_for(&self, read_only: bool) -> Vec<Value> {
+        let mut specs = vec![
             json!({
                 "type": "function",
                 "function": {
@@ -78,6 +83,55 @@ impl ToolRegistry {
             json!({
                 "type": "function",
                 "function": {
+                    "name": "grep",
+                    "description": "Search for a text substring across workspace files (read-only, skips .git/target/node_modules).",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "pattern": { "type": "string", "description": "Text pattern to search for." },
+                            "path": { "type": "string", "description": "Optional workspace-relative file or directory (default '.')." },
+                            "ignore_case": { "type": "boolean", "description": "Case-insensitive search when true." },
+                        },
+                        "required": ["pattern"],
+                    },
+                },
+            }),
+            json!({
+                "type": "function",
+                "function": {
+                    "name": "find",
+                    "description": "Find workspace-relative file paths whose name or path contains a substring (read-only).",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "pattern": { "type": "string", "description": "Substring to match against relative paths (empty lists all files)." },
+                            "path": { "type": "string", "description": "Optional starting directory (default '.')." },
+                        },
+                    },
+                },
+            }),
+        ];
+
+        if !read_only {
+            specs.push(json!({
+                "type": "function",
+                "function": {
+                    "name": "edit",
+                    "description": "Replace one exact text snippet in an existing workspace file. Fails if old_text is missing or matches more than once.",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "path": { "type": "string", "description": "File path to edit." },
+                            "old_text": { "type": "string", "description": "Exact existing text to replace." },
+                            "new_text": { "type": "string", "description": "Replacement text." },
+                        },
+                        "required": ["path", "old_text", "new_text"],
+                    },
+                },
+            }));
+            specs.push(json!({
+                "type": "function",
+                "function": {
                     "name": "write",
                     "description": "Write a UTF-8 text file into the workspace, creating parent directories.",
                     "parameters": {
@@ -89,8 +143,8 @@ impl ToolRegistry {
                         "required": ["path", "content"],
                     },
                 },
-            }),
-            json!({
+            }));
+            specs.push(json!({
                 "type": "function",
                 "function": {
                     "name": "exec",
@@ -103,23 +157,25 @@ impl ToolRegistry {
                         "required": ["command"],
                     },
                 },
-            }),
-            json!({
-                "type": "function",
-                "function": {
-                    "name": "propose_task",
-                    "description": "Propose a task to the operator. The window shows an Accept/Decline dialog; accepting runs the task in a fresh context.",
-                    "parameters": {
-                        "type": "object",
-                        "properties": {
-                            "title": { "type": "string", "description": "Short task title." },
-                            "description": { "type": "string", "description": "What the task should do." },
-                        },
-                        "required": ["title", "description"],
+            }));
+        }
+
+        specs.push(json!({
+            "type": "function",
+            "function": {
+                "name": "propose_task",
+                "description": "Propose a task to the operator. The window shows an Accept/Decline dialog; accepting runs the task in a fresh context.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "title": { "type": "string", "description": "Short task title." },
+                        "description": { "type": "string", "description": "What the task should do." },
                     },
+                    "required": ["title", "description"],
                 },
-            }),
-        ]
+            },
+        }));
+        specs
     }
 
     /// Run one tool, returning either what it produced or a reason it could not run.
@@ -148,6 +204,26 @@ impl ToolRegistry {
             "read" => {
                 let path = required_str(arguments, "path")?;
                 self.read(&path).map(ToolOutcome::new)
+            }
+            "grep" => {
+                let pattern = required_str(arguments, "pattern")?;
+                let path = arguments.get("path").and_then(Value::as_str).unwrap_or(".");
+                let ignore_case = arguments.get("ignore_case").and_then(Value::as_bool).unwrap_or(false);
+                self.grep(&pattern, path, ignore_case).map(ToolOutcome::new)
+            }
+            "find" => {
+                let pattern = arguments.get("pattern").and_then(Value::as_str).unwrap_or("");
+                let path = arguments.get("path").and_then(Value::as_str).unwrap_or(".");
+                self.find(pattern, path).map(ToolOutcome::new)
+            }
+            "edit" => {
+                let path = required_str(arguments, "path")?;
+                let old_text = required_str(arguments, "old_text")?;
+                let new_text = arguments
+                    .get("new_text")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "tool argument \"new_text\" is missing or not a string".to_string())?;
+                self.edit(&path, &old_text, new_text)
             }
             "write" => {
                 let path = required_str(arguments, "path")?;
@@ -198,6 +274,85 @@ impl ToolRegistry {
         let contents = std::fs::read_to_string(&path)
             .map_err(|err| format!("read failed for {}: {err}", self.display(&path)))?;
         Ok(clamp(&contents))
+    }
+
+    fn grep(&self, pattern: &str, raw_path: &str, ignore_case: bool) -> Result<String, String> {
+        let start = if raw_path.trim().is_empty() || raw_path.trim() == "." {
+            self.root.clone()
+        } else {
+            self.resolve(raw_path)?
+        };
+        let needle = if ignore_case { pattern.to_ascii_lowercase() } else { pattern.to_string() };
+        let mut files = Vec::new();
+        collect_files(&start, &mut files, 1500);
+        let mut matches = Vec::new();
+        for file in files {
+            if matches.len() >= 100 {
+                break;
+            }
+            let Ok(text) = std::fs::read_to_string(&file) else {
+                continue;
+            };
+            let rel = self.display(&file);
+            for (idx, line) in text.lines().enumerate() {
+                let hay = if ignore_case { line.to_ascii_lowercase() } else { line.to_string() };
+                if hay.contains(&needle) {
+                    matches.push(format!("{rel}:{}: {}", idx + 1, line.trim_end()));
+                    if matches.len() >= 100 {
+                        break;
+                    }
+                }
+            }
+        }
+        if matches.is_empty() {
+            Ok("(no matches)".to_string())
+        } else {
+            Ok(clamp(&matches.join("\n")))
+        }
+    }
+
+    fn find(&self, pattern: &str, raw_path: &str) -> Result<String, String> {
+        let start = if raw_path.trim().is_empty() || raw_path.trim() == "." {
+            self.root.clone()
+        } else {
+            self.resolve(raw_path)?
+        };
+        let mut files = Vec::new();
+        collect_files(&start, &mut files, 1500);
+        let needle = pattern.to_ascii_lowercase();
+        let mut out: Vec<String> = files
+            .into_iter()
+            .map(|p| self.display(&p))
+            .filter(|rel| needle.is_empty() || rel.to_ascii_lowercase().contains(&needle))
+            .take(150)
+            .collect();
+        out.sort();
+        if out.is_empty() {
+            Ok("(no matching files)".to_string())
+        } else {
+            Ok(clamp(&out.join("\n")))
+        }
+    }
+
+    fn edit(&self, path: &str, old_text: &str, new_text: &str) -> Result<ToolOutcome, String> {
+        let path = self.resolve(path)?;
+        let relative = self.display(&path);
+        let previous = std::fs::read_to_string(&path)
+            .map_err(|err| format!("edit failed to read {relative}: {err}"))?;
+        let count = previous.matches(old_text).count();
+        if count == 0 {
+            return Err(format!("old_text not found in {relative}"));
+        }
+        if count > 1 {
+            return Err(format!("old_text matched {count} times in {relative}; include more context"));
+        }
+        let updated = previous.replacen(old_text, new_text, 1);
+        std::fs::write(&path, &updated)
+            .map_err(|err| format!("edit failed to write {relative}: {err}"))?;
+        Ok(ToolOutcome {
+            output: format!("edited {relative}"),
+            diff: unified_diff(&relative, &previous, &updated),
+        })
     }
 
     /// Write `content` over `path`, creating parent directories, and report the change it made:
@@ -360,7 +515,37 @@ pub struct FileChange {
 /// the operator's approval before it runs. `read` only looks at the workspace, so
 /// it is never gated.
 pub fn is_destructive(name: &str) -> bool {
-    matches!(name, "write" | "exec")
+    matches!(name, "write" | "edit" | "exec")
+}
+
+fn collect_files(dir: &Path, out: &mut Vec<PathBuf>, limit: usize) {
+    if out.len() >= limit {
+        return;
+    }
+    if dir.is_file() {
+        out.push(dir.to_path_buf());
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut children: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+    children.sort();
+    for path in children {
+        if out.len() >= limit {
+            break;
+        }
+        if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+            if matches!(name, ".git" | "target" | "node_modules") {
+                continue;
+            }
+        }
+        if path.is_dir() {
+            collect_files(&path, out, limit);
+        } else if path.is_file() {
+            out.push(path);
+        }
+    }
 }
 
 fn required_str(arguments: &Value, key: &str) -> Result<String, String> {
@@ -448,7 +633,13 @@ mod tests {
             .iter()
             .map(|spec| spec["function"]["name"].as_str().unwrap())
             .collect();
-        assert_eq!(names, ["ls", "read", "write", "exec", "propose_task"]);
+        assert_eq!(names, ["ls", "read", "grep", "find", "edit", "write", "exec", "propose_task"]);
+        let ro_specs = registry.specs_for(true);
+        let ro_names: Vec<&str> = ro_specs
+            .iter()
+            .map(|spec| spec["function"]["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(ro_names, ["ls", "read", "grep", "find", "propose_task"]);
         assert!(specs.iter().all(|spec| spec["type"] == json!("function")));
     }
 

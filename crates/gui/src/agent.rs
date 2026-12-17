@@ -41,6 +41,22 @@ impl Agent {
         let _ = self.requests.send(Request::StartTurn { prompt: prompt.to_string() });
     }
 
+    /// Run a read-only discovery turn (Build/Maintain/Auto/Decision follow-up).
+    pub fn start_discovery(&self, prompt: &str, fresh_context: bool) {
+        let _ = self.requests.send(Request::StartDiscovery {
+            prompt: prompt.to_string(),
+            fresh_context,
+        });
+    }
+
+    /// Run an operator-approved task autonomously in a fresh context.
+    pub fn run_approved_task(&self, title: &str, description: &str) {
+        let _ = self.requests.send(Request::RunApprovedTask {
+            title: title.to_string(),
+            description: description.to_string(),
+        });
+    }
+
     /// Close the session the agent is appending to and start a new one: the agent
     /// mints a fresh session directory, drops its conversation history, and reports
     /// it back as `session_started`.

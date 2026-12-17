@@ -47,13 +47,30 @@ pub fn run_turn(
     emit: &mut dyn FnMut(Event),
     decide: &mut dyn FnMut(&str) -> bool,
 ) -> Result<(), HttpError> {
+    run_turn_with_mode(turn_id, prompt, messages, byte_budget, client, tools, cancel, false, emit, decide)
+}
+
+/// Run one turn, optionally enforcing `read_only` tool mode (strips `write`/`edit`/`exec`
+/// from the schema and blocks any hallucinated destructive call without prompting).
+pub fn run_turn_with_mode(
+    turn_id: u64,
+    prompt: &str,
+    messages: &mut Vec<Value>,
+    byte_budget: usize,
+    client: &dyn Provider,
+    tools: &ToolRegistry,
+    cancel: &CancelFlag,
+    read_only: bool,
+    emit: &mut dyn FnMut(Event),
+    decide: &mut dyn FnMut(&str) -> bool,
+) -> Result<(), HttpError> {
     emit(Event::TurnStarted { turn_id, prompt: prompt.to_string() });
     // Every turn carries the workspace's current direction: seed the system prompt
     // when the history has none, and refresh it otherwise so a changed or resumed
     // direction reaches the model on the next turn.
     let system = json!({
         "role": "system",
-        "content": system_prompt(tools, crate::direction::read().as_deref()),
+        "content": system_prompt_for(tools, crate::direction::read().as_deref(), read_only),
     });
     match messages.first_mut() {
         Some(first) if first["role"] == "system" => *first = system,
@@ -61,11 +78,11 @@ pub fn run_turn(
     }
     messages.push(json!({ "role": "user", "content": prompt }));
 
-    // Files this turn changed with successful `write` calls, reported as
+    // Files this turn changed with successful `write`/`edit` calls, reported as
     // `FilesChanged` when the turn completes.
     let mut changed_files: Vec<String> = Vec::new();
     for _round in 1..=MAX_TOOL_ROUNDS {
-        let specs = tools.specs();
+        let specs = tools.specs_for(read_only);
         // The provider only reads a window of the history: whole oldest turns fall away
         // until the serialized messages fit the budget. The history itself stays whole.
         let window = crate::context::window_for(&messages, byte_budget);
@@ -117,7 +134,26 @@ pub fn run_turn(
                 }
             }
 
-            // A destructive call is put to the operator as an Accept/Decline dialog;
+            if read_only && is_destructive(&call.name) {
+                let blocked = format!(
+                    "error: `{}` is disabled during read-only discovery; use ls, read, grep, find, or propose_task.",
+                    call.name
+                );
+                emit(Event::ToolResult {
+                    turn_id,
+                    call_id: call.id.clone(),
+                    name: call.name.clone(),
+                    output: blocked.clone(),
+                });
+                messages.push(json!({
+                    "role": "tool",
+                    "tool_call_id": call.id,
+                    "content": blocked,
+                }));
+                continue;
+            }
+
+            // A destructive call is put to the operator as an Allow/Deny dialog;
             // the model only hears that it was delivered (the tool's result).
             let allowed = if is_destructive(&call.name) {
                 emit(Event::ApprovalRequest {
@@ -161,8 +197,10 @@ pub fn run_turn(
                 "content": outcome.output.clone(),
             }));
 
-            // Track successful writes so the turn can report what it changed.
-            if call.name == "write" && outcome.output.starts_with("wrote ") {
+            // Track successful writes/edits so the turn can report what it changed.
+            if (call.name == "write" && outcome.output.starts_with("wrote "))
+                || (call.name == "edit" && outcome.output.starts_with("edited "))
+            {
                 if let Some(path) = call.arguments_value().get("path").and_then(Value::as_str) {
                     if !changed_files.iter().any(|seen| seen == path) {
                         changed_files.push(path.to_string());
@@ -214,7 +252,11 @@ fn proposal_of(arguments: &Value) -> Option<(String, String)> {
 }
 
 pub fn system_prompt(tools: &ToolRegistry, direction: Option<&str>) -> String {
-    let specs = tools.specs();
+    system_prompt_for(tools, direction, false)
+}
+
+pub fn system_prompt_for(tools: &ToolRegistry, direction: Option<&str>, read_only: bool) -> String {
+    let specs = tools.specs_for(read_only);
     let names: Vec<String> = specs
         .iter()
         .filter_map(|spec| spec["function"]["name"].as_str())

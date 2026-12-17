@@ -390,7 +390,7 @@ fn handle_ui_message(delegate: &AppDelegate, msg: &Value) {
             state.auto.active = false;
             state.dismissed_decision_row = Some(state.transcript.rows().len());
             if let Some(handle) = state.agent.clone() {
-                handle.start_turn(&build::prompt());
+                handle.start_discovery(&build::prompt(), true);
             }
         }
         "maintain" => {
@@ -398,7 +398,7 @@ fn handle_ui_message(delegate: &AppDelegate, msg: &Value) {
             state.auto.active = false;
             state.dismissed_decision_row = Some(state.transcript.rows().len());
             if let Some(handle) = state.agent.clone() {
-                handle.start_turn(&maintain::prompt());
+                handle.start_discovery(&maintain::prompt(), true);
             }
         }
         "auto" => {
@@ -412,7 +412,7 @@ fn handle_ui_message(delegate: &AppDelegate, msg: &Value) {
                     phase: format!("Step 1/{MAX_AUTO_STEPS} · Discovering next step…"),
                     pending_proposal: None,
                 };
-                handle.start_turn(&auto::prompt());
+                handle.start_discovery(&auto::prompt(), true);
             }
         }
         "pause_auto" => {
@@ -470,10 +470,11 @@ fn handle_ui_message(delegate: &AppDelegate, msg: &Value) {
             state.auto.active = false;
             state.dismissed_decision_row = Some(state.transcript.rows().len());
             if let Some(handle) = state.agent.clone() {
-                handle.start_turn(
+                handle.start_discovery(
                     "Given the same context, suggest one different next step via propose_task \
                      (only ONE call), or output a Decision block if a major one-way-door choice is unsettled. \
                      Do not write to the workspace and do not run commands.",
+                    false,
                 );
             }
         }
@@ -501,7 +502,7 @@ fn handle_ui_message(delegate: &AppDelegate, msg: &Value) {
                 if state.transcript.decide_proposal(turn_id, &title, &description, accepted) {
                     if accepted {
                         if let Some(handle) = state.agent.clone() {
-                            handle.start_task(&title, &description);
+                            handle.run_approved_task(&title, &description);
                         }
                     } else {
                         state.status = Some(format!("Declined: {title}"));
@@ -535,7 +536,7 @@ fn handle_ui_message(delegate: &AppDelegate, msg: &Value) {
                     handle.set_direction(&updated);
                 }
                 let reply = decision::format_decision_reply(&answers);
-                handle.start_turn(&reply);
+                handle.start_discovery(&reply, false);
             }
         }
         "decision_dig_deeper" => {
@@ -543,7 +544,7 @@ fn handle_ui_message(delegate: &AppDelegate, msg: &Value) {
             let mut state = ivars.state.borrow_mut();
             state.dismissed_decision_row = Some(state.transcript.rows().len());
             if let Some(handle) = state.agent.clone() {
-                handle.start_turn(&decision::dig_deeper_prompt(question));
+                handle.start_discovery(&decision::dig_deeper_prompt(question), false);
             }
         }
         "decision_let_pi_decide" => {
@@ -558,7 +559,7 @@ fn handle_ui_message(delegate: &AppDelegate, msg: &Value) {
             let mut state = ivars.state.borrow_mut();
             state.dismissed_decision_row = Some(state.transcript.rows().len());
             if let Some(handle) = state.agent.clone() {
-                handle.start_turn(&decision::let_pi_decide_prompt(&questions));
+                handle.start_discovery(&decision::let_pi_decide_prompt(&questions), false);
             }
         }
         "list_changes" => {
@@ -742,7 +743,7 @@ fn advance_auto_loop(state: &mut UiState) {
             "Step {}/{MAX_AUTO_STEPS} · Running: {title}",
             state.auto.step
         );
-        handle.start_task(&title, &description);
+        handle.run_approved_task(&title, &description);
         return;
     }
 
@@ -757,10 +758,10 @@ fn advance_auto_loop(state: &mut UiState) {
     if state.auto.builds_since_maintain >= 3 {
         state.auto.builds_since_maintain = 0;
         state.auto.phase = format!("Step {}/{MAX_AUTO_STEPS} · Periodic Maintain…", state.auto.step);
-        handle.start_turn(&maintain::prompt());
+        handle.start_discovery(&maintain::prompt(), true);
     } else {
         state.auto.phase = format!("Step {}/{MAX_AUTO_STEPS} · Discovering next step…", state.auto.step);
-        handle.start_turn(&auto::prompt());
+        handle.start_discovery(&auto::prompt(), true);
     }
 }
 
