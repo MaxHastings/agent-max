@@ -68,7 +68,7 @@ fn a_build_turn_proposes_against_the_saved_direction_and_writes_no_files() {
     let agent = agent::start(&binary, updates).expect("failed to start agent-core");
 
     // The Build button's turn: the build-framed prompt, nothing typed.
-    agent.start_turn(&build::prompt());
+    agent.start_turn(&build::prompt(None));
 
     let mut transcript = transcript::Transcript::default();
     let mut saw_proposal = false;
@@ -78,7 +78,7 @@ fn a_build_turn_proposes_against_the_saved_direction_and_writes_no_files() {
     while !accepted_turn_done {
         match received.recv_timeout(TIMEOUT) {
             Ok(agent::Update::Event(Event::TurnStarted { turn_id: 1, prompt })) => {
-                assert_eq!(prompt, build::prompt(), "the Build turn carries the build framing");
+                assert_eq!(prompt, build::prompt(None), "the Build turn carries the build framing");
                 transcript.apply(&Event::TurnStarted { turn_id: 1, prompt: prompt.clone() });
             }
             // The planning turn planned the step: the window shows it as Accept/Decline.
@@ -121,7 +121,7 @@ fn a_build_turn_proposes_against_the_saved_direction_and_writes_no_files() {
     // The launch's provider went to the status pill, so the column opens on the direction the
     // turn plans against, then the build-framed prompt, and the proposal is its own row.
     assert_eq!(transcript.rows()[0], transcript::Row::Direction(DIRECTION.to_string()));
-    assert_eq!(transcript.rows()[1], transcript::Row::Prompt(build::prompt()));
+    assert_eq!(transcript.rows()[1], transcript::Row::Prompt(build::prompt(None)));
 
     // The accepted step did real filesystem work, and the direction it planned against
     // is untouched.

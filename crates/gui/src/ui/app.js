@@ -22,6 +22,7 @@
     dirEntries: {},
     expandedDirs: new Set(),
     selectedFile: null,
+    dirRequest: null,
     lastThreadsKey: "",
     lastWorkspacesKey: "",
     lastPresetsKey: "",
@@ -314,8 +315,64 @@
         btn.textContent = "Copied";
         setTimeout(() => { btn.textContent = "Copy"; }, 1200);
       }
+    } else if (action === "open-file") {
+      openFileInFiles(btn.dataset.path);
     }
   });
+
+  /// The ancestor directories of a workspace-relative file path, outermost first:
+  /// `crates/gui/src/render.rs` -> `["crates", "crates/gui", "crates/gui/src"]`. The file itself
+  /// is not part of the chain.
+  function ancestorDirs(path) {
+    const dirs = [];
+    const segments = String(path).split("/").filter(Boolean);
+    segments.pop();
+    let prefix = "";
+    for (const segment of segments) {
+      prefix = prefix ? `${prefix}/${segment}` : segment;
+      dirs.push(prefix);
+    }
+    return dirs;
+  }
+
+  /// A transcript path link: switch to the Files tab, expand the path's parent directories so the
+  /// file's tree row is on screen, select it, and show its contents. It posts the same
+  /// `list_dir` / `read_file` round trips the tree rows post and reuses `renderFileList` /
+  /// `renderFileContent` rather than duplicating any of that logic.
+  function openFileInFiles(path) {
+    if (!path) return;
+    setTab("files");
+    state.selectedFile = path;
+    state.dirRequest = { file: path, dirs: ancestorDirs(path) };
+    loadOpenFileDirs();
+  }
+
+  /// List whatever the requested file's ancestors are still missing, then read the file. The
+  /// native side answers each `list_dir` with a `dir_updated` state push, which calls back into
+  /// this so a deep path walks one directory per push until the whole chain is on screen.
+  function loadOpenFileDirs() {
+    const request = state.dirRequest;
+    if (!request) return;
+    if (request.file !== state.selectedFile) {
+      state.dirRequest = null;
+      return;
+    }
+    // The root listing arrives on launch and after a workspace switch; without it the tree is
+    // empty, so ask for it before walking down to the file.
+    if (!state.dirEntries[""]) {
+      post({ kind: "list_dir", path: "" });
+      return;
+    }
+    const next = request.dirs.find((dir) => !state.dirEntries[dir]);
+    if (next) {
+      state.expandedDirs.add(next);
+      post({ kind: "list_dir", path: next });
+      return;
+    }
+    state.dirRequest = null;
+    renderFileList();
+    post({ kind: "read_file", path: request.file });
+  }
 
   function renderDiffLines(diffText) {
     return diffText
@@ -777,10 +834,15 @@
         state.dirEntries = {};
         state.expandedDirs.clear();
         state.selectedFile = null;
+        state.dirRequest = null;
       }
       if (p.dir_updated) {
         state.dirEntries[p.dir_path || ""] = p.dir_items || [];
-        renderFileList();
+        if (state.dirRequest) {
+          loadOpenFileDirs();
+        } else {
+          renderFileList();
+        }
       }
       if (p.file_content_updated) {
         renderFileContent(p.file_view_path, p.file_view_content, p.file_view_error);

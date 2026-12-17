@@ -23,6 +23,7 @@ pub fn render_rows(
         row_idx: usize,
         kind: &'static str,
         summary_label: String,
+        link_path: Option<String>,
         html: String,
     }
 
@@ -82,6 +83,15 @@ pub fn render_rows(
             .find(|it| !it.summary_label.is_empty())
             .map(|it| it.summary_label.as_str())
             .unwrap_or("");
+        let latest_html = if let Some(item) = group
+            .iter()
+            .rev()
+            .find(|it| it.link_path.is_some() && !it.summary_label.is_empty())
+        {
+            file_link_button(item.link_path.as_deref().unwrap_or(""), "activity-latest")
+        } else {
+            escape_html(latest)
+        };
         let dot_cls = if active { "thinking-dot" } else { "tool-dot done" };
         let inner: String = group
             .iter()
@@ -95,7 +105,7 @@ pub fn render_rows(
             "html": format!(
                 "<details class=\"activity-outer\"><summary class=\"activity-summary\"><span class=\"{dot_cls}\"></span><span class=\"activity-title\">{}</span><span class=\"activity-latest\">{}</span></summary><div class=\"activity-items\">{inner}</div></details>",
                 escape_html(&title),
-                escape_html(latest)
+                latest_html
             ),
         }));
         group.clear();
@@ -126,16 +136,27 @@ pub fn render_rows(
                 if group.is_empty() {
                     group_start_idx = i;
                 }
-                let target = tool_arg_preview(input);
-                let summary_label = if target.is_empty() {
+                let preview = tool_arg_preview(input);
+                let summary_label = if preview.label.is_empty() {
                     name.clone()
                 } else {
-                    format!("{name} {target}")
+                    format!("{name} {}", preview.label)
                 };
-                let label = if target.is_empty() {
-                    escape_html(name)
-                } else {
-                    format!("{} <span class=\"muted\">{}</span>", escape_html(name), escape_html(&target))
+                let html = match preview.path.as_deref() {
+                    Some(path) => format!(
+                        "<details><summary><span class=\"tool-dot done\"></span>{} {}</summary><pre class=\"tool-body\">{}\n\n{}</pre></details>",
+                        escape_html(name),
+                        file_link_button(path, "muted"),
+                        escape_html(input),
+                        escape_html(output)
+                    ),
+                    None => format!(
+                        "<details><summary><span class=\"tool-dot done\"></span>{} <span class=\"muted\">{}</span></summary><pre class=\"tool-body\">{}\n\n{}</pre></details>",
+                        escape_html(name),
+                        escape_html(&preview.label),
+                        escape_html(input),
+                        escape_html(output)
+                    ),
                 };
                 let kind = match name.as_str() {
                     "write" | "edit" => "tool_edit",
@@ -146,11 +167,8 @@ pub fn render_rows(
                     row_idx: i,
                     kind,
                     summary_label,
-                    html: format!(
-                        "<details><summary><span class=\"tool-dot done\"></span>{label}</summary><pre class=\"tool-body\">{}\n\n{}</pre></details>",
-                        escape_html(input),
-                        escape_html(output)
-                    ),
+                    link_path: preview.path.clone(),
+                    html,
                 });
                 if let Some(&secs) = turn_durations.get(&(i + 1)) {
                     flush_group(&mut group, group_start_idx, false, &mut out);
@@ -171,6 +189,7 @@ pub fn render_rows(
                     row_idx: i,
                     kind: "reasoning",
                     summary_label: latest.clone(),
+                    link_path: None,
                     html: format!(
                         "<details><summary class=\"thinking-summary\"><span class=\"thinking-dot\"></span><span class=\"thinking-label\">Thinking</span><span class=\"thinking-preview\">{}</span></summary><pre>{}</pre></details>",
                         escape_html(&latest),
@@ -182,11 +201,11 @@ pub fn render_rows(
                 if group.is_empty() {
                     group_start_idx = i;
                 }
-                let target = tool_arg_preview(input);
-                let summary_label = if target.is_empty() {
+                let preview = tool_arg_preview(input);
+                let summary_label = if preview.label.is_empty() {
                     format!("{name}…")
                 } else {
-                    format!("{name} {target}")
+                    format!("{name} {}", preview.label)
                 };
                 let kind = match name.as_str() {
                     "write" | "edit" => "tool_edit",
@@ -197,12 +216,21 @@ pub fn render_rows(
                     row_idx: i,
                     kind,
                     summary_label,
-                    html: format!(
-                        "<details><summary><span class=\"tool-dot running\"></span>{} <span class=\"muted\">{}</span></summary><pre class=\"tool-body\">{}</pre></details>",
-                        escape_html(name),
-                        escape_html(&target),
-                        escape_html(input)
-                    ),
+                    link_path: preview.path.clone(),
+                    html: match preview.path.as_deref() {
+                        Some(path) => format!(
+                            "<details><summary><span class=\"tool-dot running\"></span>{} {}</summary><pre class=\"tool-body\">{}</pre></details>",
+                            escape_html(name),
+                            file_link_button(path, "muted"),
+                            escape_html(input)
+                        ),
+                        None => format!(
+                            "<details><summary><span class=\"tool-dot running\"></span>{} <span class=\"muted\">{}</span></summary><pre class=\"tool-body\">{}</pre></details>",
+                            escape_html(name),
+                            escape_html(&preview.label),
+                            escape_html(input)
+                        ),
+                    },
                 });
             }
             transcript::Row::ToolResult { name, output } => {
@@ -213,6 +241,7 @@ pub fn render_rows(
                     row_idx: i,
                     kind: "tool_result",
                     summary_label: format!("{name} done"),
+                    link_path: None,
                     html: format!(
                         "<details><summary><span class=\"tool-dot done\"></span>{} <span class=\"muted\">done</span></summary><pre class=\"tool-body\">{}</pre></details>",
                         escape_html(name),
@@ -322,8 +351,8 @@ fn render_row(idx: usize, row: &transcript::Row, strip_decision: bool) -> Option
             "kind": "diff",
             "sig": format!("d:{idx}:{path}:{}", diff.len()),
             "html": format!(
-                "<div class=\"diff-card\"><div class=\"diff-card-header\"><span>{}</span></div><pre class=\"diff-body\">{}</pre></div>",
-                escape_html(path),
+                "<div class=\"diff-card\"><div class=\"diff-card-header\">{}</div><pre class=\"diff-body\">{}</pre></div>",
+                file_link_button(path, "diff-path"),
                 render_diff_html(diff)
             ),
         }),
@@ -398,19 +427,43 @@ pub fn strip_decision_blocks(text: &str) -> String {
     kept.join("\n").trim().to_string()
 }
 
-fn tool_arg_preview(input: &str) -> String {
+/// The short label a tool card names beside the tool itself: the argument the operator cares
+/// about first (`path`, then `command`, `title`, `pattern`), truncated so the row stays one line.
+///
+/// `path` is carried alongside the label so the renderer can turn that one label into a clickable
+/// link into the Files tab; every other label is plain muted text.
+struct ArgPreview {
+    label: String,
+    path: Option<String>,
+}
+
+fn tool_arg_preview(input: &str) -> ArgPreview {
     let Ok(val) = serde_json::from_str::<Value>(input) else {
-        return String::new();
+        return ArgPreview { label: String::new(), path: None };
     };
     for key in ["path", "command", "title", "pattern"] {
         if let Some(s) = val.get(key).and_then(Value::as_str) {
             let trimmed = s.trim();
             if !trimmed.is_empty() {
-                return trimmed.chars().take(60).collect();
+                return ArgPreview {
+                    label: trimmed.chars().take(60).collect(),
+                    path: if key == "path" { Some(trimmed.to_string()) } else { None },
+                };
             }
         }
     }
-    String::new()
+    ArgPreview { label: String::new(), path: None }
+}
+
+/// One workspace-relative path as a quiet text button the window's transcript click delegate
+/// handles as `open-file`: it selects the file and shows it in the Files tab. The path is escaped
+/// in both the attribute and the label, so a path can never carry markup into the row.
+fn file_link_button(path: &str, class: &str) -> String {
+    format!(
+        "<button class=\"file-link {class}\" data-action=\"open-file\" data-path=\"{}\" title=\"Open in Files\">{}</button>",
+        escape_html(path),
+        escape_html(path)
+    )
 }
 
 fn latest_thought_line(text: &str) -> String {
@@ -573,5 +626,116 @@ mod tests {
         let html = assistant_row_html("Just text and `inline code`.");
         assert!(!html.contains("copy-code"), "no fenced block means no copy button: {html}");
         assert!(html.contains("copy-msg"), "the message-level Copy button remains: {html}");
+    }
+
+    /// The one row a tool pair renders: a single `render_rows` call with the call and its result.
+    fn paired_html(name: &str, input: &str, output: &str) -> String {
+        let rows = vec![
+            transcript::Row::ToolCall { name: name.to_string(), input: input.to_string() },
+            transcript::Row::ToolResult { name: name.to_string(), output: output.to_string() },
+        ];
+        let rendered = render_rows(&rows, &HashMap::new(), false, None);
+        assert_eq!(rendered.len(), 1, "a tool pair renders as one row");
+        rendered[0]["html"].as_str().unwrap().to_string()
+    }
+
+    #[test]
+    fn a_write_pair_with_a_path_renders_a_clickable_file_link() {
+        let html = paired_html("write", r#"{"path":"crates/gui/src/render.rs","content":"x"}"#, "wrote 1 row");
+        assert!(
+            html.contains("<button class=\"file-link muted\" data-action=\"open-file\" data-path=\"crates/gui/src/render.rs\" title=\"Open in Files\">crates/gui/src/render.rs</button>"),
+            "the write pair should link its path into the Files tab: {html}"
+        );
+    }
+
+    #[test]
+    fn an_edit_pair_with_a_path_renders_a_clickable_file_link() {
+        let html = paired_html("edit", r#"{"path":"README.md"}"#, "edited README.md");
+        assert!(
+            html.contains("data-action=\"open-file\" data-path=\"README.md\""),
+            "the edit pair should link its path into the Files tab: {html}"
+        );
+    }
+
+    #[test]
+    fn a_tool_call_without_a_path_key_renders_no_file_link() {
+        let html = paired_html("exec", r#"{"command":"cargo test --workspace"}"#, "ok");
+        assert!(!html.contains("open-file"), "a command is not a file path: {html}");
+        assert!(html.contains("cargo test --workspace"), "the command still shows as muted text: {html}");
+    }
+
+    #[test]
+    fn a_read_call_without_a_path_key_renders_no_file_link() {
+        let html = paired_html("grep", r#"{"pattern":"file-link","path":"."}"#, "3 matches");
+        assert!(
+            html.contains("data-path=\".\""),
+            "the path is still linked when the call names one: {html}"
+        );
+        let no_path = paired_html("grep", r#"{"pattern":"file-link"}"#, "3 matches");
+        assert!(!no_path.contains("open-file"), "with no path there is nothing to link: {no_path}");
+    }
+
+    #[test]
+    fn a_link_path_is_escaped_so_it_never_becomes_markup() {
+        let html = paired_html("write", r#"{"path":"a\"<b>&.rs"}"#, "wrote");
+        assert!(
+            html.contains("data-path=\"a&quot;&lt;b&gt;&amp;.rs\""),
+            "the attribute must escape quotes, angle brackets and ampersands: {html}"
+        );
+        assert!(
+            html.contains(">a&quot;&lt;b&gt;&amp;.rs</button>"),
+            "the visible label must escape too: {html}"
+        );
+        assert!(
+            !html.contains("<b>") && !html.contains("</b>"),
+            "path text must never become an element: {html}"
+        );
+    }
+
+    #[test]
+    fn a_diff_row_path_header_is_clickable() {
+        let rows = vec![transcript::Row::Diff {
+            path: "crates/gui/src/render.rs".to_string(),
+            diff: "--- a/crates/gui/src/render.rs\n+++ b/crates/gui/src/render.rs\n@@ -1 +1 @@\n-old\n+new\n".to_string(),
+        }];
+        let rendered = render_rows(&rows, &HashMap::new(), false, None);
+        let html = rendered[0]["html"].as_str().unwrap();
+        assert!(
+            html.contains("<div class=\"diff-card\"><div class=\"diff-card-header\"><button class=\"file-link diff-path\" data-action=\"open-file\" data-path=\"crates/gui/src/render.rs\""),
+            "the diff card header should be a file link: {html}"
+        );
+    }
+
+    #[test]
+    fn an_activity_group_summary_links_the_step_that_named_a_file() {
+        let rows = vec![
+            transcript::Row::ToolCall { name: "edit".into(), input: r#"{"path":"crates/gui/src/render.rs"}"#.into() },
+            transcript::Row::ToolResult { name: "edit".into(), output: "edited".into() },
+            transcript::Row::ToolCall { name: "exec".into(), input: r#"{"command":"cargo test"}"#.into() },
+            transcript::Row::ToolResult { name: "exec".into(), output: "ok".into() },
+        ];
+        let rendered = render_rows(&rows, &HashMap::new(), false, None);
+        assert_eq!(rendered.len(), 1);
+        let html = rendered[0]["html"].as_str().unwrap();
+        assert!(
+            html.contains("<span class=\"activity-latest\"><button class=\"file-link activity-latest\" data-action=\"open-file\" data-path=\"crates/gui/src/render.rs\""),
+            "the group's latest step should link its file: {html}"
+        );
+        assert!(
+            html.contains("Edited 1 file · Ran 1 command"),
+            "the group title still describes the burst: {html}"
+        );
+    }
+
+    #[test]
+    fn a_group_without_paths_has_no_file_link_in_its_summary() {
+        let rows = vec![
+            transcript::Row::Reasoning("Thinking about the harness.".into()),
+            transcript::Row::ToolCall { name: "exec".into(), input: r#"{"command":"ls"}"#.into() },
+            transcript::Row::ToolResult { name: "exec".into(), output: "a.rs".into() },
+        ];
+        let rendered = render_rows(&rows, &HashMap::new(), false, None);
+        let html = rendered[0]["html"].as_str().unwrap();
+        assert!(!html.contains("open-file"), "no path named means no file link: {html}");
     }
 }

@@ -516,7 +516,8 @@ fn handle_ui_message(delegate: &AppDelegate, msg: &Value) {
             state.auto.active = false;
             state.dismissed_decision_row = Some(state.transcript.rows().len());
             if let Some(handle) = state.agent.clone() {
-                handle.start_discovery(&build::prompt(), true);
+                let milestone = active_milestone_summary(&state);
+                handle.start_discovery(&build::prompt(milestone.as_deref()), true);
             }
         }
         "maintain" => {
@@ -524,13 +525,15 @@ fn handle_ui_message(delegate: &AppDelegate, msg: &Value) {
             state.auto.active = false;
             state.dismissed_decision_row = Some(state.transcript.rows().len());
             if let Some(handle) = state.agent.clone() {
-                handle.start_discovery(&maintain::prompt(), true);
+                let milestone = active_milestone_summary(&state);
+                handle.start_discovery(&maintain::prompt(milestone.as_deref()), true);
             }
         }
         "auto" => {
             let mut state = ivars.state.borrow_mut();
             state.dismissed_decision_row = Some(state.transcript.rows().len());
             if let Some(handle) = state.agent.clone() {
+                let milestone = active_milestone_summary(&state);
                 state.auto = AutoState {
                     active: true,
                     step: 1,
@@ -538,7 +541,7 @@ fn handle_ui_message(delegate: &AppDelegate, msg: &Value) {
                     phase: format!("Step 1/{MAX_AUTO_STEPS} · Discovering next step…"),
                     pending_proposal: None,
                 };
-                handle.start_discovery(&auto::prompt(), true);
+                handle.start_discovery(&auto::prompt(milestone.as_deref()), true);
             }
         }
         "pause_auto" => {
@@ -1009,11 +1012,31 @@ fn advance_auto_loop(state: &mut UiState) {
     if state.auto.builds_since_maintain >= 3 {
         state.auto.builds_since_maintain = 0;
         state.auto.phase = format!("Step {}/{MAX_AUTO_STEPS} · Periodic Maintain…", state.auto.step);
-        handle.start_discovery(&maintain::prompt(), true);
+        let milestone = active_milestone_summary(state);
+        handle.start_discovery(&maintain::prompt(milestone.as_deref()), true);
     } else {
         state.auto.phase = format!("Step {}/{MAX_AUTO_STEPS} · Discovering next step…", state.auto.step);
-        handle.start_discovery(&auto::prompt(), true);
+        let milestone = active_milestone_summary(state);
+        handle.start_discovery(&auto::prompt(milestone.as_deref()), true);
     }
+}
+
+/// The workspace's CURRENT milestone as a short summary (title, number, and exit
+/// criteria) for scoping the discovery prompts, read from `PROJECT_DIRECTION.md`
+/// at the workspace root. `None` when no workspace is open or the file declares
+/// no `CURRENT` milestone, so the prompts keep their current behavior.
+fn active_milestone_summary(state: &UiState) -> Option<String> {
+    let root = state.workspace.as_deref()?;
+    let plan = protocol::milestones::read_from(root)?;
+    let milestone = plan.active()?;
+    let mut summary = format!(
+        "\"{}\" (Milestone {}, status CURRENT)",
+        milestone.title, milestone.number
+    );
+    if let Some(criteria) = &milestone.exit_criteria {
+        summary.push_str(&format!(". Its exit criteria: {criteria}"));
+    }
+    Some(summary)
 }
 
 fn active_decision(state: &UiState) -> Option<(usize, Vec<decision::DecisionFork>)> {

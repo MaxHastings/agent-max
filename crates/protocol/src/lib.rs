@@ -5,6 +5,8 @@
 
 use serde::{Deserialize, Serialize};
 
+pub mod milestones;
+
 /// A request sent from the GUI to the agent process (one per stdin line).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]

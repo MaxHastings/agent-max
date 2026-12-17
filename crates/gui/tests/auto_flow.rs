@@ -69,7 +69,7 @@ fn an_auto_turn_is_accepted_and_run_without_an_operator_press() {
     let agent = agent::start(&binary, updates).expect("failed to start agent-core");
 
     // The Auto button's turn: the auto-framed prompt, nothing typed.
-    agent.start_turn(&auto::prompt());
+    agent.start_turn(&auto::prompt(None));
 
     let mut transcript = transcript::Transcript::default();
     // What the auto path answered on its own: the window standing in for the operator.
@@ -80,7 +80,7 @@ fn an_auto_turn_is_accepted_and_run_without_an_operator_press() {
     while !accepted_turn_done {
         match received.recv_timeout(TIMEOUT) {
             Ok(agent::Update::Event(Event::TurnStarted { turn_id: 1, prompt })) => {
-                assert_eq!(prompt, auto::prompt(), "the Auto turn carries the auto framing");
+                assert_eq!(prompt, auto::prompt(None), "the Auto turn carries the auto framing");
                 transcript.apply(&Event::TurnStarted { turn_id: 1, prompt: prompt.clone() });
             }
             // The planning turn proposed a step: the card is recorded, and the auto path
@@ -162,7 +162,7 @@ fn an_auto_turn_is_accepted_and_run_without_an_operator_press() {
     // The launch's provider went to the status pill, so the column opens on the direction the
     // turn plans against, then the auto-framed prompt, and the proposal is its own row.
     assert_eq!(transcript.rows()[0], transcript::Row::Direction(DIRECTION.to_string()));
-    assert_eq!(transcript.rows()[1], transcript::Row::Prompt(auto::prompt()));
+    assert_eq!(transcript.rows()[1], transcript::Row::Prompt(auto::prompt(None)));
 
     // The accepted step did real filesystem work, and the direction it planned against
     // is untouched.

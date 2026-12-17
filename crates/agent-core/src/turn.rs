@@ -87,7 +87,7 @@ pub fn run_turn_full(
     // direction reaches the model on the next turn.
     let system = json!({
         "role": "system",
-        "content": system_prompt_for(tools, crate::direction::read().as_deref(), read_only),
+        "content": system_prompt_for(tools, direction_with_milestone().as_deref(), read_only),
     });
     match messages.first_mut() {
         Some(first) if first["role"] == "system" => *first = system,
@@ -321,6 +321,18 @@ fn plan_steps_of(arguments: &Value) -> Vec<PlanStep> {
 
 pub fn system_prompt(tools: &ToolRegistry, direction: Option<&str>) -> String {
     system_prompt_for(tools, direction, false)
+}
+
+/// The workspace's saved direction with the active-milestone note appended, so
+/// every turn's system prompt carries the direction and the phase the workspace
+/// is working toward. A workspace without a `CURRENT` milestone yields just the
+/// direction, unchanged.
+fn direction_with_milestone() -> Option<String> {
+    let direction = crate::direction::read()?;
+    match crate::direction::active_milestone_note() {
+        Some(note) => Some(format!("{direction}\n\n{note}")),
+        None => Some(direction),
+    }
 }
 
 pub fn system_prompt_for(tools: &ToolRegistry, direction: Option<&str>, read_only: bool) -> String {

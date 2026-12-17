@@ -6,6 +6,8 @@
 
 use std::path::PathBuf;
 
+use protocol::milestones::{Milestone, MilestonePlan};
+
 /// `.pi/direction.md` beneath the workspace root, or `None` when there is no
 /// working directory to hang it under.
 fn path() -> Option<PathBuf> {
@@ -34,4 +36,49 @@ pub fn write(text: &str) -> std::io::Result<()> {
         std::fs::create_dir_all(parent)?;
     }
     std::fs::write(&path, text)
+}
+
+/// The workspace's milestone roadmap, parsed from `PROJECT_DIRECTION.md` at the
+/// workspace root (the directory the agent process was started in). A missing,
+/// unreadable, or blank file — or one without a `## Milestones` section —
+/// yields no milestones, so every consumer keeps working unchanged.
+pub fn read_milestones() -> Option<MilestonePlan> {
+    let root = std::env::current_dir().ok()?;
+    protocol::milestones::read_from(&root)
+}
+
+/// The workspace's CURRENT milestone, when its `PROJECT_DIRECTION.md` declares
+/// one. `None` when the file is absent, malformed, or carries no `CURRENT`.
+pub fn active_milestone() -> Option<Milestone> {
+    read_milestones()?.active().cloned()
+}
+
+/// A short note naming the workspace's CURRENT milestone and its exit criteria,
+/// for injecting into a system prompt or discovery prompt. `None` when the
+/// workspace declares no active milestone, so callers keep their current
+/// behavior unchanged.
+pub fn active_milestone_note() -> Option<String> {
+    let milestone = active_milestone()?;
+    let mut note = format!(
+        "The workspace's active milestone is \"{}\" (Milestone {}, status CURRENT).",
+        milestone.title, milestone.number
+    );
+    if let Some(criteria) = &milestone.exit_criteria {
+        note.push_str(&format!(" Its exit criteria: {criteria}"));
+    }
+    Some(note)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_milestone_helpers_never_panic_whatever_the_workspace_holds() {
+        // The helpers read PROJECT_DIRECTION.md under the process working
+        // directory: absent, blank, or malformed content all degrade to None
+        // rather than failing, so the consumer path stays usable everywhere.
+        let _ = read_milestones();
+        let _ = active_milestone();
+    }
 }

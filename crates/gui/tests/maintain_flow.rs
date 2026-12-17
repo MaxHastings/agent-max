@@ -63,7 +63,7 @@ fn a_maintain_turn_surfaces_a_fix_and_accepting_it_reports_the_changed_file() {
     let agent = agent::start(&binary, updates).expect("failed to start agent-core");
 
     // The Maintain button's turn: the maintain-framed prompt, nothing typed.
-    agent.start_turn(&maintain::prompt());
+    agent.start_turn(&maintain::prompt(None));
 
     let mut transcript = transcript::Transcript::default();
     let mut saw_proposal = false;
@@ -73,7 +73,7 @@ fn a_maintain_turn_surfaces_a_fix_and_accepting_it_reports_the_changed_file() {
     while !accepted_turn_done {
         match received.recv_timeout(TIMEOUT) {
             Ok(agent::Update::Event(Event::TurnStarted { turn_id: 1, prompt })) => {
-                assert_eq!(prompt, maintain::prompt(), "the Maintain turn carries the maintain framing");
+                assert_eq!(prompt, maintain::prompt(None), "the Maintain turn carries the maintain framing");
                 transcript.apply(&Event::TurnStarted { turn_id: 1, prompt: prompt.clone() });
             }
             // The review found a fix: the window shows it as Accept/Decline.
@@ -110,7 +110,7 @@ fn a_maintain_turn_surfaces_a_fix_and_accepting_it_reports_the_changed_file() {
 
     // The launch's provider went to the status pill, so the column opens on the maintain-framed
     // prompt.
-    assert_eq!(transcript.rows()[0], transcript::Row::Prompt(maintain::prompt()));
+    assert_eq!(transcript.rows()[0], transcript::Row::Prompt(maintain::prompt(None)));
 
     // The accepted fix did real filesystem work: the defect is gone.
     let applied = std::fs::read_to_string(workspace.join(DEFECT_PATH)).expect("total.py should exist");
