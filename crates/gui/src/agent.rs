@@ -227,6 +227,13 @@ pub fn start_in(binary: &Path, root: &Path, updates: Sender<Update>) -> Result<A
 /// workspace instead. Both threads report through `updates`.
 fn spawn(binary: &Path, root: Option<&Path>, updates: Sender<Update>) -> Result<Agent, String> {
     let mut command = Command::new(binary);
+    // Finder launches use a minimal PATH. Preserve explicit provider/tool choices first.
+    let mut paths: Vec<_> = std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()).collect();
+    if let Some(home) = std::env::var_os("HOME") {
+        paths.push(PathBuf::from(home).join(".cargo/bin"));
+    }
+    paths.extend(["/opt/homebrew/bin", "/usr/local/bin"].map(PathBuf::from));
+    if let Ok(path) = std::env::join_paths(paths) { command.env("PATH", path); }
     command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::inherit());
 
     if let Some(root) = root {

@@ -1053,6 +1053,8 @@ fn rebuild_history(lines: &[String]) -> Vec<Value> {
                     current.text.push_str(&text);
                 }
             }
+            // Harness checks are visible activity, not model-issued function calls.
+            Event::ToolCall { name, .. } | Event::ToolResult { name, .. } if name == "verify" => {}
             Event::ToolCall { call_id, name, input, .. } => {
                 if let Some(current) = turn.as_mut() {
                     current.calls.push(ToolCall { id: call_id, name, arguments: input });

@@ -69,20 +69,6 @@ pub fn active_milestone_note() -> Option<String> {
     Some(note)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn the_milestone_helpers_never_panic_whatever_the_workspace_holds() {
-        // The helpers read PROJECT_DIRECTION.md under the process working
-        // directory: absent, blank, or malformed content all degrade to None
-        // rather than failing, so the consumer path stays usable everywhere.
-        let _ = read_milestones();
-        let _ = active_milestone();
-    }
-}
-
 pub fn verify_command() -> Option<String> {
     if let Some(command) = crate::settings::workspace_field("verify_command") {
         return Some(command);
@@ -99,4 +85,18 @@ pub fn verify_command() -> Option<String> {
         first.trim_matches('`').trim().to_string()
     };
     (!command.is_empty()).then_some(command)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_milestone_helpers_never_panic_whatever_the_workspace_holds() {
+        // The helpers read PROJECT_DIRECTION.md under the process working
+        // directory: absent, blank, or malformed content all degrade to None
+        // rather than failing, so the consumer path stays usable everywhere.
+        let _ = read_milestones();
+        let _ = active_milestone();
+    }
 }

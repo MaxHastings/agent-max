@@ -4,7 +4,11 @@ use std::process::Command;
 use support::{run_requests, MockServer, Reply, TempWorkspace};
 
 fn verify(repair: bool) {
-    let work = TempWorkspace::new("verify");
+    let work = TempWorkspace::new(if repair {
+        "verify-repair"
+    } else {
+        "verify-pass"
+    });
     let git = |args: &[&str]| {
         let result = Command::new("git")
             .args(args)
@@ -52,10 +56,7 @@ fn verify(repair: bool) {
     );
     if repair {
         let body = server.requests.try_iter().nth(1).unwrap();
-        assert!(
-            body.contains("problem") && body.contains("details"),
-            "{body}"
-        );
+        assert!(body.contains(r"problem\n[stderr]\ndetails"), "{body}");
     }
     assert_eq!(
         events
@@ -83,4 +84,55 @@ fn failed_gate_repairs_in_same_turn() {
 #[test]
 fn passing_gate_commits_once() {
     verify(false);
+}
+
+#[test]
+fn failing_override_blocks_commit_when_repair_provider_disconnects() {
+    let work = TempWorkspace::new("verify-block");
+    assert!(Command::new("git")
+        .args(["init", "-q"])
+        .current_dir(work.path())
+        .status()
+        .unwrap()
+        .success());
+    std::fs::write(
+        work.path().join("PROJECT_DIRECTION.md"),
+        "## Verify Command\ntrue",
+    )
+    .unwrap();
+    let server = MockServer::start(
+        vec![Reply {
+            text: Some("Done"),
+            tool_call: None,
+        }],
+        false,
+    );
+    let (events, _, _) = run_requests(
+        work.path(),
+        &server.base_url,
+        &[
+            Request::UpdatePreferences {
+                api_key: None,
+                auto_commit: Some(true),
+                verify_command: Some("echo failed >&2; exit 1".into()),
+                director_model: None,
+            },
+            Request::AcceptProposal {
+                title: "Never commit".into(),
+                description: "Test".into(),
+            },
+        ],
+    );
+    assert!(events.iter().any(|e| matches!(e, Event::ToolResult { name, output, .. } if name == "verify" && output.contains("failed"))));
+    assert!(events.iter().any(|e| matches!(e, Event::TurnFailed { .. })));
+    assert!(!events
+        .iter()
+        .any(|e| matches!(e, Event::CommitResult { .. } | Event::TurnCompleted { .. })));
+    assert!(!Command::new("git")
+        .args(["rev-parse", "--verify", "HEAD"])
+        .current_dir(work.path())
+        .output()
+        .unwrap()
+        .status
+        .success());
 }

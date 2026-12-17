@@ -252,6 +252,12 @@ fn pick(from_file: Option<&str>, variable: &str) -> Option<String> {
     from_file.map(str::to_string).or(from_env)
 }
 
+pub fn workspace_field(name: &str) -> Option<String> {
+    let fields = existing_object(&path()?);
+    let value = fields.get(name)?.as_str()?.trim();
+    (!value.is_empty()).then(|| value.to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -316,10 +322,4 @@ mod tests {
 
     assert_eq!(serde_json::to_value(fields).unwrap().get("model"), None, "the saved model is gone");
 }
-}
-
-pub fn workspace_field(name: &str) -> Option<String> {
-    let fields = existing_object(&path()?);
-    let value = fields.get(name)?.as_str()?.trim();
-    (!value.is_empty()).then(|| value.to_string())
 }
