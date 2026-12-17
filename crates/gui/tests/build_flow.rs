@@ -22,13 +22,13 @@ const DIRECTION: &str = "Keep the harness minimal: build only what a test needs.
 const DIRECTION_FILE: &str = ".pi/direction.md";
 
 /// The file the accepted step builds.
-const STEP_PATH: &str = "direction_step.txt";
+const STEP_PATH: &str = "PROJECT_DIRECTION.md";
 
-const TITLE: &str = "Add a fixture the direction asks for";
-const DESCRIPTION: &str = "Write direction_step.txt describing the minimal next step";
-const PROPOSE_INPUT: &str = r#"{"title":"Add a fixture the direction asks for","description":"Write direction_step.txt describing the minimal next step"}"#;
-const WRITE_INPUT: &str = r#"{"path":"direction_step.txt","content":"built against the direction"}"#;
-const STEP_CONTENT: &str = "built against the direction";
+const TITLE: &str = "Create the roadmap";
+const DESCRIPTION: &str = "Write PROJECT_DIRECTION.md describing the minimal next step";
+const PROPOSE_INPUT: &str = r#"{"title":"Create the roadmap","description":"Write PROJECT_DIRECTION.md describing the minimal next step"}"#;
+const WRITE_INPUT: &str = r####"{"path":"PROJECT_DIRECTION.md","content":"## Milestones\n### Milestone 1 (CURRENT): Bootstrap\nExit criteria: Runs\n### Milestone 2 (UPCOMING): UI\n### Milestone 3 (UPCOMING): Ship"}"####;
+const STEP_CONTENT: &str = "## Milestones\n### Milestone 1 (CURRENT): Bootstrap\nExit criteria: Runs\n### Milestone 2 (UPCOMING): UI\n### Milestone 3 (UPCOMING): Ship";
 
 #[test]
 fn a_build_turn_proposes_against_the_saved_direction_and_writes_no_files() {
@@ -68,7 +68,7 @@ fn a_build_turn_proposes_against_the_saved_direction_and_writes_no_files() {
     let agent = agent::start(&binary, updates).expect("failed to start agent-core");
 
     // The Build button's turn: the build-framed prompt, nothing typed.
-    agent.start_turn(&build::prompt(None));
+    agent.start_discovery(&build::prompt(None), true);
 
     let mut transcript = transcript::Transcript::default();
     let mut saw_proposal = false;
@@ -125,8 +125,16 @@ fn a_build_turn_proposes_against_the_saved_direction_and_writes_no_files() {
 
     // The accepted step did real filesystem work, and the direction it planned against
     // is untouched.
-    let built = std::fs::read_to_string(workspace.join(STEP_PATH)).expect("direction_step.txt should exist");
+    let built = std::fs::read_to_string(workspace.join(STEP_PATH)).expect("PROJECT_DIRECTION.md should exist");
     assert_eq!(built, STEP_CONTENT);
+    let plan = protocol::milestones::read_from(&workspace).unwrap();
+    let current = &plan.active().unwrap().title;
+    assert_eq!(current, "Bootstrap");
+    for prompt in [build::prompt, gui::maintain::prompt, gui::auto::prompt] {
+        let scoped = prompt(Some(current));
+        assert!(scoped.contains(current));
+        assert!(!scoped.contains("Ship"));
+    }
     assert_eq!(saved_direction(&workspace).as_deref(), Some(DIRECTION));
 
     // Closing the window means shutdown, and the child must exit cleanly.

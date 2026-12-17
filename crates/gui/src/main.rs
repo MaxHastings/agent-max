@@ -688,8 +688,7 @@ fn handle_ui_message(delegate: &AppDelegate, msg: &Value) {
                 // (roadmap persisted / milestone statuses flipped), which a generic
                 // discovery reply can only propose; the follow-up settles the text and
                 // surfaces the single task that writes it. Ordinary decisions keep their reply.
-                let followup = if answers.iter().any(|(q, _)| decision::is_roadmap_question(q)) {
-                    let (q, a) = answers.iter().find(|(q, _)| decision::is_roadmap_question(q)).unwrap();
+                let followup = if let Some((q, a)) = answers.iter().find(|(q, _)| decision::is_roadmap_question(q)) {
                     decision::roadmap_followup(q, a)
                 } else if let Some((q, a)) = answers.iter().find(|(q, _)| decision::is_advance_question(q)) {
                     decision::advance_followup(q, a)
