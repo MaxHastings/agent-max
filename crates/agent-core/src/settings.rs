@@ -57,13 +57,17 @@ impl Settings {
     /// Resolve this workspace's provider settings: `.pi/settings.json` field by field,
     /// with each `AGENT_*` variable behind it.
     pub fn load() -> Self {
-        let file = read_file();
+        let workspace = read_file();
+        let global = read_global_file();
 
         Settings {
-            base_url: pick(file.base_url.as_deref(), "AGENT_BASE_URL"),
-            model: pick(file.model.as_deref(), "AGENT_MODEL"),
-            api_key: pick(file.api_key.as_deref(), "AGENT_API_KEY"),
-            auto_commit: file.auto_commit.unwrap_or(true),
+            base_url: pick(workspace.base_url.as_deref(), "AGENT_BASE_URL")
+                .or(global.base_url),
+            model: pick(workspace.model.as_deref(), "AGENT_MODEL")
+                .or(global.model),
+            api_key: pick(workspace.api_key.as_deref(), "AGENT_API_KEY")
+                .or(global.api_key),
+            auto_commit: workspace.auto_commit.or(global.auto_commit).unwrap_or(true),
         }
     }
 
@@ -174,8 +178,19 @@ fn read_file() -> FileSettings {
     let Some(path) = path() else {
         return FileSettings::default();
     };
+    read_file_at(&path)
+}
 
-    let contents = match std::fs::read_to_string(&path) {
+fn read_global_file() -> FileSettings {
+    let Some(home) = std::env::var_os("HOME") else {
+        return FileSettings::default();
+    };
+    let path = PathBuf::from(home).join(".pi").join("settings.json");
+    read_file_at(&path)
+}
+
+fn read_file_at(path: &Path) -> FileSettings {
+    let contents = match std::fs::read_to_string(path) {
         Ok(contents) => contents,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return FileSettings::default(),
         Err(err) => {
@@ -184,7 +199,7 @@ fn read_file() -> FileSettings {
         }
     };
 
-    parse(&contents, &path)
+    parse(&contents, path)
 }
 
 /// Parse one settings file: an object's string fields are its settings, and anything else
