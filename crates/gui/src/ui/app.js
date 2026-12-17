@@ -18,6 +18,7 @@
     reviewedPaths: new Set(),
     pendingImages: [],
     allFiles: [],
+    expandedDirs: new Set(),
     selectedFile: null,
     decisionStep: 0,
     decisionSelections: {},
@@ -390,6 +391,23 @@
     }
   });
 
+  function buildFileTree(paths) {
+    const root = { dirs: new Map(), files: [] };
+    for (const fullPath of paths) {
+      const parts = fullPath.split("/");
+      let node = root;
+      for (let i = 0; i < parts.length - 1; i++) {
+        const seg = parts[i];
+        if (!node.dirs.has(seg)) {
+          node.dirs.set(seg, { dirs: new Map(), files: [] });
+        }
+        node = node.dirs.get(seg);
+      }
+      node.files.push({ name: parts[parts.length - 1], path: fullPath });
+    }
+    return root;
+  }
+
   function renderFileList() {
     const q = ($("files-filter").value || "").trim().toLowerCase();
     const list = $("files-list");
@@ -398,13 +416,50 @@
       list.innerHTML = `<div class="muted" style="padding:10px;font-size:12px;">No matching files</div>`;
       return;
     }
-    list.innerHTML = filtered
-      .slice(0, 1000)
-      .map(
-        (p) =>
-          `<button class="file-entry ${p === state.selectedFile ? "active" : ""}" data-file-path="${escapeHtml(p)}" title="${escapeHtml(p)}">${escapeHtml(p)}</button>`
-      )
-      .join("");
+
+    const tree = buildFileTree(filtered);
+    const rows = [];
+    const autoExpand = q.length > 0;
+
+    function walk(node, prefix, depth) {
+      const dirNames = Array.from(node.dirs.keys()).sort((a, b) => a.localeCompare(b));
+      for (const name of dirNames) {
+        const dirPath = prefix ? `${prefix}/${name}` : name;
+        const isOpen = autoExpand || state.expandedDirs.has(dirPath);
+        const pad = 8 + depth * 14;
+        rows.push(
+          `<button class="tree-row tree-dir" style="padding-left:${pad}px" data-dir-path="${escapeHtml(dirPath)}" title="${escapeHtml(dirPath)}">` +
+            `<span class="tree-caret">${isOpen ? "▾" : "▸"}</span>` +
+            `<span class="tree-name">${escapeHtml(name)}</span>` +
+          `</button>`
+        );
+        if (isOpen) {
+          walk(node.dirs.get(name), dirPath, depth + 1);
+        }
+      }
+      const files = node.files.slice().sort((a, b) => a.name.localeCompare(b.name));
+      for (const file of files) {
+        const pad = 22 + depth * 14;
+        const active = file.path === state.selectedFile ? "active" : "";
+        rows.push(
+          `<button class="tree-row tree-file ${active}" style="padding-left:${pad}px" data-file-path="${escapeHtml(file.path)}" title="${escapeHtml(file.path)}">` +
+            `<span class="tree-name">${escapeHtml(file.name)}</span>` +
+          `</button>`
+        );
+      }
+    }
+
+    walk(tree, "", 0);
+    list.innerHTML = rows.join("");
+
+    list.querySelectorAll("[data-dir-path]").forEach((btn) =>
+      btn.addEventListener("click", () => {
+        const dp = btn.dataset.dirPath;
+        if (state.expandedDirs.has(dp)) state.expandedDirs.delete(dp);
+        else state.expandedDirs.add(dp);
+        renderFileList();
+      })
+    );
     list.querySelectorAll("[data-file-path]").forEach((btn) =>
       btn.addEventListener("click", () => {
         state.selectedFile = btn.dataset.filePath;

@@ -526,14 +526,16 @@ html, body {
 }
 
 /* Tool call / result collapsible cards */
-.row.tool_call details, .row.tool_result details {
+.row.tool_call details, .row.tool_result details,
+.row.tool_edit details, .row.tool_cmd details, .row.tool_read details {
   background: transparent;
   border: 1px solid var(--border);
   border-radius: var(--radius);
   padding: 6px 10px;
 }
 
-.row.tool_call summary, .row.tool_result summary {
+.row.tool_call summary, .row.tool_result summary,
+.row.tool_edit summary, .row.tool_cmd summary, .row.tool_read summary {
   cursor: pointer;
   color: var(--text-muted);
   font-size: 12.5px;
@@ -545,7 +547,10 @@ html, body {
 }
 
 .row.tool_call summary::-webkit-details-marker,
-.row.tool_result summary::-webkit-details-marker {
+.row.tool_result summary::-webkit-details-marker,
+.row.tool_edit summary::-webkit-details-marker,
+.row.tool_cmd summary::-webkit-details-marker,
+.row.tool_read summary::-webkit-details-marker {
   display: none;
 }
 
@@ -913,26 +918,76 @@ html, body {
   display: block;
 }
 
-.file-entry {
-  display: block;
+.tree-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
   width: 100%;
   border: none;
   border-radius: 5px;
   background: transparent;
   color: var(--text-muted);
-  font-family: var(--font-mono);
-  font-size: 12px;
+  font-family: var(--font-sans);
+  font-size: 12.5px;
   line-height: 1.4;
-  padding: 6px 8px;
-  margin-bottom: 2px;
+  padding: 5px 8px;
+  margin-bottom: 1px;
   text-align: left;
+  cursor: pointer;
+}
+.tree-row:hover { background: var(--bg-hover); color: var(--text); }
+.tree-row.active { background: var(--bg-active); color: var(--text); font-weight: 500; }
+.tree-dir { color: var(--text); font-weight: 500; }
+.tree-caret { width: 10px; color: var(--text-dim); flex-shrink: 0; font-size: 10px; }
+.tree-name { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
+
+/* Activity Group (collapsed consecutive tool/thinking burst) */
+.row.activity_group details.activity-outer {
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 7px 11px;
+  background: rgba(255, 255, 255, 0.02);
+}
+
+.row.activity_group summary.activity-summary {
+  cursor: pointer;
+  list-style: none;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  font-size: 12.5px;
+}
+
+.row.activity_group summary.activity-summary::-webkit-details-marker {
+  display: none;
+}
+
+.activity-title {
+  color: var(--text);
+  font-weight: 500;
+  flex-shrink: 0;
+}
+
+.activity-latest {
+  color: var(--text-dim);
+  font-family: var(--font-mono);
+  font-size: 11.5px;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
-  cursor: pointer;
+  min-width: 0;
+  flex: 1;
 }
-.file-entry:hover { background: var(--bg-hover); color: var(--text); }
-.file-entry.active { background: var(--bg-active); color: var(--text); }
+
+.activity-items {
+  margin-top: 8px;
+  padding-top: 8px;
+  border-top: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
 
 .files-viewer {
   flex: 1;
@@ -954,7 +1009,8 @@ html, body {
   font-size: 12px;
 }
 
-.files-viewer-actions { display: flex; gap: 6px; }
+.files-viewer-actions { display: flex; gap: 6px; flex-shrink: 0; white-space: nowrap; }
+.files-viewer-actions button { white-space: nowrap; }
 
 .files-viewer-body {
   flex: 1;

@@ -1100,7 +1100,11 @@ fn render(delegate: &AppDelegate) {
             "decision_forks": decision::forks_to_json(&forks),
         });
 
-        let rows = render_rows(state.transcript.rows(), &state.turn_durations);
+        let rows = render_rows(
+            state.transcript.rows(),
+            &state.turn_durations,
+            state.streaming_turn.is_some(),
+        );
 
         (payload.to_string(), Value::Array(rows).to_string())
     };
@@ -1113,9 +1117,94 @@ fn render(delegate: &AppDelegate) {
 }
 
 /// Render transcript rows, pairing adjacent `ToolCall` + `ToolResult` with the same tool name
-/// into one clean collapsible card so finished tools never leave a stale `running` row behind.
-fn render_rows(rows: &[transcript::Row], turn_durations: &HashMap<usize, u64>) -> Vec<Value> {
+/// and collapsing consecutive bursts of 2+ tool/thinking steps into one compact Activity Group card.
+fn render_rows(
+    rows: &[transcript::Row],
+    turn_durations: &HashMap<usize, u64>,
+    is_streaming: bool,
+) -> Vec<Value> {
+    struct ActivityItem {
+        row_idx: usize,
+        kind: &'static str,
+        summary_label: String,
+        html: String,
+    }
+
     let mut out = Vec::with_capacity(rows.len());
+    let mut group: Vec<ActivityItem> = Vec::new();
+    let mut group_start_idx: usize = 0;
+
+    let flush_group = |group: &mut Vec<ActivityItem>, start_idx: usize, active: bool, out: &mut Vec<Value>| {
+        if group.is_empty() {
+            return;
+        }
+        if group.len() == 1 {
+            let item = group.remove(0);
+            out.push(json!({
+                "kind": item.kind,
+                "sig": format!("s:{}:{}", item.row_idx, item.html.len()),
+                "html": item.html,
+            }));
+            return;
+        }
+
+        let mut reads = 0usize;
+        let mut edits = 0usize;
+        let mut cmds = 0usize;
+        for item in group.iter() {
+            match item.kind {
+                "tool_edit" => edits += 1,
+                "tool_cmd" => cmds += 1,
+                "tool_read" => reads += 1,
+                _ => {}
+            }
+        }
+        let step_count = reads + edits + cmds;
+        let title = if active {
+            format!("Working · {} step{}", step_count.max(1), if step_count == 1 { "" } else { "s" })
+        } else {
+            let mut parts = Vec::new();
+            if edits > 0 {
+                parts.push(format!("Edited {edits} file{}", if edits == 1 { "" } else { "s" }));
+            }
+            if cmds > 0 {
+                parts.push(format!("Ran {cmds} command{}", if cmds == 1 { "" } else { "s" }));
+            }
+            if reads > 0 {
+                parts.push(format!("Inspected {reads} item{}", if reads == 1 { "" } else { "s" }));
+            }
+            if parts.is_empty() {
+                format!("Thought through {} steps", group.len())
+            } else {
+                parts.join(" · ")
+            }
+        };
+
+        let latest = group
+            .iter()
+            .rev()
+            .find(|it| !it.summary_label.is_empty())
+            .map(|it| it.summary_label.as_str())
+            .unwrap_or("");
+        let dot_cls = if active { "thinking-dot" } else { "tool-dot done" };
+        let inner: String = group
+            .iter()
+            .map(|it| format!("<div class=\"row {}\">{}</div>", it.kind, it.html))
+            .collect();
+        let total_len: usize = group.iter().map(|it| it.html.len()).sum();
+
+        out.push(json!({
+            "kind": "activity_group",
+            "sig": format!("ag:{start_idx}:{}:{active}:{total_len}", group.len()),
+            "html": format!(
+                "<details class=\"activity-outer\"><summary class=\"activity-summary\"><span class=\"{dot_cls}\"></span><span class=\"activity-title\">{}</span><span class=\"activity-latest\">{}</span></summary><div class=\"activity-items\">{inner}</div></details>",
+                escape_html(&title),
+                escape_html(latest)
+            ),
+        }));
+        group.clear();
+    };
+
     let mut i = 0;
     while i < rows.len() {
         // Hide internal `propose_task` tool plumbing and auto-approved approval cards.
@@ -1133,40 +1222,124 @@ fn render_rows(rows: &[transcript::Row], turn_durations: &HashMap<usize, u64>) -
             _ => {}
         }
 
+        // Pair adjacent ToolCall + ToolResult into one activity item.
         if let (
             transcript::Row::ToolCall { name, input },
             Some(transcript::Row::ToolResult { name: res_name, output }),
         ) = (&rows[i], rows.get(i + 1))
         {
             if name == res_name {
+                if group.is_empty() {
+                    group_start_idx = i;
+                }
                 let target = tool_arg_preview(input);
+                let summary_label = if target.is_empty() {
+                    name.clone()
+                } else {
+                    format!("{name} {target}")
+                };
                 let label = if target.is_empty() {
                     escape_html(name)
                 } else {
                     format!("{} <span class=\"muted\">{}</span>", escape_html(name), escape_html(&target))
                 };
-                out.push(json!({
-                    "kind": "tool_result",
-                    "sig": format!("tp:{i}:{name}:{}:{}", input.len(), output.len()),
-                    "html": format!(
+                let kind = match name.as_str() {
+                    "write" | "edit" => "tool_edit",
+                    "exec" => "tool_cmd",
+                    _ => "tool_read",
+                };
+                group.push(ActivityItem {
+                    row_idx: i,
+                    kind,
+                    summary_label,
+                    html: format!(
                         "<details><summary><span class=\"tool-dot done\"></span>{label}</summary><pre class=\"tool-body\">{}\n\n{}</pre></details>",
                         escape_html(input),
                         escape_html(output)
                     ),
-                }));
+                });
                 if let Some(&secs) = turn_durations.get(&(i + 1)) {
+                    flush_group(&mut group, group_start_idx, false, &mut out);
                     out.push(turn_divider_row(i + 1, secs));
                 }
                 i += 2;
                 continue;
             }
         }
-        out.push(render_row(i, &rows[i]));
+
+        match &rows[i] {
+            transcript::Row::Reasoning(text) => {
+                if group.is_empty() {
+                    group_start_idx = i;
+                }
+                let latest = latest_thought_line(text);
+                group.push(ActivityItem {
+                    row_idx: i,
+                    kind: "reasoning",
+                    summary_label: latest.clone(),
+                    html: format!(
+                        "<details><summary class=\"thinking-summary\"><span class=\"thinking-dot\"></span><span class=\"thinking-label\">Thinking</span><span class=\"thinking-preview\">{}</span></summary><pre>{}</pre></details>",
+                        escape_html(&latest),
+                        escape_html(text)
+                    ),
+                });
+            }
+            transcript::Row::ToolCall { name, input } => {
+                if group.is_empty() {
+                    group_start_idx = i;
+                }
+                let target = tool_arg_preview(input);
+                let summary_label = if target.is_empty() {
+                    format!("{name}…")
+                } else {
+                    format!("{name} {target}")
+                };
+                let kind = match name.as_str() {
+                    "write" | "edit" => "tool_edit",
+                    "exec" => "tool_cmd",
+                    _ => "tool_read",
+                };
+                group.push(ActivityItem {
+                    row_idx: i,
+                    kind,
+                    summary_label,
+                    html: format!(
+                        "<details><summary><span class=\"tool-dot running\"></span>{} <span class=\"muted\">{}</span></summary><pre class=\"tool-body\">{}</pre></details>",
+                        escape_html(name),
+                        escape_html(&target),
+                        escape_html(input)
+                    ),
+                });
+            }
+            transcript::Row::ToolResult { name, output } => {
+                if group.is_empty() {
+                    group_start_idx = i;
+                }
+                group.push(ActivityItem {
+                    row_idx: i,
+                    kind: "tool_result",
+                    summary_label: format!("{name} done"),
+                    html: format!(
+                        "<details><summary><span class=\"tool-dot done\"></span>{} <span class=\"muted\">done</span></summary><pre class=\"tool-body\">{}</pre></details>",
+                        escape_html(name),
+                        escape_html(output)
+                    ),
+                });
+            }
+            _ => {
+                flush_group(&mut group, group_start_idx, false, &mut out);
+                out.push(render_row(i, &rows[i]));
+            }
+        }
+
         if let Some(&secs) = turn_durations.get(&i) {
+            flush_group(&mut group, group_start_idx, false, &mut out);
             out.push(turn_divider_row(i, secs));
         }
         i += 1;
     }
+
+    flush_group(&mut group, group_start_idx, is_streaming, &mut out);
     out
 }
 
