@@ -840,6 +840,13 @@ fn handle_ui_message(delegate: &AppDelegate, msg: &Value) {
                 }
             }
         }
+        "open_url" => {
+            if let Some(url) = msg["url"].as_str() {
+                if url.starts_with("https://") || url.starts_with("http://") {
+                    let _ = Command::new("open").arg(url).spawn();
+                }
+            }
+        }
         "open_file_external" => {
             if let Some(path) = msg["path"].as_str() {
                 if !path.starts_with('/') && !path.split('/').any(|p| p == "..") {

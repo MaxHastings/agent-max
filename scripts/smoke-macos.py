@@ -20,7 +20,7 @@ class Provider(http.server.BaseHTTPRequestHandler):
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         requests.append(body)
         time.sleep(2 if len(requests) == 1 else 3)
-        text = """Open sample.rs for details.
+        text = """Open sample.rs for [details](sample.rs#L1).
 
 Decision: Which file should we review?
 Evidence: The workspace contains sample.rs.

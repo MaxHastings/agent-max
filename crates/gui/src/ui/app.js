@@ -506,6 +506,28 @@
       code.innerHTML = code.classList.contains("language-diff")
         ? renderDiffLines(code.textContent) : highlight(code.textContent);
     });
+    body.querySelectorAll("a[href]").forEach(link => {
+      const href = link.getAttribute("href");
+      if (/^https?:\/\//i.test(href)) {
+        link.addEventListener("click", e => {
+          e.preventDefault();
+          post({ kind: "open_url", url: href });
+        });
+        return;
+      }
+      link.removeAttribute("href");
+      let path;
+      try { path = decodeURIComponent(href.split("#")[0]); } catch { return; }
+      path = path.replace(/^file:\/\//, "").replace(/^\.\//, "").replace(/:\d+(?::\d+)?$/, "");
+      if (path.startsWith(state.root + "/")) path = path.slice(state.root.length + 1);
+      if (!path || path.startsWith("/") || path.includes(":") || path.split("/").includes("..")) return;
+      const button = document.createElement("button");
+      button.className = "file-link";
+      button.dataset.action = "open-file";
+      button.dataset.path = path;
+      button.textContent = link.textContent;
+      link.replaceWith(button);
+    });
     const walker = document.createTreeWalker(body, NodeFilter.SHOW_TEXT);
     const nodes = [];
     while (walker.nextNode()) {
@@ -515,8 +537,9 @@
       const text = node.data;
       let offset = 0;
       const fragment = document.createDocumentFragment();
-      const pattern = /(?<![\w./:])(?:\.?\/)?(?:[\w.-]+\/)*[\w-][\w.-]*\.[a-zA-Z][\w]{0,10}\b(?::\d+(?::\d+)?)?/g;
+      const pattern = /(?:\.?\/)?(?:[\w.-]+\/)*[\w-][\w.-]*\.[a-zA-Z][\w]{0,10}\b(?::\d+(?::\d+)?)?/g;
       for (const match of text.matchAll(pattern)) {
+        if (match.index && /[\w./:]/.test(text[match.index - 1])) continue;
         let path = match[0].replace(/:\d+(?::\d+)?$/, "").replace(/^\.\//, "");
         if (path.startsWith(state.root + "/")) path = path.slice(state.root.length + 1);
         if (path.startsWith("/") || path.split("/").includes("..")) continue;
