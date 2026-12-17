@@ -75,7 +75,7 @@ fn document_tail() -> String {
 pub const STYLE: &str = concat!(
     "body{font:13px -apple-system,system-ui,sans-serif;margin:8px;color:#d7dce3;background:#14161a;}",
     ".prompt{font-weight:600;margin:10px 0 2px;color:#eef1f5;}",
-    ".config,.direction{margin:2px 0;}",
+    ".direction{margin:2px 0;}",
     // The Decision Card: the question, the detail the operator decides on, and either the
     // buttons that answer it or the answer that was recorded.
     ".card{margin:6px 0 10px;border:1px solid #2b3038;border-radius:8px;padding:10px 12px;background:#1b1f26;}",
@@ -185,7 +185,6 @@ fn row_kind(row: &Row) -> &'static str {
         Row::Approval { .. } => "approval",
         Row::Proposal { .. } => "proposal",
         Row::Direction(_) => "direction",
-        Row::Config { .. } => "config",
     }
 }
 
@@ -228,9 +227,6 @@ pub fn row_html(row: &Row) -> String {
             decision.map(answer_label)
         ),
         Row::Direction(text) => format!("<p class=\"direction\">direction {}</p>", escaped(text)),
-        Row::Config { base_url, model } => {
-            format!("<p class=\"config\">config {} {}</p>", escaped(base_url), escaped(model))
-        }
     }
 }
 
@@ -381,7 +377,6 @@ pub fn row_text(row: &Row) -> String {
             None => format!("proposal: {title} — {description}"),
         },
         Row::Direction(text) => format!("direction {text}"),
-        Row::Config { base_url, model } => format!("config {base_url} {model}"),
     }
 }
 

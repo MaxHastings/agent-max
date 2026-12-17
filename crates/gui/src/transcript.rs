@@ -1,6 +1,7 @@
 //! The transcript the window renders: one row per prompt, streamed assistant
 //! text, each tool call or result, each Decision Card the agent asks the operator to
-//! answer, the provider settings the agent resolved, and any turn that failed.
+//! answer, and any turn that failed. The provider settings the agent resolved are not rows:
+//! they are the window's status pill.
 //!
 //! A card remembers the answer it got, so a repaint shows what was chosen instead of
 //! buttons that can be pressed a second time.
@@ -34,9 +35,6 @@ pub enum Row {
     /// The workspace's saved direction, reported by the agent at launch and after
     /// the operator sets a new one.
     Direction(String),
-    /// The provider settings the agent resolved: the endpoint and model its turns drive,
-    /// reported at launch and after the operator saves new ones.
-    Config { base_url: String, model: String },
 }
 
 /// The operator's answer on one Decision Card, recorded on its row so the pane shows
@@ -117,12 +115,9 @@ impl Transcript {
             // transcript itself when it sees this event.
             Event::SessionStarted { .. } => {}
 
-            // The provider report gets its own row so the window shows the endpoint and
-            // model its turns are driving, both at launch and after a save.
-            Event::Config { base_url, model, .. } => self.rows.push(Row::Config {
-                base_url: base_url.clone(),
-                model: model.clone(),
-            }),
+            // The provider report is the window's status pill, not a row: the transcript has
+            // nothing to show for it, so the endpoint and model never enter the column.
+            Event::Config { .. } => {}
 
             // Its own row: a failure must not fold into surrounding assistant text.
             Event::TurnFailed { error, .. } => self.rows.push(Row::Failure { error: error.clone() }),
@@ -297,7 +292,7 @@ mod tests {
     }
 
     #[test]
-    fn the_provider_report_gets_its_own_row() {
+    fn the_provider_report_never_becomes_a_row() {
         let mut transcript = Transcript::default();
 
         transcript.apply(&Event::Config {
@@ -306,16 +301,8 @@ mod tests {
         });
         transcript.apply(&Event::TurnStarted { turn_id: 1, prompt: "hello".to_string() });
 
-        assert_eq!(
-            transcript.rows(),
-            [
-                Row::Config {
-                    base_url: "http://127.0.0.1:8080/v1".to_string(),
-                    model: "strata-local".to_string(),
-                },
-                Row::Prompt("hello".to_string()),
-            ]
-        );
+        // The endpoint and model belong to the status pill, so the column holds only the prompt.
+        assert_eq!(transcript.rows(), [Row::Prompt("hello".to_string())]);
     }
 
     #[test]

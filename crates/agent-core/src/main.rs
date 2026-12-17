@@ -45,6 +45,8 @@ mod tools;
 mod settings;
 mod turn;
 mod terminal;
+#[allow(dead_code)] // not yet wired to a request; its unit tests in src/git.rs cover it
+mod git;
 
 use crate::http::HttpError;
 use llm::{ChatClient, ToolCall};

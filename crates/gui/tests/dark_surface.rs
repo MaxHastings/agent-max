@@ -36,10 +36,6 @@ fn every_row_kind() -> Vec<Row> {
     vec![
         Row::Prompt("add a changelog".to_string()),
         Row::Direction("keep the harness fast".to_string()),
-        Row::Config {
-            base_url: "http://127.0.0.1:8080/v1".to_string(),
-            model: "strata-local".to_string(),
-        },
         Row::ToolCall {
             name: "write".to_string(),
             input: r#"{"path":"CHANGELOG.md"}"#.to_string(),

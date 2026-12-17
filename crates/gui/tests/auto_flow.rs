@@ -159,17 +159,10 @@ fn an_auto_turn_is_accepted_and_run_without_an_operator_press() {
     }
     assert_eq!(cards, auto_accepted.len() + auto_allowed.len(), "every raised card was answered by the auto path");
 
-    // The window opened on the provider the launch resolved, then the direction the turn
-    // plans against, then the auto-framed prompt, and the proposal is its own row.
-    match &transcript.rows()[0] {
-        transcript::Row::Config { base_url, model } => {
-            assert_eq!(base_url, &server.base_url(), "the row should name the endpoint the turns use");
-            assert_eq!(model, "mock-model", "the row should name the model the turns use");
-        }
-        other => panic!("expected the provider row first, got {other:?}"),
-    }
-    assert_eq!(transcript.rows()[1], transcript::Row::Direction(DIRECTION.to_string()));
-    assert_eq!(transcript.rows()[2], transcript::Row::Prompt(auto::prompt()));
+    // The launch's provider went to the status pill, so the column opens on the direction the
+    // turn plans against, then the auto-framed prompt, and the proposal is its own row.
+    assert_eq!(transcript.rows()[0], transcript::Row::Direction(DIRECTION.to_string()));
+    assert_eq!(transcript.rows()[1], transcript::Row::Prompt(auto::prompt()));
 
     // The accepted step did real filesystem work, and the direction it planned against
     // is untouched.

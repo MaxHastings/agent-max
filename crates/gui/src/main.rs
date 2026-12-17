@@ -28,11 +28,17 @@
 //! flag, so `drain_updates` accepts every proposal and allows every gated call on its own — the
 //! window standing in for the operator — until a failed turn, a cancelled turn, a Cancel press, a
 //! session switch, or a workspace switch clears the flag.
+
+//! The workspace terminal is a drawer, not a second window: the `Terminal` press shows or hides a
+//! bottom row of the transcript column holding the shell's screen, its own status line, and the
+//! line the operator types. That line posts through the same handler as every other control, and
+//! the `terminal_output` batches it answers with are painted into the drawer's screen by
+//! [`gui::terminal::update`] instead of being dropped.
 //!
 //! Open Workspace… takes on another directory: a directory-only `NSOpenPanel` pick shuts the
 //! current child down, respawns it with that directory as its working directory, and clears the
-//! transcript, the thread listing, and the provider-settings fields, so the shell shows what that
-//! workspace holds rather than what the last one did. The provider settings stay in their modal,
+//! transcript, the thread listing, the half-typed prompt, and the provider pill, so the shell shows
+//! what that workspace holds rather than what the last one did. The provider settings stay in their modal,
 //! opened from the sidebar by `Settings…`: its Save sends the same `set_settings` request the
 //! agent writes into `.pi/settings.json`, while Cancel leaves both alone.
 //!
@@ -65,8 +71,8 @@ use objc2_foundation::{
 use objc2_web_kit::{
     WKScriptMessage, WKScriptMessageHandler, WKUserContentController, WKWebView, WKWebViewConfiguration,
 };
+use gui::{agent, auto, build, maintain, markdown, session, terminal, transcript};
 
-use gui::{agent, auto, build, maintain, markdown, session, transcript};
 use protocol::Event;
 
 /// How often the main thread drains agent updates off the channel.
@@ -104,6 +110,12 @@ struct UiState {
     /// Whether the shell document is on screen: the first repaint loads the whole document, and
     /// every repaint after that patches it.
     shell_loaded: bool,
+    /// Whether the pane has caught up with the last repaint: true while the shell document is
+    /// still on its way, because a script handed to a pane that is still loading is dropped —
+    /// once the document lands it replaces whatever that script painted. The drain repaints again
+    /// while this is set, so a report that arrives during the first load (the launch's provider,
+    /// for one) still reaches the pane.
+    shell_pending: bool,
     /// The session the transcript column is showing, so the sidebar can mark it.
     session_id: Option<String>,
     /// The agent child process, once it is up.
@@ -119,10 +131,67 @@ struct UiState {
     /// between. A failed turn, a cancelled turn, a Cancel press, a session switch, and a
     /// workspace switch all clear it.
     auto: bool,
+    /// What the terminal drawer shows: whether it is open, the shell's status line, and the
+    /// screen its shell has drawn.
+    terminal: TerminalState,
+    /// The provider the window names beside the status line: the endpoint and model the agent
+    /// resolved, reported as `config` at launch and again after a Settings save. `None` until
+    /// that first report arrives, so the pill stays hidden instead of naming a provider the
+    /// agent never reported.
+    config: Option<ProviderPill>,
     /// Agent updates waiting to be drained onto the main thread.
     updates: Option<Receiver<agent::Update>>,
     /// Something worth showing that is not protocol traffic.
     status: Option<String>,
+}
+
+
+/// The provider the window names beside the status line: the endpoint its turns are sent to and
+/// the model they name, exactly as the agent's `config` reported them.
+///
+/// Either half can be empty — a workspace with no saved settings resolves them from the
+/// environment, and an unset one reports an empty string — so [`ProviderPill::text`] names only
+/// what the agent actually reported, and says nothing at all when it reported neither.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct ProviderPill {
+    /// The endpoint the turns are sent to, empty when none resolved.
+    base_url: String,
+    /// The model the turns name, empty when none resolved.
+    model: String,
+}
+
+impl ProviderPill {
+    /// The pill's label: the model, then the endpoint it is sent to, whichever resolved.
+    fn text(&self) -> String {
+        match (self.model.trim(), self.base_url.trim()) {
+            ("", "") => String::new(),
+            ("", base_url) => base_url.to_string(),
+            (model, "") => model.to_string(),
+            (model, base_url) => format!("{model} @ {base_url}"),
+        }
+    }
+}
+/// What the terminal drawer shows: whether it is open, the shell's own status line, and the
+/// screen the workspace shell has drawn.
+///
+/// The drawer is a bottom row of the shell document rather than a window of its own, so its
+/// screen is one `<pre>` in that document: [`TerminalState::screen`] carries the escaped rows the
+/// pane is told about (and what a freshly loaded document holds), while
+/// [`TerminalState::painted`] is the batch [`terminal::update`] last saw, so a batch the shell
+/// draws again unchanged asks the pane for nothing and its scroll position stays put.
+#[derive(Debug, Clone, Default)]
+struct TerminalState {
+    /// Whether the drawer is on screen: the `Terminal` press flips it, and the pane hides the row
+    /// while it is off.
+    open: bool,
+    /// The drawer's status line, carrying what `terminal_started` and `terminal_exited` reported.
+    status: String,
+    /// The screen the drawer holds, escaped, so a shell that prints markup shows text.
+    screen: String,
+    /// Whether the pane still has to be told about that screen: cleared once it has been handed it.
+    screen_dirty: bool,
+    /// The batch the drawer's screen was last painted from.
+    painted: terminal::Painted,
 }
 
 /// The delegate's long-lived handles, set while the window is built.
@@ -188,6 +257,23 @@ define_class!(
         fn window_will_close(&self, _notification: &NSNotification) {
             // Quit the application when the window is closed.
             NSApplication::sharedApplication(self.mtm()).terminate(None);
+        }
+    }
+
+    // SAFETY: `WKScriptMessageHandler` has no additional safety requirements: the delegate is
+    // `MainThreadOnly`, and the message body is only read here. The conformance has to be declared
+    // here, inside the class definition, so the generated Objective-C class lists the protocol: a
+    // handler the class never declares leaves WebKit sending a selector no instance answers, which
+    // brings the window down on the pane's first press.
+    unsafe impl WKScriptMessageHandler for AppDelegate {
+        // SAFETY: The signature is correct.
+        #[unsafe(method(userContentController:didReceiveScriptMessage:))]
+        fn script_message(
+            &self,
+            _controller: &WKUserContentController,
+            message: &WKScriptMessage,
+        ) {
+            answer_shell_message(self, message);
         }
     }
 
@@ -284,9 +370,45 @@ define_class!(
                                 });
                             }
 
-                            // The workspace terminal's own traffic carries nothing to paint any
-                            // more: the shell has no terminal pane, so the events fold into the
-                            // transcript, which has no row for them either.
+                            // The provider the agent resolved: the status pill beside the status
+                            // line names it, and the transcript column holds no row for it. This is
+                            // what a launch reports and what a Settings save answers with, so both
+                            // update the pill through this one arm.
+                            Event::Config { base_url, model } => {
+                                state.config = Some(ProviderPill {
+                                    base_url: base_url.clone(),
+                                    model: model.clone(),
+                                });
+                            }
+
+                            // The workspace terminal's shell is running: the drawer's own status
+                            // line says so, since the transcript column has no row for it.
+                            Event::TerminalStarted => {
+                                state.terminal.status = "shell running".to_string();
+                            }
+                            // The shell's screen, painted by `terminal::update` and handed to the
+                            // drawer's screen on the next repaint. `Load` and `Patch` both mean the
+                            // screen changed — the drawer is a region of this one document, not a
+                            // page of its own — while `Nothing` leaves the pane and its scroll where
+                            // they are.
+                            Event::TerminalOutput { text } => {
+                                let changed = !matches!(
+                                    terminal::update(&mut state.terminal.painted, text),
+                                    terminal::Update::Nothing
+                                );
+                                if changed {
+                                    state.terminal.screen = terminal::screen_html(text);
+                                    state.terminal.screen_dirty = true;
+                                }
+                            }
+                            // The shell exited: the drawer's status line carries its code.
+                            Event::TerminalExited { code } => {
+                                state.terminal.status = format!("shell exited ({code})");
+                            }
+
+                            // Everything else folds into the transcript, which has no row for what
+                            // it cannot show.
+
                             _ => state.transcript.apply(&event),
                         }
                         changed = true;
@@ -314,7 +436,10 @@ define_class!(
                 ivars.state.borrow_mut().updates = Some(receiver);
             }
 
-            if changed {
+            // Repaint when something arrived, or when the pane is still behind: a repaint whose
+            // script the pane dropped while it was loading has to be handed to it again once the
+            // document has landed, or that report is lost for the rest of the launch.
+            if changed || ivars.state.borrow().shell_pending {
                 render(self);
             }
         }
@@ -373,9 +498,9 @@ define_class!(
             // The modal loop runs here: this returns only once the operator answered it.
             let response: NSModalResponse = NSApplication::sharedApplication(self.mtm()).runModalForWindow(window);
 
-            // A saved pair comes back from the agent as `config`, which repaints the transcript's
-            // provider row; a cancelled one changes nothing, so the status line says so rather
-            // than leaving the operator wondering whether the modal did anything.
+            // A saved pair comes back from the agent as `config`, which repaints the status pill
+            // beside the status line; a cancelled one changes nothing, so the status line says so
+            // rather than leaving the operator wondering whether the modal did anything.
             if response == NSModalResponseCancel {
                 ivars.state.borrow_mut().status = Some("provider settings unchanged".to_string());
             }
@@ -393,7 +518,7 @@ define_class!(
         /// this workspace's provider, then close the modal.
         ///
         /// The agent writes `.pi/settings.json`, resolves them again, and reports what it settled on
-        /// as `config`, which lands on the transcript's provider row; every later turn drives those
+        /// as `config`, which lands on the status pill beside the status line; every later turn drives those
         /// settings. A field left blank is left to the environment.
         // SAFETY: The delegate implements `saveSettings:`.
         #[unsafe(method(saveSettings:))]
@@ -446,6 +571,38 @@ impl AppDelegate {
         let mut state = self.ivars().state.borrow_mut();
         match state.agent.clone() {
             Some(handle) => handle.start_turn(prompt),
+            None => state.status = Some("the agent process is not running".to_string()),
+        }
+        drop(state);
+        render(self);
+    }
+
+    /// The composer's Terminal press: show or hide the terminal drawer.
+    ///
+    /// The drawer is a row of the shell document the pane already holds, so toggling it is one
+    /// repaint away: no window is opened, and the transcript column stays a single column.
+    fn toggle_drawer(&self) {
+        {
+            let mut state = self.ivars().state.borrow_mut();
+            state.terminal.open = !state.terminal.open;
+        }
+        render(self);
+    }
+
+    /// The drawer's Run press, or Return in its field: send one typed line to the workspace
+    /// shell.
+    ///
+    /// The agent writes the text to the shell exactly as given, so the line's newline is carried
+    /// here — a shell runs a command only once its stdin sees one.
+    fn terminal_line(&self, text: &str) {
+        if text.trim().is_empty() {
+            return;
+        }
+
+        let line = if text.ends_with('\n') { text.to_string() } else { format!("{text}\n") };
+        let mut state = self.ivars().state.borrow_mut();
+        match state.agent.clone() {
+            Some(handle) => handle.terminal_input(&line),
             None => state.status = Some("the agent process is not running".to_string()),
         }
         drop(state);
@@ -561,19 +718,6 @@ impl AppDelegate {
     }
 }
 
-// SAFETY: `WKScriptMessageHandler` has no additional safety requirements: the delegate is
-// `MainThreadOnly`, and the message body is only read here.
-unsafe impl WKScriptMessageHandler for AppDelegate {
-    // SAFETY: The signature is correct.
-    unsafe fn userContentController_didReceiveScriptMessage(
-        &self,
-        _controller: &WKUserContentController,
-        message: &WKScriptMessage,
-    ) {
-        answer_shell_message(self, message);
-    }
-}
-
 /// The name the pane posts to: `window.webkit.messageHandlers.<name>`.
 const DECISION_HANDLER: &str = "decision";
 
@@ -632,6 +776,8 @@ fn answer_shell_message(delegate: &AppDelegate, message: &WKScriptMessage) {
         "build" => delegate.build_turn(),
         "maintain" => delegate.maintain_turn(),
         "auto" => delegate.auto_turn(),
+        "terminal" => delegate.toggle_drawer(),
+        "terminal_input" => delegate.terminal_line(&field("text")),
         "new_session" => delegate.start_new_session(),
         "session" => delegate.open_session(&field("session_id")),
         // Both of these run a modal panel or window, so they are queued on the run loop rather
@@ -644,7 +790,8 @@ fn answer_shell_message(delegate: &AppDelegate, message: &WKScriptMessage) {
     render(delegate);
 }
 
-/// The shell's own stylesheet: the three columns, the sidebar's buttons, and the composer row.
+/// The shell's own stylesheet: the three columns, the sidebar's buttons, the composer row, and the
+/// terminal drawer's row.
 ///
 /// `markdown::STYLE` comes first in the document and this second, so the shell's page rules win
 /// where they overlap and the transcript's rows keep exactly the typography they were painted in
@@ -669,7 +816,14 @@ const LAYOUT: &str = concat!(
     ".thread.active{border-color:#39414c;background:#232932;color:#eef1f5;}",
     "#transcript{flex:1;min-width:0;overflow-y:auto;padding:8px 16px;}",
     "#composer{flex-shrink:0;padding:8px 16px 12px;background:#16191f;border-top:1px solid #2b3038;}",
-    "#status{margin:0 0 6px;min-height:15px;font-size:12px;color:#8b949e;}",
+    // The status line and the provider pill share one row: the line grows with what it says, the
+    // pill sits beside it and keeps its own width.
+    ".status-row{display:flex;gap:8px;align-items:center;margin:0 0 6px;min-height:15px;}",
+    "#status{margin:0;font-size:12px;color:#8b949e;}",
+    ".config-pill{flex-shrink:0;max-width:60%;padding:2px 8px;border:1px solid #2b3038;border-radius:999px;",
+        "background:#1b1f26;color:#8b949e;font-size:11px;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;",
+        "overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}",
+    "#config-pill[hidden]{display:none;}",
     ".composer-row{display:flex;gap:8px;align-items:flex-end;}",
     "#prompt{flex:1;font:13px -apple-system,system-ui,sans-serif;padding:8px 10px;line-height:1.4;",
         "border-radius:8px;border:1px solid #2b3038;background:#1b1f26;color:#d7dce3;resize:none;outline:none;}",
@@ -680,6 +834,15 @@ const LAYOUT: &str = concat!(
     ".composer-button:disabled{opacity:0.45;cursor:default;}",
     ".composer-button[data-action=submit]{border-color:#3fb950;color:#3fb950;font-weight:600;}",
     ".composer-button[data-action=auto].active{border-color:#3fb950;color:#3fb950;}",
+    ".composer-button[data-action=terminal].active{border-color:#3fb950;color:#3fb950;}",
+    // The terminal drawer: a bottom row of the transcript column on the terminal pane's own dark
+    // surface, so a hidden drawer takes no room and the column above it keeps its width.
+    "#terminal{flex-shrink:0;display:flex;flex-direction:column;height:220px;padding:8px 16px;background:#14161a;border-top:1px solid #2b3038;}",
+    "#terminal[hidden]{display:none;}",
+    "#terminal-status{margin:0 0 6px;min-height:15px;font-size:11px;color:#8b949e;}",
+    "#terminal-screen{flex:1;margin:0;overflow-y:auto;color:#d7dce3;white-space:pre-wrap;word-break:break-word;line-height:1.45;tab-size:8;}",
+    ".terminal-row{display:flex;gap:8px;align-items:center;margin-top:6px;flex-shrink:0;}",
+    "#terminal-input{flex:1;padding:6px 10px;border-radius:6px;border:1px solid #2b3038;background:#1b1f26;color:#d7dce3;outline:none;}",
 );
 
 /// The shell's own script: the one posting path, what a press sends, and the column's scroll.
@@ -702,6 +865,15 @@ function act(button) {
     prompt.value = '';
     return;
   }
+  if (action === 'terminal_input') {
+    var input = document.getElementById('terminal-input');
+    var line = input ? input.value : '';
+    if (!line.trim()) return;
+    // The shell runs a line only once its stdin sees a newline, so the line carries one.
+    post({ kind: 'terminal_input', text: line + '\n' });
+    input.value = '';
+    return;
+  }
   var payload = { kind: action };
   if (button.dataset.session) payload.session_id = button.dataset.session;
   post(payload);
@@ -711,10 +883,37 @@ function applyShell(update) {
   if (threads && update.threads !== undefined) threads.innerHTML = update.threads;
   var status = document.getElementById('status');
   if (status && update.status !== undefined) status.textContent = update.status;
+  // The provider pill: hidden until the agent has reported a provider, then named beside the
+  // status line, carrying the endpoint and model the turns drive.
+  var pill = document.getElementById('config-pill');
+  if (pill && update.config !== undefined) {
+    pill.textContent = update.config;
+    pill.hidden = !update.config.trim();
+  }
   var cancel = document.querySelector('[data-action="cancel"]');
   if (cancel) cancel.disabled = !update.streaming;
   var auto = document.querySelector('[data-action="auto"]');
   if (auto) auto.classList.toggle('active', !!update.auto);
+
+  // The terminal drawer: the press shows or hides the row, and its toggle carries the state.
+  if (update.terminal_open !== undefined) {
+    var drawer = document.getElementById('terminal');
+    if (drawer) drawer.hidden = !update.terminal_open;
+    var terminalToggle = document.querySelector('[data-action="terminal"]');
+    if (terminalToggle) terminalToggle.classList.toggle('active', !!update.terminal_open);
+  }
+  var terminalStatus = document.getElementById('terminal-status');
+  if (terminalStatus && update.terminal_status !== undefined) terminalStatus.textContent = update.terminal_status;
+  // The shell's screen, already escaped: painted into the drawer's own screen, and stuck to the
+  // bottom only when the operator was there, so scrolling up through the output keeps the place.
+  if (update.terminal_screen !== undefined) {
+    var screen = document.getElementById('terminal-screen');
+    if (screen) {
+      var atBottom = screen.scrollTop + screen.clientHeight >= screen.scrollHeight - 4;
+      screen.innerHTML = update.terminal_screen;
+      if (atBottom) screen.scrollTop = screen.scrollHeight;
+    }
+  }
   document.querySelectorAll('.thread').forEach(function (button) {
     button.classList.toggle('active', update.current !== undefined && button.dataset.session === update.current);
   });
@@ -727,9 +926,16 @@ function applyShell(update) {
 }
 document.addEventListener('keydown', function (event) {
   if (event.key !== 'Enter' || event.shiftKey) return;
-  if (!event.target || event.target.id !== 'prompt') return;
-  event.preventDefault();
-  act(document.querySelector('[data-action="submit"]'));
+  var target = event.target;
+  if (!target) return;
+  if (target.id === 'prompt') {
+    event.preventDefault();
+    act(document.querySelector('[data-action="submit"]'));
+  } else if (target.id === 'terminal-input') {
+    // Return in the drawer runs the typed line, the same press the Run button makes.
+    event.preventDefault();
+    act(document.querySelector('[data-action="terminal_input"]'));
+  }
 });
 var column = document.getElementById('transcript');
 if (column) column.scrollTop = column.scrollHeight;
@@ -742,12 +948,16 @@ fn shell_tail() -> String {
 }
 
 /// The whole window as one HTML document: the thread sidebar, the transcript column holding
-/// `rows_html`, and the composer row under it.
+/// `rows_html`, the composer row under it, and the terminal drawer [`drawer`] describes.
+///
+/// `config` is the provider pill's label — the endpoint and model the agent resolved — shown
+/// beside the status line; empty means the agent has reported no provider yet, so the pill is
+/// hidden rather than sitting there blank.
 ///
 /// This is loaded once into the window's only web view. Every later repaint patches it — the
-/// sidebar listing, the status line, and the rows the transcript grew — so the operator's typed
-/// prompt and the cards they have not answered are never thrown away.
-fn shell_document(rows_html: &str, threads_html: &str, status: &str, streaming: bool) -> String {
+/// sidebar listing, the status line, the provider pill, and the rows the transcript grew — so the
+/// operator's typed prompt and the cards they have not answered are never thrown away.
+fn shell_document(rows_html: &str, threads_html: &str, status: &str, config: &str, streaming: bool, drawer: &TerminalState) -> String {
     let mut document = String::new();
 
     document.push_str("<!DOCTYPE html>\n<html>\n<head>\n<meta charset=\"utf-8\">\n<style>");
@@ -760,7 +970,8 @@ fn shell_document(rows_html: &str, threads_html: &str, status: &str, streaming: 
     document.push_str("<section id=\"transcript\">");
     document.push_str(rows_html);
     document.push_str("</section>\n");
-    document.push_str(&composer_html(status, streaming));
+    document.push_str(&composer_html(status, config, streaming));
+    document.push_str(&terminal_drawer_html(drawer));
     document.push_str("</div>\n</div>\n");
     document.push_str(&shell_tail());
 
@@ -799,14 +1010,22 @@ fn threads_html(sessions: &[String], current: Option<&str>) -> String {
         .join("\n")
 }
 
-/// The bottom row: the status line, the prompt, and the buttons that start and abandon a turn.
+/// The bottom row: the status line with the provider pill beside it, the prompt, and the buttons
+/// that start and abandon a turn.
+///
+/// The pill names the provider the agent resolved — the model and its endpoint — and is hidden
+/// until it has anything to say, so the status line owns the row while no provider is known.
 /// Cancel is only live while a turn is streaming, which is the state the first paint carries.
-fn composer_html(status: &str, streaming: bool) -> String {
+fn composer_html(status: &str, config: &str, streaming: bool) -> String {
     let disabled = if streaming { "" } else { " disabled" };
+    let pill_hidden = if config.trim().is_empty() { " hidden" } else { "" };
 
     format!(
         "<footer id=\"composer\">\n\
+         <div class=\"status-row\">\n\
          <p id=\"status\">{}</p>\n\
+         <span id=\"config-pill\" class=\"config-pill\"{pill_hidden}>{config}</span>\n\
+         </div>\n\
          <div class=\"composer-row\">\n\
          <textarea id=\"prompt\" rows=\"2\" placeholder=\"Ask the agent…\"></textarea>\n\
          <div class=\"composer-buttons\">\n\
@@ -815,11 +1034,38 @@ fn composer_html(status: &str, streaming: bool) -> String {
          <button class=\"composer-button\" data-action=\"build\" onclick=\"act(this)\">Build</button>\n\
          <button class=\"composer-button\" data-action=\"maintain\" onclick=\"act(this)\">Maintain</button>\n\
          <button class=\"composer-button\" data-action=\"auto\" onclick=\"act(this)\">Auto</button>\n\
+         <button class=\"composer-button\" data-action=\"terminal\" onclick=\"act(this)\">Terminal</button>\n\
          </div>\n\
          </div>\n\
          </footer>\n",
         escaped(status),
+        config = escaped(config),
         disabled = disabled
+    )
+}
+
+/// The terminal drawer: a bottom row of the transcript column, hidden until the `Terminal` press
+/// shows it, holding the shell's status line, the screen its shell has drawn, and the line the
+/// operator types.
+///
+/// The screen is one `<pre>` filled from [`terminal::screen_html`], so every row the shell drew
+/// arrives as text: a command that echoes markup shows the markup it echoed and never runs it. The
+/// input posts its line through the same handler every other control in the shell posts to.
+fn terminal_drawer_html(drawer: &TerminalState) -> String {
+    let hidden = if drawer.open { "" } else { " hidden" };
+
+    format!(
+        "<section id=\"terminal\"{hidden}>\n\
+         <p id=\"terminal-status\">{status}</p>\n\
+         <pre id=\"terminal-screen\">{screen}</pre>\n\
+         <div class=\"terminal-row\">\n\
+         <input id=\"terminal-input\" type=\"text\" placeholder=\"Run a command in the workspace shell…\">\n\
+         <button class=\"composer-button\" data-action=\"terminal_input\" onclick=\"act(this)\">Run</button>\n\
+         </div>\n\
+         </section>\n",
+        status = escaped(&drawer.status),
+        screen = drawer.screen,
+        hidden = hidden
     )
 }
 
@@ -1071,6 +1317,16 @@ fn switch_workspace(delegate: &AppDelegate, root: &Path) {
             // A new workspace shows a different transcript, not a grown one, so the next repaint
             // hands the pane every row of the new one.
             state.painted = markdown::Painted::default();
+            // The provider the old workspace resolved is not this one's: the pill goes quiet until
+            // the new child reports the endpoint and model it settled on.
+            state.config = None;
+            // A new workspace has its own shell: the drawer's screen and status belong to the child
+            // that just went away. The screen is cleared and marked dirty so the next repaint wipes
+            // the pane too, while the operator's choice to keep the drawer open carries over.
+            state.terminal.screen = String::new();
+            state.terminal.screen_dirty = true;
+            state.terminal.status = String::new();
+            state.terminal.painted = terminal::Painted::default();
             state.status = Some(format!("opened workspace: {}", root.display()));
         }
         Err(error) => {
@@ -1099,8 +1355,8 @@ fn switch_workspace(delegate: &AppDelegate, root: &Path) {
     render(delegate);
 }
 
-/// Repaint the shell: the thread listing, the status line, the buttons that come and go, and the
-/// rows the transcript grew.
+/// Repaint the shell: the thread listing, the status line with the provider pill beside it, the
+/// buttons that come and go, and the rows the transcript grew.
 fn render(delegate: &AppDelegate) {
     let ivars = delegate.ivars();
     let Some(view) = ivars.shell_view.get() else {
@@ -1109,18 +1365,24 @@ fn render(delegate: &AppDelegate) {
 
     // What the shell must be told, gathered once so no state borrow is held across an Objective-C
     // call. The thread listing is the workspace's own session directories, newest first, with the
-    // session on screen marked.
-    let (threads, status, streaming, auto, current) = {
+    // session on screen marked, and `config` is the provider pill's label — empty until the agent
+    // has reported the endpoint and model it resolved.
+    let (threads, status, config, streaming, auto, current) = {
         let state = ivars.state.borrow();
         let sessions = state.workspace.as_deref().map(session::list_sessions).unwrap_or_default();
         (
             threads_html(&sessions, state.session_id.as_deref()),
             state.status.clone().unwrap_or_default(),
+            state.config.as_ref().map(ProviderPill::text).unwrap_or_default(),
             state.streaming_turn.is_some(),
             state.auto,
             state.session_id.clone(),
         )
     };
+
+    // What the terminal drawer shows: whether it is open, the shell's status line, and the screen
+    // the pane has not been told about yet.
+    let drawer = ivars.state.borrow().terminal.clone();
 
     // Which rows the pane must catch up with, recording what it is now told to show.
     let rows = {
@@ -1140,18 +1402,33 @@ fn render(delegate: &AppDelegate) {
         };
 
         // SAFETY: The signature of `loadHTMLString:baseURL:` is correct.
-        unsafe { view.loadHTMLString_baseURL(&NSString::from_str(&shell_document(&rows_html, &threads, &status, streaming)), None) };
-        ivars.state.borrow_mut().shell_loaded = true;
+        unsafe { view.loadHTMLString_baseURL(&NSString::from_str(&shell_document(&rows_html, &threads, &status, &config, streaming, &drawer)), None) };
+        let mut state = ivars.state.borrow_mut();
+        state.shell_loaded = true;
+        // The document is on its way, so the pane has caught up with nothing yet: the drain
+        // repaints again until this load lands.
+        state.shell_pending = true;
+        // The drawer's screen travels inside the document, so the pane has been told about it.
+        state.terminal.screen_dirty = false;
         return;
     }
 
     let mut payload = serde_json::json!({
         "threads": threads,
         "status": status,
+        "config": config,
         "streaming": streaming,
         "auto": auto,
         "current": current,
+        "terminal_open": drawer.open,
+        "terminal_status": drawer.status,
     });
+
+    // The shell's screen only when it changed: a batch the shell drew again unchanged leaves the
+    // drawer's pane and its scroll exactly where they are.
+    if drawer.screen_dirty {
+        payload["terminal_screen"] = serde_json::json!(drawer.screen);
+}
 
     // A transcript that shrank under the pane — a session switch — comes back whole here rather
     // than patched row by row.
@@ -1170,7 +1447,11 @@ fn render(delegate: &AppDelegate) {
                 // The document is still on its way, so nothing has been painted yet: forget what
                 // the pane was told and let the next repaint hand it every row rather than only
                 // the ones that piled up while it loaded.
-                ivars.state.borrow_mut().painted = markdown::Painted::default();
+                let mut state = ivars.state.borrow_mut();
+                state.painted = markdown::Painted::default();
+                // The pane has nothing of this repaint: it is still behind, and the next one
+                // hands it every row.
+                state.shell_pending = true;
                 return;
             } else {
                 script.push_str(&markdown::patch_script(&appends, &replacements));
@@ -1178,9 +1459,20 @@ fn render(delegate: &AppDelegate) {
         }
     }
 
+    if drawer.screen_dirty {
+        // The screen is on its way to the pane: the next repaint sends it again only if the shell
+        // draws a new one, or if this one never landed.
+        ivars.state.borrow_mut().terminal.screen_dirty = false;
+    }
+
+    // SAFETY: The signature of `evaluateJavaScript:completionHandler:` is correct, and a null
     // SAFETY: The signature of `evaluateJavaScript:completionHandler:` is correct, and a null
     // completion handler is a valid "no result wanted" answer.
     unsafe { view.evaluateJavaScript_completionHandler(&NSString::from_str(&script), None) };
+
+    // Whether the pane has caught up: while it is still loading, this script will not land, so
+    // the drain hands it again on the next tick.
+    ivars.state.borrow_mut().shell_pending = unsafe { view.isLoading() };
 }
 
 #[cfg(test)]
@@ -1217,20 +1509,40 @@ mod tests {
         );
     }
 
-    /// The window shows which provider it is talking to: the agent's `config` event becomes one
-    /// visible transcript row naming the endpoint and the model the turns drive.
+    /// The window shows which provider it is talking to beside the status line, not in the column:
+    /// the agent's `config` event names the endpoint and model on the pill and adds no row.
     #[test]
-    fn a_config_event_renders_the_endpoint_and_model() {
-        let mut transcript = transcript::Transcript::default();
-
-        transcript.apply(&Event::Config {
+    fn a_config_event_names_the_provider_on_the_pill_and_adds_no_row() {
+        let event = Event::Config {
             base_url: "http://127.0.0.1:8080/v1".to_string(),
             model: "strata-local".to_string(),
-        });
+        };
 
-        let rendered = markdown::rows_text(transcript.rows());
-        assert!(rendered.contains("http://127.0.0.1:8080/v1"), "the row must show the endpoint: {rendered}");
-        assert!(rendered.contains("strata-local"), "the row must show the model: {rendered}");
+        // What the window's drain does with the report: the pill takes it, and the transcript
+        // folds in nothing, since the provider is not part of the conversation.
+        let mut transcript = transcript::Transcript::default();
+        let config = match &event {
+            Event::Config { base_url, model } => {
+                ProviderPill { base_url: base_url.clone(), model: model.clone() }
+            }
+            _ => panic!("the event under test must be a config report: {event:?}"),
+        };
+        transcript.apply(&event);
+
+        // The pill the drain filled is the label the shell paints beside the status line.
+        let pill = &config;
+        assert_eq!(pill.text(), "strata-local @ http://127.0.0.1:8080/v1", "the pill must name both halves");
+
+        // The pill's label is what the shell document paints beside the status line.
+        let document = shell_document("", "", "", &pill.text(), false, &TerminalState::default());
+        assert!(document.contains("id=\"config-pill\""), "the pill must sit beside the status line: {document}");
+        assert!(
+            document.contains("strata-local @ http://127.0.0.1:8080/v1"),
+            "the pill must carry the endpoint and the model: {document}"
+        );
+
+        // And nothing about the provider reached the column.
+        assert_eq!(markdown::rows_text(transcript.rows()), "", "the column must hold no provider row");
     }
 
     /// The shell document is the whole window: the thread sidebar, the transcript column, and the
@@ -1238,7 +1550,7 @@ mod tests {
     /// handler, and none of them is wired to a native target-action pair — the path this replaced.
     #[test]
     fn the_shell_document_holds_the_sidebar_the_composer_and_no_native_buttons() {
-        let document = shell_document("<main id=\"rows\"></main>", "", "", false);
+        let document = shell_document("<main id=\"rows\"></main>", "", "", "", false, &TerminalState::default());
 
         assert!(document.contains("<aside id=\"sidebar\">"), "the sidebar needs its container: {document}");
         assert!(document.contains("<nav id=\"threads\">"), "the sidebar needs the thread listing: {document}");
@@ -1249,6 +1561,7 @@ mod tests {
         assert!(document.contains("<footer id=\"composer\">"), "the composer needs its container: {document}");
         assert!(document.contains("id=\"prompt\""), "the composer needs the prompt field: {document}");
         assert!(document.contains("<p id=\"status\">"), "the status line lives in the composer row: {document}");
+        assert!(document.contains("class=\"config-pill\" hidden>"), "the pill stays hidden until a provider is reported: {document}");
 
         // The one posting path: the shell posts to the same handler the Decision Cards use.
         assert!(
@@ -1271,7 +1584,37 @@ mod tests {
             );
         }
 
-        // The sidebar's three actions and the composer's five, and nothing else.
-        assert_eq!(buttons, 8, "the shell's own controls are the only buttons: {document}");
+        // The sidebar's three actions, the composer's six — Send, Cancel, Build, Maintain, Auto,
+        // and the drawer's Terminal toggle — the drawer's own Run, and nothing else.
+        assert_eq!(buttons, 10, "the shell's own controls are the only buttons: {document}");
+    }
+
+    /// The terminal drawer is a row of the shell document, not a window of its own: it carries the
+    /// shell's status line, its screen, and the line the operator types, and it posts that line
+    /// through the one handler every other control posts to.
+    #[test]
+    fn the_drawer_holds_the_shells_screen_and_posts_its_line_through_the_handler() {
+        let closed = shell_document("", "", "", "", false, &TerminalState::default());
+        assert!(closed.contains("<section id=\"terminal\" hidden>"), "a closed drawer takes no room: {closed}");
+        assert!(closed.contains("id=\"terminal-screen\""), "the drawer needs a screen: {closed}");
+        assert!(closed.contains("id=\"terminal-input\""), "the drawer needs a field to type into: {closed}");
+        assert!(closed.contains("data-action=\"terminal_input\""), "the field's line must post through the handler: {closed}");
+        assert!(closed.contains("#terminal[hidden]{display:none;}"), "the drawer's own rule must win over its flex row: {closed}");
+
+        // Open, with a screen the shell drew and a status line: the drawer shows both, and the
+        // screen travels escaped so a shell that echoes markup shows text.
+        let drawer = TerminalState {
+            open: true,
+            status: "shell running".to_string(),
+            screen: terminal::screen_html("printf hi\nhi"),
+            screen_dirty: true,
+            painted: terminal::Painted::default(),
+        };
+        let open = shell_document("", "", "", "", false, &drawer);
+
+        assert!(!open.contains("<section id=\"terminal\" hidden>"), "an open drawer shows its row: {open}");
+        assert!(open.contains("shell running"), "the drawer's status line carries what the shell reported: {open}");
+        assert!(open.contains("hi"), "the drawer shows what the shell printed: {open}");
+        assert!(!open.contains("<pre id=\"terminal-screen\"><"), "the screen holds text, never markup: {open}");
     }
 }

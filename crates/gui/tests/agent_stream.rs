@@ -1,6 +1,7 @@
 //! End-to-end check of the GUI's agent plumbing without opening a window: a streaming turn
-//! against the mock SSE server must produce the provider row the launch reports, a tool row plus
-//! assistant text, and shutting down must exit the agent child cleanly.
+//! against the mock SSE server must produce one prompt row, a tool row plus assistant text — no
+//! provider row, since the launch's `config` is the status pill — and shutting down must exit the
+//! agent child cleanly.
 
 use std::sync::mpsc;
 use std::time::Duration;
@@ -41,22 +42,14 @@ fn a_streamed_turn_renders_rows_and_shutdown_exits_cleanly() {
         }
     }
 
-    // The provider row the launch reports, then one prompt row, one tool call row, one tool
-    // result row, and one assistant row.
+    // The launch's `config` report is the status pill, not a row, so the column holds one prompt
+    // row, one tool call row, one tool result row, and one assistant row.
     let rows = transcript.rows();
-    assert_eq!(rows.len(), 5, "unexpected transcript rows: {rows:?}");
+    assert_eq!(rows.len(), 4, "unexpected transcript rows: {rows:?}");
 
-    match &rows[0] {
-        transcript::Row::Config { base_url, model } => {
-            assert_eq!(base_url, &server.base_url(), "the row should name the endpoint the turns use");
-            assert_eq!(model, "mock-model", "the row should name the model the turns use");
-        }
-        other => panic!("expected the provider row first, got {other:?}"),
-    }
+    assert_eq!(rows[0], transcript::Row::Prompt("read the manifest".to_string()));
 
-    assert_eq!(rows[1], transcript::Row::Prompt("read the manifest".to_string()));
-
-    match &rows[2] {
+    match &rows[1] {
         transcript::Row::ToolCall { name, input } => {
             assert_eq!(name, "read");
             assert_eq!(input, r#"{"path":"Cargo.toml"}"#);
@@ -64,7 +57,7 @@ fn a_streamed_turn_renders_rows_and_shutdown_exits_cleanly() {
         other => panic!("expected a tool_call row, got {other:?}"),
     }
 
-    match &rows[3] {
+    match &rows[2] {
         transcript::Row::ToolResult { name, output } => {
             assert_eq!(name, "read");
             assert!(!output.is_empty(), "the read tool should return the manifest");
@@ -72,7 +65,7 @@ fn a_streamed_turn_renders_rows_and_shutdown_exits_cleanly() {
         other => panic!("expected a tool_result row, got {other:?}"),
     }
 
-    assert_eq!(rows[4], transcript::Row::Assistant("read Cargo.toml".to_string()));
+    assert_eq!(rows[3], transcript::Row::Assistant("read Cargo.toml".to_string()));
 
     // Closing the window means shutdown, and the child must exit cleanly.
     agent.shutdown();

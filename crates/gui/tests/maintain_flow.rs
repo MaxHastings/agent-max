@@ -108,16 +108,9 @@ fn a_maintain_turn_surfaces_a_fix_and_accepting_it_reports_the_changed_file() {
         }
     }
 
-    // The window opens on the provider the launch resolved, then the maintain-framed
+    // The launch's provider went to the status pill, so the column opens on the maintain-framed
     // prompt.
-    match &transcript.rows()[0] {
-        transcript::Row::Config { base_url, model } => {
-            assert_eq!(base_url, &server.base_url(), "the row should name the endpoint the turns use");
-            assert_eq!(model, "mock-model", "the row should name the model the turns use");
-        }
-        other => panic!("expected the provider row first, got {other:?}"),
-    }
-    assert_eq!(transcript.rows()[1], transcript::Row::Prompt(maintain::prompt()));
+    assert_eq!(transcript.rows()[0], transcript::Row::Prompt(maintain::prompt()));
 
     // The accepted fix did real filesystem work: the defect is gone.
     let applied = std::fs::read_to_string(workspace.join(DEFECT_PATH)).expect("total.py should exist");
