@@ -29,10 +29,11 @@ fn tool_call_then_assistant_text_then_turn_completed() {
         Event::TurnStarted { turn_id: 1, prompt: "write a note".to_string() },
         Event::ToolCall {
             turn_id: 1,
+            call_id: "call_write_1".to_string(),
             name: "write".to_string(),
             input: r#"{"path":"notes.txt","content":"hello from agent"}"#.to_string(),
         },
-        Event::ToolResult { turn_id: 1, name: "write".to_string(), output: "wrote 16 bytes to notes.txt".to_string() },
+        Event::ToolResult { turn_id: 1, call_id: "call_write_1".to_string(), name: "write".to_string(), output: "wrote 16 bytes to notes.txt".to_string() },
         Event::AssistantDelta { turn_id: 1, text: "wrote notes.txt".to_string() },
         Event::TurnCompleted { turn_id: 1 },
     ];
@@ -83,8 +84,8 @@ fn exec_tool_round_trips_a_real_command() {
         events,
         [
             Event::TurnStarted { turn_id: 1, prompt: "show me the file".to_string() },
-            Event::ToolCall { turn_id: 1, name: "exec".to_string(), input: r#"{"command":"cat seed.txt"}"#.to_string() },
-            Event::ToolResult { turn_id: 1, name: "exec".to_string(), output: "seeded contents".to_string() },
+            Event::ToolCall { turn_id: 1, call_id: "call_write_1".to_string(), name: "exec".to_string(), input: r#"{"command":"cat seed.txt"}"#.to_string() },
+            Event::ToolResult { turn_id: 1, call_id: "call_write_1".to_string(), name: "exec".to_string(), output: "seeded contents".to_string() },
             Event::AssistantDelta { turn_id: 1, text: "read the file".to_string() },
             Event::TurnCompleted { turn_id: 1 },
         ],

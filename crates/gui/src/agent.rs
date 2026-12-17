@@ -41,6 +41,13 @@ impl Agent {
         let _ = self.requests.send(Request::StartTurn { prompt: prompt.to_string() });
     }
 
+    /// Close the session the agent is appending to and start a new one: the agent
+    /// mints a fresh session directory, drops its conversation history, and reports
+    /// it back as `session_started`.
+    pub fn new_session(&self) {
+        let _ = self.requests.send(Request::NewSession);
+    }
+
     /// Abandon the turn the agent is streaming: the agent stops reading the
     /// endpoint and reports it back as `turn_cancelled`.
     pub fn cancel(&self, turn_id: u64) {

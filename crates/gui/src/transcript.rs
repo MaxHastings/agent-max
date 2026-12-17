@@ -48,6 +48,10 @@ impl Transcript {
 
             Event::TurnCompleted { .. } => {}
 
+            // A session switch carries nothing to show: the window clears the
+            // transcript itself when it sees this event.
+            Event::SessionStarted { .. } => {}
+
             // Its own row: a failure must not fold into surrounding assistant text.
             Event::TurnFailed { error, .. } => self.rows.push(Row::Failure { error: error.clone() }),
 
@@ -84,11 +88,13 @@ mod tests {
         transcript.apply(&Event::TurnStarted { turn_id: 1, prompt: "write a note".to_string() });
         transcript.apply(&Event::ToolCall {
             turn_id: 1,
+            call_id: "call_read_1".to_string(),
             name: "write".to_string(),
             input: r#"{"path":"notes.txt"}"#.to_string(),
         });
         transcript.apply(&Event::ToolResult {
             turn_id: 1,
+            call_id: "call_read_1".to_string(),
             name: "write".to_string(),
             output: "wrote 16 bytes".to_string(),
         });

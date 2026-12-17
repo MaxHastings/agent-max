@@ -4,7 +4,7 @@
 use serde_json::{json, Value};
 
 use crate::http::{CancelFlag, HttpError};
-use crate::llm::ChatClient;
+use crate::llm::Provider;
 use crate::tools::ToolRegistry;
 use protocol::Event;
 
@@ -24,7 +24,7 @@ pub fn run_turn(
     turn_id: u64,
     prompt: &str,
     messages: &mut Vec<Value>,
-    client: &ChatClient,
+    client: &dyn Provider,
     tools: &ToolRegistry,
     cancel: &CancelFlag,
     emit: &mut dyn FnMut(Event),
@@ -61,6 +61,7 @@ pub fn run_turn(
         for call in &completion.tool_calls {
             emit(Event::ToolCall {
                 turn_id,
+                call_id: call.id.clone(),
                 name: call.name.clone(),
                 input: call.arguments.clone(),
             });
@@ -73,7 +74,7 @@ pub fn run_turn(
                 }
             };
 
-            emit(Event::ToolResult { turn_id, name: call.name.clone(), output: output.clone() });
+            emit(Event::ToolResult { turn_id, call_id: call.id.clone(), name: call.name.clone(), output: output.clone() });
             messages.push(json!({
                 "role": "tool",
                 "tool_call_id": call.id,
@@ -87,7 +88,7 @@ pub fn run_turn(
     Ok(())
 }
 
-fn system_prompt(tools: &ToolRegistry) -> String {
+pub fn system_prompt(tools: &ToolRegistry) -> String {
     let specs = tools.specs();
     let names: Vec<String> = specs
         .iter()

@@ -1,64 +1,115 @@
-//! Integration test: every event agent-core emits is also mirrored, in the
-//! same order, as NDJSON lines to `.pi/sessions/<session-id>/events.ndjson`
-//! under the workspace root, and each process launch mints a distinct session
-//! directory. Reuses the mock SSE server harness from `support`.
+//! Integration test: session switching inside one launch. Every event is mirrored
+//! as NDJSON to `.pi/sessions/<session-id>/events.ndjson` under the workspace root,
+//! and a `NewSession` request closes that log, mints a fresh session directory, and
+//! answers with `SessionStarted` — leaving the session it switched away from exactly
+//! as it recorded it. Reuses the mock SSE server harness from `support`.
 
 mod support;
 
 use std::path::Path;
 
-use protocol::Event;
+use protocol::{Event, Request};
 
-use support::{run_turn, MockServer, Reply, TempWorkspace};
+use support::{request_from, run_requests, MockServer, Reply, TempWorkspace};
 
 #[test]
-fn session_log_mirrors_events_and_each_run_mints_a_new_session() {
-    let workspace = TempWorkspace::new("session-log");
+fn a_new_session_request_starts_a_second_session_log_in_one_launch() {
+    let workspace = TempWorkspace::new("session-switch");
 
-    let mut server = MockServer::start(vec![Reply { text: Some("logged reply"), tool_call: None }], false);
-    let (events, status, stdout) = run_turn(workspace.path(), &server.base_url, "log this turn");
-    assert_eq!(status, Some(0), "agent-core should exit cleanly, got stdout {stdout:?}");
-    server.stop();
-
-    assert!(!events.is_empty(), "the turn should have emitted events");
-
-    let first_session = list_sessions(workspace.path());
-    assert_eq!(
-        first_session.len(),
-        1,
-        "the first run should mint exactly one session directory, got {first_session:?}"
-    );
-    let logged = read_session_events(workspace.path(), &first_session[0]);
-    assert_eq!(
-        logged, events,
-        "the session file should parse back as exactly the events the process printed"
+    let mut server = MockServer::start(
+        vec![
+            Reply { text: Some("first session reply"), tool_call: None },
+            Reply { text: Some("second session reply"), tool_call: None },
+        ],
+        false,
     );
 
-    // A second launch in the same workspace mints a distinct session directory.
-    let mut second = MockServer::start(vec![Reply { text: Some("second run"), tool_call: None }], false);
-    let (second_events, status, stdout) = run_turn(workspace.path(), &second.base_url, "run it again");
+    // One launch: a turn, a session switch, then another turn.
+    let (events, status, stdout) = run_requests(
+        workspace.path(),
+        &server.base_url,
+        &[
+            Request::StartTurn { prompt: "logged in the first session".to_string() },
+            Request::NewSession,
+            Request::StartTurn { prompt: "logged in the second session".to_string() },
+        ],
+    );
+
     assert_eq!(status, Some(0), "agent-core should exit cleanly, got stdout {stdout:?}");
-    second.stop();
+
+    // The switch is announced before the next turn, and names the directory it opened.
+    let session_id = match events.iter().position(|event| matches!(event, Event::SessionStarted { .. })) {
+        Some(position) => match &events[position] {
+            Event::SessionStarted { session_id } => session_id.clone(),
+            other => panic!("expected session_started at event {position}, got {other:?}"),
+        },
+        None => panic!("the launch should have answered new_session with session_started, got {events:?}"),
+    };
+    assert_eq!(
+        events.len(),
+        7,
+        "the switch should not disturb the turn events around it, got {events:?}"
+    );
 
     let sessions = list_sessions(workspace.path());
     assert_eq!(
         sessions.len(),
         2,
-        "the second run should add a distinct session directory, got {sessions:?}"
+        "one launch plus one switch should hold exactly two session directories, got {sessions:?}"
     );
-    assert_ne!(sessions[0], sessions[1], "session directories must be distinct");
+    assert!(
+        sessions.contains(&session_id),
+        "session_started should name a session directory, got {session_id:?} in {sessions:?}"
+    );
 
-    // The first session's log is untouched, and the new session's log mirrors
-    // the second run's printed events.
-    assert_eq!(read_session_events(workspace.path(), &first_session[0]), logged);
-    let second_session = sessions
+    // The session switched away from keeps only its own turn: no boundary line and
+    // no events from after the switch were appended to it.
+    let first_session = sessions
         .iter()
-        .find(|session| session.as_str() != first_session[0].as_str())
-        .expect("a new session directory should exist");
+        .find(|session| session.as_str() != session_id)
+        .expect("the session that was switched away from should still exist");
     assert_eq!(
-        read_session_events(workspace.path(), second_session),
-        second_events,
-        "the second session's file should parse back as exactly its printed events"
+        read_session_events(workspace.path(), first_session),
+        vec![
+            Event::TurnStarted { turn_id: 1, prompt: "logged in the first session".to_string() },
+            Event::AssistantDelta { turn_id: 1, text: "first session reply".to_string() },
+            Event::TurnCompleted { turn_id: 1 },
+        ],
+        "the first session's log should be untouched by the switch"
+    );
+
+    // The new session's log opens with its own boundary, and turn ids keep counting
+    // across it instead of restarting.
+    assert_eq!(
+        read_session_events(workspace.path(), &session_id),
+        vec![
+            Event::SessionStarted { session_id: session_id.clone() },
+            Event::TurnStarted { turn_id: 2, prompt: "logged in the second session".to_string() },
+            Event::AssistantDelta { turn_id: 2, text: "second session reply".to_string() },
+            Event::TurnCompleted { turn_id: 2 },
+        ],
+        "the new session's log should open at its boundary and keep turn ids counting"
+    );
+
+    // The second completion starts from an empty history: the system prompt is
+    // re-seeded and none of the first session's conversation is carried over.
+    let _first_request = request_from(&mut server);
+    let second_request = request_from(&mut server);
+    server.stop();
+
+    let messages = second_request["messages"]
+        .as_array()
+        .unwrap_or_else(|| panic!("the second completion should carry messages, got {second_request}"));
+    assert_eq!(
+        messages.len(),
+        2,
+        "the new session should start from an empty history, got {messages:?}"
+    );
+    assert_eq!(messages[0]["role"], "system");
+    assert_eq!(
+        messages[1],
+        serde_json::json!({ "role": "user", "content": "logged in the second session" }),
+        "the new session's history should hold only its own prompt"
     );
 }
 

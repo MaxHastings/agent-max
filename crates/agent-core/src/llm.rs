@@ -1,4 +1,5 @@
-//! OpenAI-compatible chat-completions client that streams assistant output.
+//! Provider-agnostic model access: the [`Provider`] trait the turn loop consumes,
+//! with the OpenAI-compatible streaming client as its only implementation.
 
 use serde_json::{json, Value};
 
@@ -39,6 +40,30 @@ pub struct Completion {
 }
 
 /// Streaming chat client configured from `AGENT_*` environment variables.
+/// A model backend the turn loop can drive: it turns the conversation into one
+/// streamed completion, and shapes the tool list into its own wire dialect.
+///
+/// This is the seam for further providers; [`ChatClient`] is the only
+/// implementation today, so the wire format is unchanged.
+pub trait Provider {
+    /// Format the registry's tool specs for this provider's request body.
+    ///
+    /// An OpenAI-compatible provider sends the specs through unchanged.
+    fn specs(&self, tools: &[Value]) -> Vec<Value>;
+
+    /// POST one completion and stream it, handing assistant text to `on_delta`
+    /// as it arrives and returning the full completion when the stream ends.
+    ///
+    /// `cancel` is the shared cancellation flag: when it is set mid-stream the
+    /// completion ends with [`HttpError::Cancelled`].
+    fn stream(
+        &self,
+        messages: &[Value],
+        tools: &[Value],
+        cancel: &CancelFlag,
+        on_delta: &mut dyn FnMut(&str),
+    ) -> Result<Completion, HttpError>;
+}
 pub struct ChatClient {
     endpoint: Endpoint,
     model: String,
@@ -74,24 +99,29 @@ impl ChatClient {
             api_key: api_key.filter(|key| !key.is_empty()),
         })
     }
+}
 
-    /// POST one chat completion and stream it, handing assistant text to `on_delta`
-    /// as it arrives and returning the full completion when the stream ends.
-    ///
-    /// `cancel` is the shared cancellation flag: when it is set mid-stream the
-    /// completion ends with [`HttpError::Cancelled`].
-    pub fn stream<F>(&self, messages: &[Value], tools: &[Value], cancel: &CancelFlag, mut on_delta: F)
-    -> Result<Completion, HttpError>
-    where
-        F: FnMut(&str),
-    {
+impl Provider for ChatClient {
+    fn specs(&self, tools: &[Value]) -> Vec<Value> {
+        // OpenAI-compatible endpoints take the registry's specs verbatim.
+        tools.to_vec()
+    }
+
+    fn stream(
+        &self,
+        messages: &[Value],
+        tools: &[Value],
+        cancel: &CancelFlag,
+        on_delta: &mut dyn FnMut(&str),
+    ) -> Result<Completion, HttpError> {
+        let tools = self.specs(tools);
         let mut body = json!({
             "model": self.model,
             "messages": messages,
             "stream": true,
         });
         if !tools.is_empty() {
-            body["tools"] = Value::Array(tools.to_vec());
+            body["tools"] = Value::Array(tools);
             body["tool_choice"] = json!("auto");
         }
 

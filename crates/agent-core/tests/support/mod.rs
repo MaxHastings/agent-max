@@ -229,9 +229,10 @@ pub fn request_from(server: &mut MockServer) -> serde_json::Value {
     serde_json::from_str(&body).unwrap_or_else(|err| panic!("request JSON ({err}): {body}"))
 }
 
-/// Spawn agent-core in `workspace`, feed `prompts` as consecutive `StartTurn`
-/// requests plus a shutdown, and collect the emitted events.
-pub fn run_turns(workspace: &Path, base_url: &str, prompts: &[&str]) -> (Vec<Event>, Option<i32>, String) {
+/// Spawn agent-core in `workspace`, feed `requests` to its stdin in order plus a
+/// shutdown, and collect the emitted events. Requests are served in the order
+/// they are written, so a test can mix turns with other requests in one launch.
+pub fn run_requests(workspace: &Path, base_url: &str, requests: &[Request]) -> (Vec<Event>, Option<i32>, String) {
     let mut child = Command::new(env!("CARGO_BIN_EXE_agent-core"))
         .current_dir(workspace)
         .env("AGENT_BASE_URL", base_url)
@@ -244,8 +245,8 @@ pub fn run_turns(workspace: &Path, base_url: &str, prompts: &[&str]) -> (Vec<Eve
 
     {
         let mut stdin = child.stdin.take().expect("stdin should be piped");
-        for prompt in prompts {
-            writeln!(stdin, "{}", serde_json::to_string(&Request::StartTurn { prompt: (*prompt).to_string() }).unwrap())
+        for request in requests {
+            writeln!(stdin, "{}", serde_json::to_string(request).expect("request serialization"))
                 .expect("failed to write request");
         }
         writeln!(stdin, "{}", r#"{"type":"shutdown"}"#).expect("failed to write shutdown");
@@ -261,6 +262,18 @@ pub fn run_turns(workspace: &Path, base_url: &str, prompts: &[&str]) -> (Vec<Eve
 
     (events, output.status.code(), stdout)
 }
+
+/// Spawn agent-core in `workspace`, feed `prompts` as consecutive `StartTurn`
+/// requests plus a shutdown, and collect the emitted events.
+pub fn run_turns(workspace: &Path, base_url: &str, prompts: &[&str]) -> (Vec<Event>, Option<i32>, String) {
+    let requests: Vec<Request> = prompts
+        .iter()
+        .map(|prompt| Request::StartTurn { prompt: (*prompt).to_string() })
+        .collect();
+
+    run_requests(workspace, base_url, &requests)
+}
+
 
 /// Spawn agent-core in `workspace`, feed one turn plus a shutdown, and collect events.
 pub fn run_turn(workspace: &Path, base_url: &str, prompt: &str) -> (Vec<Event>, Option<i32>, String) {

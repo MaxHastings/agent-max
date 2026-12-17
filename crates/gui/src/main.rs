@@ -2,7 +2,7 @@
 
 use std::thread;
 
-use iced::widget::{column, container, scrollable, text, text_input};
+use iced::widget::{button, column, container, row, scrollable, text, text_input};
 use iced::{Element, Length, Subscription, Task};
 
 use gui::{agent, transcript};
@@ -42,6 +42,8 @@ enum Message {
     PromptChanged(String),
     /// Enter was pressed in the prompt field.
     Submit,
+    /// "New chat" was pressed: ask the agent for a fresh session.
+    NewChat,
     /// Escape was pressed: abandon the turn the agent is streaming.
     CancelTurn,
     /// The window is going away: shut the agent down, then exit.
@@ -80,6 +82,14 @@ fn update(state: &mut State, message: Message) -> Task<Message> {
             }
         }
 
+        // A new chat asks the agent for a fresh session; the window clears itself
+        // when the agent answers `session_started`, so the old transcript stays
+        // visible until the switch actually lands.
+        Message::NewChat => match state.agent.clone() {
+            Some(handle) => handle.new_session(),
+            None => state.status = Some("the agent process is not running".to_string()),
+        }
+
         Message::WindowClosed => {
             if let Some(handle) = state.agent.as_ref() {
                 handle.shutdown();
@@ -92,9 +102,17 @@ fn update(state: &mut State, message: Message) -> Task<Message> {
 }
 
 /// Fold one agent event into the transcript, keeping track of the turn that is
-/// streaming so Escape knows what to cancel.
+/// streaming so Escape knows what to cancel, and clearing the window when the agent
+/// reports a session switch.
 fn track_turn(state: &mut State, event: &Event) {
     match event {
+        // A fresh session starts an empty window: nothing from the session being
+        // switched away from is still showing, and no turn of that session is live.
+        Event::SessionStarted { .. } => {
+            state.transcript = transcript::Transcript::default();
+            state.active_turn = None;
+        }
+
         Event::TurnStarted { turn_id, .. } => state.active_turn = Some(*turn_id),
         Event::TurnCompleted { turn_id, .. }
         | Event::TurnFailed { turn_id, .. }
@@ -114,11 +132,20 @@ fn view(state: &State) -> Element<'_, Message> {
         .padding(16)
         .width(Length::Fill);
 
+    // The prompt field and the switch that abandons it sit side by side, so the
+    // button never competes with the transcript for room.
     let input = container(
-        text_input("Ask the agent…", &state.prompt)
-            .on_input(Message::PromptChanged)
-            .on_submit(Message::Submit)
-            .padding(10),
+        row![
+            text_input("Ask the agent…", &state.prompt)
+                .on_input(Message::PromptChanged)
+                .on_submit(Message::Submit)
+                .padding(10)
+                .width(Length::Fill),
+            button("New chat")
+                .on_press(Message::NewChat)
+                .padding(10),
+        ]
+        .spacing(8)
     )
     .padding(12)
     .width(Length::Fill);
@@ -247,4 +274,19 @@ mod tests {
         let other = key_press(iced::keyboard::Key::Named(iced::keyboard::key::Named::Enter));
         assert!(window_message(other, iced::event::Status::Ignored, iced::window::Id::unique()).is_none());
     }
+
+    #[test]
+    fn a_session_switch_clears_the_window_and_its_live_turn() {
+        let mut state = State::default();
+
+        // The previous session leaves a prompt row and a turn it never finished.
+        track_turn(&mut state, &Event::TurnStarted { turn_id: 4, prompt: "old session".to_string() });
+        assert_eq!(state.transcript.rows().len(), 1);
+        assert_eq!(state.active_turn, Some(4));
+
+        track_turn(&mut state, &Event::SessionStarted { session_id: "fresh".to_string() });
+
+        assert!(state.transcript.rows().is_empty(), "a new session should show an empty transcript");
+        assert_eq!(state.active_turn, None, "the previous session's turn is no longer live");
+}
 }

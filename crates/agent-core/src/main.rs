@@ -6,8 +6,17 @@
 //!
 //! Every emitted event is also mirrored, in the same order, as one NDJSON line per
 //! line to `.pi/sessions/<session-id>/events.ndjson` under the workspace root.
+//!
+//! A launch resumes the most recent session directory instead of minting a new one:
+//! its recorded lines are replayed back into the conversation history before the
+//! first turn, so relaunching in the same workspace continues the prior chat.
+//! `NewSession` switches sessions inside one launch: the current log is closed, a
+//! fresh `.pi/sessions/<id>` directory is minted and appended to, the conversation
+//! history is dropped so the next turn re-seeds the system prompt, and the launch
+//! answers with `SessionStarted`.
 
 use std::io::{self, BufRead, Write};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::sync::Arc;
@@ -19,18 +28,22 @@ mod tools;
 mod turn;
 
 use crate::http::HttpError;
-use llm::ChatClient;
+use llm::{ChatClient, ToolCall};
 use tools::ToolRegistry;
 use protocol::{Event, Request};
-use serde_json::Value;
+use serde_json::{json, Value};
 fn main() {
     let mut stdout = io::stdout();
     let mut next_turn_id: u64 = 1;
     // Accumulated conversation history for the whole session: every turn's
     // user prompts, assistant replies, tool calls, and tool results stay in it
-    // so later chat-completions requests carry the full context.
-    let mut history: Vec<Value> = Vec::new();
+    // so later chat-completions requests carry the full context. A resumed
+    // session starts from the history its recorded events rebuild.
     let mut event_log = SessionLog::open();
+    let mut history = rebuild_history(&event_log.replayed());
+    if event_log.resumed {
+        seed_system_prompt(&mut history);
+    }
 
     // Cancellation never queues behind a running turn: the stdin reader raises
     // this flag and the streaming reader re-checks it between socket reads.
@@ -49,6 +62,20 @@ fn main() {
                 // The reader thread raises the flag itself and never forwards a
                 // `Cancel`, so this arm only keeps the match exhaustive.
                 eprintln!("agent-core: turn {turn_id} already marked cancelled");
+            }
+
+            Request::NewSession => {
+                // Close the log this launch was appending to, mint a fresh session
+                // directory to append to instead, and drop the conversation so the
+                // next turn re-seeds the system prompt. Turn ids keep counting: a new
+                // session does not restart them.
+                event_log.restart();
+                history.clear();
+
+                let session_id = event_log.session_id.clone();
+                if !write_event(&mut stdout, &mut event_log, &Event::SessionStarted { session_id }) {
+                    std::process::exit(1);
+                }
             }
             Request::StartTurn { prompt } => {
                 let turn_id = next_turn_id;
@@ -155,40 +182,60 @@ fn write_event(out: &mut impl Write, event_log: &mut SessionLog, event: &Event) 
     event_log.record(&line);
     true
 }
-
 /// Append-only NDJSON record of every event the process emits, kept under
 /// `.pi/sessions/<session-id>/events.ndjson` beneath the workspace root (the
 /// process working directory). Stdout stays authoritative: if the log cannot
 /// be opened, or a later append fails, agent-core warns on stderr and
 /// continues without it.
+///
+/// A launch appends to the most recent existing session directory instead of
+/// minting a new one, and hands back the lines that session already recorded so
+/// they can be replayed into the conversation history.
 struct SessionLog {
+    session_id: String,
+    /// True when an existing session was resumed rather than minted.
+    resumed: bool,
     file: Option<std::fs::File>,
+    /// The resumed session's recorded lines, empty for a fresh session.
+    replayed: Vec<String>,
 }
 
 impl SessionLog {
-    /// Mint a session id and create `.pi/sessions/<session-id>/` before the
-    /// first turn, opening `events.ndjson` for appending.
+    /// Resume the most recent session directory under `.pi/sessions/`, opening its
+    /// `events.ndjson` for appending, or mint a new session id when there is none.
     fn open() -> Self {
-        let session_id = session_id();
-        let dir = std::env::current_dir()
-            .ok()
-            .map(|root| root.join(".pi").join("sessions").join(&session_id));
-        let file = match dir {
-            Some(dir) => match std::fs::create_dir_all(&dir)
-                .and_then(|_| std::fs::File::create(dir.join("events.ndjson")))
-            {
-                Ok(file) => Some(file),
-                Err(err) => {
-                    eprintln!("agent-core: session {session_id} event log unavailable: {err}");
-                    None
-                }
-            },
-            None => {
-                eprintln!("agent-core: session {session_id} event log unavailable: no working directory");
-                None
-            }
+        let Some(sessions_dir) = sessions_dir() else {
+            return SessionLog { session_id: String::new(), resumed: false, file: None, replayed: Vec::new() };
         };
-        SessionLog { file }
+
+        match latest_session(&sessions_dir) {
+            Some(session_id) => {
+                let log = sessions_dir.join(&session_id).join("events.ndjson");
+                let replayed = read_lines(&log);
+                let file = match std::fs::OpenOptions::new().append(true).open(&log) {
+                    Ok(file) => Some(file),
+                    Err(err) => {
+                        eprintln!("agent-core: session {session_id} event log unavailable: {err}");
+                        None
+                    }
+                };
+                SessionLog { session_id, resumed: true, file, replayed }
+            }
+            // Nothing recorded yet in this workspace: mint the launch's first session.
+            None => mint(&sessions_dir),
+        }
+    }
+
+    /// Close the session this launch was appending to and start appending to a
+    /// freshly minted session instead. Without a working directory there is nowhere
+    /// to mint, so the log this launch already has stays in place.
+    fn restart(&mut self) {
+        let Some(sessions_dir) = sessions_dir() else {
+            eprintln!("agent-core: new session unavailable: no working directory");
+            return;
+        };
+
+        *self = mint(&sessions_dir);
     }
 
     /// Append one already-serialized NDJSON line, mirroring stdout.
@@ -201,6 +248,214 @@ impl SessionLog {
             eprintln!("agent-core: failed to append to the session event log; continuing without it");
             self.file = None;
         }
+    }
+
+    /// The event lines this launch inherits, empty for a fresh session.
+    fn replayed(&self) -> &[String] {
+        &self.replayed
+    }
+}
+
+/// `.pi/sessions/` beneath the workspace root (the process working directory), or
+/// `None` when there is no working directory to hang it under.
+fn sessions_dir() -> Option<PathBuf> {
+    match std::env::current_dir() {
+        Ok(root) => Some(root.join(".pi").join("sessions")),
+        Err(err) => {
+            eprintln!("agent-core: session event log unavailable: no working directory ({err})");
+            None
+        }
+    }
+}
+
+/// Create one fresh session directory under `sessions_dir` and open its log for
+/// appending.
+///
+/// Session ids carry millisecond precision plus the process id, so two sessions
+/// minted inside the same millisecond would otherwise claim one directory; wait it
+/// out, and number the id after enough retries so a frozen clock cannot hang here.
+fn mint(sessions_dir: &Path) -> SessionLog {
+    const MAX_MINT_ATTEMPTS: u32 = 10;
+    let mut session_id = crate::session_id();
+    let mut attempts = 0;
+
+    while sessions_dir.join(&session_id).exists() {
+        attempts += 1;
+        std::thread::sleep(std::time::Duration::from_millis(1));
+        session_id = crate::session_id();
+
+        if attempts >= MAX_MINT_ATTEMPTS {
+            session_id = format!("{session_id}-r{attempts}");
+            break;
+        }
+    }
+
+    let dir = sessions_dir.join(&session_id);
+    let file = match std::fs::create_dir_all(&dir).and_then(|_| std::fs::File::create(dir.join("events.ndjson"))) {
+        Ok(file) => Some(file),
+        Err(err) => {
+            eprintln!("agent-core: session {session_id} event log unavailable: {err}");
+            None
+        }
+    };
+
+    SessionLog { session_id, resumed: false, file, replayed: Vec::new() }
+}
+
+
+/// Name of the most recent session directory under `sessions_dir`, or `None`
+/// when the workspace has none yet. Session ids begin with a UTC stamp, so the
+/// lexicographically greatest directory name is the most recent session.
+fn latest_session(sessions_dir: &Path) -> Option<String> {
+    let entries = std::fs::read_dir(sessions_dir).ok()?;
+    let mut latest: Option<String> = None;
+
+    for entry in entries.flatten() {
+        let is_dir = entry.file_type().is_ok_and(|kind| kind.is_dir());
+        if !is_dir {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if latest.as_deref().is_none_or(|current| name.as_str() > current) {
+            latest = Some(name);
+        }
+    }
+
+    latest
+}
+
+/// Read one session log back as its recorded NDJSON lines. A session directory
+/// without a log replays as an empty history, so the launch still appends to it.
+fn read_lines(path: &Path) -> Vec<String> {
+    let contents = match std::fs::read_to_string(path) {
+        Ok(contents) => contents,
+        Err(err) => {
+            eprintln!("agent-core: failed to read the session event log {}: {err}", path.display());
+            return Vec::new();
+        }
+    };
+
+    contents.lines().filter(|line| !line.trim().is_empty()).map(str::to_string).collect()
+}
+
+/// Seed the system prompt at the front of a resumed history: replaying events
+/// rebuilds the conversation but never sees the prompt the first turn was given.
+/// A fresh session keeps its history empty and `turn::run_turn` seeds it.
+fn seed_system_prompt(history: &mut Vec<Value>) {
+    if history.iter().any(|message| message["role"] == "system") {
+        return;
+    }
+
+    history.insert(0, json!({ "role": "system", "content": turn::system_prompt(&ToolRegistry::new()) }));
+}
+
+/// Rebuild the conversation history a session's recorded event lines describe.
+///
+/// `turn_started.prompt` becomes the user message, consecutive
+/// `assistant_delta` texts concatenate into one assistant message, and a
+/// `tool_call` together with its `tool_result` becomes an assistant `tool_calls`
+/// entry followed by the matching `tool` message.
+///
+/// A turn that ended cancelled or failed keeps its user prompt and loses the
+/// half-finished reply it never completed; a log that stops mid-turn is treated
+/// the same way, since the process died before reporting how far it got.
+fn rebuild_history(lines: &[String]) -> Vec<Value> {
+    let mut history: Vec<Value> = Vec::new();
+    let mut turn: Option<TurnReplay> = None;
+
+    for line in lines {
+        let event = match serde_json::from_str::<Event>(line) {
+            Ok(event) => event,
+            Err(err) => {
+                eprintln!("agent-core: ignoring a malformed session line: {err}");
+                continue;
+            }
+        };
+
+        match event {
+            Event::TurnStarted { prompt, .. } => {
+                // Any reply the previous turn left unreported is dropped, and its
+                // prompt stays in the history.
+                turn = Some(TurnReplay { text: String::new(), calls: Vec::new(), messages: Vec::new() });
+                history.push(json!({ "role": "user", "content": prompt }));
+            }
+            Event::AssistantDelta { text, .. } => {
+                if let Some(current) = turn.as_mut() {
+                    current.text.push_str(&text);
+                }
+            }
+            Event::ToolCall { call_id, name, input, .. } => {
+                if let Some(current) = turn.as_mut() {
+                    current.calls.push(ToolCall { id: call_id, name, arguments: input });
+                }
+            }
+            Event::ToolResult { call_id, output, .. } => {
+                if let Some(current) = turn.as_mut() {
+                    current.record_result(&call_id, &output);
+                }
+            }
+            Event::TurnCompleted { .. } => {
+                if let Some(current) = turn.take() {
+                    history.extend(current.finish());
+                }
+            }
+            // No final answer, so no reply to replay: the prompt stays, the
+            // half-finished turn does not.
+            Event::TurnCancelled { .. } | Event::TurnFailed { .. } => turn = None,
+
+            // A session boundary carries no conversation: the log it opens is the one
+            // being rebuilt, so replaying it adds nothing.
+            Event::SessionStarted { .. } => {}
+        }
+    }
+
+    history
+}
+
+/// One turn's events folded into chat-completions messages while a session is
+/// replayed. `text` and `calls` hold the assistant message under assembly; a tool
+/// result settles it first so its `tool` messages follow those `tool_calls`.
+struct TurnReplay {
+    text: String,
+    calls: Vec<ToolCall>,
+    messages: Vec<Value>,
+}
+
+impl TurnReplay {
+    /// Record one tool result: settle the assistant message that asked for the
+    /// tools, then append the `tool` message carrying this call's output.
+    fn record_result(&mut self, call_id: &str, output: &str) {
+        let assistant = self.drain_assistant();
+        self.messages.extend(assistant);
+        self.messages.push(json!({ "role": "tool", "tool_call_id": call_id, "content": output }));
+    }
+
+    /// Every message this completed turn ends with, including the final reply.
+    fn finish(mut self) -> Vec<Value> {
+        let assistant = self.drain_assistant();
+        self.messages.extend(assistant);
+        self.messages
+    }
+
+    /// Take the assistant message under assembly, if anything was streamed or
+    /// requested, and leave the next one empty.
+    fn drain_assistant(&mut self) -> Option<Value> {
+        if self.text.is_empty() && self.calls.is_empty() {
+            return None;
+        }
+
+        let mut message = json!({ "role": "assistant" });
+        if !self.text.is_empty() {
+            message["content"] = json!(self.text.clone());
+        }
+        if !self.calls.is_empty() {
+            message["tool_calls"] =
+                Value::Array(self.calls.iter().map(ToolCall::to_message).collect());
+        }
+
+        self.text.clear();
+        self.calls.clear();
+        Some(message)
     }
 }
 
