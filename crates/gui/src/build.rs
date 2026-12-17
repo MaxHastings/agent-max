@@ -14,9 +14,9 @@
 //! asks the operator to confirm advancing to the next milestone instead.
 //!
 //! When the workspace declares no milestones yet, the prompt bootstraps instead:
-//! the agent proposes an ordered 3–5 stage roadmap as one Decision block, and the
-//! approved follow-up task writes it into `PROJECT_DIRECTION.md` so later Build
-//! turns lock onto the CURRENT milestone.
+//! the agent proposes ONE task whose title and description carry an ordered 3–5
+//! stage milestone roadmap, and accepting that task writes it into
+//! `PROJECT_DIRECTION.md` so later Build turns lock onto the CURRENT milestone.
 
 /// The prompt the Build button sends as one turn.
 ///
@@ -25,10 +25,11 @@
 /// task — the whole flow is one turn's prompt, so nothing outside `protocol` needs
 /// to know the flow exists. `active_milestone` is the summary of the workspace's
 /// CURRENT milestone (title and exit criteria) when `PROJECT_DIRECTION.md`
-/// declares one; `None` bootstraps a roadmap instead — the agent proposes the
-/// 3–5 milestone plan as a Decision block whose approved task writes it into
-/// `PROJECT_DIRECTION.md`, using the same `### Milestone N (STATUS): Title` shape
-/// `protocol::milestones` parses, so later Build turns lock onto the CURRENT
+/// declares one; `None` bootstraps a roadmap instead — the agent proposes exactly
+/// ONE `propose_task` whose title and description carry the ordered 3–5 stage plan
+/// in the `### Milestone N (STATUS): Title` shape `protocol::milestones` parses, and
+/// the description states that accepting the step creates `PROJECT_DIRECTION.md` at
+/// the workspace root with that roadmap, so later Build turns lock onto the CURRENT
 /// milestone.
 pub fn prompt(active_milestone: Option<&str>) -> String {
     let base = "Build the next step for this workspace. Read .pi/direction.md and inspect the files you need \
@@ -62,18 +63,17 @@ pub fn prompt(active_milestone: Option<&str>) -> String {
         ),
         None => format!(
             "{base}\n\n\
-             Inspect the repo and the workspace's PROJECT_DIRECTION.md at the workspace root. If the \
-             workspace has no \"## Milestones\" roadmap yet, do NOT call propose_task: write at most \
-             one short context sentence and output 1 Decision block asking the operator to approve a \
-             milestone roadmap for this workspace — Evidence: one short sentence on what the repo is, \
-             3–5 milestone options in document order using \"### Milestone N (STATUS): Title\" \
-             headings where milestone 1 is marked CURRENT and each carries an \"Exit criteria:\" line, \
-             and Rule: one-line priority — which milestone order serves this repo best. State in the \
-             decision that the approved follow-up task must write the chosen roadmap into \
-             PROJECT_DIRECTION.md at the workspace root so later Build turns lock onto the CURRENT \
-             milestone. The decision must lead with \"Approve a milestone roadmap for this workspace?\" \
-             as its focused question. Only if the workspace already has a \"## Milestones\" roadmap \
-             propose one concrete next step via propose_task as described above."
+             Inspect the repo and the goal in .pi/direction.md to see what this workspace is building. \
+             The workspace has no \"## Milestones\" roadmap yet, so your single job is to propose the \
+             roadmap itself: call propose_task exactly ONCE with a short title naming the workspace and \
+             \"milestone roadmap\", and a description containing one concrete, ordered 3–5 stage milestone \
+             roadmap — each stage written in document order as \"### Milestone N (STATUS): Title\" with \
+             milestone 1 marked CURRENT, every later milestone marked UPCOMING, and each stage carrying \
+             an \"Exit criteria:\" line of concrete, observable conditions. In the description, state \
+             that accepting this step creates PROJECT_DIRECTION.md at the workspace root with that \
+             roadmap under a \"## Milestones\" section, preserving any existing Goal and Verify Command \
+             sections, so later Build turns lock onto the CURRENT milestone. Propose nothing else — one \
+             proposal, no other steps. Finish with one short summary sentence."
         ),
     }
 }
@@ -134,25 +134,33 @@ mod tests {
             prompt.contains(MilestoneStatus::Current.as_str()),
             "the roadmap's first milestone must be CURRENT: {prompt}"
         );
+        assert!(
+            prompt.contains(MilestoneStatus::Upcoming.as_str()),
+            "every later milestone must be UPCOMING: {prompt}"
+        );
         assert!(prompt.contains("Exit criteria:"), "every milestone must carry exit criteria: {prompt}");
         assert!(prompt.contains("3–5"), "the roadmap is an ordered 3–5 stage plan: {prompt}");
+        assert!(prompt.contains("roadmap"), "the no-milestone prompt must be about the roadmap: {prompt}");
     }
 
     #[test]
-    fn the_bootstrap_roadmap_is_approved_as_a_decision_and_written_to_project_direction() {
+    fn the_bootstrap_roadmap_arrives_as_one_propose_task_that_writes_project_direction() {
         let prompt = prompt(None);
 
-        // Bootstrap is a Decision Card, not a task proposal: no propose_task on
-        // the missing-roadmap branch, and the approved follow-up persists the
-        // roadmap into PROJECT_DIRECTION.md so later turns lock onto CURRENT.
-        assert!(prompt.contains("do NOT call propose_task"), "a missing roadmap must raise a decision, not a proposal: {prompt}");
+        // Bootstrap is one task proposal — not a Decision Card — and the task it
+        // proposes must persist the roadmap into PROJECT_DIRECTION.md so later
+        // turns lock onto CURRENT.
         assert!(
-            prompt.contains("Approve a milestone roadmap for this workspace?"),
-            "the decision card must ask for roadmap approval: {prompt}"
+            prompt.contains("call propose_task exactly ONCE"),
+            "the bootstrap must come through exactly one proposal: {prompt}"
         );
         assert!(
-            prompt.contains("write the chosen roadmap into PROJECT_DIRECTION.md"),
-            "the approved task must persist the roadmap: {prompt}"
+            prompt.contains("accepting this step creates PROJECT_DIRECTION.md at the workspace root"),
+            "the proposal must say accepting it writes the roadmap file: {prompt}"
+        );
+        assert!(
+            prompt.contains("preserving any existing Goal and Verify Command sections"),
+            "the roadmap write must preserve the existing direction sections: {prompt}"
         );
         assert!(
             prompt.contains("later Build turns lock onto the CURRENT milestone"),
@@ -166,12 +174,16 @@ mod tests {
 
         // The no-roadmap branch still plans against the direction and must not
         // carry the scope-enforcement or advance framing reserved for an active
-        // milestone.
+        // milestone, nor any roadmap-planning-as-decision language.
         assert!(prompt.contains(".pi/direction.md"), "the bootstrap still plans against the direction: {prompt}");
         assert!(
             !prompt.contains("ONLY task you propose must directly advance this CURRENT milestone"),
             "scope enforcement only applies with an active milestone: {prompt}"
         );
         assert!(!prompt.contains("Advance to the next milestone?"), "no advance decision without an active milestone: {prompt}");
+        assert!(
+            !prompt.contains("Approve a milestone roadmap for this workspace?"),
+            "roadmap planning is no longer a Decision Card: {prompt}"
+        );
     }
 }
