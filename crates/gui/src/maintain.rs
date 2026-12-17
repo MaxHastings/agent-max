@@ -13,13 +13,15 @@
 /// changing files until the operator accepts a task — the whole flow is one turn's
 /// prompt, so nothing outside `protocol` needs to know the flow exists.
 pub fn prompt() -> String {
-    "Maintain this workspace. Review what is here: read the files you need to check, \
-     and look for defects, broken or stale references, and inconsistencies. \
-     Surface every fix you find by calling the propose_task tool, one call per fix, \
-     with a short title and a description of exactly what to change. \
-     Do not write to the workspace and do not run commands during this review; \
-     the operator decides which fixes to run. \
-     Finish with a short summary of what you found."
+    "Maintain this workspace. Inspect existing code for one concrete defect, broken check, \
+     dead post-pivot code, bottleneck, or structural friction (missing features belong to Build). \
+     Do not write to the workspace and do not run commands during this review; the operator decides \
+     what runs.\n\n\
+     If the workspace is healthy, say so briefly and stop without calling propose_task.\n\
+     If fixing the issue would lock in an unsettled architectural choice, do NOT call propose_task \
+     — output 1 Decision block instead (Decision:, Evidence:, - <label> (Recommended) — <tradeoff>, Rule:).\n\
+     Otherwise, call propose_task ONCE for the single highest-value fix with a short title and \
+     concrete description. Finish with one short summary sentence."
         .to_string()
 }
 

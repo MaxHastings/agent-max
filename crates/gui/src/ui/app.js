@@ -178,6 +178,8 @@
       post({ kind: "approval", call_id: btn.dataset.callId, approved: action === "allow" });
     } else if (action === "accept" || action === "decline") {
       post({ kind: "proposal", row_index: Number(btn.dataset.rowIndex), accepted: action === "accept" });
+    } else if (action === "another") {
+      post({ kind: "another_suggestion" });
     }
   });
 

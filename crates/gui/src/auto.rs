@@ -17,14 +17,16 @@
 /// own. The planning turn itself holds off the workspace, exactly as the build
 /// turn does: the accepted steps do the work, in fresh contexts.
 pub fn prompt() -> String {
-    "Run the auto direction loop for this workspace. Read .pi/direction.md and plan \
-     against the direction it saves; read the files you need to check what that direction \
-     asks for. Surface the work you propose by calling the propose_task tool, one call \
-     per step, with a short title and a description of exactly what to build and how it \
-     serves the direction. Every proposal you make is accepted and run automatically, \
-     without asking the operator again, so describe each step so it stands on its own. \
-     Do not write to the workspace and do not run commands during this planning turn; \
-     the accepted steps do the work. Finish with a short summary of what you proposed."
+    "Run the auto direction loop for this workspace. Read .pi/direction.md and inspect the files \
+     you need to see what already works. Do not write to the workspace and do not run commands \
+     during this planning turn; accepted steps do the work.\n\n\
+     If the next step would silently lock in an unsettled one-way-door choice (product scope, \
+     language/stack, architecture, data representation, or pivot), STOP and do NOT call \
+     propose_task — output 1 Decision block (Decision:, Evidence:, - <label> (Recommended) — <tradeoff>, Rule:) \
+     so Auto pauses for the operator.\n\n\
+     Otherwise, call propose_task ONCE for the single best next step with a short title and a \
+     concrete description that stands on its own (every proposal is accepted and run automatically). \
+     Finish with one short summary sentence."
         .to_string()
 }
 

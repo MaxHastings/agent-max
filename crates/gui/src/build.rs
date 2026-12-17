@@ -15,13 +15,21 @@
 /// task — the whole flow is one turn's prompt, so nothing outside `protocol` needs
 /// to know the flow exists.
 pub fn prompt() -> String {
-    "Build the next step for this workspace. Read .pi/direction.md and plan against the \
-     direction it saves; read the files you need to check what that direction asks for. \
-     Surface the work you propose by calling the propose_task tool, one call per step, \
-     with a short title and a description of exactly what to build and how it serves the \
-     direction. Do not write to the workspace and do not run commands during this planning \
-     turn; the operator decides which steps to run. Finish with a short summary of what you \
-     proposed."
+    "Build the next step for this workspace. Read .pi/direction.md and inspect the files you need \
+     to see what already works. Do not write to the workspace and do not run commands during this \
+     planning turn; the operator decides what runs.\n\n\
+     If the next step would silently lock in an unsettled one-way-door choice (product scope, \
+     language/stack, architecture, data representation, or pivot — never naming or minor style), \
+     do NOT call propose_task. Write at most one short context sentence and output 1 Decision block \
+     (up to 3 only if truly independent):\n\
+     Decision: <focused question>\n\
+     Evidence: <one short sentence from the repo or direction>\n\
+     - <2-5 word label> (Recommended) — <under 20 words: real tradeoff + reversibility>\n\
+     - <2-5 word label> — <under 20 words: real tradeoff + reversibility>\n\
+     Rule: <one-line priority -> option>\n\n\
+     Otherwise, propose exactly ONE complete, observable next step by calling propose_task once \
+     with a short title and a concrete description of what to build and verify. Never propose \
+     multiple steps at once. Finish with one short summary sentence."
         .to_string()
 }
 

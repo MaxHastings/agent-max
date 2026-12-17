@@ -465,6 +465,18 @@ fn handle_ui_message(delegate: &AppDelegate, msg: &Value) {
                 state.status = Some("Settings saved.".to_string());
             }
         }
+        "another_suggestion" => {
+            let mut state = ivars.state.borrow_mut();
+            state.auto.active = false;
+            state.dismissed_decision_row = Some(state.transcript.rows().len());
+            if let Some(handle) = state.agent.clone() {
+                handle.start_turn(
+                    "Given the same context, suggest one different next step via propose_task \
+                     (only ONE call), or output a Decision block if a major one-way-door choice is unsettled. \
+                     Do not write to the workspace and do not run commands.",
+                );
+            }
+        }
         "approval" => {
             let call_id = msg["call_id"].as_str().unwrap_or("");
             let approved = msg["approved"].as_bool().unwrap_or(false);
@@ -849,6 +861,17 @@ fn render_rows(rows: &[transcript::Row]) -> Vec<Value> {
     let mut out = Vec::with_capacity(rows.len());
     let mut i = 0;
     while i < rows.len() {
+        // Hide internal `propose_task` tool plumbing — the Suggested Task card itself is the UI.
+        match &rows[i] {
+            transcript::Row::ToolCall { name, .. } | transcript::Row::ToolResult { name, .. }
+                if name == "propose_task" =>
+            {
+                i += 1;
+                continue;
+            }
+            _ => {}
+        }
+
         if let (
             transcript::Row::ToolCall { name, input },
             Some(transcript::Row::ToolResult { name: res_name, output }),
@@ -898,11 +921,24 @@ fn tool_arg_preview(input: &str) -> String {
 
 fn render_row(idx: usize, row: &transcript::Row) -> Value {
     match row {
-        transcript::Row::Prompt(text) => json!({
-            "kind": "prompt",
-            "sig": format!("p:{idx}:{}", text.len()),
-            "html": escape_html(text),
-        }),
+        transcript::Row::Prompt(text) => {
+            let display = if text.starts_with("Build the next step for this workspace.") {
+                "Build"
+            } else if text.starts_with("Maintain this workspace.") {
+                "Maintain"
+            } else if text.starts_with("Run the auto direction loop") {
+                "Auto"
+            } else if text.starts_with("Given the same context, suggest one different next step") {
+                "Suggest another"
+            } else {
+                text.as_str()
+            };
+            json!({
+                "kind": "prompt",
+                "sig": format!("p:{idx}:{}", display.len()),
+                "html": escape_html(display),
+            })
+        }
         transcript::Row::Assistant(text) => {
             let mut html = String::new();
             let parser = MdParser::new_ext(text, MdOptions::ENABLE_STRIKETHROUGH | MdOptions::ENABLE_TABLES);
@@ -961,7 +997,7 @@ fn render_row(idx: usize, row: &transcript::Row) -> Value {
         transcript::Row::Proposal { title, description, decision, .. } => {
             let footer = match decision {
                 None => format!(
-                    "<div class=\"dc-actions\"><button class=\"btn-primary btn-sm\" data-action=\"accept\" data-row-index=\"{idx}\">Accept task</button><button class=\"btn-ghost btn-sm\" data-action=\"decline\" data-row-index=\"{idx}\">Decline</button></div>"
+                    "<div class=\"dc-actions\"><button class=\"btn-primary btn-sm\" data-action=\"accept\" data-row-index=\"{idx}\">Accept task</button><button class=\"btn-ghost btn-sm\" data-action=\"another\">Suggest another</button><button class=\"btn-ghost btn-sm\" data-action=\"decline\" data-row-index=\"{idx}\">Decline</button></div>"
                 ),
                 Some(transcript::Decision::Accept) => "<div class=\"dc-resolved\">Accepted — running in fresh context</div>".to_string(),
                 Some(_) => "<div class=\"dc-resolved\">Declined</div>".to_string(),
