@@ -1027,6 +1027,13 @@
       }
       selectThread(p);
       state.streaming = Boolean(p.streaming);
+      $("recovery").classList.toggle("hidden", !p.pending || state.streaming || p.auto_active);
+      if (p.pending) {
+        $("pending-title").textContent = "Interrupted · " + p.pending.title + " · " + p.pending.stage;
+        const recover = inspect => post({kind:"recover", inspect, session:p.active_session, workspace:p.workspace_path});
+        $("inspect-task").onclick = () => recover(true);
+        $("dismiss-task").onclick = () => recover(false);
+      }
       $("workspace-name").textContent = p.workspace_name || "Pi-Max";
 
       // Multi-workspace switcher (memoized so streaming never causes flicker)

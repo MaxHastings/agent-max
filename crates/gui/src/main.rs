@@ -75,6 +75,7 @@ struct WorkspaceRuntime {
     base_url: String,
     model: String,
     has_api_key: bool,
+    pending: Option<protocol::recovery::Pending>,
     usage: Option<Value>,
     auto_commit: bool,
     verify_command: String,
@@ -118,6 +119,7 @@ impl Default for WorkspaceRuntime {
             base_url: String::new(),
             model: String::new(),
             has_api_key: false,
+            pending: None,
             usage: None,
             auto_commit: true,
             verify_command: String::new(),
@@ -551,6 +553,20 @@ fn handle_ui_message(delegate: &AppDelegate, msg: &Value) {
                     return;
                 }
             }
+        }
+        "recover" => {
+            let mut state=ivars.state.borrow_mut();
+            if state.streaming_turn.is_some() || state.auto.active {return;}
+            let (Some(root),Some(id),Some(task))=(&state.workspace,&state.active_session,&state.pending) else{return};
+            if msg["session"]!=*id || msg["workspace"]!=root.to_string_lossy().as_ref() ||
+                protocol::recovery::Pending::load(root,id).as_ref()!=Some(task){return;}
+            if msg["inspect"]==true {
+                if let Some(handle)=&state.agent {
+                    handle.start_discovery(&task.inspection(),true);
+                    state.dismissed_decision_row=Some(state.transcript.rows().len());
+                }
+            } else if let Err(e)=task.clear(root,id) {state.status=Some(e.to_string());}
+            else {state.pending=None;}
         }
         "rename_session" => {
             let mut state = ivars.state.borrow_mut();
@@ -1025,6 +1041,7 @@ fn apply_update(state: &mut WorkspaceRuntime, update: agent::Update) {
     match update {
         agent::Update::Event(event) => {
             state.transcript.apply(&event);
+            let reload=matches!(event,Event::Config{..}|Event::SessionStarted{..}|Event::TurnCompleted{..}|Event::TurnFailed{..}|Event::TurnCancelled{..});
             match event {
                 Event::TurnStarted { turn_id, .. } => {
                     state.notice = None;
@@ -1168,13 +1185,16 @@ fn apply_update(state: &mut WorkspaceRuntime, update: agent::Update) {
                 }
                 _ => {}
             }
+            if reload {workflow::load_pending(state);}
         }
         agent::Update::Failed(msg) => {
+            workflow::load_pending(state);
             state.streaming_turn = None;
             state.auto.active = false;
             state.status = Some(msg);
         }
         agent::Update::Exited(status) => {
+            workflow::load_pending(state);
             state.streaming_turn = None;
             state.auto.active = false;
             state.status = Some(format!("agent-core exited ({status})"));
@@ -1363,6 +1383,7 @@ fn paint(delegate: &AppDelegate) {
             "base_url": state.base_url,
             "model": state.model,
             "has_api_key": state.has_api_key,
+            "pending": state.pending.as_ref().map(|task|json!({"title":task.title,"stage":task.stage})),
             "usage": state.usage,
             "auto_commit": state.auto_commit,
             "verify_command": state.verify_command,

@@ -57,7 +57,7 @@
     await wait("background notice", () => find(".workspace-notice")?.textContent === "Decision");
     click('[data-ws-path$="/alpha"]');
     await wait("restored draft", () => find("#prompt-input").value === "alpha draft");
-    await wait("Decision Card", () => find(".decision-card")?.innerText.includes("Which file"));
+    await wait("Decision Card", () => find("#decision-host .decision-card")?.innerText.includes("Which file"));
     click("#tab-review");
     await wait("review diff", () => find("#review-feed").innerText.includes("sample.rs"));
     click("#tab-files");
@@ -112,6 +112,14 @@
     if (document.querySelectorAll(".thread-row:not(.hidden)").length !== 2) throw new Error("filter reset");
     click("#btn-settings");
     if (find("#settings-director").value !== "smoke-director") throw new Error("director setting");
+    click("#btn-settings-close");
+    await wait("restored checkpoint", () => find("#recovery:not(.hidden)")?.innerText.includes("Recover sample"));
+    click("#inspect-task");
+    await wait("explicit transition", () => find("#advance-confirm")?.innerText.includes("Release"));
+    click("#advance-confirm");
+    await wait("approved transition", () => !find("#advance-confirm"));
+    click("#dismiss-task");
+    await wait("dismissed checkpoint", () => find("#recovery.hidden"));
     report("");
   } catch (error) {
     report(String(error) + " " + error.stack);

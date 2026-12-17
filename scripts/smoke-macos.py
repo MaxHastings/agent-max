@@ -33,6 +33,12 @@ Evidence: The workspace contains sample.rs.
 - sample.rs (Recommended) — Small example
 - Another file — Broader review
 Rule: Prefer the smallest example."""
+        if body["model"] == "smoke-director":
+            text = """Decision: Advance to the next milestone?
+Evidence: The sample is ready.
+- Advance (Recommended) — Start the next milestone
+- Stay — Keep reviewing
+Rule: Confirm before editing."""
         event = {"choices": [{"delta": {"content": text}, "finish_reason": "stop"}]}
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
@@ -52,6 +58,14 @@ with tempfile.TemporaryDirectory() as tmp, http.server.ThreadingHTTPServer(("127
     subprocess.run(["git", "init", "-q", work], check=True)
     (work / "sample.rs").write_text("fn sample() {}\n")
     subprocess.run(["sips", "-Z", "32", ROOT / "assets/icon.png", "--out", work / "sample.png"], check=True)
+    thread = work / ".pi/sessions/20260101-000000-000-1"
+    thread.mkdir(parents=True)
+    (thread / "events.ndjson").touch()
+    pending = thread / "pending.json"
+    pending.write_text(json.dumps({"title":"Recover sample", "description":"Check sample", "stage":"Started exec"}))
+    roadmap = work / "PROJECT_DIRECTION.md"
+    original = "## Milestones\n### Milestone 1 (CURRENT): Sample\n### Milestone 2 (UPCOMING): Release\n"
+    roadmap.write_text(original)
     env = dict(os.environ, HOME=str(home), HISTFILE="/dev/null", AGENT_MODEL="smoke-builder", AGENT_API_KEY="test",
                AGENT_BASE_URL=f"http://127.0.0.1:{server.server_port}/v1",
                AGENT_MAX_SMOKE="manual" if "--manual" in sys.argv else "auto")
@@ -66,7 +80,11 @@ with tempfile.TemporaryDirectory() as tmp, http.server.ThreadingHTTPServer(("127
     assert b"WKWebView checks completed" in run.stdout, "App exited before the smoke checks finished"
     for name in [b"alpha", b"beta"]:
         assert run.stdout.count(b"Notification: " + name + b" Decision") == 1, run.stdout
-    assert len(requests) >= 2, "Missing concurrent model request"
+    assert len(requests) == 3, "Unexpected provider request count"
+    assert requests[-1]["model"] == "smoke-director"
+    assert "Inspect this interrupted task" in requests[-1]["messages"][-1]["content"]
+    assert not pending.exists()
+    assert roadmap.read_text() == original.replace("CURRENT","DONE").replace("UPCOMING","CURRENT")
     parts = requests[0]["messages"][-1]["content"]
     assert parts[0]["text"] == "Review sample.rs"
     assert len(parts) == 4 and all(p["image_url"]["url"].startswith("data:image/png;base64,") for p in parts[1:])

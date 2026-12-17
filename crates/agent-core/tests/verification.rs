@@ -74,6 +74,7 @@ fn verify(repair: bool) {
     assert_eq!(git(&["rev-list", "--count", "HEAD"]).trim(), "1");
     assert_eq!(git(&["show", "HEAD:fixed"]), "yes");
     assert!(git(&["ls-files", ".pi"]).is_empty());
+    assert!(!checkpoint(work.path()).exists());
 }
 
 #[test]
@@ -125,6 +126,8 @@ fn failing_override_blocks_commit_when_repair_provider_disconnects() {
     );
     assert!(events.iter().any(|e| matches!(e, Event::ToolResult { name, output, .. } if name == "verify" && output.contains("failed"))));
     assert!(events.iter().any(|e| matches!(e, Event::TurnFailed { .. })));
+    let saved = std::fs::read_to_string(checkpoint(work.path())).unwrap();
+    assert!(saved.contains("Never commit") && saved.contains("Started verify"));
     assert!(!events
         .iter()
         .any(|e| matches!(e, Event::CommitResult { .. } | Event::TurnCompleted { .. })));
@@ -164,4 +167,8 @@ fn identical_failure_without_changes_pauses() {
         }],
     );
     assert!(events.iter().any(|e|matches!(e,Event::TurnFailed{error,..} if error.contains("without observed progress"))),"{events:?}");
+}
+
+fn checkpoint(root: &std::path::Path) -> std::path::PathBuf {
+    std::fs::read_dir(root.join(".pi/sessions")).unwrap().next().unwrap().unwrap().path().join("pending.json")
 }

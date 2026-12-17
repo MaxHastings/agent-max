@@ -6,6 +6,7 @@
 use serde::{Deserialize, Serialize};
 
 pub mod milestones;
+pub mod recovery;
 
 /// A request sent from the GUI to the agent process (one per stdin line).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

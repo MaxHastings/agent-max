@@ -109,6 +109,14 @@ pub(super) fn advance_card(state: &WorkspaceRuntime) -> Option<Value> {
     )
 }
 
+pub(super) fn load_pending(state: &mut WorkspaceRuntime) {
+    state.pending = state
+        .workspace
+        .as_deref()
+        .zip(state.active_session.as_deref())
+        .and_then(|(root, id)| protocol::recovery::Pending::load(root, id));
+}
+
 #[test]
 fn progress_not_round_count_controls_auto() {
     let mut state = AutoState::default();

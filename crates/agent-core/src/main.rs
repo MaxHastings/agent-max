@@ -154,6 +154,12 @@ fn main() {
                 let prompt = format!("{title}: {description}");
                 let mut fresh_context: Vec<Value> = Vec::new();
                 let mut task = git::task::Task::begin(tools.root());
+                let thread=event_log.session_id.clone();
+                let mut pending=protocol::recovery::Pending{title:title.clone(),description,stage:"Starting task".into()};
+                let checkpoint=|pending:&protocol::recovery::Pending|{
+                    if let Err(e)=pending.save(tools.root(),&thread){eprintln!("Checkpoint unavailable: {e}");}
+                };
+                checkpoint(&pending);
                 let outcome = turn::run_turn(
                     turn::Turn {
                         turn_id, prompt: &prompt, images: &[], messages: &mut fresh_context,
@@ -161,6 +167,12 @@ fn main() {
                         read_only: false, task: Some(&mut task),
                     },
                     &mut |event| {
+                        if let Event::ToolCall{name,..}=&event {
+                            if matches!(name.as_str(),"write"|"edit"|"exec"|"verify"){
+                                pending.stage=format!("Started {name}. Check its result.");
+                                checkpoint(&pending);
+                            }
+                        }
                         if autonomous && matches!(event, Event::ApprovalRequest { .. }) { return; }
                         if !write_event(&mut stdout, &mut event_log, &event) {
                             std::process::exit(1);
@@ -183,6 +195,8 @@ fn main() {
                         }
                     }
                     Ok(()) => {
+                        pending.stage="Task returned. Check Review and Git history before continuing.".into();
+                        checkpoint(&pending);
                         if settings.auto_commit() && !cancel.load(Ordering::SeqCst) {
                             let result = match task.commit(&title) {
                                 Ok(Some((hash, subject))) => Some(Event::CommitResult {
@@ -195,6 +209,7 @@ fn main() {
                                 std::process::exit(1);
                             }
                         }
+                        if let Err(e)=pending.clear(tools.root(),&thread){eprintln!("Checkpoint cleanup: {e}");}
                         if !write_event(&mut stdout, &mut event_log, &Event::TurnCompleted { turn_id }) {
                             std::process::exit(1);
                         }
