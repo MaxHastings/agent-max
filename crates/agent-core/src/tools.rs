@@ -155,6 +155,30 @@ impl ToolRegistry {
                     },
                 },
             }));
+            specs.push(json!({
+                "type": "function",
+                "function": {
+                    "name": "update_plan",
+                    "description": "Publish or update a short 3-5 step plain-English checklist so the operator sees live progress above the composer. Mark the current step in_progress and finished steps done.",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "steps": {
+                                "type": "array",
+                                "items": {
+                                    "type": "object",
+                                    "properties": {
+                                        "title": { "type": "string", "description": "Short 2-6 word plain-English step." },
+                                        "status": { "type": "string", "enum": ["pending", "in_progress", "done"] }
+                                    },
+                                    "required": ["title", "status"]
+                                }
+                            }
+                        },
+                        "required": ["steps"]
+                    }
+                }
+            }));
         }
 
         specs.push(json!({
@@ -230,6 +254,14 @@ impl ToolRegistry {
             "exec" => {
                 let command = required_str(arguments, "command")?;
                 self.exec(&command, cancel).map(ToolOutcome::new)
+            }
+            "update_plan" => {
+                let count = arguments
+                    .get("steps")
+                    .and_then(Value::as_array)
+                    .map(Vec::len)
+                    .unwrap_or(0);
+                Ok(ToolOutcome::new(format!("plan updated ({count} steps)")))
             }
             "propose_task" => {
                 let title = required_str(arguments, "title")?;
@@ -631,7 +663,7 @@ mod tests {
             .iter()
             .map(|spec| spec["function"]["name"].as_str().unwrap())
             .collect();
-        assert_eq!(names, ["read", "ls", "grep", "find", "edit", "write", "exec", "propose_task"]);
+        assert_eq!(names, ["read", "ls", "grep", "find", "edit", "write", "exec", "update_plan", "propose_task"]);
         let ro_specs = registry.specs_for(true);
         let ro_names: Vec<&str> = ro_specs
             .iter()

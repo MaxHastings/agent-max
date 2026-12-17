@@ -7,7 +7,7 @@ use serde_json::{json, Value};
 use crate::http::{CancelFlag, HttpError};
 use crate::llm::{Provider, ToolCall};
 use crate::tools::{is_destructive, ToolOutcome, ToolRegistry};
-use protocol::Event;
+use protocol::{Event, PlanStep};
 
 /// Safety ceiling on tool-call rounds in one turn (effectively unlimited; Stop/Cancel ends any run immediately).
 const MAX_TOOL_ROUNDS: usize = 10_000;
@@ -167,6 +167,12 @@ pub fn run_turn_full(
                     emit(Event::Proposal { turn_id, title, description });
                 }
             }
+            if call.name == "update_plan" {
+                let steps = plan_steps_of(&call.arguments_value());
+                if !steps.is_empty() {
+                    emit(Event::PlanUpdated { turn_id, steps });
+                }
+            }
 
             if read_only && is_destructive(&call.name) {
                 let blocked = format!(
@@ -285,6 +291,30 @@ fn proposal_of(arguments: &Value) -> Option<(String, String)> {
     Some((title.to_string(), description.to_string()))
 }
 
+fn plan_steps_of(arguments: &Value) -> Vec<PlanStep> {
+    arguments
+        .get("steps")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|item| {
+                    let title = item.get("title")?.as_str()?.trim().to_string();
+                    if title.is_empty() {
+                        return None;
+                    }
+                    let status = item
+                        .get("status")
+                        .and_then(Value::as_str)
+                        .unwrap_or("pending")
+                        .to_string();
+                    Some(PlanStep { title, status })
+                })
+                .take(8)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 pub fn system_prompt(tools: &ToolRegistry, direction: Option<&str>) -> String {
     system_prompt_for(tools, direction, false)
 }
@@ -296,9 +326,15 @@ pub fn system_prompt_for(tools: &ToolRegistry, direction: Option<&str>, read_onl
         .filter_map(|spec| spec["function"]["name"].as_str())
         .map(str::to_string)
         .collect();
+    let plan_hint = if read_only {
+        ""
+    } else {
+        "\nOn multi-step coding tasks, call `update_plan` first with 3-5 short plain-English steps \
+         (mark the current step `in_progress`, others `pending`) and update steps to `done` as you finish them."
+    };
     let base = format!(
         "You are a coding agent working in the workspace at {}.\n\
-         Use the available tools ({}) to inspect and change the workspace instead of guessing.\n\
+         Use the available tools ({}) to inspect and change the workspace instead of guessing.{plan_hint}\n\
          When the work is done, reply with a short final message and no further tool calls.",
         tools.root().display(),
         names.join(", "),

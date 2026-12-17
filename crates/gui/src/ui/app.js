@@ -15,6 +15,7 @@
     terminalOpen: false,
     streaming: false,
     allReviewCollapsed: false,
+    planCollapsed: false,
     reviewedPaths: new Set(),
     pendingImages: [],
     allFiles: [],
@@ -108,6 +109,11 @@
   $("btn-maintain").addEventListener("click", () => post({ kind: "maintain" }));
   $("btn-auto").addEventListener("click", () => post({ kind: "auto" }));
   $("btn-pause-auto").addEventListener("click", () => post({ kind: "pause_auto" }));
+  $("plan-bar-toggle").addEventListener("click", () => {
+    state.planCollapsed = !state.planCollapsed;
+    $("plan-bar-steps").classList.toggle("hidden", state.planCollapsed);
+    $("plan-bar-caret").textContent = state.planCollapsed ? "▸" : "▾";
+  });
 
   function addImageFile(file) {
     if (!file || !file.type.startsWith("image/")) return;
@@ -689,6 +695,27 @@
       $("btn-auto").classList.toggle("active", Boolean(p.auto_active));
       $("auto-banner").classList.toggle("hidden", !p.auto_active);
       if (p.auto_label) $("auto-banner-text").textContent = p.auto_label;
+
+      const planSteps = p.plan_steps || [];
+      const planBar = $("plan-bar");
+      if (planSteps.length === 0) {
+        planBar.classList.add("hidden");
+      } else {
+        planBar.classList.remove("hidden");
+        const doneCount = planSteps.filter((s) => s.status === "done").length;
+        const activeStep = planSteps.find((s) => s.status === "in_progress");
+        $("plan-bar-title").textContent = activeStep
+          ? `Plan · ${doneCount}/${planSteps.length} · ${activeStep.title}`
+          : `Plan · ${doneCount}/${planSteps.length} complete`;
+        $("plan-bar-steps").innerHTML = planSteps
+          .map((s) => {
+            const st = s.status || "pending";
+            const icon = st === "done" ? "✓" : st === "in_progress" ? "●" : "○";
+            return `<div class="plan-step ${escapeHtml(st)}"><span class="plan-icon">${icon}</span><span>${escapeHtml(s.title)}</span></div>`;
+          })
+          .join("");
+        $("plan-bar-steps").classList.toggle("hidden", state.planCollapsed);
+      }
 
       const statusText = p.status || "";
       $("status-bar").classList.toggle("hidden", !statusText);

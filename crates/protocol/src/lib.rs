@@ -179,6 +179,19 @@ pub enum Event {
         #[serde(skip_serializing_if = "Option::is_none")]
         error: Option<String>,
     },
+    /// Live plain-English task checklist emitted by the `update_plan` tool.
+    PlanUpdated {
+        turn_id: u64,
+        steps: Vec<PlanStep>,
+    },
+}
+
+/// One step in the live task checklist shown above the composer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlanStep {
+    pub title: String,
+    /// `"pending"`, `"in_progress"`, or `"done"`.
+    pub status: String,
 }
 
 /// One worktree-vs-`HEAD` change on the wire: a workspace-relative path and the unified

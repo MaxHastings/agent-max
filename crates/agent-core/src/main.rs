@@ -1244,7 +1244,8 @@ fn rebuild_history(lines: &[String]) -> Vec<Value> {
             | Event::CommitResult { .. }
             | Event::Preferences { .. }
             | Event::FileTree { .. }
-            | Event::FileContent { .. } => {}
+            | Event::FileContent { .. }
+            | Event::PlanUpdated { .. } => {}
         }
     }
 

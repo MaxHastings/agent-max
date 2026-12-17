@@ -141,7 +141,8 @@ impl Transcript {
             | Event::CommitResult { .. }
             | Event::Preferences { .. }
             | Event::FileTree { .. }
-            | Event::FileContent { .. } => {}
+            | Event::FileContent { .. }
+            | Event::PlanUpdated { .. } => {}
         }
     }
 

@@ -129,7 +129,7 @@ fn start_in_puts_the_agent_child_in_the_chosen_workspace() {
         .collect();
     assert_eq!(
         names,
-        ["read", "ls", "grep", "find", "edit", "write", "exec", "propose_task"],
+        ["read", "ls", "grep", "find", "edit", "write", "exec", "update_plan", "propose_task"],
         "the agent should report all of its workspace tools, got {names:?}"
     );
 

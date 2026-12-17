@@ -33,7 +33,7 @@ use pulldown_cmark::{html as md_html, Options as MdOptions, Parser as MdParser};
 use serde_json::{json, Value};
 
 use gui::{agent, auto, build, decision, maintain, session, transcript};
-use protocol::{Event, WorktreeChange};
+use protocol::{Event, PlanStep, WorktreeChange};
 
 const DRAIN_INTERVAL: f64 = 0.05;
 const MAX_AUTO_STEPS: u32 = 5;
@@ -97,6 +97,7 @@ struct UiState {
     file_content_dirty: bool,
     recent_workspaces: Vec<PathBuf>,
     auto: AutoState,
+    plan_steps: Vec<PlanStep>,
     dismissed_decision_row: Option<usize>,
 }
 
@@ -131,6 +132,7 @@ impl Default for UiState {
             file_content_dirty: false,
             recent_workspaces: Vec::new(),
             auto: AutoState::default(),
+            plan_steps: Vec::new(),
             dismissed_decision_row: None,
         }
     }
@@ -421,6 +423,7 @@ fn switch_workspace(delegate: &AppDelegate, new_root: PathBuf) {
         state.file_view_error = None;
         state.file_content_dirty = true;
         state.auto = AutoState::default();
+        state.plan_steps.clear();
         state.dismissed_decision_row = None;
         state.status = None;
     }
@@ -829,6 +832,10 @@ fn apply_update(delegate: &AppDelegate, update: agent::Update) {
                     state.streaming_turn = Some(turn_id);
                     state.turn_started_at = Some(Instant::now());
                     state.status = None;
+                    state.plan_steps.clear();
+                }
+                Event::PlanUpdated { steps, .. } => {
+                    state.plan_steps = steps;
                 }
                 Event::Config { base_url, model } => {
                     state.base_url = base_url;
@@ -845,6 +852,7 @@ fn apply_update(delegate: &AppDelegate, update: agent::Update) {
                     state.active_session = Some(session_id.clone());
                     state.transcript = transcript::Transcript::default();
                     state.turn_durations.clear();
+                    state.plan_steps.clear();
                     if let Some(root) = state.workspace.clone() {
                         session::replay_session(&root, &session_id, &mut state.transcript);
                     }
@@ -1085,6 +1093,7 @@ fn render(delegate: &AppDelegate) {
             "streaming": state.streaming_turn.is_some(),
             "auto_active": state.auto.active,
             "auto_label": state.auto.phase,
+            "plan_steps": state.plan_steps,
             "status": state.status,
             "terminal_status": state.terminal_status,
             "terminal_text": state.terminal_text,
@@ -1207,10 +1216,10 @@ fn render_rows(
 
     let mut i = 0;
     while i < rows.len() {
-        // Hide internal `propose_task` tool plumbing and auto-approved approval cards.
+        // Hide internal `propose_task` / `update_plan` tool plumbing and auto-approved approval cards.
         match &rows[i] {
             transcript::Row::ToolCall { name, .. } | transcript::Row::ToolResult { name, .. }
-                if name == "propose_task" =>
+                if name == "propose_task" || name == "update_plan" =>
             {
                 i += 1;
                 continue;
