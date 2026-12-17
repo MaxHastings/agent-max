@@ -18,6 +18,14 @@ Most coding-agent UIs either bury you in raw terminal logs or run off silently m
 - **Live Observability Without Log Exhaust** — Consecutive tool/thinking steps collapse into compact **Activity Groups**, a single-line **Thinking** & **live code-streaming ticker** shows what the model is writing right now, and an optional **`update_plan` checklist** tracks plain-English progress above the composer.
 - **Full Native Workbench** — `Chat` | `Review` (single-column scrollable git diff feed with `Stage`/`Unstage`, `Commit`, `Undo commit`, `Discard`, `Reviewed`) | `Files` (instant lazy folder tree + line-numbered viewer) + toggleable **Terminal drawer (`⌘J`)**, **Multi-workspace sidebar**, **Settings presets**, **Screenshot paste (`⌘V`)**, and **safe local auto-commit** on verified tasks.
 
+## Working with milestones
+
+Build proposes a roadmap when a project has none. Mark a single heading in the root `PROJECT_DIRECTION.md` as `### Milestone 1 (CURRENT): Title` and follow it with an `Exit criteria:` line. Build, Maintain and Auto use that scope. Settings lets you choose a Director Model for discovery. Leave it blank to use the Builder Model for both roles.
+
+Approved tasks run the shell command under `## Verify Command` before local auto-commit. Use one command line or a fenced shell block. A nonempty workspace override in Settings takes precedence. Failures return both output streams to the builder for another attempt. Stop or Escape cancels the run. With no command configured, approved tasks retain the original auto-commit behavior. Only approve work in trusted projects. Verification runs with your account permissions and its output can reach your model provider. Auto-commit includes existing workspace changes, so review those before starting.
+
+Switch workspaces while a turn runs. Pulsing dots show activity, and a badge marks a finished turn or pending decision. Drafts and attachments stay with each thread while the app is open. Use ⌘N for a new thread, ⌘K to search threads and files, ⌘1/2/3 for Chat, Review and Files, and ⌘J for the interactive terminal. Token counts estimate transcript and draft text and exclude images.
+
 ## Architecture
 
 Three small Rust crates with zero JS build toolchain:
@@ -44,11 +52,16 @@ Requires Rust (`rustup`) on macOS 13+:
 git clone https://github.com/MaxHastings/agent-max.git
 cd agent-max
 
-# Run the full test suite
+# Build the worker for integration tests and run the suite
+cargo build -p agent-core
 cargo test --workspace
+cargo clippy --workspace --all-targets
 
 # Build a self-contained native release bundle at target/release/Agent Max.app
 ./scripts/bundle-macos.sh
+# Python 3, an active macOS desktop and a local mock provider (no API key needed)
+./scripts/smoke-macos.py --bundle
+# Add --manual to select, paste and drop a PNG yourself.
 open "target/release/Agent Max.app"
 ```
 

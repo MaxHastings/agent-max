@@ -41,9 +41,9 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
   <key>CFBundlePackageType</key>
   <string>APPL</string>
   <key>CFBundleShortVersionString</key>
-  <string>0.1.1</string>
+  <string>0.2.0</string>
   <key>CFBundleVersion</key>
-  <string>2</string>
+  <string>3</string>
   <key>LSMinimumSystemVersion</key>
   <string>13.0</string>
   <key>NSHighResolutionCapable</key>
@@ -52,7 +52,21 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
 </plist>
 PLIST
 
-codesign --force --deep --sign - "$APP" >/dev/null 2>&1 || true
+codesign --force --sign - "$APP/Contents/MacOS/agent-core"
+codesign --force --sign - "$APP"
+codesign --verify --deep --strict "$APP"
 
 echo "Built bundle: $APP"
 du -sh "$APP"
+
+DIST="$ROOT/target/release/Agent-Max-macOS-arm64"
+test "$(lipo -archs "$APP/Contents/MacOS/Agent Max")" = arm64
+test "$(lipo -archs "$APP/Contents/MacOS/agent-core")" = arm64
+STAGE="$(mktemp -d)"
+trap 'rm -rf "$STAGE"' EXIT
+export COPYFILE_DISABLE=1
+ditto --norsrc --noextattr --noacl "$APP" "$STAGE/Agent Max.app"
+(cd "$STAGE" && zip -qrX "$STAGE/package.zip" "Agent Max.app" -x '*/.DS_Store' '*/._*' '__MACOSX/*')
+mv "$STAGE/package.zip" "$DIST.zip"
+ln -s /Applications "$STAGE/Applications"
+hdiutil create -ov -volname "Agent Max" -srcfolder "$STAGE" -fs HFS+ -format UDZO "$DIST.dmg"
