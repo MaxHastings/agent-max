@@ -121,7 +121,7 @@ fn set_safe_permissions(target:&Path,source:&Path)->Result<()>{
     fs::set_permissions(target,permissions).map_err(|e|e.to_string())
 }
 fn ignored(base:&Path,path:&str)->bool{
-    std::process::Command::new("/usr/bin/git").args(["check-ignore","-q","--",path]).current_dir(base).env("GIT_CONFIG_NOSYSTEM","1").env("GIT_CONFIG_GLOBAL","/dev/null").status().is_ok_and(|s|s.success())
+    std::process::Command::new("/usr/bin/git").args(["check-ignore","-q","--",path]).current_dir(base).env_clear().env("PATH","/usr/bin:/bin:/usr/sbin:/sbin").env("GIT_CONFIG_NOSYSTEM","1").env("GIT_CONFIG_GLOBAL","/dev/null").status().is_ok_and(|s|s.success())
 }
 fn collect_regular(root:&Path,original_root:&Path,dir:&Path,original:&BTreeMap<String,String>,map:&mut BTreeMap<String,String>)->Result<()>{
     for entry in fs::read_dir(dir).map_err(|e|e.to_string())?{
@@ -215,14 +215,14 @@ impl Task {
         if protocol::revision::capture(&root).as_ref()!=Some(&revision){return Err("Workspace changed during shell snapshot".into());}
         // A disposable Git directory supports ordinary scaffolding and ignore
         // rules without exposing actual project history or config to subprocess.
-        let init=std::process::Command::new("/usr/bin/git").args(["init","-q","--template="]).current_dir(&stage).env("GIT_CONFIG_NOSYSTEM","1").env("GIT_CONFIG_GLOBAL","/dev/null").output().map_err(|e|e.to_string())?;
+        let init=std::process::Command::new("/usr/bin/git").args(["init","-q","--template="]).current_dir(&stage).env_clear().env("PATH","/usr/bin:/bin:/usr/sbin:/sbin").env("GIT_CONFIG_NOSYSTEM","1").env("GIT_CONFIG_GLOBAL","/dev/null").output().map_err(|e|e.to_string())?;
         if !init.status.success(){return Err("Cannot initialize disposable workspace".into());}
         let (passed,output)=crate::tools::ToolRegistry::isolated_command(&root,&stage,&scratch.0,command,cancel)?;
         if !passed{return Ok((format!("{output}\nIsolated command failed; no outputs imported."),vec![]));}
         if cancel.load(std::sync::atomic::Ordering::SeqCst){return Err("Command cancelled; no outputs imported".into());}
         // Never run host Git with shell-written settings/hooks or gitdir pointers.
         let git=stage.join(".git");if let Ok(meta)=git.symlink_metadata(){if meta.is_dir(){fs::remove_dir_all(&git)}else{fs::remove_file(&git)}.map_err(|e|e.to_string())?;}
-        let clean_git=std::process::Command::new("/usr/bin/git").args(["init","-q","--template="]).current_dir(&stage).env("GIT_CONFIG_NOSYSTEM","1").env("GIT_CONFIG_GLOBAL","/dev/null").output().map_err(|e|e.to_string())?;if !clean_git.status.success(){return Err("Cannot reset disposable metadata".into());}
+        let clean_git=std::process::Command::new("/usr/bin/git").args(["init","-q","--template="]).current_dir(&stage).env_clear().env("PATH","/usr/bin:/bin:/usr/sbin:/sbin").env("GIT_CONFIG_NOSYSTEM","1").env("GIT_CONFIG_GLOBAL","/dev/null").output().map_err(|e|e.to_string())?;if !clean_git.status.success(){return Err("Cannot reset disposable metadata".into());}
         let mut after=BTreeMap::new();collect_regular(&stage,&root,&stage,&original,&mut after)?;
         // Deleting existing files is deliberately not an automatic shell effect.
         if original.keys().any(|p|!after.contains_key(p)){return Err("Isolated command deleted existing files; no outputs imported".into());}
@@ -446,6 +446,15 @@ mod isolation_tests{
         let cancel=crate::http::CancelFlag::new(std::sync::atomic::AtomicBool::new(false));let mut task=Task::begin(&root.0);
         let cmd=format!("printf changed > '{}'; printf new > good.txt; printf no > bad.txt",outside.0.join("secret").display());
         assert!(task.isolated_exec(&cmd,&cancel,|p|p=="good.txt").is_err());assert!(!root.0.join("good.txt").exists());assert_eq!(fs::read_to_string(outside.0.join("secret")).unwrap(),"unchanged");
+    }
+    #[test]
+    fn dirty_existing_output_and_failed_command_import_nothing(){
+        let _guard=super::super::tests::lock_git_tests();
+        let root=fixture();fs::write(root.0.join("tracked.txt"),"human edit").unwrap();
+        let cancel=crate::http::CancelFlag::new(std::sync::atomic::AtomicBool::new(false));let mut task=Task::begin(&root.0);
+        assert!(task.isolated_exec("printf wrong > tracked.txt; touch innocent.txt",&cancel,|_|true).is_err());
+        assert!(!root.0.join("innocent.txt").exists());assert_eq!(fs::read_to_string(root.0.join("tracked.txt")).unwrap(),"human edit");
+        let (_,paths)=task.isolated_exec("touch failure-output; exit 9",&cancel,|_|true).unwrap();assert!(paths.is_empty());assert!(!root.0.join("failure-output").exists());
     }
     #[test]
     fn exact_manifest_resume_refuses_user_rewrite_and_unknown_dirty(){

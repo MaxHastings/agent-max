@@ -148,7 +148,7 @@ pub fn run_turn(
     if tools.is_desk()&&interactive_desk {specs=protocol::desk::foreground_specs(specs);}
     if scope.is_some(){specs.retain(|spec|spec["function"]["name"]!="exec");}
     if approved { specs.retain(|spec| spec["function"]["name"] != "propose_task"); }
-    if approved{for spec in &mut specs{if spec["function"]["name"]=="exec"{spec["function"]["description"]=json!("Run a local command in a disposable isolated copy of this project's visible files. Successful regular-file outputs inside task scope are imported if the original revision is unchanged. No network, live Git history, private metadata, external writes, deletions, or unowned dirty-file edits. Use read/grep for source and typed edits when possible.");}}}
+    if approved{for spec in &mut specs{if spec["function"]["name"]=="exec"{spec["function"]["description"]=json!("Run a local command in a disposable isolated copy of this project's visible files. Successful regular-file outputs inside task scope are imported if the original revision is unchanged. No network, live Git history, private metadata, external writes, deletions, or unowned dirty-file edits. Generate necessary manifests and lockfiles during the task: the trusted final Verify is a check and must not change Git-visible bytes. Use read/grep for source and typed edits when possible.");}}}
     if let Some(mode)=planning_mode {
         use protocol::planning::Mode;
         if mode!=Mode::Work {specs.retain(|spec|spec["function"]["name"]!="propose_task");}
@@ -501,8 +501,21 @@ pub fn run_turn(
                 run_tool(tools, call, cancel)
             } else {
                 eprintln!("agent-core: tool {} was denied", call.name);
-                ToolOutcome::new(if scope.is_some() {"Denied: standing permission only allows the approved paths and harness-owned Verify Command.".into()} else if direct_guard.is_some(){"Denied: direct Desk tasks can use root-confined typed edits within named files and the harness-owned Verify Command, not model shell jobs or Direction writes.".into()} else {DENIED_OUTPUT.to_string()})
+                ToolOutcome::new(if scope.is_some() {"Denied: standing permission only allows the approved paths and harness-owned Verify Command.".into()} else if direct_guard.is_some(){"Denied: direct Desk tasks can use root-confined typed edits and isolated command outputs within approved paths, not live shell or Direction writes.".into()} else {DENIED_OUTPUT.to_string()})
             };
+
+            // Persist completed typed writes before observing a concurrent Stop;
+            // a cancelled reply must not erase ownership of an actual change.
+            if (call.name == "write" && outcome.output.starts_with("wrote "))
+                || (call.name == "edit" && outcome.output.starts_with("edited "))
+            {
+                if let Some(path) = path.as_deref() {
+                    if let Some(task) = task.as_deref_mut() { task.wrote(path); }
+                    if !changed_files.iter().any(|seen| seen == path) {
+                        changed_files.push(path.to_string());
+                    }
+                }
+            }
 
             check_cancelled(cancel, messages, round_start)?;
 
@@ -520,17 +533,7 @@ pub fn run_turn(
                 "content": outcome.output.clone(),
             }));
 
-            // Track successful writes/edits so the turn can report what it changed.
-            if (call.name == "write" && outcome.output.starts_with("wrote "))
-                || (call.name == "edit" && outcome.output.starts_with("edited "))
-            {
-                if let Some(path) = path.as_deref() {
-                    if let Some(task) = task.as_deref_mut() { task.wrote(path); }
-                    if !changed_files.iter().any(|seen| seen == path) {
-                        changed_files.push(path.to_string());
-                    }
-                }
-            }
+
         }
 
     }
