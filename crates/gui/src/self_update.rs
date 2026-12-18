@@ -208,6 +208,8 @@ pub(super) fn prepare(delegate: &AppDelegate, source: &Path) -> String {
             .map_err(|e| format!("{e} {}", log_path.display()))?;
             run_logged(Path::new("python3"), &["scripts/smoke-first-launch.py"], &path, &mut log, &env_path, &package_dir)
                 .map_err(|e| format!("{e} {}",log_path.display()))?;
+            run_logged(Path::new("python3"), &["scripts/smoke-workspace-create.py"], &path, &mut log, &env_path, &package_dir)
+                .map_err(|e| format!("{e} {}",log_path.display()))?;
             run_logged(
                 Path::new("python3"),
                 &["scripts/smoke-updater-helper.py"],
