@@ -297,7 +297,7 @@
     if (getComputedStyle(find("#btn-attach")).display === "none" || getComputedStyle(find("#btn-terminal")).display === "none") throw new Error("Desk lost attachments or Terminal");
     find("#prompt-input").value = "Recommend beta direction";
     click("#btn-send");
-    await wait("Desk direction proposal", () => find(".desk-proposal .dc-question")?.textContent.includes("Update project direction"));
+    await wait("Desk direction proposal", () => find(".desk-proposal .desk-action-title")?.textContent.includes("Update project direction"));
     await wait("Desk proposal completes", () => find("#btn-cancel").classList.contains("hidden"));
     if (find("#transcript").textContent.includes("Observed Desk workspace status")) throw new Error("Desk leaked context into user transcript");
     click('.desk-proposal [data-action="desk-approve"]');
