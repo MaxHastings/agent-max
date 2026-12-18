@@ -399,8 +399,19 @@ fn accept_linked_task(delegate:&AppDelegate,root:&Path,desk_session:&str,id:&str
     let record=|outcome:String|protocol::action_history::Decision{proposal_id:id.into(),workspace:run.workspace.clone(),session:desk_session.into(),proposal:proposal.clone(),outcome,at:protocol::evidence::now(),notify:true,continuation_of:Some(job_id.into()),editable_paths:vec![],known_no_effect:false};
     if protocol::action_history::record_decision(root,&record("Accepted exact linked task; dispatch not yet confirmed.".into())).is_err(){return "No task started: journal unavailable.".into();}
     let outcome=execute(delegate,proposal.clone(),&target,id,Authority::Foreground{paths:vec![],create_objective:None,bounded_outcome:true,resume:None});
-    let _=protocol::action_history::record_decision(root,&record(outcome.clone()));outcome
+    let mut decision=record(outcome.clone());
+    // A bounded worker cannot start before an objective checkpoint exists.
+    // If the exact basis still holds and strict journals prove neither an
+    // objective nor worker run exists for this ID, retry is safe. Otherwise
+    // leave the reservation consumed, including any unknown crash interval.
+    decision.known_no_effect=basis.current(&target)&&linked_task_never_started(root,id);
+    let _=protocol::action_history::record_decision(root,&decision);outcome
 }
+fn linked_task_never_started(root:&Path,id:&str)->bool{
+    matches!(protocol::action_history::read_objectives(root),Ok(items) if items.iter().all(|o|o.id!=id))
+        &&matches!(protocol::action_history::read_runs(root),Ok(items) if items.iter().all(|r|r.proposal_id!=id))
+}
+
 
 fn stop_workspace(delegate:&AppDelegate,root:&Path,target:&Path)->String{
         let (outcome,identity,requested)=desk_runtime(delegate,target,|runtime|{
@@ -1396,4 +1407,22 @@ fn resume_objectives(delegate:&AppDelegate,root:&Path)->bool{
         if protocol::action_history::record_objective(root,&o).is_ok(){delegate.ivars().desk_control.borrow_mut().outcome_retry=Some(std::time::Instant::now());changed=true;}
     }
     changed
+}
+
+#[test]
+fn linked_task_retry_requires_no_durable_objective_or_worker_run(){
+    let root=std::env::temp_dir().join(format!("desk-link-retry-{}-{}",std::process::id(),protocol::evidence::timestamp()));
+    std::fs::create_dir_all(&root).unwrap();
+    assert!(linked_task_never_started(&root,"candidate"));
+    let run=protocol::action_history::Run{proposal_id:"candidate".into(),workspace:"/fixture".into(),session:"worker".into(),turn:1,action:DispatchAction::Complete,phase:protocol::action_history::RunPhase::Requested,at:1,check:None,commit:None,commit_error:None,workflow_end:None,discovery_basis:None,discovery_mode:None};
+    protocol::action_history::record_run(&root,&run).unwrap();
+    assert!(!linked_task_never_started(&root,"candidate"));
+    assert!(linked_task_never_started(&root,"unstarted"));
+    let basis=protocol::action_history::DiscoveryBasis{revision:protocol::revision::Revision{head:"initial".into(),fingerprint:"exact".into(),branch:None,content_fingerprint:None},direction:protocol::direction::Snapshot{authoritative:None,legacy:None}};
+    let objective=protocol::action_history::Objective{id:"reserved".into(),workspace:"/fixture".into(),goal:"work".into(),bounded_outcome:true,queued_after:None,editable_paths:vec![],basis,stage:protocol::action_history::ObjectiveStage::Paused,step:1,detail:"Uncertain dispatch".into(),previous_turn:None,previous_session:None,verified_milestone:None,seen_work:vec![],stop_requested:false};
+    protocol::action_history::record_objective(&root,&objective).unwrap();
+    assert!(!linked_task_never_started(&root,"reserved"));
+    std::fs::write(root.join("runs.ndjson"),"malformed\n").unwrap();
+    assert!(!linked_task_never_started(&root,"unstarted"));
+    std::fs::remove_dir_all(root).unwrap();
 }

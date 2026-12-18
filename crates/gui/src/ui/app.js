@@ -1263,7 +1263,7 @@
       $("btn-maintain").disabled = state.streaming || state.newThreadPending;
       $("recovery").classList.toggle("hidden", !p.pending || state.streaming || p.auto_active);
       if (p.pending) {
-        $("pending-title").textContent = "Interrupted · " + p.pending.title + " · " + p.pending.stage;
+        $("pending-title").textContent = (p.pending.verified_uncommitted ? "Verified, uncommitted · " : "Interrupted · ") + p.pending.title + " · " + p.pending.stage;
         const recover = (inspect,resume_exact=false) => post({kind:"recover", inspect,resume_exact, session:p.pending.session, workspace:p.workspace_path});
         $("reverify-task").classList.toggle("hidden", !p.pending.can_reverify);
         $("reverify-task").onclick = () => recover(false,true);

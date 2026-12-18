@@ -737,6 +737,7 @@ fn handle_ui_message(delegate: &AppDelegate, msg: &Value) {
             if msg["session"]!=*id || msg["workspace"]!=root.to_string_lossy().as_ref() ||
                 protocol::recovery::Pending::load(root,id).as_ref()!=Some(task){return;}
             if msg["resume_exact"]==true {
+                if !state.auto_commit{state.status=Some("Automatic commits are disabled. The retained edits stay uncommitted.".into());return;}
                 if let (Some(task_id),Some(basis),Some(handle))=(task.task_id.as_deref(),protocol::action_history::DiscoveryBasis::capture(root),state.agent.as_ref()){
                     if task.authority.is_some()&&task.direction.as_ref()==Some(&basis.direction)&&task.ownership.as_ref().is_some_and(|m|m.conflict.is_none()&&!m.owned.is_empty()){let job=format!("local-recovery-{}-{}",std::process::id(),protocol::evidence::timestamp());state.dispatch_pending=handle.resume_verified_task(&job,id,task_id,basis);}
                 }
@@ -804,7 +805,7 @@ fn handle_ui_message(delegate: &AppDelegate, msg: &Value) {
                 state.status = Some("agent-core is not running".to_string());
             }
         }
-        "cancel" => {
+        "cancel" | "pause_auto" => {
             let mut state = ivars.state.borrow_mut();
             let outcome = desk_lifecycle::request_stop(&mut state);
             state.status = Some(outcome);
@@ -812,12 +813,6 @@ fn handle_ui_message(delegate: &AppDelegate, msg: &Value) {
         "build" => { begin_discovery(&mut ivars.state.borrow_mut(), true, None); }
         "maintain" => { begin_discovery(&mut ivars.state.borrow_mut(), false, None); }
         "auto" => { begin_auto(&mut ivars.state.borrow_mut()); }
-        "pause_auto" => {
-            let mut state = ivars.state.borrow_mut();
-            if state.auto.objective.as_ref().is_some_and(|o|o.stage.active()){workflow::stop_objective(&mut state,protocol::action_history::ObjectiveStage::Cancelled,"Paused at your request.");}
-            state.auto.active = false;
-            state.status = Some("Auto paused.".to_string());
-        }
         "new_session" => {
             request_session_navigation(&mut ivars.state.borrow_mut(),SessionNavigation::New);
         }
@@ -1914,7 +1909,7 @@ fn paint(delegate: &AppDelegate) {
             "base_url": state.base_url,
             "model": state.model,
             "has_api_key": state.has_api_key,
-            "pending": state.pending.as_ref().map(|task|json!({"session":state.pending_session,"title":task.title,"stage":task.stage,"can_reverify":task.task_id.is_some()&&task.authority.is_some()&&task.ownership.as_ref().is_some_and(|m|m.conflict.is_none()&&!m.owned.is_empty())})),
+            "pending": state.pending.as_ref().map(|task|json!({"session":state.pending_session,"title":task.title,"stage":task.stage,"verified_uncommitted":task.verified_uncommitted.is_some(),"can_reverify":state.auto_commit&&task.task_id.is_some()&&task.authority.is_some()&&task.ownership.as_ref().is_some_and(|m|m.conflict.is_none()&&!m.owned.is_empty())})),
             "usage": state.usage,
             "auto_commit": state.auto_commit,
             "verify_command": state.verify_command,
