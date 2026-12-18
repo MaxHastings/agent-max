@@ -46,6 +46,16 @@ fn hash_bytes(root: &Path, bytes: &[u8]) -> Option<String> {
 }
 /// Hash Git-visible changed bytes and a content identity independent of commit/index.
 pub fn capture(root: &Path) -> Option<Revision> {
+    capture_paths(root, false)
+}
+/// Used only to confirm an exact host-authorized Direction replacement did not
+/// also change any other Git-visible source or index state.
+pub fn capture_except_direction(root: &Path) -> Option<Revision> {
+    capture_paths(root, true)
+}
+fn capture_paths(root: &Path, omit_direction: bool) -> Option<Revision> {
+    let mut paths = vec!["--", ".", ":(exclude).pi"];
+    if omit_direction { paths.push(":(exclude)PROJECT_DIRECTION.md"); }
     let status = git(
         root,
         &[
@@ -55,10 +65,7 @@ pub fn capture(root: &Path) -> Option<Revision> {
             "--no-renames",
             "-z",
             "-uall",
-            "--",
-            ".",
-            ":(exclude).pi",
-        ],
+        ].into_iter().chain(paths.iter().copied()).collect::<Vec<_>>().as_slice(),
     )?;
     let text = std::str::from_utf8(&status).ok()?;
     let mut head = None;
@@ -67,7 +74,7 @@ pub fn capture(root: &Path) -> Option<Revision> {
     let mut content = std::collections::BTreeMap::new();
     let staged = git(
         root,
-        &["ls-files", "--stage", "-z", "--", ".", ":(exclude).pi"],
+        &["ls-files", "--stage", "-z"].into_iter().chain(paths.iter().copied()).collect::<Vec<_>>(),
     )?;
     for record in std::str::from_utf8(&staged).ok()?.split_terminator('\0') {
         let (meta, path) = record.split_once('\t')?;
@@ -144,6 +151,22 @@ pub fn capture(root: &Path) -> Option<Revision> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn authorized_direction_transition_does_not_cover_other_edits() {
+        let root = std::env::temp_dir().join(format!("desk-revision-direction-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        assert!(git(&root, &["init", "-q"]).is_some());
+        std::fs::write(root.join("source"), "original").unwrap();
+        std::fs::write(root.join(crate::direction::AUTHORITATIVE_FILE), "original direction").unwrap();
+        let before = capture(&root).unwrap();
+        let other = capture_except_direction(&root).unwrap();
+        std::fs::write(root.join(crate::direction::AUTHORITATIVE_FILE), "approved new direction").unwrap();
+        assert_ne!(capture(&root).unwrap(), before);
+        assert_eq!(capture_except_direction(&root).unwrap(), other);
+        std::fs::write(root.join("source"), "intervening edit").unwrap();
+        assert_ne!(capture_except_direction(&root).unwrap(), other);
+        std::fs::remove_dir_all(root).unwrap();
+    }
     #[test]
     fn dirty_same_size_edit_changes_exact_revision() {
         let root = std::env::temp_dir().join(format!("desk-revision-{}", std::process::id()));

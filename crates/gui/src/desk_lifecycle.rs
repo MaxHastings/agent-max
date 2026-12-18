@@ -357,8 +357,10 @@ fn accept_linked_verification(delegate:&AppDelegate,root:&Path,desk_session:&str
     let proposal=Proposal::Direction{workspace:run.workspace.clone(),content:content.clone(),summary:"Human accepted exact proposed trusted check".into(),expected:basis.direction.authoritative.clone(),expected_legacy:basis.direction.legacy.clone()};
     let record=|outcome:String|protocol::action_history::Decision{proposal_id:id.into(),workspace:run.workspace.clone(),session:desk_session.into(),proposal:proposal.clone(),outcome,at:protocol::evidence::now(),notify:true,continuation_of:Some(job_id.into()),editable_paths:objective.editable_paths.clone()};
     if protocol::action_history::record_decision(root,&record("Exact trusted check requested; save not yet confirmed.".into())).is_err(){return "No check saved: action journal unavailable.".into();}
-    let outcome=if protocol::direction::write_snapshot(&target,&basis.direction,&content).is_ok(){
-        if desk_runtime(delegate,&target,|runtime|{runtime.direction=content;workflow::continue_after_saved_check(runtime,objective.clone(),id)}).unwrap_or(false){
+    let unchanged_source=protocol::revision::capture_except_direction(&target);
+    let outcome=if unchanged_source.is_some()&&basis.current(&target)&&protocol::direction::write_snapshot(&target,&basis.direction,&content).is_ok(){
+        let next=protocol::action_history::DiscoveryBasis::capture(&target).filter(|b|b.direction.authoritative.as_deref()==Some(content.as_str())&&protocol::revision::capture_except_direction(&target)==unchanged_source);
+        if next.is_some_and(|next|desk_runtime(delegate,&target,|runtime|{runtime.direction=content;workflow::continue_after_saved_check(runtime,objective.clone(),id,next)}).unwrap_or(false)){
             format!("Saved the exact agreed trusted check. Dispatched Complete project to {}.",target.file_name().unwrap_or_default().to_string_lossy())
         }else{"Saved the exact agreed trusted check; project paused because its worker could not continue.".into()}
     }else{"No check saved: Direction changed.".into()};
