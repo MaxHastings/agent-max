@@ -1668,14 +1668,14 @@ fn decide_desk_proposal(delegate: &AppDelegate, id: &str, approved: bool) -> Opt
         }
     }else{PathBuf::new()};
     let queue=approved&&matches!(proposal,protocol::desk::Proposal::Direction{..})&&(desk_lifecycle::target_busy(delegate,&target)||protocol::recovery::has_unresolved(&target));
-    let receipt=Event::DeskDecision{proposal_id:id.into(),outcome:if queue{protocol::desk::QUEUED_DIRECTION.into()}else if approved{"Approved — result not yet confirmed".into()}else{"Declined".into()}};
+    let receipt=Event::DeskDecision{admitted_workspace:None,proposal_id:id.into(),outcome:if queue{protocol::desk::QUEUED_DIRECTION.into()}else if approved{"Approved — result not yet confirmed".into()}else{"Declined".into()}};
     if let Err(e)=desk_lifecycle::update_desk_receipt(delegate,&root,&session_id,&receipt,&proposal){
         ivars.state.borrow_mut().status=Some(format!("Could not record Desk decision: {e}"));return None;
     }
     if !approved{return Some("Declined.".into());}
     if queue{return Some(protocol::desk::QUEUED_DIRECTION.into());}
     let outcome=desk_lifecycle::execute(delegate,proposal.clone(),&target,id,desk_lifecycle::Authority::Reviewed);
-    let result=Event::DeskDecision{proposal_id:id.into(),outcome:outcome.clone()};
+    let result=Event::DeskDecision{admitted_workspace:None,proposal_id:id.into(),outcome:outcome.clone()};
     if let Err(e)=desk_lifecycle::update_desk_receipt(delegate,&root,&session_id,&result,&proposal){
         ivars.state.borrow_mut().status=Some(format!("Action receipt could not be saved: {e}"));
     }

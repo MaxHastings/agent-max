@@ -126,7 +126,7 @@ impl Transcript {
             Event::DeskProposal { proposal_id, proposal, .. } => self.rows.push(Row::DeskProposal {
                 proposal_id: proposal_id.clone(), proposal: proposal.clone(), outcome: None,
             }),
-            Event::DeskDecision { proposal_id, outcome } => {
+            Event::DeskDecision { proposal_id, outcome,.. } => {
                 let mut completed_queue=false;
                 let mut found=false;
                 for row in &mut self.rows {

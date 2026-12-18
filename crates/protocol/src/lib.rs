@@ -170,7 +170,7 @@ pub enum Event {
     /// A typed, no-op Desk proposal. Only an explicit GUI approval can take effect.
     DeskProposal { turn_id: u64, proposal_id: String, proposal: desk::Proposal },
     /// Durable receipt: recorded before effects, and again with the observed outcome.
-    DeskDecision { proposal_id: String, outcome: String },
+    DeskDecision { proposal_id: String, outcome: String, #[serde(default,skip_serializing_if="Option::is_none")] admitted_workspace:Option<String> },
     DeskEffectRequested {turn_id:u64,proposal_id:String,invocation_id:String,deadline_ms:u64,effect:desk::ForegroundEffect},
     // Old events remain readable for historical receipts; never executed.
     /// A typed interactive action request; the GUI validates and records its effect.

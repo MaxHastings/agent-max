@@ -478,7 +478,7 @@ fn persisted_human_constraints_and_relevant_offer_survive_reopen_for_judgment(){
     let home=TempWorkspace::new("desk-persisted-intent");
     let desk=home.path().join(".pi/desk");std::fs::create_dir_all(&desk).unwrap();std::fs::create_dir(home.path().join("Documents")).unwrap();
     let mut server=MockServer::start(vec![
-        Reply{text:Some(r#"{"intent":"discuss","holds":[{"source_turn":1,"workspace":null}],"lift_for":[],"reply":"Understood, ideas only."}"#),tool_call:None},
+        Reply{text:Some(r#"{"intent":"discuss","holds":[{"source_turn":1,"workspace":null,"scope":"thread"}],"lift_for":[],"reply":"Understood, ideas only."}"#),tool_call:None},
         Reply{text:Some(r#"{"intent":"discuss","holds":[],"lift_for":[],"reply":"A calendar is feasible."}"#),tool_call:None},
         Reply{text:Some(r#"{"intent":"discuss","holds":[],"lift_for":[],"reply":"We can discuss it without starting."}"#),tool_call:None},
     ],false);
@@ -596,7 +596,7 @@ fn durable_thread_hold_requires_exact_current_lift_even_if_later_assessment_omit
     let home=TempWorkspace::new("desk-durable-hold");let desk=home.path().join(".pi/desk");std::fs::create_dir_all(&desk).unwrap();std::fs::create_dir(home.path().join("Documents")).unwrap();
     let action=r#"{"name":"Calendar","direction":"A calendar"}"#;
     let mut server=MockServer::start(vec![
-        Reply{text:Some(r#"{"intent":"discuss","holds":[{"source_turn":1,"workspace":null}],"lift_for":[],"reply":"Okay, ideas only."}"#),tool_call:None},
+        Reply{text:Some(r#"{"intent":"discuss","holds":[{"source_turn":1,"workspace":null,"scope":"thread"}],"lift_for":[],"reply":"Okay, ideas only."}"#),tool_call:None},
         Reply{text:Some(r#"{"intent":"discuss","holds":[],"lift_for":[],"reply":"Possible, no change."}"#),tool_call:None},
         ACT,
         Reply{text:None,tool_call:Some(("create_workspace",action))},
@@ -895,7 +895,7 @@ fn speech_assessment_sees_actual_pending_worker_choice_after_known_no_effect_ret
     let old_events=[
         Event::DeskForegroundUser{turn_id:1,prompt:"Plan the app first.".into()},
         Event::DeskEffectRequested{turn_id:1,proposal_id:"pending".into(),invocation_id:"old".into(),deadline_ms:0,effect:protocol::desk::ForegroundEffect::Proposal{proposal:Box::new(proposal.clone()),editable_paths:vec![],start_objective:None,bounded_outcome:false,continuation:None,observed_active_job:None}},
-        Event::DeskDecision{proposal_id:"pending".into(),outcome:"Dispatched read-only planning.".into()},
+        Event::DeskDecision{proposal_id:"pending".into(),outcome:"Dispatched read-only planning.".into(),admitted_workspace:None},
         Event::TurnCompleted{turn_id:1},
         Event::DeskJobOutcome{proposal_id:"pending".into(),message:"Raw worker prose".into(),model_receipt:"Pending choice job pending: Question 1: Platform? Options: 1: Desktop — native; 2: Web — browser.".into()},
     ];

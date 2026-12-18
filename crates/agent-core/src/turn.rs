@@ -586,7 +586,7 @@ pub fn run_turn(
                     // Stop is an interruption, not permission to write. The
                     // initial current Act and exact-effect judge are required;
                     // a read-only hold need not be lifted merely to stop work.
-                    if !assessment.is_some_and(|a|if call.name=="stop_workspace"{a.intent==protocol::desk::SpeechAct::Act}else{crate::desk_intent::conversation_permits(a,target.as_deref())}){
+                    if !assessment.is_some_and(|a|if call.name=="stop_workspace"{a.intent==protocol::desk::SpeechAct::Act}else{crate::desk_intent::conversation_permits(desk_dialogue,a,target.as_deref())}){
                         semantic_denied=true;
                         public_refusal=Some("No new work started; the required authorization for this exact action was not established.".into());
                         refusal=Some(match assessment.map(|a|a.intent){

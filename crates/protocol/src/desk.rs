@@ -336,9 +336,14 @@ pub struct ChoiceAnswer {pub question:usize,pub option:usize}
 #[derive(Clone,Copy,Debug,Serialize,Deserialize,PartialEq,Eq)]
 #[serde(rename_all="snake_case")]
 pub enum SpeechAct { Act, Inspect, Discuss, Unclear }
+/// Legacy holds remain conservative. Fresh turn-only discussion and
+/// ambiguous project references are not durable thread-wide restrictions.
+#[derive(Clone,Copy,Debug,Default,Serialize,Deserialize,PartialEq,Eq,PartialOrd,Ord)]
+#[serde(rename_all="snake_case")]
+pub enum HoldScope { #[default] Legacy, Thread, Project, Turn }
 #[derive(Clone,Debug,Serialize,Deserialize,PartialEq,Eq,PartialOrd,Ord)]
 #[serde(deny_unknown_fields)]
-pub struct ConversationHold {pub source_turn:u64,pub workspace:Option<String>}
+pub struct ConversationHold {pub source_turn:u64,pub workspace:Option<String>,#[serde(default)] pub scope:HoldScope}
 #[derive(Clone,Debug,Serialize,Deserialize,PartialEq,Eq)]
 #[serde(deny_unknown_fields)]
 pub struct ConversationAssessment {pub intent:SpeechAct,pub holds:Vec<ConversationHold>,pub lift_for:Vec<String>,#[serde(default)] pub evidence_for:Vec<String>,#[serde(default)] pub portfolio_status:bool,#[serde(default)] pub stop_for:Vec<String>,#[serde(default,skip_serializing_if="Option::is_none")] pub reply:Option<String>,#[serde(default,skip_serializing_if="Option::is_none")] pub reaction:Option<String>}
