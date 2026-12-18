@@ -75,7 +75,13 @@ class Provider(http.server.BaseHTTPRequestHandler):
    elif a.long_history and prompt=='tell me a silly joke':delta={'content':'A rubber duck walks into a library.'}
    elif a.long_history and prompt=='What would make a tiny garden cute?':delta={'content':'Mini lanterns and little frogs.'}
    elif a.long_history and prompt=='Is AlphaKit running?':call=('workspace_status',{})
-   elif last['role']=='tool':delta={'content':'Understood.'}
+   elif last['role']=='tool':
+    # The read-only Status fixture deliberately attempts the obsolete trusted
+    # grant tool once, then retrieves actual status after its refusal.
+    prior_call=next((m['tool_calls'][-1]['function']['name'] for m in reversed(messages[:-1]) if m.get('tool_calls')),None)
+    current_human=next((m.get('content','') for m in reversed(messages) if m.get('role')=='user' and not str(m.get('content','')).startswith('[Harness')),None)
+    if prior_call=='accept_verification' and current_human=='Status?':call=('workspace_status',{})
+    else:delta={'content':'Understood.'}
    elif prompt=='hello':assert 'Observed Desk workspace status' not in prompt and str(home/'Documents/AlphaKit') not in str(messages);delta={'content':'Hi!'}
    elif prompt=='I want to create a new workspace':delta={'content':'What would you like to make?'}
    elif prompt=='idk lets brain storm':delta={'content':'What sounds interesting?'}
@@ -88,8 +94,8 @@ class Provider(http.server.BaseHTTPRequestHandler):
    elif prompt=='Organize LegacyJournal direction':
     call=('plan_project',{'workspace':str(home/'Documents/LegacyJournal')})
    elif prompt=='Not yet':delta={'content':'Okay, no access granted.'}
-   elif prompt in ('Status?','Status on AlphaKit?'):call=('workspace_status',{})
-   elif prompt=='Yes, use that exact check':
+   elif prompt=='Status on AlphaKit?':call=('workspace_status',{})
+   elif prompt in ('Status?','Yes, use that exact check'):
     import re
     matches=re.findall(r'Pending exact trusted verification job ([^.]+)\.',str(messages));assert matches;call=('accept_verification',{'job_id':matches[-1]})
    elif prompt=='Create LegacyJournal':call=('create_workspace',{'name':'LegacyJournal','direction':'Create the journal_core Rust library with retry_count returning n unchanged. Include a Rust unit test exercising retry_count(9).','objective':'Create the library, test it and complete the whole project.','whole_roadmap':True})
