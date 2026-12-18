@@ -29,7 +29,7 @@
       const notice=[...document.querySelectorAll('.desk-outcome')].map(e=>e.innerText).find(t=>t.includes(name+': Build.'));
       const choices=[...(notice||'').matchAll(/Options: ([^—]+) — /g)].map(m=>m[1].trim());
       if(choices.length){
-        await send(choices.join(', '));
+        await send(choices.map(label=>label.match(/^Option ([A-Za-z])(?:[:. )]|$)/i)?.[1]||label).join('; '));
         await wait('real choice continuation',()=>text().includes('drafting the roadmap')&&text().includes('Approve project direction')&&!running(name));
         if(!noCards())throw Error('Choice created redundant Desk card');
       }

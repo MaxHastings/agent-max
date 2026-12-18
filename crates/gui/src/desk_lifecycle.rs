@@ -144,14 +144,35 @@ fn stoppable_linked_run(runs: Vec<protocol::action_history::Run>, target: &Path,
 
 /// Answer one actual, unambiguous creative choice from the immediately
 /// preceding Build outcome, without reopening the workspace or asking twice.
+fn option_key(label:&str)->Option<char>{
+    let mut words=label.split_whitespace();
+    if !words.next()?.eq_ignore_ascii_case("option"){return None;}
+    let key=words.next()?.trim_end_matches([':',')','.']);
+    let mut chars=key.chars();
+    let ch=chars.next()?;
+    (chars.next().is_none()&&ch.is_ascii_alphabetic()).then(||ch.to_ascii_uppercase())
+}
+
 fn exact_build_answers(forks:&[decision::DecisionFork],prompt:&str)->Option<Vec<(String,String)>>{
     if forks.is_empty(){return None;}
-    let answers:Vec<_>=if forks.len()==1{vec![prompt]}else{prompt.split([',',';']).collect()};
+    let answers:Vec<_>=if forks.len()==1{vec![prompt]}
+        else if prompt.contains(';'){prompt.split(';').collect()}
+        else if prompt.contains(','){prompt.split(',').collect()}
+        else{prompt.split_whitespace().collect()};
     if answers.len()!=forks.len(){return None;}
-    forks.iter().zip(answers).map(|(fork,answer)|{
+    forks.iter().zip(answers).enumerate().map(|(index,(fork,answer))|{
         let answer=answer.trim().trim_end_matches(['.','!']);
+        let plain=|s:&str|if s.len()==1 {s.chars().next().filter(|c|c.is_ascii_alphabetic()).map(|c|c.to_ascii_uppercase())}
+            else if s.split_whitespace().count()==2{option_key(s)}else{None};
+        let lower=answer.to_ascii_lowercase();
+        let ordinal=["first","second","third","fourth"].get(index).copied().unwrap_or_default();
+        let number=(index+1).to_string();
+        let short=plain(answer).or_else(||{
+            let (key,order)=lower.split_once(" for ")?;
+            (order==ordinal||order==number).then(||plain(key)).flatten()
+        }).or_else(||answer.strip_prefix(&number).and_then(plain));
         let options:Vec<_>=fork.options.iter().filter(|o|o.label.eq_ignore_ascii_case(answer)
-            || o.label.strip_prefix("Option ").is_some_and(|label|label.eq_ignore_ascii_case(answer))).collect();
+            || short.is_some_and(|key|option_key(&o.label)==Some(key))).collect();
         (options.len()==1).then(||(fork.question.clone(),options[0].label.clone()))
     }).collect()
 }
@@ -689,7 +710,8 @@ fn job_message(run:&protocol::action_history::Run,events:&[Event],auto_verified:
     else if !decision::parse_decisions(&findings).is_empty() {
         let forks=decision::parse_decisions(&findings);
         let questions=forks.iter().map(|f|format!("{} Options: {}.",f.question,f.options.iter().map(|o|format!("{} — {}",o.label,short_text(&o.detail,160))).collect::<Vec<_>>().join(" / "))).collect::<Vec<_>>().join(" ");
-        format!("Discovery is waiting for a product decision: {questions} No implementation was performed.")
+        let hint=if forks.len()>1&&forks.iter().all(|f|f.options.iter().all(|o|option_key(&o.label).is_some())){" You can answer with the option letters in order."}else{""};
+        format!("Discovery is waiting for a product decision: {questions}{hint} No implementation was performed.")
     }
     else if matches!(run.action,DispatchAction::Build|DispatchAction::Maintain){format!("Discovery finished without implementation. {}",short_text(&findings,400))}
     else if run.check.as_ref().is_some_and(|c|c.passed==Some(false)){"Verification failed; no verified commit is recorded.".into()}
@@ -974,6 +996,13 @@ fn actual_outcome_separates_discovery_verified_commit_and_blocked_commit(){
     let forks=decision::parse_decisions("Decision: Stack?\n- Option A — GUI\n- Option B — CLI\nRule: Choose.\nDecision: Storage?\n- Option A — Files\n- Option B — SQLite\nRule: Choose.");
     assert_eq!(exact_build_answers(&forks,"A, B"),Some(vec![("Stack?".into(),"Option A".into()),("Storage?".into(),"Option B".into())]));
     assert!(exact_build_answers(&forks,"A").is_none());
+    let forks=decision::parse_decisions("Decision: Stack?\n- Option A: Web (e.g., React) — GUI\n- Option B: CLI — Terminal\nRule: Choose.\nDecision: Storage?\n- Option A: Files — Markdown\n- Option B: SQLite — Database\nRule: Choose.");
+    assert_eq!(exact_build_answers(&forks,"A, B"),Some(vec![("Stack?".into(),"Option A: Web (e.g., React)".into()),("Storage?".into(),"Option B: SQLite".into())]));
+    assert_eq!(exact_build_answers(&forks,"Option A: Web (e.g., React); Option B: SQLite"),exact_build_answers(&forks,"A, B"));
+    assert_eq!(exact_build_answers(&forks,"A for first, B for second"),exact_build_answers(&forks,"A, B"));
+    assert_eq!(exact_build_answers(&forks,"1A 2B"),exact_build_answers(&forks,"A, B"));
+    assert!(exact_build_answers(&forks,"B for second, A for first").is_none());
+    assert!(exact_build_answers(&forks,"Option A but not Web, B").is_none());
     run.action=DispatchAction::Auto;
     run.check=Some(protocol::action_history::Check{command:Some("cargo test".into()),passed:Some(true),revision:None,committed_revision:None});
     run.workflow_end=Some("Commit skipped".into());
