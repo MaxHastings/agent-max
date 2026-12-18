@@ -23,8 +23,7 @@ pub enum Request {
     /// Ask the agent to run one turn against a user prompt.
     StartTurn { prompt: String },
     /// A foreground human Desk message, never a background review.
-    StartDeskTurn { prompt: String, #[serde(default)] active_work:Vec<desk::ActiveWork> },
-    RecordDeskDirect {prompt:String,proposal_id:String,proposal:desk::Proposal,outcome:String},
+    StartDeskTurn { prompt: String, invocation_id:String, #[serde(default)] images:Vec<String>, #[serde(default)] active_work:Vec<desk::ActiveWork> },
     RecordDeskReceipt {prompt:String,message:String},
     /// Ask the agent to run one turn with attached image data URLs (e.g. pasted screenshots).
     StartTurnWithImages { prompt: String, images: Vec<String> },
@@ -42,7 +41,7 @@ pub enum Request {
     RunApprovedTask { title: String, description: String },
     RunScopedTask { title: String, description: String, scope: task_scope::Scope },
     StartDeskDiscovery {proposal_id:String,action:desk::DispatchAction,prompt:String},
-    RunDeskTask {proposal_id:String,action:desk::DispatchAction,title:String,description:String,scope:Option<task_scope::Scope>,#[serde(default)]direct_guard:Option<desk::DirectTaskGuard>},
+    RunDeskTask {proposal_id:String,action:desk::DispatchAction,title:String,description:String,authority:desk::TaskAuthority},
     /// Abandon the in-flight turn: the agent stops streaming and reports it as cancelled.
     Cancel { turn_id: u64 },
     /// Answer one pending tool approval. `call_id` names the tool call the agent
@@ -163,9 +162,12 @@ pub enum Event {
     DeskProposal { turn_id: u64, proposal_id: String, proposal: desk::Proposal },
     /// Durable receipt: recorded before effects, and again with the observed outcome.
     DeskDecision { proposal_id: String, outcome: String },
+    DeskEffectRequested {turn_id:u64,proposal_id:String,invocation_id:String,deadline_ms:u64,effect:desk::ForegroundEffect},
+    // Old events remain readable for historical receipts; never executed.
     /// A typed interactive action request; the GUI validates and records its effect.
-    DeskActionRequested { turn_id: u64, proposal_id: String, proposal: Box<desk::Proposal>, user_request: String, #[serde(default)] semantic:bool, deadline_ms:u64 },
-    DeskStopRequested {turn_id:u64,proposal_id:String,active_work:desk::ActiveWork,user_request:String,deadline_ms:u64},
+    DeskActionRequested { turn_id: u64, proposal_id: String, proposal: Box<desk::Proposal>, #[serde(default)] invocation_id:String, deadline_ms:u64 },
+    DeskStopRequested {turn_id:u64,proposal_id:String,active_work:desk::ActiveWork,#[serde(default)] invocation_id:String,deadline_ms:u64},
+    DeskAnswerRequested {turn_id:u64,proposal_id:String,job_id:String,answers:Vec<desk::ChoiceAnswer>,invocation_id:String,deadline_ms:u64},
     /// Actual human foreground input, distinct from synthetic review prompts.
     DeskForegroundUser {turn_id:u64,prompt:String},
     /// Durable background result delivered to the originating Desk conversation.

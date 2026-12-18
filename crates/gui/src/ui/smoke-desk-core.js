@@ -33,6 +33,7 @@
     await send('I want to create a new workspace');
     await send('idk lets brain storm');
     await send('a local journaling app');
+    if(!window.coreLive)await send('yes');
     if(window.coreLive){
       if(!noCards())throw Error('selected idea generated an approval card');
       const newProject=()=>[...document.querySelectorAll('[data-ws-path]')].find(e=>!['alphakit','betakit','desk'].includes(e.dataset.wsPath.split('/').at(-1).toLowerCase()));
@@ -65,6 +66,8 @@
     await send('GUI');
     await wait('same worker roadmap returned',()=>text().includes('Approve project direction')&&!running('LocalJournal'));
     if(!noCards())throw Error('creative choice caused redundant approval');
+    await send('Save that roadmap');
+    await wait('roadmap saved without new command',()=>text().includes('Roadmap saved. The proposed new Verify command was not authorized'));
     await send('Please start Auto AlphaKit');
     if(running('BetaKit')||!noCards())throw Error('wrong target authorized or approval clutter');
     await send("Please don't start Auto AlphaKit");

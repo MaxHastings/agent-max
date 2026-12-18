@@ -117,7 +117,7 @@ impl Transcript {
             }),
 
             Event::DeskJobOutcome { message,.. } => self.rows.push(Row::DeskOutcome(message.clone())),
-            Event::DeskActionRequested { .. } | Event::DeskStopRequested{..} | Event::DeskForegroundUser{..} => {},
+            Event::DeskEffectRequested{..} | Event::DeskActionRequested { .. } | Event::DeskStopRequested{..} | Event::DeskAnswerRequested{..} | Event::DeskForegroundUser{..} => {},
             Event::DeskProposal { proposal_id, proposal, .. } => self.rows.push(Row::DeskProposal {
                 proposal_id: proposal_id.clone(), proposal: proposal.clone(), outcome: None,
             }),

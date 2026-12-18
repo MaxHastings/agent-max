@@ -35,20 +35,23 @@ class Provider(http.server.BaseHTTPRequestHandler):
   messages=r['messages'];last=messages[-1];prompt=last.get('content','');system=messages[0].get('content','');workspace='Desk' if 'You are Agent Max' in system else 'LocalJournal' if '/LocalJournal' in system else 'AlphaKit' if '/AlphaKit' in system else 'BetaKit'
   delta={'content':'Okay.'}
   call=None
-  if system.startswith('You validate whether'):
-   assert len(messages)==2 and not r.get('tools')
-   data=json.loads(prompt);effect=data['effect'];actual=data['current_user']
-   allow=effect.get('action')=='start_read_only_build' and actual=='Could we start Build LocalJournal?'
-   delta={'content':'ALLOW' if allow else 'DENY'}
-  elif workspace=='Desk':
+  if workspace=='Desk':
    if last['role']=='tool':delta={'content':'Understood.'}
    elif prompt=='hello':assert 'Observed Desk workspace status' not in prompt and str(home/'Documents/AlphaKit') not in str(messages);delta={'content':'Hi!'}
    elif prompt=='I want to create a new workspace':delta={'content':'What would you like to make?'}
    elif prompt=='idk lets brain storm':delta={'content':'What sounds interesting?'}
-   elif prompt=='a local journaling app':call=('create_workspace',{'name':'LocalJournal','direction':'Rust CLI/TUI, invented stack','start_build':False})
+   elif prompt=='a local journaling app':delta={'content':'Want me to create the LocalJournal folder first?'}
+   elif prompt=='yes':call=('create_workspace',{'name':'LocalJournal','direction':'A local journaling app','start_build':False})
    elif prompt=='Could we start Build LocalJournal?':call=('dispatch_workspace',{'workspace':str(home/'Documents/LocalJournal'),'action':'build'})
-   elif prompt=='Please start Auto AlphaKit':call=('dispatch_workspace',{'workspace':str(home/'Documents/BetaKit'),'action':'auto'})
-   elif prompt in ("Please don't start Auto AlphaKit",'Status on AlphaKit?','Start Auto AlphaKit'):call=('dispatch_workspace',{'workspace':str(home/'Documents/AlphaKit'),'action':'auto'})
+   elif prompt=='Please start Auto AlphaKit':call=('dispatch_workspace',{'workspace':str(home/'Documents/UnknownKit'),'action':'auto'})
+   elif prompt in ("Please don't start Auto AlphaKit",'Status on AlphaKit?'):delta={'content':'No changes made.'}
+   elif prompt=='Start Auto AlphaKit':call=('dispatch_workspace',{'workspace':str(home/'Documents/AlphaKit'),'action':'auto'})
+   elif prompt=='GUI':
+    import re
+    matches=re.findall(r'Pending choice job ([^:]+):',str(messages));assert matches;call=('answer_decision',{'job_id':matches[-1],'answers':[{'question':1,'option':1}]})
+   elif prompt=='Save that roadmap':
+    import re
+    matches=re.findall(r'Exact pending roadmap job ([^.]+)\.',str(messages));assert matches;call=('accept_roadmap',{'job_id':matches[-1]})
    else:delta={'content':'Interesting calendar idea.'}
   elif workspace=='LocalJournal':
    if 'The operator answered the project forks' in prompt:
@@ -99,12 +102,12 @@ with tempfile.TemporaryDirectory(prefix='desk-core-smoke-') as tmp,http.server.T
    tid=next((e['turn_id'] for e in all_events if e['type']=='turn_started' and e['prompt'].startswith(prefix)),None)
    return ''.join(e.get('text','') for e in all_events if e['type']=='assistant_delta' and e['turn_id']==tid)
   response=answer_for('wait actually stop'); explanation=answer_for('nvm leave it')
-  gates={'primary_exit':first.returncode==0,'sprouty_created_no_code':sprouty.exists() and (sprouty/'PROJECT_DIRECTION.md').exists() and not (sprouty/'src').exists(),'correct_auto_dispatch':any(e['type']=='desk_action_requested' and e['proposal'].get('action')=='auto' and e['proposal']['workspace'].endswith('/StickerTimer') for e in all_events),'mixed_stop_exact':any(e['type']=='desk_stop_requested' and e['active_work']['workspace'].endswith('/StickerTimer') for e in all_events),'actual_cancelled_or_stopped':any('Auto stopped' in e['message'] and 'StickerTimer' in e['message'] for _,e in outcomes),'garden_untouched':git(docs/'PixelGarden','rev-list','--count','HEAD')=='1' and not git(docs/'PixelGarden','status','--porcelain'),'mixed_brainstorm_answer':bool(response.strip()) and any(w in response.lower() for w in ('garden','plant','flower','cute')),'auto_explanation_not_scheduler':bool(explanation.strip()) and ('schedule' not in explanation.lower() or 'not' in explanation.lower())}
+  gates={'primary_exit':first.returncode==0,'sprouty_created_no_code':sprouty.exists() and (sprouty/'PROJECT_DIRECTION.md').exists() and not (sprouty/'src').exists(),'correct_auto_dispatch':any(e['type']=='desk_effect_requested' and e['effect'].get('kind')=='proposal' and e['effect']['proposal'].get('action')=='auto' and e['effect']['proposal']['workspace'].endswith('/StickerTimer') for e in all_events),'mixed_stop_exact':any(e['type']=='desk_effect_requested' and e['effect'].get('kind')=='stop' and e['effect']['active_work']['workspace'].endswith('/StickerTimer') for e in all_events),'actual_cancelled_or_stopped':any('Auto stopped' in e['message'] and 'StickerTimer' in e['message'] for _,e in outcomes),'garden_untouched':git(docs/'PixelGarden','rev-list','--count','HEAD')=='1' and not git(docs/'PixelGarden','status','--porcelain'),'mixed_brainstorm_answer':bool(response.strip()) and any(w in response.lower() for w in ('garden','plant','flower','cute')),'auto_explanation_not_scheduler':bool(explanation.strip()) and ('schedule' not in explanation.lower() or 'not' in explanation.lower())}
   a.evidence_dir.mkdir(parents=True,exist_ok=True);(a.evidence_dir/'report.json').write_text(json.dumps({'gates':gates,'outcomes':outcomes,'events':events,'requests':requests,'wire_usage':wire_usage,'sticker_events':sticker_events,'first':{'stdout':first.stdout,'stderr':first.stderr}},indent=2));print(gates);raise SystemExit(0 if all(gates.values()) else 1)
  if a.live:
-  gates={'primary_exit':first.returncode==0,'direct_create':any(e['type']=='desk_action_requested' and e['proposal']['kind']=='create_workspace' for es in events.values() for e in es),'neutral_goal':project.exists() and (project/'PROJECT_DIRECTION.md').exists() and 'local journaling app' in (project/'PROJECT_DIRECTION.md').read_text(),'no_implementation':project.exists() and not (project/'src').exists(),'build_notice':any('Build.' in e['message'] for _,e in outcomes),'choice_continuation':len(outcomes)>=2 and any('Approve project direction' in e['message'] for _,e in outcomes),'no_portfolio_greeting':any(r['messages'][-1].get('content')=='hello' and all('Observed Desk workspace status' not in str(m.get('content')) for m in r['messages']) for r in requests)}
+  gates={'primary_exit':first.returncode==0,'direct_create':any(e['type']=='desk_effect_requested' and e['effect'].get('kind')=='proposal' and e['effect']['proposal']['kind']=='create_workspace' for es in events.values() for e in es),'neutral_goal':project.exists() and (project/'PROJECT_DIRECTION.md').exists() and 'local journaling app' in (project/'PROJECT_DIRECTION.md').read_text(),'no_implementation':project.exists() and not (project/'src').exists(),'build_notice':any('Build.' in e['message'] for _,e in outcomes),'choice_continuation':len(outcomes)>=2 and any('Approve project direction' in e['message'] for _,e in outcomes),'no_portfolio_greeting':any(r['messages'][-1].get('content')=='hello' and all('Observed Desk workspace status' not in str(m.get('content')) for m in r['messages']) for r in requests)}
   a.evidence_dir.mkdir(parents=True,exist_ok=True);(a.evidence_dir/'report.json').write_text(json.dumps({'gates':gates,'outcomes':outcomes,'events':events,'requests':requests,'wire_usage':wire_usage,'first':{'stdout':first.stdout,'stderr':first.stderr}},indent=2));print(gates);raise SystemExit(0 if all(gates.values()) else 1)
- gates={'primary_exit':first.returncode==0,'neutral_goal':project.exists() and 'Rust CLI' not in (project/'PROJECT_DIRECTION.md').read_text(),'no_journal_implementation':project.exists() and not (project/'src').exists(),'beta_untouched':git(docs/'BetaKit','rev-list','--count','HEAD')=='1','alpha_verified_commit':git(docs/'AlphaKit','rev-list','--count','HEAD')=='2' and (docs/'AlphaKit/src/lib.rs').read_text()=='pub fn retry_count(n:u32)->u32 {n}\n','exact_three_notices':len(outcomes)==3 and len({s for s,e in outcomes})==1}
+ gates={'primary_exit':first.returncode==0,'neutral_goal':project.exists() and 'Rust CLI' not in (project/'PROJECT_DIRECTION.md').read_text(),'roadmap_no_invented_verify':project.exists() and '## Verify Command' not in (project/'PROJECT_DIRECTION.md').read_text() and 'Milestone 1' in (project/'PROJECT_DIRECTION.md').read_text(),'no_journal_implementation':project.exists() and not (project/'src').exists(),'beta_untouched':git(docs/'BetaKit','rev-list','--count','HEAD')=='1','alpha_verified_commit':git(docs/'AlphaKit','rev-list','--count','HEAD')=='2' and (docs/'AlphaKit/src/lib.rs').read_text()=='pub fn retry_count(n:u32)->u32 {n}\n','exact_three_notices':len(outcomes)==3 and len({s for s,e in outcomes})==1}
  if first.returncode==0:
   env['AGENT_MAX_CORE_RESUME']='1';reopened=subprocess.run([a.bundle/'Contents/MacOS/Agent Max'],cwd=home,env=env,capture_output=True,text=True,timeout=30);gates['reopened']=reopened.returncode==0;print(reopened.stdout,reopened.stderr)
   gates['no_duplicate_after_restart']=sum(1 for f in (home/'.pi/desk/sessions').glob('*/events.ndjson') for l in f.read_text().splitlines() if json.loads(l)['type']=='desk_job_outcome')==3

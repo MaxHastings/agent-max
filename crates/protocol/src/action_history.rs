@@ -20,6 +20,8 @@ pub struct Decision {
     pub at: u64,
     #[serde(default)]
     pub notify: bool,
+    #[serde(default)] pub continuation_of:Option<String>,
+    #[serde(default)] pub editable_paths:Vec<String>,
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Run {
@@ -34,6 +36,17 @@ pub struct Run {
     pub commit: Option<String>,
     #[serde(default)]
     pub workflow_end: Option<String>,
+    #[serde(default)] pub discovery_basis:Option<DiscoveryBasis>,
+}
+/// Exact read-only discovery basis, retained for restart-safe continuation.
+#[derive(Clone,Debug,PartialEq,Eq,Serialize,Deserialize)]
+pub struct DiscoveryBasis{
+    pub revision:Revision,
+    pub direction:crate::direction::Snapshot,
+}
+impl DiscoveryBasis{
+    pub fn capture(root:&Path)->Option<Self>{Some(Self{revision:crate::revision::capture(root)?,direction:crate::direction::snapshot(root).ok()?})}
+    pub fn current(&self,root:&Path)->bool{Self::capture(root).as_ref()==Some(self)}
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Check {
@@ -204,6 +217,7 @@ fn queued_direction_survives_restart_and_stale_document_refuses_overwrite() {
         outcome: crate::desk::QUEUED_DIRECTION.into(),
         at: 1,
         notify:false,
+        continuation_of:None,editable_paths:vec![],
     };
     record_decision(&desk, &decision).unwrap();
     assert_eq!(queued_directions(&desk), vec![decision.clone()]); // a fresh reader sees authorization
@@ -236,10 +250,10 @@ fn history_pages_distinct_actions_and_retrieves_exact_originals_without_mutating
     let snapshot=crate::evidence::Snapshot{head:Some("0123456789abcdef".into()),branch:Some("main".into()),dirty:Some(false),commits:vec!["old commit".into()],tags_at_head:vec![],recent_tags:vec![],diff_stat:None,changed_paths:None,direction:Some(full_direction.clone()),verification:None,revision:None,verification_current:None,pending_recovery:false,coherent:true};
     for i in 0..12 {
         append(&root,"evidence.ndjson",&crate::evidence::Observation{id:i+1,at:i,workspace:workspace_name.clone(),snapshot:snapshot.clone()}).unwrap();
-        let mut d=Decision{proposal_id:format!("p{i}"),workspace:workspace_name.clone(),session:"desk".into(),proposal:Proposal::Direction{workspace:workspace_name.clone(),content:full_direction.clone(),summary:format!("direction {i}"),expected:None,expected_legacy:None},outcome:"approved".into(),at:i,notify:false};
+        let mut d=Decision{proposal_id:format!("p{i}"),workspace:workspace_name.clone(),session:"desk".into(),proposal:Proposal::Direction{workspace:workspace_name.clone(),content:full_direction.clone(),summary:format!("direction {i}"),expected:None,expected_legacy:None},outcome:"approved".into(),at:i,notify:false,continuation_of:None,editable_paths:vec![]};
         record_decision(&root,&d).unwrap();
         d.outcome="Stop requested; waiting for worker".into();record_decision(&root,&d).unwrap();
-        let mut r=Run{proposal_id:format!("p{i}"),workspace:workspace_name.clone(),session:"worker".into(),turn:i,action:DispatchAction::Task,phase:"started".into(),at:i,check:None,commit:None,workflow_end:None};
+        let mut r=Run{proposal_id:format!("p{i}"),workspace:workspace_name.clone(),session:"worker".into(),turn:i,action:DispatchAction::Task,phase:"started".into(),at:i,check:None,commit:None,workflow_end:None,discovery_basis:None};
         record_run(&root,&r).unwrap();r.phase="cancelled".into();record_run(&root,&r).unwrap();
     }
     let before=["evidence.ndjson","decisions.ndjson","runs.ndjson"].map(|name|fs::read(root.join(name)).unwrap());

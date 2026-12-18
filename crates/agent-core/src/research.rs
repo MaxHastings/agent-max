@@ -619,6 +619,14 @@ pub fn source_receipt(output: &str) -> String {
         }
         result["note"] = json!("History inspected this turn. Request the page or exact evidence_id/proposal_id again for current/full records.");
     }
+    // A whole inspection snapshot contains repository-authored free text.
+    // Retain only native structural state/provenance across turns, not raw
+    // direction, commit prose, path lists, branch names or shell commands.
+    if result.get("coherent").is_some() && result.get("commits").is_some(){
+        let v=&result["verification"];
+        let verification=if v.is_object(){json!({"session":v["session"],"turn":v["turn"],"passed":v["passed"],"terminal":v["terminal"],"observed_at":v["observed_at"]})}else{Value::Null};
+        return json!({"head":result["head"],"dirty":result["dirty"],"verification":verification,"verification_current":result["verification_current"],"pending_recovery":result["pending_recovery"],"coherent":result["coherent"],"note":"Workspace inspected in an earlier turn. Re-read for current Git facts and source."}).to_string();
+    }
     if result["latest_worker_report"].is_object() {
         let report = &result["latest_worker_report"];
         result["latest_worker_report"] = json!({"session":report["session"],"turn":report["turn"],"phase":report["phase"],"note":"Historical report inspected this turn; inspect again for full findings."});
@@ -635,7 +643,7 @@ pub fn redact_prior_source_results(messages: &mut [Value]) {
                     for call in calls {
                         if matches!(
                             call["function"]["name"].as_str(),
-                            Some("source_workspace" | "workspace_history" | "inspect_workspace" | "workspace_status")
+                            Some("source_workspace" | "investigate_workspace" | "workspace_history" | "inspect_workspace" | "workspace_status")
                         ) {
                             if let Some(id) = call["id"].as_str() {
                                 ids.insert(id.to_owned());

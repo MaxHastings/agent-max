@@ -43,17 +43,15 @@ impl Agent {
     pub fn record_desk_receipt(&self,prompt:&str,message:String)->bool{
         self.requests.send(Request::RecordDeskReceipt{prompt:prompt.into(),message}).is_ok()
     }
-    pub fn record_desk_direct(&self,prompt:&str,proposal_id:&str,proposal:protocol::desk::Proposal,outcome:String)->bool{
-        self.requests.send(Request::RecordDeskDirect{prompt:prompt.into(),proposal_id:proposal_id.into(),proposal,outcome}).is_ok()
-    }
+
     /// Ask the agent to run one turn against `prompt`.
     pub fn start_turn(&self, prompt: &str) -> bool {
         self.requests.send(Request::StartTurn { prompt: prompt.to_string() }).is_ok()
     }
 
     /// Ask the agent to run one turn with attached image data URLs.
-    pub fn start_desk_turn(&self, prompt: &str,active_work:Vec<protocol::desk::ActiveWork>) -> bool {
-        self.requests.send(Request::StartDeskTurn { prompt: prompt.to_owned(),active_work }).is_ok()
+    pub fn start_desk_turn(&self, prompt: &str,active_work:Vec<protocol::desk::ActiveWork>,invocation_id:String,images:Vec<String>) -> bool {
+        self.requests.send(Request::StartDeskTurn { prompt: prompt.to_owned(),active_work,invocation_id,images }).is_ok()
     }
 
     pub fn start_turn_with_images(&self, prompt: &str, images: Vec<String>) -> bool {
@@ -79,8 +77,8 @@ impl Agent {
     pub fn start_desk_discovery(&self,proposal_id:&str,action:protocol::desk::DispatchAction,prompt:&str)->bool{
         self.requests.send(Request::StartDeskDiscovery{proposal_id:proposal_id.into(),action,prompt:prompt.into()}).is_ok()
     }
-    pub fn run_desk_task(&self,proposal_id:&str,action:protocol::desk::DispatchAction,title:&str,description:&str,scope:Option<protocol::task_scope::Scope>,direct_guard:Option<protocol::desk::DirectTaskGuard>)->bool{
-        self.requests.send(Request::RunDeskTask{proposal_id:proposal_id.into(),action,title:title.into(),description:description.into(),scope,direct_guard}).is_ok()
+    pub fn run_desk_task(&self,proposal_id:&str,action:protocol::desk::DispatchAction,title:&str,description:&str,authority:protocol::desk::TaskAuthority)->bool{
+        self.requests.send(Request::RunDeskTask{proposal_id:proposal_id.into(),action,title:title.into(),description:description.into(),authority}).is_ok()
     }
     /// Close the session the agent is appending to and start a new one: the agent
     /// mints a fresh session directory, drops its conversation history, and reports

@@ -10,6 +10,7 @@ pub(super) struct AutoState {
     pub direction_revision: Option<String>,
     pub standing_scope: Option<protocol::task_scope::Scope>,
     pub desk_id:Option<String>,
+    pub foreground:bool,
     pub running: bool,
     pub progress: bool,
     pub pending_proposal: Option<(u64, String, String)>,
@@ -82,7 +83,21 @@ pub(super) fn advance_auto_loop(state: &mut WorkspaceRuntime) {
                 let scope=state.auto.standing_scope.clone().map(|mut scope|{
                     scope.expected_revision=state.workspace.as_deref().and_then(protocol::revision::capture);scope
                 });
-                handle.run_desk_task(id,protocol::desk::DispatchAction::Auto,&title,&description,scope,None)
+                let direct_guard=if state.auto.foreground {
+                    state.workspace.as_deref().and_then(|root|{
+                        let direction=protocol::direction::read_authoritative(root).ok()?;
+                        protocol::task_scope::verify_command(direction.as_deref()?)?;
+                        let revision=protocol::revision::capture(root)?;
+                        Some(protocol::desk::DirectTaskGuard{workspace:root.to_string_lossy().into(),direction,revision,named_paths:vec![]})
+                    })
+                }else{None};
+                if state.auto.foreground&&direct_guard.is_none(){false}
+                else{
+                    let authority=if let Some(guard)=direct_guard{protocol::desk::TaskAuthority::Foreground{guard}}
+                    else if let Some(scope)=scope{protocol::desk::TaskAuthority::Standing{scope}}
+                    else{protocol::desk::TaskAuthority::Reviewed};
+                    handle.run_desk_task(id,protocol::desk::DispatchAction::Auto,&title,&description,authority)
+                }
             }else{handle.run_approved_task(&title,&description)};
             state.dispatch_pending=queued;
             if !queued{state.auto.active=false;state.status=Some("Auto paused: worker unavailable.".into());}

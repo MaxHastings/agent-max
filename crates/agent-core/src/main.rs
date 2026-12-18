@@ -47,7 +47,7 @@ mod pricing;
 mod tools;
 mod research;
 mod settings;
-mod desk_intent;
+
 mod turn;
 mod terminal;
 mod git;
@@ -115,14 +115,16 @@ fn main() {
     spawn_request_reader(requests, tty, approvals, Arc::clone(&cancellation));
 
     while let Ok(request) = received.recv() {
-        let direct_guard=match &request{Request::RunDeskTask{direct_guard,..}=>direct_guard.clone(),_=>None};
-        let direct_task=matches!(&request,Request::RunDeskTask{proposal_id,..} if proposal_id.starts_with("direct-"));
-        let interactive_desk = matches!(&request, Request::StartDeskTurn { .. });
+        let direct_guard=match &request{Request::RunDeskTask{authority:protocol::desk::TaskAuthority::Foreground{guard},..}=>Some(guard.clone()),_=>None};
+        let direct_task=matches!(&request,Request::RunDeskTask{authority:protocol::desk::TaskAuthority::Foreground{..},..});
+        let invocation_id=match &request { Request::StartDeskTurn{invocation_id,..}=>Some(invocation_id.clone()),_=>None };
+        let interactive_desk=invocation_id.is_some();
         let desk_active_work=match &request{Request::StartDeskTurn{active_work,..}=>active_work.clone(),_=>vec![]};
         let (request,link)=match request{
-            Request::StartDeskTurn { prompt,.. } => (Request::StartTurn { prompt },None),
+            Request::StartDeskTurn { prompt,images,.. } => (Request::StartTurnWithImages { prompt,images },None),
+            Request::StartTurn { prompt } => (Request::StartTurnWithImages { prompt,images:vec![] },None),
             Request::StartDeskDiscovery{proposal_id,action,prompt}=>(Request::StartDiscovery{prompt,fresh_context:true},Some((proposal_id,action))),
-            Request::RunDeskTask{proposal_id,action,title,description,scope,..}=>(if let Some(scope)=scope{Request::RunScopedTask{title,description,scope}}else{Request::RunApprovedTask{title,description}},Some((proposal_id,action))),
+            Request::RunDeskTask{proposal_id,action,title,description,authority}=>(if let protocol::desk::TaskAuthority::Standing{scope}=authority{Request::RunScopedTask{title,description,scope}}else{Request::RunApprovedTask{title,description}},Some((proposal_id,action))),
             other=>(other,None),
         };
         if let Some((proposal_id,action))=link{
@@ -135,17 +137,7 @@ fn main() {
             Request::RecordDeskReceipt{prompt,message}=>{
                 if !std::env::current_dir().ok().is_some_and(|p|protocol::desk::is_desk(&p)){continue;}
                 let turn_id=next_turn_id;next_turn_id+=1;
-                for event in [Event::TurnStarted{turn_id,prompt:prompt.clone()},Event::DeskForegroundUser{turn_id,prompt:prompt.clone()},Event::AssistantDelta{turn_id,text:message.clone()},Event::TurnCompleted{turn_id}]{
-                    if !write_event(&mut stdout,&mut event_log,&event){std::process::exit(1);}
-                }
-                history.push(json!({"role":"user","content":prompt}));history.push(json!({"role":"assistant","content":message}));
-            }
-            Request::RecordDeskDirect{prompt,proposal_id,proposal,outcome}=>{
-                let turn_id=next_turn_id;next_turn_id+=1;
-                if !std::env::current_dir().ok().is_some_and(|p|protocol::desk::is_desk(&p)){continue;}
-                let message=if outcome.starts_with("Dispatched") {format!("{outcome}. You can keep chatting here while it works.")}else{outcome.clone()};
-                for event in [Event::TurnStarted{turn_id,prompt:prompt.clone()},Event::DeskForegroundUser{turn_id,prompt:prompt.clone()},Event::DeskProposal{turn_id,proposal_id:proposal_id.clone(),proposal},
-                    Event::DeskDecision{proposal_id,outcome},Event::AssistantDelta{turn_id,text:message.clone()},Event::TurnCompleted{turn_id}]{
+                for event in [Event::TurnStarted{turn_id,prompt:prompt.clone()},Event::AssistantDelta{turn_id,text:message.clone()},Event::TurnCompleted{turn_id}]{
                     if !write_event(&mut stdout,&mut event_log,&event){std::process::exit(1);}
                 }
                 history.push(json!({"role":"user","content":prompt}));history.push(json!({"role":"assistant","content":message}));
@@ -230,7 +222,7 @@ fn main() {
                     turn::Turn {
                         turn_id, prompt: &prompt, images: &[], messages: &mut fresh_context,
                         byte_budget, limits:&mut limits, client: &client, tools: &tools, cancel: &cancel,
-                        read_only: false, task: Some(&mut task), scope: scope.as_ref(), direct_guard:direct_guard.as_ref(), caller_settings:Some(&settings), interactive_desk,foreground_history:&[],desk_active_work:&desk_active_work,
+                        read_only: false, task: Some(&mut task), scope: scope.as_ref(), direct_guard:direct_guard.as_ref(), caller_settings:Some(&settings), interactive_desk,invocation_id:invocation_id.as_deref(),desk_active_work:&desk_active_work,
                     },
                     &mut |event| {
                         if let Event::VerificationObserved{passed,revision,..}=&event {verified_revision=if *passed{revision.clone()}else{None};}
@@ -588,7 +580,7 @@ fn main() {
                     turn::Turn {
                         turn_id, prompt: &prompt, images: &[], messages: &mut history,
                         byte_budget, limits:active_limits, client: &client, tools: &tools, cancel: &cancel,
-                        read_only: true, task: None, scope: None, direct_guard:None, caller_settings:None, interactive_desk:false,foreground_history:&[],desk_active_work:&[],
+                        read_only: true, task: None, scope: None, direct_guard:None, caller_settings:None, interactive_desk:false,invocation_id:invocation_id.as_deref(),desk_active_work:&[],
                     },
                     &mut |event| {
                         if !write_event(&mut stdout, &mut event_log, &event) {
@@ -614,64 +606,11 @@ fn main() {
                 }
             }
 
-            Request::StartTurnWithImages { prompt, images } => {
-                let turn_id = next_turn_id;
-                next_turn_id += 1;
-
-                let client = match ChatClient::from_settings(&settings) {
-                    Ok(client) => client,
-                    Err(err) => {
-                        eprintln!("agent-core: turn {turn_id} not started: {err}");
-                        if !write_event(
-                            &mut stdout,
-                            &mut event_log,
-                            &Event::TurnFailed { turn_id, error: err.to_string() },
-                        ) {
-                            std::process::exit(1);
-                        }
-                        continue;
-                    }
-                };
-                let tools = ToolRegistry::new();
-                let _active_turn = cancellation.start(turn_id);
-
-                let outcome = turn::run_turn(
-                    turn::Turn {
-                        turn_id, prompt: &prompt, images: &images, messages: &mut history,
-                        byte_budget, limits:&mut limits, client: &client, tools: &tools, cancel: &cancel,
-                        read_only: false, task: None, scope: None, direct_guard:None, caller_settings:Some(&settings), interactive_desk,foreground_history:&[],desk_active_work:&desk_active_work,
-                    },
-                    &mut |event| {
-                        if !write_event(&mut stdout, &mut event_log, &event) {
-                            std::process::exit(1);
-                        }
-                    },
-                    &mut |call_id: &str| -> bool { await_approval(&answers, call_id) },
-                    &mut |id,deadline|await_desk_action(&answers,id,deadline,&cancel),
-                );
-
-                match outcome {
-                    Err(HttpError::Cancelled) => {
-                        if !write_event(&mut stdout, &mut event_log, &Event::TurnCancelled { turn_id }) {
-                            std::process::exit(1);
-                        }
-                    }
-                    Err(err) => {
-                        if !write_event(&mut stdout, &mut event_log, &Event::TurnFailed { turn_id, error: err.to_string() }) {
-                            std::process::exit(1);
-                        }
-                    }
-                    Ok(()) => {}
-                }
-            }
-
-            Request::StartDeskTurn { .. } => unreachable!("normalized foreground Desk turn"),
-            Request::StartTurn { prompt } => {
-                let mut foreground_history=vec![];
+            Request::StartDeskTurn { .. } | Request::StartTurn { .. } => unreachable!("normalized conversation turn"),
+            Request::StartTurnWithImages { prompt,images } => {
                 if interactive_desk && std::env::current_dir().ok().is_some_and(|p|protocol::desk::is_desk(&p)) {
                     if let Some(dir)=sessions_dir(){
                         let lines=read_lines(&dir.join(&event_log.session_id).join("events.ndjson"));
-                        foreground_history=recent_foreground_users(&lines);
                         let receipts=desk_receipts(&lines);
                         history.retain(|m| m["role"]!="assistant" || !m["content"].as_str().is_some_and(|s|s.starts_with("[Harness action receipt ")||s.starts_with("[Harness job outcome ")) || receipts.iter().any(|r|m["content"].as_str()==Some(r)));
                         for receipt in receipts {
@@ -707,9 +646,9 @@ fn main() {
 
                 let outcome = turn::run_turn(
                     turn::Turn {
-                        turn_id, prompt: &prompt, images: &[], messages: &mut history,
+                        turn_id, prompt: &prompt, images: &images, messages: &mut history,
                         byte_budget, limits:&mut limits, client: &client, tools: &tools, cancel: &cancel,
-                        read_only: false, task: None, scope: None, direct_guard:None, caller_settings:Some(&settings), interactive_desk,foreground_history:&foreground_history,desk_active_work:&desk_active_work,
+                        read_only: false, task: None, scope: None, direct_guard:None, caller_settings:Some(&settings), interactive_desk,invocation_id:invocation_id.as_deref(),desk_active_work:&desk_active_work,
                     },
                     &mut |event| {
                         if !write_event(&mut stdout, &mut event_log, &event) {
@@ -1077,7 +1016,7 @@ impl SessionLog {
         match event{
             Event::DeskDispatchLinked{proposal_id,action,turn_id,session_id}=>{
                 let Some(workspace)=std::env::current_dir().ok().map(|p|p.display().to_string())else{return};
-                self.linked=Some(Run{proposal_id:proposal_id.clone(),workspace,session:session_id.clone(),turn:*turn_id,action:*action,phase:"requested".into(),at:protocol::evidence::now(),check:None,commit:None,workflow_end:None});
+                self.linked=Some(Run{proposal_id:proposal_id.clone(),workspace:workspace.clone(),session:session_id.clone(),turn:*turn_id,action:*action,phase:"requested".into(),at:protocol::evidence::now(),check:None,commit:None,workflow_end:None,discovery_basis:matches!(action,protocol::desk::DispatchAction::Build|protocol::desk::DispatchAction::Maintain).then(||protocol::action_history::DiscoveryBasis::capture(std::path::Path::new(&workspace))).flatten()});
                 write=true;
             }
             Event::TurnStarted{turn_id,..}=>if let Some(run)=self.linked.as_mut().filter(|r|r.turn==*turn_id){run.phase="started".into();write=true;},
@@ -1257,18 +1196,12 @@ fn seed_system_prompt(history: &mut Vec<Value>) {
 /// Local GUI outcome rows are deterministic receipts, not user commands.
 /// Only compact worker state is shared; the human-facing raw result never
 /// crosses the provider boundary automatically.
-fn recent_foreground_users(lines:&[String])->Vec<String>{
-    lines.iter().rev().filter_map(|line|serde_json::from_str::<Event>(line).ok())
-        .take_while(|e|!matches!(e,Event::DeskActionRequested{proposal,..} if matches!(proposal.as_ref(),protocol::desk::Proposal::CreateWorkspace{..})))
-        .filter_map(|e|if let Event::DeskForegroundUser{prompt,..}=e{Some(prompt)}else{None}).take(4).collect()
-}
-
 fn desk_receipts(lines:&[String])->Vec<String>{
     let mut direct=std::collections::HashSet::new();
     let mut receipts=Vec::new();
     for line in lines{
         match serde_json::from_str::<Event>(line){
-            Ok(Event::DeskActionRequested{proposal_id,..}|Event::DeskStopRequested{proposal_id,..})=>{direct.insert(proposal_id);},
+            Ok(Event::DeskEffectRequested{proposal_id,..}|Event::DeskActionRequested{proposal_id,..}|Event::DeskStopRequested{proposal_id,..}|Event::DeskAnswerRequested{proposal_id,..})=>{direct.insert(proposal_id);},
             Ok(Event::DeskDecision{proposal_id,outcome}) if direct.contains(&proposal_id)=>{
                 receipts.push(format!("[Harness action receipt {proposal_id}] {outcome}"));
             },
@@ -1345,7 +1278,7 @@ fn rebuild_history(lines: &[String]) -> Vec<Value> {
 
             // A proposal question, a changed-files report, and a per-file diff carry no
             // conversation either: they belong to the window's review, not the chat history.
-            Event::Proposal { .. } | Event::DeskProposal { .. } | Event::DeskDecision { .. } | Event::DeskActionRequested { .. } | Event::DeskStopRequested{..} | Event::DeskForegroundUser{..} | Event::DeskJobOutcome { .. } | Event::FilesChanged { .. } | Event::FileDiff { .. } => {}
+            Event::Proposal { .. } | Event::DeskProposal { .. } | Event::DeskDecision { .. } | Event::DeskEffectRequested{..} | Event::DeskActionRequested { .. } | Event::DeskStopRequested{..} | Event::DeskAnswerRequested{..} | Event::DeskForegroundUser{..} | Event::DeskJobOutcome { .. } | Event::FilesChanged { .. } | Event::FileDiff { .. } => {}
 
             // A session boundary carries no conversation: the log it opens is the one
             // being rebuilt, so replaying it adds nothing.
@@ -1529,16 +1462,4 @@ fn foreground_host_receipt_matches_exact_action_and_cancels(){
     assert!(matches!(await_desk_action(&answers,"next-action",protocol::desk::host_deadline_ms()+1000,&cancel),Err(HttpError::Cancelled)));
     cancel.store(false,std::sync::atomic::Ordering::SeqCst);
     assert!(matches!(await_desk_action(&answers,"expired",protocol::desk::host_deadline_ms(),&cancel),Err(HttpError::Policy(_))));
-}
-
-#[test]
-fn intent_history_only_uses_actual_foreground_events(){
-    let events=[
-        Event::DeskForegroundUser{turn_id:1,prompt:"create a new workspace".into()},
-        Event::TurnStarted{turn_id:2,prompt:"Desk review internal synthetic request".into()},
-        Event::DeskForegroundUser{turn_id:3,prompt:"let's brainstorm".into()},
-        Event::DeskJobOutcome{proposal_id:"job".into(),message:"private worker report".into(),model_receipt:"result".into()},
-    ];
-    let lines=events.iter().map(|e|e.to_line().unwrap()).collect::<Vec<_>>();
-    assert_eq!(recent_foreground_users(&lines),vec!["let's brainstorm","create a new workspace"]);
 }

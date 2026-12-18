@@ -256,7 +256,7 @@ fn direct_task_cannot_run_model_shell_or_edit_outside_named_paths() {
         expected_direction: protocol::direction::read_authoritative(&root).unwrap(),
         expected_revision: protocol::revision::capture(&root),
     };
-    let guard = protocol::desk::DirectTaskGuard::from_proposal(&proposal).unwrap();
+    let guard = protocol::desk::DirectTaskGuard::from_proposal(&proposal,vec!["src/lib.rs".into()]).unwrap();
     assert_eq!(guard.named_paths, vec!["src/lib.rs"]);
     fs::write(root.join("independent-change.rs"), "separate change").unwrap();
     assert!(guard.validate(&root).is_err());
@@ -291,8 +291,7 @@ fn direct_task_cannot_run_model_shell_or_edit_outside_named_paths() {
         action: protocol::desk::DispatchAction::Task,
         title: "Desk task".into(),
         description: "Fix src/lib.rs only.".into(),
-        scope: None,
-        direct_guard: Some(guard),
+        authority:protocol::desk::TaskAuthority::Foreground{guard},
     };
     let (events, code, _) = run_stdin_with_env(
         &root,

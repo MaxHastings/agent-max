@@ -83,6 +83,7 @@ struct WorkspaceRuntime {
     proactive: Option<desk_lifecycle::ProactiveRun>,
     desk_draft: bool,
     pending_desk_action: Option<desk_lifecycle::ForegroundRequest>,
+    foreground_invocation:Option<String>,
     outcome_ready: bool,
     turn_started_at: Option<Instant>,
     turn_durations: HashMap<usize, u64>,
@@ -142,6 +143,7 @@ impl Default for WorkspaceRuntime {
             proactive: None,
             desk_draft: false,
             pending_desk_action: None,
+            foreground_invocation:None,
             outcome_ready:false,
             turn_started_at: None,
             turn_durations: HashMap::new(),
@@ -381,7 +383,8 @@ fn build_window(delegate: &AppDelegate) {
             false,
         )
     };
-    window.setTitle(ns_string!("Agent Max"));
+    let qa_background=std::env::var_os("AGENT_MAX_SMOKE").is_some() && std::env::var_os("AGENT_MAX_QA_BACKGROUND").is_some();
+    window.setTitle(if qa_background{ns_string!("Agent Max Isolated QA")}else{ns_string!("Agent Max")});
     window.setMinSize(NSSize::new(820.0, 560.0));
     window.setDelegate(Some(ProtocolObject::from_ref(delegate)));
 
@@ -409,16 +412,20 @@ fn build_window(delegate: &AppDelegate) {
     }
 
     content.addSubview(&webview);
-    window.makeKeyAndOrderFront(None);
+    if !qa_background{window.makeKeyAndOrderFront(None);}
 
     let _ = ivars.window.set(window);
     let _ = ivars.webview.set(webview);
 
     let app = NSApplication::sharedApplication(mtm);
     setup_main_menu(mtm, &app);
-    app.setActivationPolicy(NSApplicationActivationPolicy::Regular);
-    #[allow(deprecated)]
-    app.activateIgnoringOtherApps(true);
+    if qa_background {
+        app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
+    } else {
+        app.setActivationPolicy(NSApplicationActivationPolicy::Regular);
+        #[allow(deprecated)]
+        app.activateIgnoringOtherApps(true);
+    }
 }
 
 fn setup_main_menu(mtm: MainThreadMarker, app: &NSApplication) {
@@ -748,7 +755,6 @@ fn handle_ui_message(delegate: &AppDelegate, msg: &Value) {
             if prompt.is_empty() {
                 return;
             }
-            if desk_confirmation(delegate,&prompt)||desk_lifecycle::direct_request(delegate,&prompt){paint(delegate);return;}
             let is_desk=ivars.state.borrow().workspace.as_deref().is_some_and(protocol::desk::is_desk);
             let active_work=if is_desk{desk_active_work(delegate)}else{vec![]};
             let prompt=if is_desk{desk_chat_prompt(delegate,&prompt)}else{prompt};
@@ -757,7 +763,7 @@ fn handle_ui_message(delegate: &AppDelegate, msg: &Value) {
             state.dismissed_decision_row = Some(state.transcript.rows().len());
             if let Some(handle) = state.agent.clone() {
                 state.auto.active=false;
-                state.dispatch_pending=if state.workspace.as_deref().is_some_and(protocol::desk::is_desk) {handle.start_desk_turn(&prompt,active_work)} else {handle.start_turn(&prompt)};
+                state.dispatch_pending=if state.workspace.as_deref().is_some_and(protocol::desk::is_desk) {{let id=format!("{}-{}",std::process::id(),protocol::evidence::timestamp());state.foreground_invocation=Some(id.clone());handle.start_desk_turn(&prompt,active_work,id,vec![])}} else {handle.start_turn(&prompt)};
             } else {
                 state.status = Some("agent-core is not running".to_string());
             }
@@ -771,13 +777,17 @@ fn handle_ui_message(delegate: &AppDelegate, msg: &Value) {
             if prompt.is_empty() && images.is_empty() {
                 return;
             }
+            let active_work=desk_active_work(delegate);
             let prompt = desk_chat_prompt(delegate, &prompt);
             let mut state = ivars.state.borrow_mut();
             if state.new_thread_pending || state.streaming_turn.is_some() { return; }
             state.dismissed_decision_row = Some(state.transcript.rows().len());
             if let Some(handle) = state.agent.clone() {
                 state.auto.active=false;
-                state.dispatch_pending=handle.start_turn_with_images(&prompt, images);
+                state.dispatch_pending=if state.workspace.as_deref().is_some_and(protocol::desk::is_desk){
+                    let id=format!("{}-{}",std::process::id(),protocol::evidence::timestamp());state.foreground_invocation=Some(id.clone());
+                    handle.start_desk_turn(&prompt,active_work,id,images)
+                }else{handle.start_turn_with_images(&prompt,images)};
             }
         }
         "cancel" => {
@@ -1269,7 +1279,7 @@ fn apply_update(state: &mut WorkspaceRuntime, update: agent::Update) {
             let reload=matches!(event,Event::Config{..}|Event::SessionStarted{..}|Event::TurnCompleted{..}|Event::TurnFailed{..}|Event::TurnCancelled{..});
             match event {
                 Event::TurnStarted { turn_id, .. } => {
-                    state.pending_desk_action=None;
+                    state.pending_desk_action=None;if !state.dispatch_pending{state.foreground_invocation=None;}
                     state.direction_at_start=state.workspace.as_deref().and_then(|r|protocol::direction::snapshot(r).ok());
                     state.roadmap_at_start = state.workspace.as_ref().and_then(|root| {
                         std::fs::read_to_string(root.join(protocol::direction::AUTHORITATIVE_FILE)).ok()
@@ -1352,7 +1362,7 @@ fn apply_update(state: &mut WorkspaceRuntime, update: agent::Update) {
                     // A fresh worker may acknowledge its initial session after
                     // Desk already queued a Build bootstrap. Preserve only that
                     // in-flight dispatch; genuine session switches clear it.
-                    if !state.dispatch_pending {state.bootstrap = None;}
+                    if !state.dispatch_pending {state.bootstrap = None;state.foreground_invocation=None;}
                     state.usage=None;
                     state.active_session = Some(session_id.clone());
                     if let Some(root)=state.workspace.as_deref().filter(|p|protocol::desk::is_desk(p)){
@@ -1405,14 +1415,9 @@ fn apply_update(state: &mut WorkspaceRuntime, update: agent::Update) {
                         }
                     }
                 }
-                Event::DeskActionRequested { turn_id,proposal_id,proposal,user_request,semantic,deadline_ms } => {
+                Event::DeskEffectRequested { turn_id,proposal_id,effect,invocation_id,deadline_ms } => {
                     if state.workspace.as_deref().is_some_and(protocol::desk::is_desk) {
-                        state.pending_desk_action=Some(desk_lifecycle::ForegroundRequest{turn_id,id:proposal_id,user_request,semantic,deadline_ms,effect:desk_lifecycle::ForegroundEffect::Proposal(proposal)});
-                    }
-                }
-                Event::DeskStopRequested { turn_id,proposal_id,active_work,user_request,deadline_ms }=>{
-                    if state.workspace.as_deref().is_some_and(protocol::desk::is_desk){
-                        state.pending_desk_action=Some(desk_lifecycle::ForegroundRequest{turn_id,id:proposal_id,user_request,semantic:true,deadline_ms,effect:desk_lifecycle::ForegroundEffect::Stop(active_work)});
+                        state.pending_desk_action=Some(desk_lifecycle::ForegroundRequest{turn_id,id:proposal_id,invocation_id,deadline_ms,effect});
                     }
                 }
                 Event::Proposal { turn_id, title, description } => {
@@ -1421,6 +1426,7 @@ fn apply_update(state: &mut WorkspaceRuntime, update: agent::Update) {
                     }
                 }
                 Event::TurnCompleted { .. } => {
+                    state.pending_desk_action=None;state.foreground_invocation=None;
                     state.stop_requested = false;
                     state.streaming_turn = None;
                     state.live_activity = None;
@@ -1434,7 +1440,7 @@ fn apply_update(state: &mut WorkspaceRuntime, update: agent::Update) {
                     advance_auto_loop(state);
                 }
                 Event::TurnFailed { error, .. } => {
-                    state.pending_desk_action=None;
+                    state.pending_desk_action=None;state.foreground_invocation=None;
                     state.stop_requested = false;
                     if let Some(run) = state.proactive.as_mut() { run.failed = true; }
                     state.dispatch_pending = false;
@@ -1446,7 +1452,7 @@ fn apply_update(state: &mut WorkspaceRuntime, update: agent::Update) {
                     }
                 }
                 Event::TurnCancelled { .. } => {
-                    state.pending_desk_action=None;
+                    state.pending_desk_action=None;state.foreground_invocation=None;
                     state.stop_requested = false;
                     state.dispatch_pending = false;
                     state.notice = Some("Cancelled");
@@ -1463,7 +1469,7 @@ fn apply_update(state: &mut WorkspaceRuntime, update: agent::Update) {
             if reload {workflow::load_pending(state);}
         }
         agent::Update::Failed(msg) => {
-            state.pending_desk_action=None;
+            state.pending_desk_action=None;state.foreground_invocation=None;
             state.stop_requested = false;
                     if let Some(run) = state.proactive.as_mut() { run.failed = true; }
             workflow::load_pending(state);
@@ -1475,7 +1481,7 @@ fn apply_update(state: &mut WorkspaceRuntime, update: agent::Update) {
             state.status = Some(msg);
         }
         agent::Update::Exited(status) => {
-            state.pending_desk_action=None;
+            state.pending_desk_action=None;state.foreground_invocation=None;
             state.stop_requested = false;
                     if let Some(run) = state.proactive.as_mut() { run.failed = true; }
             workflow::load_pending(state);
@@ -1564,8 +1570,8 @@ fn begin_discovery_linked(state: &mut WorkspaceRuntime, is_build: bool, focus: O
     if let Some(id)=link{handle.start_desk_discovery(id,if is_build{protocol::desk::DispatchAction::Build}else{protocol::desk::DispatchAction::Maintain},&text)}
     else{handle.start_discovery(&text,true)}
 }
-fn begin_auto(state:&mut WorkspaceRuntime)->bool{begin_auto_linked(state,None,None)}
-fn begin_auto_linked(state: &mut WorkspaceRuntime,link:Option<&str>,scope:Option<protocol::task_scope::Scope>) -> bool {
+fn begin_auto(state:&mut WorkspaceRuntime)->bool{begin_auto_linked(state,None,None,false)}
+fn begin_auto_linked(state: &mut WorkspaceRuntime,link:Option<&str>,scope:Option<protocol::task_scope::Scope>,foreground:bool) -> bool {
     if state.streaming_turn.is_some() || state.dispatch_pending || state.auto.active || state.new_thread_pending || state.pending.is_some() || state.workspace.as_deref().is_some_and(protocol::desk::is_desk) {return false;}
     state.dismissed_decision_row=Some(state.transcript.rows().len());
     let Some(handle)=state.agent.clone() else{return false;};
@@ -1576,7 +1582,7 @@ fn begin_auto_linked(state: &mut WorkspaceRuntime,link:Option<&str>,scope:Option
     let text=auto::prompt(milestone.as_deref());
     let queued=if let Some(id)=link{handle.start_desk_discovery(id,protocol::desk::DispatchAction::Auto,&text)}else{handle.start_discovery(&text,true)};
     if queued {
-        state.auto=AutoState{active:true,step:1,scope:milestone,direction_revision:state.workspace.as_deref().and_then(protocol::direction::read).map(|doc|doc.text),desk_id:link.map(str::to_owned),standing_scope:scope,phase:"Step 1 · Discovering next step…".into(),..Default::default()};
+        state.auto=AutoState{active:true,step:1,scope:milestone,direction_revision:state.workspace.as_deref().and_then(protocol::direction::read).map(|doc|doc.text),desk_id:link.map(str::to_owned),standing_scope:scope,foreground,phase:"Step 1 · Discovering next step…".into(),..Default::default()};
         state.dispatch_pending=true;
     }
     queued
@@ -1597,6 +1603,7 @@ fn compact_linked_run(r:&protocol::action_history::Run, historical:bool)->String
         if historical {"Historical "}else{"Latest "},r.action.label(),r.phase,r.proposal_id,r.session,r.turn,r.at,check,
         r.commit.as_deref().map(short_head).unwrap_or("none"))
 }
+#[cfg(test)]
 fn compact_observation(r:&protocol::evidence::Observation)->String {
     let s=&r.snapshot;
     let check=s.verification.as_ref().map_or_else(||"no recorded check".into(),|v|
@@ -1619,21 +1626,13 @@ fn desk_active_work(delegate:&AppDelegate)->Vec<protocol::desk::ActiveWork>{
 fn desk_chat_prompt(delegate: &AppDelegate, prompt: &str) -> String {
     let active = delegate.ivars().state.borrow();
     let background = delegate.ivars().background.borrow();
-    let Some(state) = active.workspace.as_deref().filter(|p|protocol::desk::is_desk(p)).map(|_|&*active)
+    let Some(_state) = active.workspace.as_deref().filter(|p|protocol::desk::is_desk(p)).map(|_|&*active)
         .or_else(||background.values().find(|r|r.workspace.as_deref().is_some_and(protocol::desk::is_desk))) else {return prompt.to_string();};
 
-    let mut outcomes:HashMap<String,(String,String)> = HashMap::new();
     let mut runs=HashMap::new();
     if let Some(root)=protocol::desk::root(){
-        for record in protocol::action_history::decisions(&root){outcomes.insert(record.workspace,(record.proposal_id,record.outcome));}
         for run in protocol::action_history::runs(&root){runs.insert(run.workspace.clone(),run);}
     }
-    for row in state.transcript.rows().iter().rev() {
-        if let transcript::Row::DeskProposal { proposal_id,proposal, outcome: Some(outcome), .. } = row {
-            outcomes.entry(proposal.workspace().to_string()).or_insert_with(||(proposal_id.clone(),outcome.clone()));
-        }
-    }
-    let evidence = delegate.ivars().evidence.borrow();
     let known=protocol::desk::known_workspaces();
     let statuses: Vec<_> = known.iter().map(|path| {
         let runtime = background.get(path).or_else(|| (active.workspace.as_deref()==Some(path)).then_some(&*active));
@@ -1644,20 +1643,15 @@ fn desk_chat_prompt(delegate: &AppDelegate, prompt: &str) -> String {
             else if r.pending.is_some() || protocol::recovery::has_unresolved(path) { "Needs recovery review" }
             else { r.notice.unwrap_or("Idle") }
         });
-        let milestone = protocol::milestones::read_from(path).and_then(|p| milestone_summary(p.active())).unwrap_or_else(|| "no active milestone".into());
+        let milestone = if protocol::milestones::read_from(path).is_some_and(|p|p.active().is_some()){"CURRENT milestone present"}else{"no active milestone"};
         let running=runtime.is_some_and(|r|r.dispatch_pending||r.streaming_turn.is_some()||r.auto.active);
         let identity=runtime.and_then(|r|r.active_session.as_deref().zip(r.streaming_turn));
         let path = path.display().to_string();
         let run=runs.get(path.as_str());
         let linked_current=run.is_some_and(|r|identity.is_some_and(|(session,turn)|r.session==session&&r.turn==turn));
         let active_identity=identity.filter(|_|!linked_current).map_or_else(String::new,|(session,turn)|format!(" | Current runtime {session}, turn {turn}"));
-        let receipt=outcomes.get(path.as_str()).map_or_else(String::new,|(id,outcome)|{
-            if run.is_some_and(|r|r.proposal_id==*id){format!(" | Latest Desk receipt: {outcome}")}
-            else{format!(" | Latest Desk receipt [{id}]: {outcome}")}
-        });
         let linked=run.map_or_else(String::new,|r|format!(" | {}",compact_linked_run(r,running&&!linked_current)));
-        let observed=evidence.latest.iter().find(|r|r.workspace==path).map_or_else(String::new,|r|format!(" | {}",compact_observation(r)));
-        format!("- {path} | {status} | {milestone}{active_identity}{receipt}{linked}{observed}")
+        format!("- {path} | {status} | {milestone}{active_identity}{linked}")
     }).collect();
     let app_version=running_bundle_version();
     format!("{prompt}{}Agent Max running bundle: {app_version}. {} registered workspace(s). Runtime status is authoritative; receipts and timestamped Git evidence are historical, not live. Use inspect_workspace for current Git facts; workspace_history for exact evidence/proposal records. Local tags do not prove hosted releases.\n{}", protocol::desk::CONTEXT_MARKER,known.len(),if statuses.is_empty() { "No known workspaces.".into() } else { statuses.join("\n") })
@@ -1667,24 +1661,6 @@ fn running_bundle_version()->&'static str{
     static VERSION:std::sync::OnceLock<String>=std::sync::OnceLock::new();
     VERSION.get_or_init(||{let Some(plist)=std::env::current_exe().ok().and_then(|p|p.parent()?.parent().map(|p|p.join("Info.plist"))).filter(|p|p.is_file())else{return "unbundled development build".into();};
         std::process::Command::new("/usr/libexec/PlistBuddy").args(["-c","Print CFBundleShortVersionString"]).arg(plist).output().ok().filter(|o|o.status.success()).map(|o|String::from_utf8_lossy(&o.stdout).trim().to_owned()).unwrap_or_else(||"version unavailable".into())}).as_str()
-}
-
-/// Plain confirmations bind only to the one unresolved proposal in the most
-/// recent turn. Ambiguous or stale affirmatives never grant model permissions.
-fn desk_confirmation(delegate:&AppDelegate,prompt:&str)->bool{
-    let ok=matches!(prompt.trim().trim_end_matches(['.','!']).to_ascii_lowercase().as_str(),"yes"|"go ahead"|"do it"|"approved"|"approve"|"sounds good"|"yes please"|"please do");
-    if !ok{return false;}
-    let ivars=delegate.ivars(); let state=ivars.state.borrow();
-    if !state.workspace.as_deref().is_some_and(protocol::desk::is_desk)||state.streaming_turn.is_some()||state.dispatch_pending||state.new_thread_pending{return false;}
-    let Some(agent)=state.agent.clone() else{return false;};
-    let rows=state.transcript.rows();
-    let pending:Vec<_>=rows.iter().enumerate().filter_map(|(i,row)|match row{transcript::Row::DeskProposal{proposal_id,outcome:None,..}=>Some((i,proposal_id.clone())),_=>None}).collect();
-    if pending.is_empty(){return false;}
-    let last_prompt=rows.iter().rposition(|row|matches!(row,transcript::Row::Prompt(_)));
-    let id=if pending.len()==1&&last_prompt.is_some_and(|i|pending[0].0>i){Some(pending[0].1.clone())}else{None};
-    drop(state);
-    let message=if let Some(id)=id{decide_desk_proposal(delegate,&id,true).unwrap_or_else(||"I couldn't safely confirm that action. Review the proposal and try again.".into())}else{"Which pending proposal do you want to approve? Select the exact action; I haven't started anything.".into()};
-    ivars.state.borrow_mut().dispatch_pending=agent.record_desk_receipt(prompt,message);true
 }
 
 fn decide_desk_proposal(delegate: &AppDelegate, id: &str, approved: bool) -> Option<String> {
@@ -1712,7 +1688,7 @@ fn decide_desk_proposal(delegate: &AppDelegate, id: &str, approved: bool) -> Opt
     }
     if !approved{return Some("Declined.".into());}
     if queue{return Some(protocol::desk::QUEUED_DIRECTION.into());}
-    let outcome=desk_lifecycle::execute(delegate,proposal.clone(),&target,id,None);
+    let outcome=desk_lifecycle::execute(delegate,proposal.clone(),&target,id,desk_lifecycle::Authority::Reviewed);
     let result=Event::DeskDecision{proposal_id:id.into(),outcome:outcome.clone()};
     if let Err(e)=desk_lifecycle::update_desk_receipt(delegate,&root,&session_id,&result,&proposal){
         ivars.state.borrow_mut().status=Some(format!("Action receipt could not be saved: {e}"));
@@ -2173,7 +2149,7 @@ Exit criteria: Build stays focused on the active milestone.
     fn compact_desk_facts_keep_terminal_and_evidence_provenance() {
         use protocol::{action_history::{Run,Check},desk::DispatchAction,evidence::{Observation,Snapshot,Verification},revision::Revision};
         let revision=Revision{head:"0123456789abcdef".into(),branch:Some("main".into()),fingerprint:"EXACT_FINGERPRINT".into(),content_fingerprint:Some("EXACT_CONTENT".into())};
-        let mut run=Run{proposal_id:"p1".into(),workspace:"fixture".into(),session:"worker".into(),turn:2,action:DispatchAction::Task,phase:"finished".into(),at:17,check:Some(Check{command:Some("cargo test".into()),passed:Some(true),revision:Some(revision.clone()),committed_revision:Some(revision.clone())}),commit:Some(revision.head.clone()),workflow_end:None};
+        let mut run=Run{proposal_id:"p1".into(),workspace:"fixture".into(),session:"worker".into(),turn:2,action:DispatchAction::Task,phase:"finished".into(),at:17,check:Some(Check{command:Some("cargo test".into()),passed:Some(true),revision:Some(revision.clone()),committed_revision:Some(revision.clone())}),commit:Some(revision.head.clone()),workflow_end:None,discovery_basis:None};
         let finished=compact_linked_run(&run,true);
         assert!(finished.contains("Historical linked Task finished")&&finished.contains("check passed")&&finished.contains("verified commit 0123456789ab")&&finished.contains("proposal p1, session worker, turn 2"));
         assert!(!finished.contains("EXACT_")&&!finished.contains("0123456789abcdef"));
