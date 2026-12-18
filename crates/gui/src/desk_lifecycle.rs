@@ -570,7 +570,7 @@ pub(super) fn execute(
                         })
                     }),
                     DispatchAction::Auto => begin_auto_linked(runtime, Some(id), scope,foreground),
-                    DispatchAction::Complete => if let Authority::Foreground{paths,bounded_outcome,..}=&authority {prompt.as_deref().is_some_and(|p|workflow::begin_objective(runtime,id,p,paths.clone(),*bounded_outcome))}else{false},
+                    DispatchAction::Complete => if let Authority::Foreground{paths,bounded_outcome,..}=&authority {prompt.as_deref().is_some_and(|p|workflow::begin_objective(runtime,id,p,paths.clone(),*bounded_outcome,expected_direction.as_deref(),expected_revision.as_ref()))}else{false},
                     DispatchAction::Verify=>protocol::action_history::DiscoveryBasis::capture(target).filter(|b|b.direction.authoritative==expected_direction&&Some(&b.revision)==expected_revision.as_ref()).is_some_and(|basis|runtime.agent.as_ref().is_some_and(|h|h.run_verification(id,basis,false))),
                 };
                 if queued {

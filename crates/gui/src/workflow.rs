@@ -190,6 +190,7 @@ fn plan_objective(state:&mut WorkspaceRuntime,previous:Option<&protocol::action_
     let Some(o)=state.auto.objective.as_ref() else{return false};
     let root=Path::new(&o.workspace);
     let Some(basis)=DiscoveryBasis::capture(root)else{return false;};
+    if previous.is_none() && basis!=o.basis{return false;}
     let Some(handle)=state.agent.as_ref()else{return false;};
     let direction=basis.direction.authoritative.as_deref().or(basis.direction.legacy.as_deref()).unwrap_or("");
     let verification_plan=||{(protocol::planning::Mode::Verification,format!("Plan the local verification check for the agreed project. Inspect Direction and actual source read-only. Return propose_verification with one exact command and a plain purpose matching the agreed criteria. The harness already creates the exact disposable source snapshot, starts the command with its working directory at the copied project root, and discards outputs. Specify only the ordinary check command from that working directory; do not copy the live project or create your own snapshot. The check has no external writes or network. Declare each temporary output path and whether file or directory. If broader account access is genuinely required, set requires_trusted=true so the human can decide; if a product choice is unresolved, use ask_choices. Do not implement anything yet.\nDirection:\n{direction}"))};
@@ -224,10 +225,25 @@ fn plan_objective(state:&mut WorkspaceRuntime,previous:Option<&protocol::action_
     let queued=handle.start_linked_planning(&o.id,protocol::desk::DispatchAction::Complete,&prompt,mode);
     state.dispatch_pending=queued;queued
 }
-pub(super) fn begin_objective(state:&mut WorkspaceRuntime,id:&str,goal:&str,editable_paths:Vec<String>,bounded_outcome:bool)->bool{
+fn pinned_initial_basis(root:&Path,expected_direction:Option<&str>,expected_revision:Option<&protocol::revision::Revision>)->Option<DiscoveryBasis>{
+    DiscoveryBasis::capture(root).filter(|basis|basis.direction.authoritative.as_deref()==expected_direction&&Some(&basis.revision)==expected_revision)
+}
+#[test]
+fn initial_outcome_does_not_rebase_accepted_revision(){
+    let root=std::env::temp_dir().join(format!("objective-basis-{}-{}",std::process::id(),protocol::evidence::timestamp()));
+    std::fs::create_dir(&root).unwrap();
+    assert!(std::process::Command::new("git").args(["init","-q"]).current_dir(&root).status().unwrap().success());
+    std::fs::write(root.join("source.txt"),"original").unwrap();
+    let before=DiscoveryBasis::capture(&root).unwrap();
+    assert!(pinned_initial_basis(&root,before.direction.authoritative.as_deref(),Some(&before.revision)).is_some());
+    std::fs::write(root.join("source.txt"),"external edit").unwrap();
+    assert!(pinned_initial_basis(&root,before.direction.authoritative.as_deref(),Some(&before.revision)).is_none());
+    std::fs::remove_dir_all(root).unwrap();
+}
+pub(super) fn begin_objective(state:&mut WorkspaceRuntime,id:&str,goal:&str,editable_paths:Vec<String>,bounded_outcome:bool,expected_direction:Option<&str>,expected_revision:Option<&protocol::revision::Revision>)->bool{
     let Some(root)=state.workspace.as_ref()else{return false};
     if protocol::desk::root().is_none_or(|desk|protocol::action_history::read_objectives(&desk).map_or(true,|items|items.iter().any(|o|o.stage.active()&&Path::new(&o.workspace)==root)))||protocol::recovery::has_unresolved(root)||(!editable_paths.is_empty()&&protocol::task_scope::validate_paths(root,&editable_paths).is_err()){return false;}
-    let Some(basis)=DiscoveryBasis::capture(root)else{return false};
+    let Some(basis)=pinned_initial_basis(root,expected_direction,expected_revision)else{return false};
     state.auto=AutoState{active:true,step:1,foreground:true,desk_id:Some(id.into()),objective:Some(Objective{id:id.into(),workspace:root.to_string_lossy().into_owned(),goal:goal.into(),bounded_outcome,queued_after:None,editable_paths,basis,stage:ObjectiveStage::Planning,step:1,detail:"Starting project objective".into(),previous_turn:None,previous_session:None,verified_milestone:None,seen_work:vec![]}),..Default::default()};
     if !plan_objective(state,None){stop_objective(state,ObjectiveStage::Paused,"Worker or journal unavailable.");return false;}
     true
