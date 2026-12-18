@@ -164,9 +164,9 @@ impl Isolated{
 /// A Verify is a check on exact source inputs, never a file-import operation.
 /// New artifacts are discarded; if the command rewrites any source input its
 /// exit status is not evidence that the original snapshot passed.
-pub fn verify_snapshot(root:&Path,command:&str,cancel:&crate::http::CancelFlag)->Result<(bool,String,bool)>{
+pub fn verify_snapshot(root:&Path,command:&str,cancel:&crate::http::CancelFlag,sandboxed:bool)->Result<(bool,String,bool)>{
     let isolated=Isolated::new(root)?;
-    let (passed,mut output)=crate::tools::ToolRegistry::isolated_verify(root,&isolated.stage,command,cancel)?;
+    let (passed,mut output)=if sandboxed{isolated.run(root,command,cancel)?}else{crate::tools::ToolRegistry::isolated_verify(root,&isolated.stage,command,cancel)?};
     if cancel.load(std::sync::atomic::Ordering::SeqCst){return Err("Verification cancelled".into());}
     isolated.reset_git()?;
     let changed=isolated.inputs.iter().find(|(path,digest)|regular_hash(&isolated.stage,path).as_ref()!=Ok(*digest)).map(|(path,_)|path.clone());
@@ -260,7 +260,7 @@ impl Task {
         let mut imported=Vec::new();
         for (path,digest) in outputs{
             if cancel.load(std::sync::atomic::Ordering::SeqCst){return Err("Cancelled during import; recorded outputs preserved for recovery".into());}
-            if regular_hash(&stage,&path)?!=digest{return Err(format!("Isolated output changed: {path}"));}
+            if regular_hash(stage,&path)?!=digest{return Err(format!("Isolated output changed: {path}"));}
             self.before_write(&path);
             if self.conflict.is_some(){return Err("Ownership changed before import; recorded outputs preserved".into());}
             self.checkpoint_stage("Importing isolated command output")?;
@@ -482,9 +482,9 @@ mod isolation_tests{
         for(path,content)in [("Cargo.toml","[package]\nname = \"snapshot_fixture\"\nversion = \"0.1.0\"\nedition = \"2021\"\n"),("src/lib.rs","#[test] fn checks() { assert_eq!(2+2,4); }\n")]{task.before_write(path);let target=root.0.join(path);fs::create_dir_all(target.parent().unwrap()).unwrap();fs::write(target,content).unwrap();task.wrote(path);}
         let (_output,paths)=task.isolated_exec("cargo generate-lockfile --offline; mkdir -p target/debug; touch target/debug/arbitrary",&["Cargo.lock".into()],&cancel,|_|true).unwrap();
         assert_eq!(paths,vec!["Cargo.lock"]);assert!(!root.0.join("target").exists());assert!(!root.0.join(".gitignore").exists());
-        let (passed,output,stable)=verify_snapshot(&root.0,"cargo test --offline",&cancel).unwrap();assert!(passed&&stable,"{output}");assert!(!root.0.join("target").exists());
-        let (passed,_,stable)=verify_snapshot(&root.0,"printf never > src/lib.rs",&cancel).unwrap();assert!(!passed&&!stable);assert!(fs::read_to_string(root.0.join("src/lib.rs")).unwrap().contains("assert_eq"));
-        let (passed,_,stable)=verify_snapshot(&root.0,"exit 3",&cancel).unwrap();assert!(!passed&&stable);
+        let (passed,output,stable)=verify_snapshot(&root.0,"cargo test --offline",&cancel,false).unwrap();assert!(passed&&stable,"{output}");assert!(!root.0.join("target").exists());
+        let (passed,_,stable)=verify_snapshot(&root.0,"printf never > src/lib.rs",&cancel,false).unwrap();assert!(!passed&&!stable);assert!(fs::read_to_string(root.0.join("src/lib.rs")).unwrap().contains("assert_eq"));
+        let (passed,_,stable)=verify_snapshot(&root.0,"exit 3",&cancel,false).unwrap();assert!(!passed&&stable);
         assert!(task.commit("Scaffold").unwrap().is_some());assert_eq!(git_text(&root.0,&["show","--format=","--name-only","HEAD"]).unwrap(),"Cargo.lock\nCargo.toml\nsrc/lib.rs");assert_eq!(fs::read_to_string(root.0.join("human.txt")).unwrap(),"untouched");
     }
     #[test]
@@ -492,6 +492,13 @@ mod isolation_tests{
         let _guard=super::super::tests::lock_git_tests();let root=fixture();let outside=Scratch::new().unwrap();fs::write(outside.0.join("secret"),"keep").unwrap();let cancel=crate::http::CancelFlag::new(std::sync::atomic::AtomicBool::new(false));let mut task=Task::begin(&root.0);
         let cmd=format!("printf denied > '{}'; touch discarded.txt",outside.0.join("secret").display());let (output,paths)=task.isolated_exec(&cmd,&[],&cancel,|_|true).unwrap();assert!(paths.is_empty()&&output.contains("All other outputs discarded"));assert!(!root.0.join("discarded.txt").exists());assert_eq!(fs::read_to_string(outside.0.join("secret")).unwrap(),"keep");
         assert!(task.isolated_exec("mkdir output",&["output".into()],&cancel,|_|true).is_err());assert!(!root.0.join("output").exists());
+    }
+    #[test]
+    fn proposed_sandboxed_verify_cannot_touch_external_or_live_source(){
+        let _guard=super::super::tests::lock_git_tests();let root=fixture();let outside=Scratch::new().unwrap();fs::write(outside.0.join("private"),"unchanged").unwrap();let cancel=crate::http::CancelFlag::new(std::sync::atomic::AtomicBool::new(false));
+        let command=format!("printf denied > '{}'; printf denied > '{}'; touch generated",outside.0.join("private").display(),root.0.join("tracked.txt").display());
+        let (passed,_,stable)=verify_snapshot(&root.0,&command,&cancel,true).unwrap();assert!(passed&&stable);assert_eq!(fs::read_to_string(outside.0.join("private")).unwrap(),"unchanged");assert_eq!(fs::read_to_string(root.0.join("tracked.txt")).unwrap(),"original");assert!(!root.0.join("generated").exists());
+        let (passed,_,stable)=verify_snapshot(&root.0,"printf wrong > tracked.txt",&cancel,true).unwrap();assert!(!passed&&!stable);assert_eq!(fs::read_to_string(root.0.join("tracked.txt")).unwrap(),"original");
     }
     #[test]
     fn exact_manifest_resume_refuses_user_rewrite_and_unknown_dirty(){

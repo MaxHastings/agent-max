@@ -56,13 +56,15 @@ pub struct Turn<'a> {
 
 /// The single executor for saved verification, shared by task close-out and
 /// a host-only verification turn. No model can choose or substitute its command.
-pub fn run_saved_check(turn_id:u64,attempt:usize,command:&str,tools:&ToolRegistry,cancel:&CancelFlag,emit:&mut dyn FnMut(Event),valid:impl Fn()->bool)->Result<(bool,String,Option<protocol::revision::Revision>),HttpError>{
+pub struct SavedCheck<'a>{pub command:&'a str,pub sandboxed:bool}
+pub fn run_saved_check(turn_id:u64,attempt:usize,check:SavedCheck<'_>,tools:&ToolRegistry,cancel:&CancelFlag,emit:&mut dyn FnMut(Event),valid:impl Fn()->bool)->Result<(bool,String,Option<protocol::revision::Revision>),HttpError>{
+    let SavedCheck{command,sandboxed}=check;
     if cancel.load(Ordering::SeqCst){return Err(HttpError::Cancelled);}
     if !valid(){return Err(HttpError::Policy("Saved verification authority changed.".into()));}
     let call_id=format!("verify-{turn_id}-{attempt}");
     emit(Event::ToolCall{turn_id,call_id:call_id.clone(),name:"verify".into(),input:command.into()});
     let before=protocol::revision::capture(tools.root());
-    let (passed,output,snapshot_stable)=crate::git::task::verify_snapshot(tools.root(),command,cancel).unwrap_or_else(|err|(false,format!("Cannot verify exact source snapshot: {err}"),false));
+    let (passed,output,snapshot_stable)=crate::git::task::verify_snapshot(tools.root(),command,cancel,sandboxed).unwrap_or_else(|err|(false,format!("Cannot verify exact source snapshot: {err}"),false));
     emit(Event::ToolResult{turn_id,call_id,name:"verify".into(),output:output.clone()});
     if cancel.load(Ordering::SeqCst){return Err(HttpError::Cancelled);}
     let stable=snapshot_stable&&before.is_some()&&before==protocol::revision::capture(tools.root())&&valid();
@@ -225,7 +227,7 @@ pub fn run_turn(
             if let Some(command) = &verify {
                 attempt += 1;
                 if let Some(task)=task.as_deref_mut(){task.checkpoint_stage("Started verify. Check its result.").map_err(HttpError::Policy)?;}
-                let (passed,output,_)=run_saved_check(turn_id,attempt,command,tools,cancel,emit,||scope.is_none_or(|scope|scope.validate_authorization(tools.root()).is_ok()))?;
+                let (passed,output,_)=run_saved_check(turn_id,attempt,SavedCheck{command,sandboxed:false},tools,cancel,emit,||scope.is_none_or(|scope|scope.validate_authorization(tools.root()).is_ok()))?;
                 if !passed {
                     let snapshot:Vec<_>=originals.keys().map(|p:&String| (p.clone(),digest(p))).collect();
                     if !failed_at.insert((output.clone(),snapshot)) {
