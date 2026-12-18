@@ -348,7 +348,7 @@ pub struct ConversationAssessment {pub intent:SpeechAct,pub holds:Vec<Conversati
 #[derive(Clone,Debug,Serialize,Deserialize,PartialEq,Eq)]
 #[serde(tag="kind",rename_all="snake_case")]
 pub enum ForegroundEffect {
-    Proposal { proposal: Box<Proposal>, #[serde(default)] editable_paths:Vec<String>, #[serde(default)] start_objective:Option<String>, #[serde(default)] bounded_outcome:bool, #[serde(default)] continuation:Option<Box<crate::recovery::ForegroundContinuation>> },
+    Proposal { proposal: Box<Proposal>, #[serde(default)] editable_paths:Vec<String>, #[serde(default)] start_objective:Option<String>, #[serde(default)] bounded_outcome:bool, #[serde(default)] continuation:Option<Box<crate::recovery::ForegroundContinuation>>, #[serde(default)] observed_active_job:Option<String> },
     Stop { active_work: ActiveWork },
     Answer { job_id:String, answers:Vec<ChoiceAnswer> },
     Roadmap {job_id:String},

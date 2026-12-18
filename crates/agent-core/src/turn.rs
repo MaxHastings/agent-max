@@ -443,6 +443,9 @@ pub fn run_turn(
                 let continuation=if call.name=="work_on_project"{
                     proposal.as_ref().and_then(|p|p.as_ref().ok()).and_then(|p|protocol::desk::root().and_then(|desk|protocol::recovery::foreground_continuation(&desk,std::path::Path::new(p.workspace()))))
                 }else{None};
+                let observed_active_job=if call.name=="work_on_project"{
+                    proposal.as_ref().and_then(|p|p.as_ref().ok()).and_then(|p|desk_active_work.iter().find(|w|w.workspace==p.workspace())).and_then(|w|w.auto_id.clone())
+                }else{None};
                 let mut refusal:Option<String>=None;
                 if eligible&&valid_candidate&&call.name=="plan_project"&&untrusted_read {
                     // A read-only discovery has no mutation authority or hold
@@ -496,6 +499,7 @@ pub fn run_turn(
                         };
                         let mut action=Value::Object(keys.iter().filter_map(|key|args.get(*key).map(|value|((*key).to_owned(),value.clone()))).collect());
                         if let Some(candidate)=&continuation{action["retained_interrupted_work"]=json!(candidate);}
+                        if let Some(job)=&observed_active_job{action["observed_active_job"]=json!(job);}
                         let target_key=action[keys[0]].to_string();
                         let prior=semantic_revision.take();
                         let revised=prior.is_some();
@@ -568,7 +572,7 @@ pub fn run_turn(
                             let effect=if call.name=="append_milestone" {
                                 let protocol::desk::Proposal::Direction{workspace,expected,expected_legacy,..}=proposal else{unreachable!()};
                                 protocol::desk::ForegroundEffect::AppendMilestone{workspace,title:args["title"].as_str().unwrap_or_default().into(),exit_criteria:args["exit_criteria"].as_str().unwrap_or_default().into(),expected:protocol::direction::Snapshot{authoritative:expected,legacy:expected_legacy}}
-                            }else{protocol::desk::ForegroundEffect::Proposal{proposal:Box::new(proposal),bounded_outcome:matches!(call.name.as_str(),"work_on_project"|"create_workspace")&&args["whole_roadmap"].as_bool()!=Some(true),start_objective:(call.name=="create_workspace").then(||args["objective"].as_str().map(str::trim).filter(|s|!s.is_empty()).map(str::to_owned)).flatten(),editable_paths:if args.get("editable_paths").is_some(){match serde_json::from_value(args["editable_paths"].clone()){Ok(paths)=>paths,Err(_)=>vec![String::new()]}}else{vec![]},continuation:continuation.map(Box::new)}};
+                            }else{protocol::desk::ForegroundEffect::Proposal{proposal:Box::new(proposal),bounded_outcome:matches!(call.name.as_str(),"work_on_project"|"create_workspace")&&args["whole_roadmap"].as_bool()!=Some(true),start_objective:(call.name=="create_workspace").then(||args["objective"].as_str().map(str::trim).filter(|s|!s.is_empty()).map(str::to_owned)).flatten(),editable_paths:if args.get("editable_paths").is_some(){match serde_json::from_value(args["editable_paths"].clone()){Ok(paths)=>paths,Err(_)=>vec![String::new()]}}else{vec![]},continuation:continuation.map(Box::new),observed_active_job}};
                             emit(Event::DeskEffectRequested{turn_id,proposal_id:proposal_id.clone(),effect,invocation_id:invocation_id.unwrap_or_default().into(),deadline_ms:deadline});
                             foreground_result(host_action(&proposal_id,deadline),messages,round_start)?
                         },

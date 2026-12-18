@@ -97,6 +97,7 @@ struct WorkspaceRuntime {
     direction_editor_snapshot: Option<protocol::direction::Snapshot>,
     direction_save_result: Option<String>,
     pending: Option<protocol::recovery::Pending>,
+    pending_session: Option<String>,
     usage: Option<Value>,
     auto_commit: bool,
     verify_command: String,
@@ -155,6 +156,7 @@ impl Default for WorkspaceRuntime {
             direction_editor_snapshot: None,
             direction_save_result: None,
             pending: None,
+            pending_session: None,
             usage: None,
             auto_commit: true,
             verify_command: String::new(),
@@ -730,8 +732,8 @@ fn handle_ui_message(delegate: &AppDelegate, msg: &Value) {
         }
         "recover" => {
             let mut state=ivars.state.borrow_mut();
-            if state.streaming_turn.is_some() || state.auto.active {return;}
-            let (Some(root),Some(id),Some(task))=(&state.workspace,&state.active_session,&state.pending) else{return};
+            if state.streaming_turn.is_some() || state.dispatch_pending || state.auto.active || state.new_thread_pending {return;}
+            let (Some(root),Some(id),Some(task))=(&state.workspace,&state.pending_session,&state.pending) else{return};
             if msg["session"]!=*id || msg["workspace"]!=root.to_string_lossy().as_ref() ||
                 protocol::recovery::Pending::load(root,id).as_ref()!=Some(task){return;}
             if msg["resume_exact"]==true {
@@ -740,11 +742,11 @@ fn handle_ui_message(delegate: &AppDelegate, msg: &Value) {
                 }
             }else if msg["inspect"]==true {
                 if let Some(handle)=&state.agent {
-                    handle.start_discovery(&task.inspection(),true);
+                    state.dispatch_pending=handle.start_discovery(&task.inspection(),true);
                     state.dismissed_decision_row=Some(state.transcript.rows().len());
                 }
             } else if let Err(e)=task.clear(root,id) {state.status=Some(e.to_string());}
-            else {state.pending=None;}
+            else {state.pending=None;state.pending_session=None;}
         }
         "rename_session" => {
             let mut state = ivars.state.borrow_mut();
@@ -1912,7 +1914,7 @@ fn paint(delegate: &AppDelegate) {
             "base_url": state.base_url,
             "model": state.model,
             "has_api_key": state.has_api_key,
-            "pending": state.pending.as_ref().map(|task|json!({"title":task.title,"stage":task.stage,"can_reverify":task.task_id.is_some()&&task.authority.is_some()&&task.ownership.as_ref().is_some_and(|m|m.conflict.is_none()&&!m.owned.is_empty())})),
+            "pending": state.pending.as_ref().map(|task|json!({"session":state.pending_session,"title":task.title,"stage":task.stage,"can_reverify":task.task_id.is_some()&&task.authority.is_some()&&task.ownership.as_ref().is_some_and(|m|m.conflict.is_none()&&!m.owned.is_empty())})),
             "usage": state.usage,
             "auto_commit": state.auto_commit,
             "verify_command": state.verify_command,

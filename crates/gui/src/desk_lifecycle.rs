@@ -217,12 +217,13 @@ fn owned_discovery(root:&Path,desk_session:&str,job_id:&str)->Option<(protocol::
 /// The initiating Desk conversation owns pending results and follow-up
 /// choices. Deleting it during linked work would orphan that authority.
 pub(super) fn desk_session_deletion_blocked(root:&Path,session_id:&str)->bool{
-    let ids:std::collections::HashSet<_>=protocol::action_history::decisions(root).into_iter()
+    let (Ok(decisions),Ok(runs))=(protocol::action_history::read_decisions(root),protocol::action_history::read_runs(root))else{return true;};
+    let ids:std::collections::HashSet<_>=decisions.into_iter()
         .filter(|d|d.session==session_id&&d.notify).map(|d|d.proposal_id).collect();
     let Ok(objectives)=protocol::action_history::read_objectives(root)else{return true;};
     if objectives.iter().any(|o|ids.contains(&o.id)&&(o.stage.active()||o.stage==protocol::action_history::ObjectiveStage::Queued)){return true;}
     let mut latest=std::collections::HashMap::new();
-    for run in protocol::action_history::runs(root){if ids.contains(&run.proposal_id){latest.insert(run.proposal_id.clone(),run);}}
+    for run in runs{if ids.contains(&run.proposal_id){latest.insert(run.proposal_id.clone(),run);}}
     if latest.values().any(|run|!run.phase.terminal()){return true;}
     ids.iter().any(|id|owned_discovery(root,session_id,id).is_some())
 }
@@ -995,7 +996,7 @@ fn foreground_proposal_allowed(proposal:&Proposal)->bool{
         _=>false
     }
 }
-fn execute_foreground_proposal(delegate:&AppDelegate,root:&Path,session:&str,id:&str,proposal:Proposal,authority:Authority)->String{
+fn execute_foreground_proposal(delegate:&AppDelegate,root:&Path,session:&str,id:&str,proposal:Proposal,authority:Authority,observed_active_job:Option<&str>)->String{
     let Authority::Foreground{paths:editable_paths,create_objective,bounded_outcome,resume}=authority else{return "No foreground capability.".into()};
     let Ok(decisions)=protocol::action_history::read_decisions(root)else{return "No action started: the authority journal is unreadable.".into();};
     if decisions.iter().any(|d|d.proposal_id==id){return "No second action started: this exact request already has a receipt.".into();}
@@ -1013,10 +1014,14 @@ fn execute_foreground_proposal(delegate:&AppDelegate,root:&Path,session:&str,id:
         }else{None};
         if target_busy(delegate,&target)||protocol::action_history::objectives(root).iter().any(|o|o.workspace==proposal.workspace()&&o.stage==protocol::action_history::ObjectiveStage::Queued){
             if let Proposal::Dispatch{action:DispatchAction::Complete,prompt:Some(goal),..}=&proposal{
-                let objectives=protocol::action_history::read_objectives(root).unwrap_or_default();
+                let Ok(objectives)=protocol::action_history::read_objectives(root)else{return "No follow-up queued: the authority journal is unreadable.".into();};
                 let active=desk_runtime(delegate,&target,|r|r.auto.objective.as_ref().filter(|o|o.stage.active()).map(|o|o.id.clone())).flatten();
+                // During an existing task its source revision legitimately
+                // changes. Bind the queue to the exact job observed when
+                // the human spoke, not the transient in-flight dirty hash.
+                if active.as_deref().is_none()||active.as_deref()!=observed_active_job{return "No follow-up queued: the previously observed project job has changed.".into();}
                 let predecessor=objectives.iter().rev().find(|o|o.workspace==proposal.workspace()&&o.stage==protocol::action_history::ObjectiveStage::Queued).map(|o|o.id.clone()).or(active);
-                if let Some(predecessor)=predecessor.filter(|_|proposal.validate_dispatch(&target).is_ok()&&(editable_paths.is_empty()||protocol::task_scope::validate_paths(&target,&editable_paths).is_ok())){
+                if let Some(predecessor)=predecessor.filter(|_|editable_paths.is_empty()||protocol::task_scope::validate_paths(&target,&editable_paths).is_ok()){
                     if let Some(basis)=protocol::action_history::DiscoveryBasis::capture(&target){
                         let queued=protocol::action_history::Objective{id:id.into(),workspace:proposal.workspace().into(),goal:goal.clone(),bounded_outcome,queued_after:Some(predecessor),editable_paths:editable_paths.clone(),basis,stage:protocol::action_history::ObjectiveStage::Queued,step:1,detail:"Queued after currently authorized work; no second writer started.".into(),previous_turn:None,previous_session:None,verified_milestone:None,seen_work:vec![],stop_requested:false};
                         if protocol::action_history::record_decision(root,&record("Foreground follow-up requested; queue not yet confirmed.".into())).is_ok()&&protocol::action_history::record_objective(root,&queued).is_ok(){
@@ -1026,6 +1031,19 @@ fn execute_foreground_proposal(delegate:&AppDelegate,root:&Path,session:&str,id:
                     }else{"Workspace identity unavailable; follow-up not queued.".into()}
                 }else{"Workspace is busy outside a safely linked project job; follow-up not queued.".into()}
             }else{"Workspace is already busy; no second action was started.".into()}
+        }
+        else if let Some(predecessor_id)=observed_active_job{
+            // It may have finished while the independent checks ran. Only
+            // the exact completed predecessor's current final basis can
+            // replace an in-flight revision, never an arbitrary recapture.
+            let predecessor=protocol::action_history::read_objectives(root).ok().and_then(|items|items.into_iter().find(|o|o.id==predecessor_id&&o.workspace==proposal.workspace()&&o.stage==protocol::action_history::ObjectiveStage::Completed&&o.basis.current(&target)));
+            if let (Some(predecessor),Proposal::Dispatch{workspace,action:DispatchAction::Complete,prompt,..})=(predecessor,&proposal){
+                if protocol::recovery::has_unresolved(&target){"No follow-up started: the previous job has retained edits requiring exact continuation.".into()}
+                else if protocol::action_history::record_decision(root,&record("Foreground follow-up requested after exact completed job; execution not yet confirmed.".into())).is_ok(){
+                    let pinned=Proposal::Dispatch{workspace:workspace.clone(),action:DispatchAction::Complete,prompt:prompt.clone(),expected_direction:predecessor.basis.direction.authoritative,expected_revision:Some(predecessor.basis.revision)};
+                    execute(delegate,pinned,&target,id,Authority::Foreground{paths:editable_paths.clone(),create_objective,bounded_outcome,resume})
+                }else{"Could not record follow-up; nothing new started.".into()}
+            }else{"No follow-up started: the previous job did not finish at a confirmed current basis. Existing work remains preserved.".into()}
         }
         else if protocol::action_history::record_decision(root,&record("Foreground capability requested a scoped action; execution not yet confirmed.".into())).is_ok(){
             execute(delegate,proposal.clone(),&target,id,Authority::Foreground{paths:editable_paths.clone(),create_objective,bounded_outcome,resume})
@@ -1067,12 +1085,12 @@ pub(super) fn apply_foreground_action(delegate:&AppDelegate)->bool{
             if !protocol::desk::known_workspaces().contains(&target)||protocol::direction::snapshot(&target).ok().as_ref()!=Some(&expected)||protocol::recovery::has_unresolved(&target){
                 "Milestone not saved: workspace or Direction changed or needs recovery.".into()
             }else if let Some(proposal)=protocol::desk::append_milestone(&target,&title,&exit_criteria){
-                execute_foreground_proposal(delegate,&root,&session,&id,proposal,Authority::Foreground{paths:vec![],create_objective:None,bounded_outcome:false,resume:None})
+                execute_foreground_proposal(delegate,&root,&session,&id,proposal,Authority::Foreground{paths:vec![],create_objective:None,bounded_outcome:false,resume:None},None)
             }else{"Milestone not saved: invalid or duplicate milestone.".into()}
         },
-        ForegroundEffect::Proposal{proposal,editable_paths,start_objective,bounded_outcome,continuation}=>{
+        ForegroundEffect::Proposal{proposal,editable_paths,start_objective,bounded_outcome,continuation,observed_active_job}=>{
             if !foreground_proposal_allowed(&proposal)||start_objective.as_ref().is_some_and(|goal|goal.trim().is_empty()||!matches!(proposal.as_ref(),Proposal::CreateWorkspace{start_build:false,..}))||!editable_paths.is_empty()&&!matches!(proposal.as_ref(),Proposal::Dispatch{action:DispatchAction::Task|DispatchAction::Complete,..}){"No action performed: that effect is outside the foreground capability.".into()}
-            else{execute_foreground_proposal(delegate,&root,&session,&id,*proposal,Authority::Foreground{paths:editable_paths,create_objective:start_objective,bounded_outcome,resume:continuation.map(|c|*c)})}
+            else{execute_foreground_proposal(delegate,&root,&session,&id,*proposal,Authority::Foreground{paths:editable_paths,create_objective:start_objective,bounded_outcome,resume:continuation.map(|c|*c)},observed_active_job.as_deref())}
         },
     }};
     let event=Event::DeskDecision{proposal_id:id.clone(),outcome:result.clone()};

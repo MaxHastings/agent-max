@@ -140,11 +140,9 @@ pub(super) fn advance_card(state:&WorkspaceRuntime)->Option<Value>{
     Some(json!({"row":row,"valid":valid,"label":label,"root":root,"session":session,"evidence":evidence,"job_id":run.proposal_id,"turn":run.turn}))
 }
 pub(super) fn load_pending(state: &mut WorkspaceRuntime) {
-    state.pending = state
-        .workspace
-        .as_deref()
-        .zip(state.active_session.as_deref())
-        .and_then(|(root, id)| protocol::recovery::Pending::load(root, id));
+    let found=state.workspace.as_deref().and_then(|root|protocol::recovery::sole_pending(root).ok().flatten());
+    if let Some((session,pending))=found {state.pending_session=Some(session);state.pending=Some(pending);}
+    else{state.pending_session=None;state.pending=None;}
 }
 
 #[test]
@@ -315,12 +313,12 @@ pub(super) fn advance_objective(state:&mut WorkspaceRuntime){
         // Retry only this same objective's retained, verified outputs. Never
         // reinterpret unrelated or legacy dirty bytes as agent-owned.
         if o.stage==ObjectiveStage::Implementing&&o.basis.direction.authoritative.as_deref().and_then(protocol::task_scope::verify_spec).is_some()&&run.commit_error.is_some()&&run.check.as_ref().is_some_and(|c|c.passed==Some(true)) {
-            let pending=protocol::recovery::Pending::load(root,&run.session);
-            let exact=pending.as_ref().is_some_and(|p|p.task_id.as_deref()==Some(&o.id)&&p.direction.as_ref()==Some(&o.basis.direction)&&p.ownership.as_ref().is_some_and(|m|m.conflict.is_none()&&!m.owned.is_empty())&&matches!(&p.authority,Some(protocol::desk::TaskAuthority::Foreground{guard}) if guard.workspace==o.workspace&&guard.named_paths==o.editable_paths&&guard.revision==o.basis.revision));
+            let pending=protocol::recovery::sole_pending(root).ok().flatten();
+            let exact=pending.as_ref().is_some_and(|(_,p)|p.task_id.as_deref()==Some(&o.id)&&p.direction.as_ref()==Some(&o.basis.direction)&&p.ownership.as_ref().is_some_and(|m|m.conflict.is_none()&&!m.owned.is_empty())&&matches!(&p.authority,Some(protocol::desk::TaskAuthority::Foreground{guard}) if guard.workspace==o.workspace&&guard.named_paths==o.editable_paths&&guard.revision==o.basis.revision));
             if exact {
                 if let Some(basis)=DiscoveryBasis::capture(root).filter(|b|run.check.as_ref().and_then(|c|c.revision.as_ref())==Some(&b.revision)&&b.direction==o.basis.direction){
                     let obj=state.auto.objective.as_mut().unwrap();obj.stage=ObjectiveStage::Recovering;obj.previous_session=Some(run.session.clone());obj.previous_turn=Some(run.turn);obj.basis=basis.clone();obj.detail="Reverifying and finalizing the retained task once".into();
-                    if objective_checkpoint(obj)&&handle.resume_verified_task(&o.id,&run.session,&o.id,basis){state.dispatch_pending=true;return;}
+                    if objective_checkpoint(obj)&&handle.resume_verified_task(&o.id,&pending.as_ref().unwrap().0,&o.id,basis){state.dispatch_pending=true;return;}
                 }
             }
         }
