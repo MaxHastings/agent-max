@@ -34,6 +34,19 @@
       }
       post({kind:'smoke_result',error:''});return;
     }
+    if(window.coreLegacy==='reverify'){
+      await send('Fix the agreed LegacyJournal retry bug');
+      await wait('verified original fix',()=>text().includes('Verification passed and changes were committed')&&!running('LegacyJournal'));
+      await send('Organize LegacyJournal direction');
+      await wait('new typed roadmap',()=>text().includes('Roadmap ready for review')&&!running('LegacyJournal'));
+      await send('Save that roadmap');
+      await wait('legacy direction saved',()=>text().includes('Roadmap saved with the existing trusted Verify command'));
+      await send('Start Auto LegacyJournal');
+      await wait('advance proposed against stale check',()=>text().includes('Milestone ready for transition review')&&!running('LegacyJournal'));
+      await send('Advance that milestone');
+      await wait('actual reverify and advance receipt',()=>text().includes('Saved verification passed; milestone advanced')&&!running('LegacyJournal'));
+      post({kind:'smoke_result',error:''});return;
+    }
     if(window.coreLegacy==='workspace'){
       q('[data-ws-path$="/LegacyJournal"]').click();
       await wait('legacy workspace',()=>q('#workspace-name').textContent==='LegacyJournal'&&!q('#btn-build').disabled);

@@ -54,6 +54,24 @@ pub struct Turn<'a> {
     pub desk_active_work:&'a [protocol::desk::ActiveWork],
 }
 
+/// The single executor for saved verification, shared by task close-out and
+/// a host-only verification turn. No model can choose or substitute its command.
+pub fn run_saved_check(turn_id:u64,attempt:usize,command:&str,tools:&ToolRegistry,cancel:&CancelFlag,emit:&mut dyn FnMut(Event),valid:impl Fn()->bool)->Result<(bool,String,Option<protocol::revision::Revision>),HttpError>{
+    if cancel.load(Ordering::SeqCst){return Err(HttpError::Cancelled);}
+    if !valid(){return Err(HttpError::Policy("Saved verification authority changed.".into()));}
+    let call_id=format!("verify-{turn_id}-{attempt}");
+    emit(Event::ToolCall{turn_id,call_id:call_id.clone(),name:"verify".into(),input:command.into()});
+    let before=protocol::revision::capture(tools.root());
+    let (passed,output)=tools.run_command(command,cancel).unwrap_or_else(|err|(false,err));
+    emit(Event::ToolResult{turn_id,call_id,name:"verify".into(),output:output.clone()});
+    if cancel.load(Ordering::SeqCst){return Err(HttpError::Cancelled);}
+    let stable=before==protocol::revision::capture(tools.root())&&valid();
+    let revision=if stable{before}else{None};
+    emit(Event::VerificationObserved{turn_id,command:command.into(),passed,revision:revision.clone(),observed_at:Some(protocol::evidence::timestamp())});
+    if !stable{return Err(HttpError::Policy("Workspace changed during verification; review the new revision.".into()));}
+    Ok((passed,output,revision))
+}
+
 pub fn run_turn(
     turn: Turn<'_>,
     emit: &mut dyn FnMut(Event),
@@ -201,28 +219,7 @@ pub fn run_turn(
             if let Some(scope)=scope{scope.validate_authorization(tools.root()).map_err(HttpError::Policy)?;}
             if let Some(command) = &verify {
                 attempt += 1;
-                let call_id = format!("verify-{turn_id}-{attempt}");
-                emit(Event::ToolCall {
-                    turn_id, call_id: call_id.clone(), name: "verify".into(), input: command.clone(),
-                });
-                if let Some(scope)=scope{scope.validate_authorization(tools.root()).map_err(HttpError::Policy)?;}
-                let revision=protocol::revision::capture(tools.root());
-                let (passed, output) = tools.run_command(command, cancel)
-                    .unwrap_or_else(|err| (false, err));
-                emit(Event::ToolResult {
-                    turn_id, call_id, name: "verify".into(), output: output.clone(),
-                });
-                // A killed verification process produced no pass/fail verdict.
-                // Keep its visible output, but never report a false failed check.
-                if cancel.load(Ordering::SeqCst) { return Err(HttpError::Cancelled); }
-                let valid=scope.is_none_or(|scope|scope.validate_authorization(tools.root()).is_ok());
-                let after=protocol::revision::capture(tools.root());
-                let stable=revision==after;
-                emit(Event::VerificationObserved { turn_id, command: command.clone(), passed, revision: if valid&&stable{revision}else{None}, observed_at:Some(protocol::evidence::timestamp()) });
-                if !valid||!stable{return Err(HttpError::Policy("Workspace changed during verification; review the new revision.".into()));}
-                if cancel.load(Ordering::SeqCst) {
-                    return Err(HttpError::Cancelled);
-                }
+                let (passed,output,_)=run_saved_check(turn_id,attempt,command,tools,cancel,emit,||scope.is_none_or(|scope|scope.validate_authorization(tools.root()).is_ok()))?;
                 if !passed {
                     let snapshot:Vec<_>=originals.keys().map(|p:&String| (p.clone(),digest(p))).collect();
                     if !failed_at.insert((output.clone(),snapshot)) {
@@ -368,7 +365,10 @@ pub fn run_turn(
                     let target = args["workspace"].as_str().map(std::path::PathBuf::from);
                     match target.filter(|p| protocol::desk::known_workspaces().contains(p)) {
                         Some(p) => {
-                            let mut snapshot=serde_json::to_value(protocol::evidence::snapshot(&p)).unwrap_or_default();
+                            let observed=protocol::evidence::snapshot(&p);
+                            let plan=protocol::milestones::state(observed.direction.as_deref().unwrap_or(""));
+                            let mut snapshot=serde_json::to_value(&observed).unwrap_or_default();
+                            snapshot["project_plan"]=json!({"state":plan.label(),"current":plan.active().map(|m|json!({"number":m.number,"title":m.title,"exit_criteria":m.exit_criteria})),"verification_current":observed.verification_current});
                             if let Some(root)=protocol::desk::root(){snapshot["latest_worker_report"]=crate::research::current_workspace_report(&root,&p,caller_settings);}
                             snapshot.to_string()
                         },

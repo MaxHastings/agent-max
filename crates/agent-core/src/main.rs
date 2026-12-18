@@ -126,6 +126,7 @@ fn main() {
             Request::StartTurn { prompt } => (Request::StartTurnWithImages { prompt,images:vec![] },None),
             Request::StartDeskDiscovery{proposal_id,action,prompt,mode}=>(Request::StartDiscovery{prompt,fresh_context:true,mode},Some((proposal_id,action))),
             Request::RunDeskTask{proposal_id,action,title,description,authority}=>(if let protocol::desk::TaskAuthority::Standing{scope}=authority{Request::RunScopedTask{title,description,scope}}else{Request::RunApprovedTask{title,description}},Some((proposal_id,action))),
+            Request::RunVerification{ref proposal_id,..}=>{let id=proposal_id.clone();(request,Some((id,protocol::desk::DispatchAction::Verify)))},
             other=>(other,None),
         };
         if let Some((proposal_id,action))=link{
@@ -292,6 +293,33 @@ fn main() {
                     }
                 }
             }
+
+            Request::RunVerification{basis,advance_after_pass,..}=>{
+                let turn_id=next_turn_id;next_turn_id+=1;
+                let _active=cancellation.start(turn_id);
+                let tools=ToolRegistry::new();
+                let label=if advance_after_pass{"Verify and advance accepted milestone"}else{"Run saved verification"};
+                if !write_event(&mut stdout,&mut event_log,&Event::TurnStarted{turn_id,prompt:label.into()}){std::process::exit(1);}
+                let result=(||->Result<(),HttpError>{
+                    if tools.is_desk()||protocol::recovery::has_unresolved(tools.root())||!basis.current(tools.root()){return Err(HttpError::Policy("Verification basis changed or recovery is required.".into()));}
+                    let old=basis.direction.authoritative.as_deref().ok_or_else(||HttpError::Policy("No saved authoritative Direction.".into()))?;
+                    let command=protocol::task_scope::verify_command(old).ok_or_else(||HttpError::Policy("No trusted saved Verify Command.".into()))?;
+                    let next=if advance_after_pass{Some(protocol::milestones::advance(old).ok_or_else(||HttpError::Policy("No valid current milestone.".into()))?)}else{None};
+                    let mut emit=|event|{if !write_event(&mut stdout,&mut event_log,&event){std::process::exit(1);}};
+                    let (passed,_,revision)=turn::run_saved_check(turn_id,1,&command,&tools,&cancel,&mut emit,||basis.current(tools.root()))?;
+                    if revision.as_ref()!=Some(&basis.revision){return Err(HttpError::Policy("Verification revision unavailable or changed.".into()));}
+                    if !cancellation.begin_finalize(turn_id){return Err(HttpError::Cancelled);}
+                    if let Some(content)=next.filter(|_|passed){
+                        if !basis.current(tools.root()){return Err(HttpError::Policy("Workspace changed before milestone transition.".into()));}
+                        protocol::direction::write_snapshot(tools.root(),&basis.direction,&content).map_err(|err|HttpError::Policy(err.to_string()))?;
+                        emit(Event::Direction{text:content});
+                        emit(Event::MilestoneAdvanced{turn_id});
+                    }
+                    Ok(())
+                })();
+                let terminal=match result{Ok(())=>Event::TurnCompleted{turn_id},Err(HttpError::Cancelled)=>Event::TurnCancelled{turn_id},Err(error)=>Event::TurnFailed{turn_id,error:error.to_string()}};
+                if !write_event(&mut stdout,&mut event_log,&terminal){std::process::exit(1);}
+            },
 
             Request::NewSession => {
                 // Close the log this launch was appending to, mint a fresh session
@@ -1017,7 +1045,7 @@ impl SessionLog {
         match event{
             Event::DeskDispatchLinked{proposal_id,action,turn_id,session_id,mode}=>{
                 let Some(workspace)=std::env::current_dir().ok().map(|p|p.display().to_string())else{return};
-                self.linked=Some(Run{proposal_id:proposal_id.clone(),workspace:workspace.clone(),session:session_id.clone(),turn:*turn_id,action:*action,phase:RunPhase::Requested,at:protocol::evidence::now(),check:None,commit:None,workflow_end:None,discovery_mode:*mode,discovery_basis:mode.and_then(|_|protocol::action_history::DiscoveryBasis::capture(std::path::Path::new(&workspace)))});
+                self.linked=Some(Run{proposal_id:proposal_id.clone(),workspace:workspace.clone(),session:session_id.clone(),turn:*turn_id,action:*action,phase:RunPhase::Requested,at:protocol::evidence::now(),check:None,commit:None,workflow_end:None,discovery_mode:*mode,discovery_basis:(mode.is_some()||*action==protocol::desk::DispatchAction::Verify).then(||protocol::action_history::DiscoveryBasis::capture(std::path::Path::new(&workspace))).flatten()});
                 write=true;
             }
             Event::TurnStarted{turn_id,..}=>if let Some(run)=self.linked.as_mut().filter(|r|r.turn==*turn_id){run.phase=RunPhase::Started;write=true;},
@@ -1286,7 +1314,7 @@ fn rebuild_history(lines: &[String]) -> Vec<Value> {
 
             // A proposal question, a changed-files report, and a per-file diff carry no
             // conversation either: they belong to the window's review, not the chat history.
-            Event::PlanningResult{..} | Event::Proposal { .. } | Event::DeskProposal { .. } | Event::DeskDecision { .. } | Event::DeskEffectRequested{..} | Event::DeskActionRequested { .. } | Event::DeskStopRequested{..} | Event::DeskAnswerRequested{..} | Event::DeskForegroundUser{..} | Event::DeskJobOutcome { .. } | Event::FilesChanged { .. } | Event::FileDiff { .. } => {}
+            Event::MilestoneAdvanced{..} | Event::PlanningResult{..} | Event::Proposal { .. } | Event::DeskProposal { .. } | Event::DeskDecision { .. } | Event::DeskEffectRequested{..} | Event::DeskActionRequested { .. } | Event::DeskStopRequested{..} | Event::DeskAnswerRequested{..} | Event::DeskForegroundUser{..} | Event::DeskJobOutcome { .. } | Event::FilesChanged { .. } | Event::FileDiff { .. } => {}
 
             // A session boundary carries no conversation: the log it opens is the one
             // being rebuilt, so replaying it adds nothing.

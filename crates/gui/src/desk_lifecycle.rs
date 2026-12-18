@@ -282,11 +282,20 @@ fn accept_advance(delegate:&AppDelegate,root:&Path,desk_session:&str,id:&str,job
     let target=PathBuf::from(&run.workspace);
     let Some(basis)=run.discovery_basis.as_ref()else{return "No milestone advanced: basis unavailable.".into();};
     if target_busy(delegate,&target){return "No milestone advanced: workspace is busy.".into();}
-    let _lease=if !desk_runtime(delegate,&target,|r|r.agent.is_some()).unwrap_or(false){match protocol::lease::acquire(&target){Ok(v)=>Some(v),Err(_)=>return "No milestone advanced: workspace is owned by another app.".into()}}else{None};
     let Some(content)=basis.direction.authoritative.as_deref().and_then(protocol::milestones::advance)else{return "No milestone advanced: no valid transition.".into();};
+    let needs_check=!verified_transition(&target,basis);
+    // Reuse the exact linked worker for a host-only check; the new run owns its
+    // verification and accepted transition as one queue operation.
+    if needs_check && !restore_discovery_runtime(delegate,&run){return "No milestone advanced: worker unavailable.".into();}
+    let _lease=if !desk_runtime(delegate,&target,|r|r.agent.is_some()).unwrap_or(false){match protocol::lease::acquire(&target){Ok(v)=>Some(v),Err(_)=>return "No milestone advanced: workspace is owned by another app.".into()}}else{None};
     let proposal=Proposal::Direction{workspace:run.workspace.clone(),content,summary:"Accept exact linked milestone transition".into(),expected:basis.direction.authoritative.clone(),expected_legacy:basis.direction.legacy.clone()};
-    let record=|outcome:String|protocol::action_history::Decision{proposal_id:id.into(),workspace:run.workspace.clone(),session:desk_session.into(),proposal:proposal.clone(),outcome,at:protocol::evidence::now(),notify:false,continuation_of:Some(job_id.into()),editable_paths:vec![]};
+    let record=|outcome:String|protocol::action_history::Decision{proposal_id:id.into(),workspace:run.workspace.clone(),session:desk_session.into(),proposal:proposal.clone(),outcome,at:protocol::evidence::now(),notify:needs_check,continuation_of:Some(job_id.into()),editable_paths:vec![]};
     if protocol::action_history::record_decision(root,&record("Linked milestone transition requested; save not confirmed.".into())).is_err(){return "No milestone advanced: journal unavailable.".into();}
+    if needs_check{
+        let queued=desk_runtime(delegate,&target,|r|{let queued=r.agent.as_ref().is_some_and(|h|h.run_verification(id,basis.clone(),true));if queued{r.dispatch_pending=true;}queued}).unwrap_or(false);
+        let outcome=if queued{format!("Dispatched Verify to {}. The accepted milestone advances only if the saved check passes at the exact revision.",target.file_name().unwrap_or_default().to_string_lossy())}else{"No milestone advanced: worker unavailable.".into()};
+        let _=protocol::action_history::record_decision(root,&record(outcome.clone()));return outcome;
+    }
     let outcome=match save_advance(&target,basis){Ok(content)=>{desk_runtime(delegate,&target,|r|{r.direction=content;if let Some(handle)=&r.agent{handle.list_changes();}});"Milestone advanced; previous Direction and Verify preserved.".into()},Err(error)=>format!("No milestone advanced: {error}")};
     let _=protocol::action_history::record_decision(root,&record(outcome.clone()));outcome
 }
@@ -381,13 +390,14 @@ pub(super) fn execute(
     if matches!(
         &proposal,
         Proposal::Dispatch {
-            action: DispatchAction::Task | DispatchAction::Auto,
+            action: DispatchAction::Task | DispatchAction::Auto | DispatchAction::Verify,
             ..
         } | Proposal::SelfUpdate { .. }
     ) && protocol::recovery::has_unresolved(target)
     {
         return "Not dispatched: workspace needs interrupted-task recovery review.".into();
     }
+    if matches!(proposal,Proposal::Dispatch{action:DispatchAction::Verify,..})&&!foreground{return "Verify requires a foreground request.".into();}
     let direct_guard=if let Authority::Foreground(paths)=&authority{protocol::desk::DirectTaskGuard::from_proposal(&proposal,paths.clone())}else{None};
     if foreground&&matches!(proposal,Proposal::Dispatch{action:DispatchAction::Task,..})&&direct_guard.is_none(){return "Direct task state unavailable; no edit started.".into();}
     match proposal {
@@ -452,7 +462,7 @@ pub(super) fn execute(
                 Err(e) => format!("Not saved: {e}"),
             }
         }
-        Proposal::Dispatch { action, prompt, .. } => {
+        Proposal::Dispatch { action, prompt, expected_direction, expected_revision, .. } => {
             if desk_runtime(delegate, target, |_| ()).is_none() {
                 let mut transcript = transcript::Transcript::default();
                 session::replay_latest(target, &mut transcript);
@@ -489,6 +499,7 @@ pub(super) fn execute(
                         })
                     }),
                     DispatchAction::Auto => begin_auto_linked(runtime, Some(id), scope,foreground),
+                    DispatchAction::Verify=>protocol::action_history::DiscoveryBasis::capture(target).filter(|b|b.direction.authoritative==expected_direction&&Some(&b.revision)==expected_revision.as_ref()).is_some_and(|basis|runtime.agent.as_ref().is_some_and(|h|h.run_verification(id,basis,false))),
                 };
                 if queued {
                     runtime.dispatch_pending = true;
@@ -709,6 +720,11 @@ fn job_message(run:&protocol::action_history::Run,events:&[Event],auto_verified:
     let detail=if run.phase==protocol::action_history::RunPhase::Cancelled {"Cancelled; existing edits are preserved for review.".into()}
     else if run.phase==protocol::action_history::RunPhase::Failed {format!("Failed: {}",failure.map_or("inspect worker result".into(),|e|short_text(e,300)))}
     else if run.phase!=protocol::action_history::RunPhase::Finished {"Interrupted or not confirmed; no completed result is recorded.".into()}
+    else if run.action==DispatchAction::Verify{
+        if events.iter().any(|e|matches!(e,Event::MilestoneAdvanced{turn_id} if *turn_id==run.turn)){"Saved verification passed; milestone advanced. No implementation or commit was performed.".into()}
+        else if run.check.as_ref().is_some_and(|c|c.passed==Some(true)&&c.revision.is_some()){"Saved verification passed at the tested revision. No implementation or commit was performed.".into()}
+        else{"Saved verification failed; no milestone advanced or commit was performed.".into()}
+    }
     else if verified {format!("Verification passed and changes were committed ({}).",run.commit.as_deref().unwrap_or_default())}
     else if let Some(error)=commit_error {format!("{}Commit blocked: {}. Inspect the preserved changes.",if run.check.as_ref().is_some_and(|c|c.passed==Some(true)){"Verification passed. "}else{""},short_text(error,260))}
     else if let Some(section)=plan.as_ref().and_then(LinkedPlan::section){format!("Roadmap ready for review. {} No implementation was performed.",short_text(&section,360))}
@@ -728,6 +744,20 @@ fn job_message(run:&protocol::action_history::Run,events:&[Event],auto_verified:
     }else{format!("{project}: {title}. {detail}")}
 }
 
+/// A crash can land after the exact authorized CAS, but before the worker's
+/// success event. Report the observed persisted transition without inventing a
+/// successful terminal turn or asserting a later workspace revision was tested.
+fn observed_advanced_after_interruption(d:&protocol::action_history::Decision,run:&protocol::action_history::Run,workspace:&Path)->bool{
+    if run.phase.terminal()||run.action!=DispatchAction::Verify||d.continuation_of.is_none(){return false;}
+    let Proposal::Direction{content,expected:Some(before),expected_legacy:None,..}=&d.proposal else{return false;};
+    let Some(check)=run.check.as_ref()else{return false;};
+    let Some(basis)=run.discovery_basis.as_ref()else{return false;};
+    check.passed==Some(true)&&check.revision.as_ref()==Some(&basis.revision)
+        &&basis.direction.authoritative.as_ref()==Some(before)
+        &&check.command==protocol::task_scope::verify_command(before)
+        &&protocol::milestones::advance(before).as_ref()==Some(content)
+        &&protocol::direction::read_authoritative(workspace).ok().flatten().as_ref()==Some(content)
+}
 fn deliver_job_outcomes(delegate:&AppDelegate,root:&Path)->bool{
     let ivars=delegate.ivars();
     let fresh={let mut c=ivars.desk_control.borrow_mut();let retry=c.outcome_retry.is_some_and(|t|t<=std::time::Instant::now());if retry{c.outcome_retry=None;}let fresh=!c.outcomes_initialized;c.outcomes_initialized=true;fresh||retry};
@@ -781,7 +811,8 @@ fn deliver_job_outcomes(delegate:&AppDelegate,root:&Path)->bool{
         for r in &linked{
             if r.verified_commit(){verified.insert((r.session.clone(),r.turn));}
         }
-        let message=job_message(run,&matching,verified.len());
+        let observed_advanced=!live&&observed_advanced_after_interruption(&d,run,workspace);
+        let message=if observed_advanced{format!("{}: Verify was interrupted before a terminal receipt, but the saved check passed and current Direction already reflects the exact authorized milestone advance. No commit was confirmed.",workspace.file_name().unwrap_or_default().to_string_lossy())}else{job_message(run,&matching,verified.len())};
         let plan=if run.phase==protocol::action_history::RunPhase::Finished{linked_plan(run,&matching)}else{None};
         let proposed=plan.as_ref().is_some_and(|p|p.section().is_some()||p.work().is_some());
         let blocked=matching.iter().any(|e|matches!(e,Event::CommitResult{error:Some(_),..}));
@@ -794,7 +825,7 @@ fn deliver_job_outcomes(delegate:&AppDelegate,root:&Path)->bool{
         let model_receipt=format!("{}: {} {}. Last turn check {:?}; verified commit {:?}. {}{choices}{roadmap}",
             workspace.file_name().unwrap_or_default().to_string_lossy(),run.action.label(),stage,
             run.check.as_ref().and_then(|c|c.passed),run.check.as_ref().and_then(|c|c.committed_revision.as_ref()).map(|v|v.head.as_str()),
-            if blocked{"Commit was blocked; existing changes need review."}else if proposed||choice{"Discovery awaits a product/work decision; no implementation in that turn."}else{""});
+            if observed_advanced{"Worker interrupted after a recorded passing check; current Direction matches the exact authorized advance. No terminal/commit confirmation."}else if run.action==DispatchAction::Verify&&matching.iter().any(|e|matches!(e,Event::MilestoneAdvanced{turn_id}if *turn_id==run.turn)){"Saved verification passed and milestone advanced; no implementation or commit."}else if blocked{"Commit was blocked; existing changes need review."}else if proposed||choice{"Discovery awaits a product/work decision; no implementation in that turn."}else{""});
         if session::append_job_outcome_once(root,&d.session,&id,&message,&model_receipt).unwrap_or(false){
             ivars.desk_control.borrow_mut().delivered_outcomes.insert(id.clone());
             let event=Event::DeskJobOutcome{proposal_id:id,message,model_receipt};
@@ -820,6 +851,7 @@ fn foreground_proposal_allowed(proposal:&Proposal)->bool{
             protocol::task_scope::verify_command(direction).is_some() && match action{
                 DispatchAction::Task=>prompt.as_ref().is_some_and(|p|!p.trim().is_empty()),
                 DispatchAction::Auto=>prompt.is_none()&&protocol::milestones::state(direction).active().is_some(),
+                DispatchAction::Verify=>prompt.is_none(),
                 _=>false
             }
         },
@@ -1086,4 +1118,20 @@ fn exact_legacy_proposal_can_be_imported_without_title_magic(){
     assert!(linked_plan(&run,&[historical.clone(),historical.clone()]).is_none());
     run.discovery_mode=Some(protocol::planning::Mode::Roadmap);
     assert!(linked_plan(&run,&[historical]).is_none());
+}
+
+#[test]
+fn interrupted_verified_transition_reconciles_only_exact_persisted_direction(){
+    use protocol::action_history::{Decision,Run,RunPhase,Check};
+    let root=std::env::temp_dir().join(format!("advance-reconcile-{}-{}",std::process::id(),protocol::evidence::timestamp()));std::fs::create_dir_all(&root).unwrap();
+    let old="## Verify Command\ntrue\n## Milestones\n### Milestone 1 (CURRENT): Core\nExit criteria: works\n";
+    let advanced=protocol::milestones::advance(old).unwrap();
+    let d=Decision{proposal_id:"verify".into(),workspace:root.to_string_lossy().into_owned(),session:"desk".into(),proposal:Proposal::Direction{workspace:root.to_string_lossy().into_owned(),content:advanced.clone(),summary:"Advance".into(),expected:Some(old.into()),expected_legacy:None},outcome:"Dispatched Verify".into(),at:1,notify:true,continuation_of:Some("discovery".into()),editable_paths:vec![]};
+    let mut run=Run{proposal_id:"verify".into(),workspace:d.workspace.clone(),session:"worker".into(),turn:2,action:DispatchAction::Verify,phase:RunPhase::Started,at:1,check:Some(Check{command:Some("true".into()),passed:Some(true),revision:Some(protocol::revision::Revision{head:"old".into(),fingerprint:"old".into(),branch:None,content_fingerprint:None}),committed_revision:None}),commit:None,workflow_end:None,discovery_basis:None,discovery_mode:None};
+    run.discovery_basis=Some(protocol::action_history::DiscoveryBasis{revision:run.check.as_ref().unwrap().revision.clone().unwrap(),direction:protocol::direction::Snapshot{authoritative:Some(old.into()),legacy:None}});
+    let p=root.join("PROJECT_DIRECTION.md");std::fs::write(&p,old).unwrap();assert!(!observed_advanced_after_interruption(&d,&run,&root));
+    std::fs::write(&p,&advanced).unwrap();assert!(observed_advanced_after_interruption(&d,&run,&root));
+    run.check.as_mut().unwrap().passed=Some(false);assert!(!observed_advanced_after_interruption(&d,&run,&root));run.check.as_mut().unwrap().passed=Some(true);
+    std::fs::write(&p,format!("{advanced}\nUnrelated edit")).unwrap();assert!(!observed_advanced_after_interruption(&d,&run,&root));
+    std::fs::remove_dir_all(root).unwrap();
 }

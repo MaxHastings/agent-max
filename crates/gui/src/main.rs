@@ -983,12 +983,19 @@ fn handle_ui_message(delegate: &AppDelegate, msg: &Value) {
                     let proposal=protocol::desk::Proposal::Direction{workspace:run.workspace.clone(),content,summary:"Advance verified milestone".into(),expected:basis.direction.authoritative.clone(),expected_legacy:basis.direction.legacy.clone()};
                     let id=format!("local-advance-{}-{}",std::process::id(),protocol::evidence::timestamp());
                     if !record_local_continuation(&desk,&run,&id,proposal){return Err("Transition already resolved or journal unavailable.".into());}
+                    if !desk_lifecycle::verified_transition(root,basis){
+                        if state.agent.as_ref().is_some_and(|h|h.run_verification(&id,basis.clone(),true)){
+                            finish_local_continuation(&desk,&id,"Verification dispatched; transition is conditional on pass.");return Ok(None);
+                        }
+                        finish_local_continuation(&desk,&id,"No milestone advanced: worker unavailable.");return Err("Worker unavailable.".into());
+                    }
                     let result=desk_lifecycle::save_advance(root,basis);
                     finish_local_continuation(&desk,&id,if result.is_ok(){"Verified milestone advanced."}else{"No milestone advanced."});
-                    result
+                    result.map(Some)
                 });
                 match result {
-                    Ok(content)=>{state.direction=content;state.status=Some("Milestone advanced.".into());state.dismissed_decision_row=Some(state.transcript.rows().len());if let Some(handle)=&state.agent{handle.list_changes();}},
+                    Ok(None)=>{state.dispatch_pending=true;state.status=Some("Running saved verification; milestone advances only on pass.".into());state.dismissed_decision_row=Some(state.transcript.rows().len());},
+                    Ok(Some(content))=>{state.direction=content;state.status=Some("Milestone advanced.".into());state.dismissed_decision_row=Some(state.transcript.rows().len());if let Some(handle)=&state.agent{handle.list_changes();}},
                     Err(error)=>state.status=Some(error)
                 }
             } else { state.dismissed_decision_row = Some(state.transcript.rows().len()); }
@@ -1334,6 +1341,7 @@ fn apply_update(state: &mut WorkspaceRuntime, update: agent::Update) {
                     }
                     state.dismissed_decision_row = None;
                 }
+                Event::MilestoneAdvanced{..}=>{state.status=Some("Milestone advanced after passing saved verification.".into());if let Some(h)=&state.agent{h.list_changes();}},
                 Event::VerificationCommitted{..}=>{if state.auto.active&&state.auto.running{state.auto.verified=true;}},
                 Event::FilesChanged { files, .. } => {
                     state.auto.progress |= !files.is_empty();

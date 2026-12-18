@@ -186,3 +186,58 @@ fn executing_task_does_not_advertise_or_emit_nested_proposals() {
     let requests:Vec<_>=server.requests.try_iter().collect();assert_eq!(requests.len(),2);
     for raw in requests {let req:serde_json::Value=serde_json::from_str(&raw).unwrap();assert!(req["tools"].as_array().unwrap().iter().all(|s|s["function"]["name"]!="propose_task"));assert!(!req["messages"][0]["content"].as_str().unwrap().contains("propose_task"));}
 }
+
+#[test]
+fn host_only_verification_advances_only_exact_passing_revision_without_model_or_commit(){
+    for (case,command,stale,advance,expect_advanced) in [
+        ("pass","true",false,true,true),
+        ("fail","false",false,true,false),
+        ("side-effect","echo changed > tracked.txt",false,true,false),
+        ("stale","true",true,true,false),
+        ("verify-only","true",false,false,false),
+    ]{
+        let work=TempWorkspace::new(case);let home=TempWorkspace::new("verify-home");
+        let git=|args:&[&str]|{let r=Command::new("git").args(args).current_dir(work.path()).output().unwrap();assert!(r.status.success(),"{r:?}");String::from_utf8(r.stdout).unwrap()};
+        git(&["init","-q"]);git(&["config","user.email","fixture@example.invalid"]);git(&["config","user.name","Fixture"]);
+        let document=format!("# Existing prose\n\n## Verify Command\n{command}\n\n## Milestones\n### Milestone 1 (CURRENT): Core\nExit criteria: passes\n");
+        std::fs::write(work.path().join("PROJECT_DIRECTION.md"),&document).unwrap();std::fs::write(work.path().join("tracked.txt"),"original").unwrap();
+        git(&["add","."]);git(&["commit","-qm","initial"]);
+        let basis=protocol::action_history::DiscoveryBasis::capture(work.path()).unwrap();
+        if stale{std::fs::write(work.path().join("tracked.txt"),"changed after approval").unwrap();}
+        let request=Request::RunVerification{proposal_id:format!("verify-{case}"),basis,advance_after_pass:advance};
+        let (events,code,stderr)=support::run_stdin_with_env(work.path(),"http://127.0.0.1:1",&[serde_json::to_string(&request).unwrap(),r#"{"type":"shutdown"}"#.into()],&[("HOME",home.path().display().to_string())]);
+        assert_eq!(code,Some(0),"{case}: {stderr}");
+        assert_eq!(events.iter().any(|e|matches!(e,Event::MilestoneAdvanced{..})),expect_advanced,"{case}: {events:?}");
+        assert!(!events.iter().any(|e|matches!(e,Event::CommitResult{..}|Event::ContextUsage{..})));
+        assert_eq!(git(&["rev-list","--count","HEAD"]).trim(),"1");
+        let after=std::fs::read_to_string(work.path().join("PROJECT_DIRECTION.md")).unwrap();
+        assert_eq!(after,if expect_advanced{protocol::milestones::advance(&document).unwrap()}else{document});
+        if stale{assert!(!events.iter().any(|e|matches!(e,Event::VerificationObserved{..})));}
+        if case=="side-effect"{assert!(events.iter().any(|e|matches!(e,Event::VerificationObserved{revision:None,..})));assert!(events.iter().any(|e|matches!(e,Event::TurnFailed{..})));}
+        if case=="verify-only"{assert_eq!(protocol::evidence::snapshot(work.path()).verification_current,Some(true));}
+    }
+}
+
+#[test]
+fn cancelling_host_only_verification_cannot_advance(){
+    use std::io::{BufRead,BufReader,Write};
+    use std::process::Stdio;
+    let work=TempWorkspace::new("cancel-host-verify");let home=TempWorkspace::new("cancel-host-home");
+    let git=|args:&[&str]|{assert!(Command::new("git").args(args).current_dir(work.path()).output().unwrap().status.success());};
+    git(&["init","-q"]);git(&["config","user.email","fixture@example.invalid"]);git(&["config","user.name","Fixture"]);
+    let document="## Verify Command\nsleep 5\n## Milestones\n### Milestone 1 (CURRENT): Core\nExit criteria: passes\n";
+    std::fs::write(work.path().join("PROJECT_DIRECTION.md"),document).unwrap();git(&["add","."]);git(&["commit","-qm","initial"]);
+    let request=Request::RunVerification{proposal_id:"cancel-fixture".into(),basis:protocol::action_history::DiscoveryBasis::capture(work.path()).unwrap(),advance_after_pass:true};
+    let mut child=Command::new(env!("CARGO_BIN_EXE_agent-core")).current_dir(work.path()).env("HOME",home.path()).env("AGENT_BASE_URL","http://127.0.0.1:1").env("AGENT_MODEL","fixture").env("AGENT_API_KEY","test").stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+    let mut input=child.stdin.take().unwrap();let mut output=BufReader::new(child.stdout.take().unwrap());
+    let send=|input:&mut std::process::ChildStdin,r:&Request|{writeln!(input,"{}",serde_json::to_string(r).unwrap()).unwrap();input.flush().unwrap();};
+    send(&mut input,&request);
+    let mut events=vec![];
+    loop{let mut line=String::new();assert!(output.read_line(&mut line).unwrap()>0);let event:Event=serde_json::from_str(&line).unwrap();let ready=matches!(event,Event::ToolCall{name:ref n,..}if n=="verify");events.push(event);if ready{break;}}
+    send(&mut input,&Request::Cancel{turn_id:1});send(&mut input,&Request::Shutdown);drop(input);
+    for line in output.lines(){events.push(serde_json::from_str(&line.unwrap()).unwrap());}
+    assert!(child.wait().unwrap().success());
+    assert!(events.iter().any(|e|matches!(e,Event::TurnCancelled{turn_id:1})));
+    assert!(!events.iter().any(|e|matches!(e,Event::MilestoneAdvanced{..}|Event::CommitResult{..})));
+    assert_eq!(std::fs::read_to_string(work.path().join("PROJECT_DIRECTION.md")).unwrap(),document);
+}

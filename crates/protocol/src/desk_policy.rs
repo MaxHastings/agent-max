@@ -106,6 +106,7 @@ impl Policy {
                 && g.action == action
                 && match action {
                     DispatchAction::Build | DispatchAction::Maintain => prompt.is_none(),
+                    DispatchAction::Verify=>false,
                     DispatchAction::Task | DispatchAction::Auto => {
                         g.expected_direction.is_some()
                             && g.expected_direction
@@ -186,6 +187,7 @@ pub fn from_ui(value: &serde_json::Value, known: &[PathBuf]) -> Result<Policy, S
                 crate::task_scope::validate_paths(&path, &editable_paths)?;
                 Some(current)
             }
+            DispatchAction::Verify=>return Err("Verify requires a foreground request, not a standing grant.".into()),
             _ => None,
         };
         grants.push(Grant {

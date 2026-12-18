@@ -118,6 +118,7 @@ impl Transcript {
             }),
 
             Event::PlanningResult{turn_id,result}=>self.rows.push(Row::Planning{turn_id:*turn_id,result:result.clone(),decision:None}),
+            Event::MilestoneAdvanced{..}=>self.rows.push(Row::DeskOutcome("Saved verification passed; milestone advanced.".into())),
             Event::DeskJobOutcome { message,.. } => self.rows.push(Row::DeskOutcome(message.clone())),
             Event::DeskEffectRequested{..} | Event::DeskActionRequested { .. } | Event::DeskStopRequested{..} | Event::DeskAnswerRequested{..} | Event::DeskForegroundUser{..} => {},
             Event::DeskProposal { proposal_id, proposal, .. } => self.rows.push(Row::DeskProposal {

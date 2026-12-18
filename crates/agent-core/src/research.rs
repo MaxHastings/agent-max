@@ -625,7 +625,7 @@ pub fn source_receipt(output: &str) -> String {
     if result.get("coherent").is_some() && result.get("commits").is_some(){
         let v=&result["verification"];
         let verification=if v.is_object(){json!({"session":v["session"],"turn":v["turn"],"passed":v["passed"],"terminal":v["terminal"],"observed_at":v["observed_at"]})}else{Value::Null};
-        return json!({"head":result["head"],"dirty":result["dirty"],"verification":verification,"verification_current":result["verification_current"],"pending_recovery":result["pending_recovery"],"coherent":result["coherent"],"note":"Workspace inspected in an earlier turn. Re-read for current Git facts and source."}).to_string();
+        return json!({"head":result["head"],"dirty":result["dirty"],"verification":verification,"verification_current":result["verification_current"],"pending_recovery":result["pending_recovery"],"coherent":result["coherent"],"direction_state_at_observation":result["project_plan"]["state"],"note":"Workspace inspected in an earlier turn. Re-read for current Git facts and source."}).to_string();
     }
     if result["latest_worker_report"].is_object() {
         let report = &result["latest_worker_report"];

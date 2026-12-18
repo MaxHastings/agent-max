@@ -107,6 +107,7 @@ pub enum DispatchAction {
     Maintain,
     Task,
     Auto,
+    Verify,
 }
 
 impl DispatchAction {
@@ -116,6 +117,7 @@ impl DispatchAction {
             Self::Maintain => "Maintain",
             Self::Task => "Task",
             Self::Auto => "Auto",
+            Self::Verify => "Verify",
         }
     }
 }
@@ -198,7 +200,7 @@ impl Proposal {
             ..
         } = self
         {
-            if matches!(action, DispatchAction::Task | DispatchAction::Auto)
+            if matches!(action, DispatchAction::Task | DispatchAction::Auto | DispatchAction::Verify)
                 && (crate::direction::read_authoritative(path).map_err(|e| e.to_string())?
                     != *expected_direction
                     || crate::revision::capture(path) != *expected_revision)
@@ -354,8 +356,9 @@ pub fn foreground_specs(mut specs:Vec<Value>)->Vec<Value>{
             },
             Some("propose_workspace_dispatch")=>{
                 function["name"]=json!("dispatch_workspace");
+                function["parameters"]["properties"]["action"]["enum"]=json!(["build","maintain","task","auto","verify"]);
                 function["parameters"]["properties"]["editable_paths"]=json!({"type":"array","description":"Optional exact workspace-relative files for Task. Omit for project-local discovery/editing; never absolute paths.","items":{"type":"string"}});
-                function["description"]=json!("Route an actually requested workspace Build, Maintain, or existing milestone Auto; Build/Maintain are read-only discovery. The host enforces workspace scope and current state. Auto must have an agreed current milestone and no prompt. Do not call for status or brainstorming. Rust validates target, authority and scope.");
+                function["description"]=json!("Route an actually requested workspace Build, Maintain, or existing milestone Auto; Build/Maintain are read-only discovery; Verify runs the existing saved check without model edits or commit. The host enforces workspace scope and current state. Auto must have an agreed current milestone and no prompt. Do not call for status or brainstorming. Rust validates target, authority and scope.");
             },
             _=>{}
         }
@@ -365,7 +368,7 @@ pub fn foreground_specs(mut specs:Vec<Value>)->Vec<Value>{
     specs.push(json!({"type":"function","function":{"name":"append_milestone","description":"Record an agreed project goal as a new milestone, preserving all previous milestones and saved verification.","parameters":{"type":"object","properties":{"workspace":{"type":"string"},"title":{"type":"string"},"exit_criteria":{"type":"string"}},"required":["workspace","title","exit_criteria"],"additionalProperties":false}}}));
     specs.push(json!({"type":"function","function":{"name":"accept_roadmap","description":"Save the exact completed linked Build roadmap when the human agrees. Cannot introduce a new executable Verify Command; that must be chosen explicitly in the workspace.","parameters":{"type":"object","properties":{"job_id":{"type":"string"}},"required":["job_id"],"additionalProperties":false}}}));
     specs.push(json!({"type":"function","function":{"name":"accept_task","description":"Start the exact linked Build/Maintain task proposal when the human accepts it. The host checks original discovery revision, saved Verify, and scope; no raw shell permission.","parameters":{"type":"object","properties":{"job_id":{"type":"string"}},"required":["job_id"],"additionalProperties":false}}}));
-    specs.push(json!({"type":"function","function":{"name":"accept_advance","description":"Apply an exact linked milestone transition after the user agrees with the displayed evidence. Rust validates the original revision and current milestone; does not run work.","parameters":{"type":"object","properties":{"job_id":{"type":"string"}},"required":["job_id"],"additionalProperties":false}}}));
+    specs.push(json!({"type":"function","function":{"name":"accept_advance","description":"Apply an exact linked milestone transition after the user agrees with the displayed evidence. Rust validates the original revision/current milestone and runs the saved Verify check if current proof is missing; no model implementation or commit.","parameters":{"type":"object","properties":{"job_id":{"type":"string"}},"required":["job_id"],"additionalProperties":false}}}));
     specs
 }
 
@@ -427,10 +430,11 @@ pub fn proposal_from_tool(name: &str, args: &Value) -> Result<Proposal, String> 
             if action == DispatchAction::Task && prompt.is_none() {
                 return Err("A task needs its exact prompt".into());
             }
-            if action == DispatchAction::Auto && prompt.is_some() {
-                return Err("Auto follows the current milestone, not an arbitrary prompt".into());
+            if matches!(action,DispatchAction::Auto|DispatchAction::Verify) && prompt.is_some() {
+                return Err("Auto and Verify take no arbitrary prompt".into());
             }
-            let mutating = matches!(action, DispatchAction::Task | DispatchAction::Auto);
+            if action==DispatchAction::Verify&&name!="dispatch_workspace"{return Err("Verify requires a foreground request".into());}
+            let mutating = matches!(action, DispatchAction::Task | DispatchAction::Auto | DispatchAction::Verify);
             let expected_direction = if mutating {
                 crate::direction::read_authoritative(&target).map_err(|e| e.to_string())?
             } else {

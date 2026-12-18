@@ -44,6 +44,8 @@ pub enum Request {
     RunScopedTask { title: String, description: String, scope: task_scope::Scope },
     StartDeskDiscovery {proposal_id:String,action:desk::DispatchAction,prompt:String,#[serde(default)] mode:planning::Mode},
     RunDeskTask {proposal_id:String,action:desk::DispatchAction,title:String,description:String,authority:desk::TaskAuthority},
+    /// Host-owned saved verification, optionally completing the exact accepted milestone.
+    RunVerification{proposal_id:String,basis:action_history::DiscoveryBasis,advance_after_pass:bool},
     /// Abandon the in-flight turn: the agent stops streaming and reports it as cancelled.
     Cancel { turn_id: u64 },
     /// Answer one pending tool approval. `call_id` names the tool call the agent
@@ -195,6 +197,7 @@ pub enum Event {
     },
     VerificationSkipped { turn_id: u64, reason: String, #[serde(default)] observed_at: Option<u64> },
     VerificationCommitted {turn_id:u64, tested:revision::Revision, committed:revision::Revision},
+    MilestoneAdvanced{turn_id:u64},
     TurnCompleted { turn_id: u64 },
     /// A turn could not finish: carries the failure reason the agent reported.
     TurnFailed { turn_id: u64, error: String },

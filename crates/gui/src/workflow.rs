@@ -129,7 +129,7 @@ pub(super) fn advance_card(state:&WorkspaceRuntime)->Option<Value>{
     let (_,run)=current_local_discovery(root,session,*turn_id)?;
     let basis=run.discovery_basis.as_ref()?;
     let source=basis.direction.authoritative.as_deref()?;
-    let valid=desk_lifecycle::verified_transition(root,basis)&&basis.current(root)&&matches!(protocol::milestones::state(source),protocol::milestones::State::Ready(_))&&protocol::milestones::advance(source).is_some();
+    let valid=protocol::task_scope::verify_command(source).is_some()&&basis.current(root)&&matches!(protocol::milestones::state(source),protocol::milestones::State::Ready(_))&&protocol::milestones::advance(source).is_some();
     let plan=protocol::milestones::parse(source);
     let current=plan.active()?;
     let mut label=format!("Complete M{} · {}",current.number,current.title);
