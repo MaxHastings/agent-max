@@ -107,8 +107,29 @@ fn output_path(raw:&str)->Option<String>{
     let mut path=PathBuf::new();for part in Path::new(raw).components(){match part{std::path::Component::CurDir=>{},std::path::Component::Normal(value)=>path.push(value),_=>return None}}
     let path=path.to_str()?.to_owned();public_relative(&path).then_some(path)
 }
-fn regular_hash(root:&Path,path:&str)->Result<String>{
+/// Git reports actual directory-entry spellings, not a model's aliases. On
+/// case-insensitive/normalizing filesystems, a different spelling may resolve
+/// to the same inode and bypass lexical dirty/scratch-scope comparisons.
+fn exact_existing_spelling(root:&Path,path:&str)->Result<()>{
     if !public_relative(path){return Err("Private/invalid path".into());}
+    let mut parent=root.to_path_buf();
+    for part in Path::new(path).components(){
+        let name=part.as_os_str();let candidate=parent.join(name);
+        match candidate.symlink_metadata(){
+            Ok(meta)=>{
+                let exact=fs::read_dir(&parent).map_err(|e|e.to_string())?.filter_map(|e|e.ok()).any(|entry|entry.file_name()==name);
+                if !exact{return Err(format!("Path aliases a differently spelled existing file or directory: {path}"));}
+                if meta.file_type().is_symlink(){return Err(format!("Symbolic link is not an owned path: {path}"));}
+            },
+            Err(e) if e.kind()==std::io::ErrorKind::NotFound=>return Ok(()),
+            Err(e)=>return Err(e.to_string()),
+        }
+        parent=candidate;
+    }
+    Ok(())
+}
+fn regular_hash(root:&Path,path:&str)->Result<String>{
+    exact_existing_spelling(root,path)?;
     let mut p=root.to_path_buf();
     for c in Path::new(path).components(){p.push(c);let meta=p.symlink_metadata().map_err(|e|e.to_string())?;if meta.file_type().is_symlink(){return Err(format!("Symlink output: {path}"));}
         if p!=root.join(path)&&!meta.is_dir(){return Err(format!("Not a directory: {path}"));}}
@@ -172,6 +193,7 @@ pub fn verify_snapshot(root:&Path,command:&str,cancel:&crate::http::CancelFlag,s
         let mut writable=BTreeMap::new();
         for output in scratch_outputs{
             let relative=output_path(&output.path).ok_or_else(||format!("Invalid verification scratch path: {}",output.path))?;
+            exact_existing_spelling(&isolated.stage,&relative)?;
             let path=Path::new(&relative);
             // A formerly transient file may now be a committed/copied input.
             // It stays immutable: the old scratch declaration grants no write.
@@ -270,6 +292,7 @@ impl Task {
         isolated.reset_git()?;
         let mut outputs=Vec::new();
         for path in declared{
+            exact_existing_spelling(&root,&path)?;
             let digest=regular_hash(stage,&path).map_err(|e|format!("Declared output must be an existing regular file: {path} ({e}); no outputs imported"))?;
             if original.get(&path)==Some(&digest){continue;}
             if !original.contains_key(&path)&&(ignored(stage,&path)||ignored(&root,&path)){return Err(format!("Declared output is ignored: {path}; no outputs imported"));}
@@ -310,6 +333,7 @@ impl Task {
     pub fn can_write(&self)->bool{self.conflict.is_none()&&(self.start.is_ok()||self.root.join(".git").symlink_metadata().is_err())}
 
     pub fn before_write(&mut self, path: &str) {
+        if let Err(error)=exact_existing_spelling(&self.root,path){self.conflict=Some(error);return;}
         if self.start.is_err() || self.conflict.is_some() {
             return;
         }
@@ -544,6 +568,29 @@ mod isolation_tests{
         assert!(!root.0.join("target").exists());assert!(!root.0.join("Cargo.lock").exists());assert!(!root.0.join(".gitignore").exists());
         let mut task=Task::begin(&root.0);let (_,files)=task.isolated_exec("cargo generate-lockfile --offline",&["Cargo.lock".into()],&cancel,|_|true).unwrap();assert_eq!(files,vec!["Cargo.lock"]);
         let lock=fs::read(root.0.join("Cargo.lock")).unwrap();let(passed,output_text,stable)=verify_snapshot(&root.0,"cargo test --offline",&cancel,true,&[scratch_path("Cargo.lock",false),scratch_path("target",true)]).unwrap();assert!(passed&&stable,"{output_text}");assert_eq!(fs::read(root.0.join("Cargo.lock")).unwrap(),lock);assert!(!root.0.join("target").exists());
+    }
+    #[test]
+    fn case_alias_cannot_grant_scratch_or_adopt_dirty_path(){
+        let _guard=super::super::tests::lock_git_tests();let root=fixture();let cancel=crate::http::CancelFlag::new(std::sync::atomic::AtomicBool::new(false));
+        fs::create_dir(root.0.join("source")).unwrap();fs::write(root.0.join("source/keep.txt"),"source").unwrap();fs::write(root.0.join("tracked.txt"),"human dirty").unwrap();
+        // Exercise the real filesystem's behavior, not an ASCII lowercase heuristic.
+        if root.0.join("TRACKED.TXT").symlink_metadata().is_ok(){
+            assert!(exact_existing_spelling(&root.0,"TRACKED.TXT").is_err());
+            assert!(verify_snapshot(&root.0,"true",&cancel,true,&[scratch_path("TRACKED.TXT",false)]).is_err());
+            assert!(verify_snapshot(&root.0,"true",&cancel,true,&[scratch_path("SOURCE",true)]).is_err());
+            assert!(verify_snapshot(&root.0,"true",&cancel,true,&[scratch_path("SOURCE/generated",true)]).is_err());
+            let mut task=Task::begin(&root.0);assert!(task.isolated_exec("printf changed > TRACKED.TXT",&["TRACKED.TXT".into()],&cancel,|_|true).is_err());
+            task.before_write("TRACKED.TXT");assert!(!task.can_write());assert_eq!(fs::read_to_string(root.0.join("tracked.txt")).unwrap(),"human dirty");
+            eprintln!("Actual case-insensitive filesystem aliases were denied");
+        }else{eprintln!("Case-sensitive filesystem: aliases resolve to distinct paths");}
+        assert_eq!(fs::read_to_string(root.0.join("source/keep.txt")).unwrap(),"source");
+        let composed="caf\u{e9}.txt";let decomposed="cafe\u{301}.txt";
+        fs::write(root.0.join(composed),"unicode").unwrap();
+        if root.0.join(decomposed).symlink_metadata().is_ok(){
+            let actual=fs::read_dir(&root.0).unwrap().filter_map(|entry|entry.ok()).find(|entry|matches!(entry.file_name().to_str(),Some(name)if name==composed||name==decomposed)).unwrap().file_name();
+            let alias=if actual==composed{decomposed}else{composed};assert!(exact_existing_spelling(&root.0,alias).is_err());
+            eprintln!("Actual Unicode-normalizing filesystem alias was denied");
+        }
     }
     #[test]
     fn exact_manifest_resume_refuses_user_rewrite_and_unknown_dirty(){
