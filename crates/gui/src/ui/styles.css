@@ -108,9 +108,17 @@ html, body {
 
 .sidebar-action .icon {
   width: 15px;
+  min-width: 15px;
+  flex: 0 0 15px;
   text-align: center;
   font-size: 13px;
+  line-height: 1.5;
   opacity: 0.78;
+}
+
+.sidebar-action > span:last-child {
+  min-width: 0;
+  line-height: 1.5;
 }
 
 .sidebar-group {
@@ -407,10 +415,19 @@ html, body {
   min-width: 0;
 }
 
+.milestone-row.done {
+  padding-top: 4px;
+  padding-bottom: 4px;
+  background: transparent;
+}
+
 .milestone-row.done .milestone-title {
   color: var(--text-muted);
   text-decoration: line-through;
 }
+
+.milestone-row.done[data-collapsed="true"] .milestone-criteria { display: none; }
+.milestone-toggle { padding: 0 4px; line-height: 1; min-height: 0; }
 
 .milestone-status {
   margin-left: auto;

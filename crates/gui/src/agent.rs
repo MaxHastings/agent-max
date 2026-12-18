@@ -68,8 +68,8 @@ impl Agent {
     /// Close the session the agent is appending to and start a new one: the agent
     /// mints a fresh session directory, drops its conversation history, and reports
     /// it back as `session_started`.
-    pub fn new_session(&self) {
-        let _ = self.requests.send(Request::NewSession);
+    pub fn new_session(&self) -> bool {
+        self.requests.send(Request::NewSession).is_ok()
     }
 
     /// Re-open a past session: the agent closes the log it is appending to, re-opens

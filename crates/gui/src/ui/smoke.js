@@ -67,8 +67,16 @@
     click("#tab-chat");
     await wait("second worker completed", () => find('[data-ws-path$="/beta"] .workspace-notice'));
     const shortcut = key => document.dispatchEvent(new KeyboardEvent("keydown", { metaKey: true, key, bubbles: true }));
-    if (!find("#branch").innerText || !find("#tokens").innerText.includes("321 / " + (65536).toLocaleString() + " tokens")) throw new Error("indicators");
-    await wait("plain and Markdown links", () => document.querySelectorAll('.assistant-body [data-path="sample.rs"]').length === 2);
+    if (!find("#branch").innerText || !find("#tokens").innerText.startsWith("321 / " + (65536).toLocaleString() + " tokens")) throw new Error("measured token indicator");
+    if (!find("#tokens").innerText.includes("$0.000481") || !find("#tokens").title.includes("321 input, 80 output")) throw new Error("catalog cost indicator");
+    find("#prompt-input").value = "Estimate this turn";
+    find("#prompt-input").dispatchEvent(new Event("input"));
+    if (find("#tokens").textContent.startsWith("~")) throw new Error("draft estimate leaked");
+    click("#btn-send");
+    await wait("unknown usage stream", () => find("#transcript").innerText.includes("Estimate this turn") && find("#tokens").textContent === "");
+    await wait("unknown usage complete", () => find("#btn-cancel").classList.contains("hidden"));
+    if (find("#tokens").textContent !== "") throw new Error("unknown usage must remain quiet");
+    await wait("plain and Markdown links", () => [...document.querySelectorAll(".assistant-body")].some(body => body.querySelectorAll('[data-path="sample.rs"]').length === 2));
     click('.assistant-body [data-path="sample.rs"]');
     await wait("assistant file link", () => find("#files-viewer-body .syntax-keyword")?.innerText === "fn" && find("#tab-files.active"));
     // A shell edit bypasses model tools and the Files/Review bridge.
@@ -91,6 +99,7 @@
     find("#quick-input").dispatchEvent(new Event("input"));
     await wait("quick file", () => [...document.querySelectorAll("#quick-results button")].some(b => b.textContent.startsWith("File")));
     [...document.querySelectorAll("#quick-results button")].find(b => b.textContent.startsWith("File")).click();
+    find("#prompt-input").value = "alpha draft";
     shortcut("n");
     await wait("new thread", () => find("#prompt-input").value === "" && document.querySelectorAll(".thread-row").length === 2);
     shortcut("k");
@@ -98,6 +107,32 @@
     find("#quick-input").dispatchEvent(new Event("input"));
     click("#quick-results button");
     await wait("thread draft", () => find("#prompt-input").value === "alpha draft");
+
+    // A real provider stream grows the transcript while the reader is scrolled up.
+    // New deltas must preserve that reading position; returning to the bottom must
+    // explicitly resume stickiness for subsequent deltas.
+    find("#transcript-scroll").scrollTop = find("#transcript-scroll").scrollHeight;
+    find("#transcript-scroll").dispatchEvent(new Event("scroll"));
+    find("#prompt-input").value = "Long streaming scroll check";
+    click("#btn-send");
+    await wait("long stream started", () => !find("#btn-cancel").classList.contains("hidden") && find("#transcript").innerText.includes("Long streaming scroll check"));
+    await wait("long stream overflow", () => {
+      const scroll = find("#transcript-scroll");
+      return scroll.scrollHeight > scroll.clientHeight + 100 && scroll.scrollHeight - scroll.scrollTop - scroll.clientHeight < 8;
+    });
+    const scroll = find("#transcript-scroll");
+    scroll.scrollTop = Math.max(0, scroll.scrollHeight * 0.18);
+    scroll.dispatchEvent(new Event("scroll"));
+    const readingPosition = scroll.scrollTop;
+    await wait("scrolled streaming delta", () => find("#transcript").innerText.includes("scroll-delta-20"));
+    await new Promise(resolve => setTimeout(resolve, 150));
+    if (Math.abs(scroll.scrollTop - readingPosition) > 2) throw new Error("stream snapped scrolled transcript to bottom");
+    scroll.scrollTop = scroll.scrollHeight;
+    scroll.dispatchEvent(new Event("scroll"));
+    await wait("bottom streaming delta", () => find("#transcript").innerText.includes("scroll-delta-40"));
+    await wait("resumed bottom sticking", () => scroll.scrollHeight - scroll.scrollTop - scroll.clientHeight < 8);
+    await wait("long stream complete", () => find("#btn-cancel").classList.contains("hidden"));
+
     click(".thread-row.active .thread-rename");
     const editor = find(".thread-title");
     editor.value = "Renamed <sample>";
@@ -110,6 +145,18 @@
     filter.value = "";
     filter.dispatchEvent(new Event("input"));
     if (document.querySelectorAll(".thread-row:not(.hidden)").length !== 2) throw new Error("filter reset");
+    click('[data-ws-path$="/beta"]');
+    await wait("internal title fixtures", () => document.querySelectorAll(".thread-row").length === 11);
+    const sidebarTitles = [...document.querySelectorAll(".thread-item")].map(button => button.title);
+    window.webkit.messageHandlers.pi.postMessage(JSON.stringify({ kind: "smoke_titles", titles: sidebarTitles }));
+    click('[data-ws-path$="/alpha"]');
+    await wait("alpha restored", () => find("#workspace-name").textContent === "alpha" && document.querySelectorAll(".thread-row").length === 2);
+    const internalTitles = sidebarTitles;
+    const forbiddenTitle = /Build the next|Maintain this|auto direction loop|roadmap has no CURRENT|Given the same context|Inspect this interrupted|^Decisions:|^Roadmap decision:|^Dig deeper|^Choose the cleanest/;
+    if (internalTitles.some(title => forbiddenTitle.test(title))) throw new Error("internal prompt leaked into thread title: " + internalTitles.join(" | "));
+    for (const label of ["Build · next step", "Maintain · review", "Auto · direction loop", "Build · roadmap decision", "Suggest another step", "Recover · interrupted task", "Decision · follow-up", "Decision · roadmap", "Decision · dig deeper", "Decision · let agent decide"]) {
+      if (!internalTitles.includes(label)) throw new Error("missing sanitized thread title: " + label);
+    }
     click("#btn-settings");
     if (find("#settings-director").value !== "smoke-director") throw new Error("director setting");
     click("#btn-settings-close");
@@ -120,6 +167,34 @@
     await wait("approved transition", () => !find("#advance-confirm"));
     click("#dismiss-task");
     await wait("dismissed checkpoint", () => find("#recovery.hidden"));
+
+    // The sidebar actions share their icon box, horizontal padding, and text metrics.
+    const actionStyles = ["btn-new-session", "btn-quick", "btn-open-workspace", "btn-settings"].map(id => {
+      const button = find("#" + id);
+      const icon = button.querySelector(".icon");
+      const label = button.querySelector(":scope > span:last-child");
+      const buttonStyle = getComputedStyle(button);
+      const iconStyle = getComputedStyle(icon);
+      const labelStyle = getComputedStyle(label);
+      return {
+        id,
+        padding: buttonStyle.padding,
+        iconWidth: iconStyle.width,
+        iconLeft: icon.getBoundingClientRect().left,
+        labelLeft: label.getBoundingClientRect().left,
+        iconTop: icon.getBoundingClientRect().top,
+        labelTop: label.getBoundingClientRect().top,
+        lineHeight: labelStyle.lineHeight,
+      };
+    });
+    const first = actionStyles[0];
+    for (const style of actionStyles) {
+      if (style.padding !== first.padding || style.iconWidth !== first.iconWidth ||
+          Math.abs(style.iconLeft - first.iconLeft) > 0.5 || Math.abs(style.labelLeft - first.labelLeft) > 0.5 ||
+          Math.abs(style.iconTop - style.labelTop) > 1 || style.lineHeight !== first.lineHeight) {
+        throw new Error("sidebar action alignment: " + JSON.stringify(actionStyles));
+      }
+    }
 
     // Exercise Direction through the actual drawer and Save button, not a bridge
     // shortcut. The host asserts the exact authoritative bytes after this script.
@@ -133,6 +208,17 @@
     await wait("direction saved", () => find("#direction-bar").classList.contains("hidden") && find("#status-text").textContent.includes("Direction saved to PROJECT_DIRECTION.md"));
     click("#btn-direction");
     await wait("saved roadmap", () => find("#direction-input").value.includes("Sample polished") && !find("#direction-input").value.includes("Obsolete") && find("#milestones-list").textContent.includes("Sample polished"));
+    const doneRow = find(".milestone-row.done");
+    if (!doneRow || doneRow.dataset.collapsed !== "true") throw new Error("DONE milestone is not marked collapsed");
+    const doneCriteria = doneRow.querySelector(".milestone-criteria");
+    if (!doneCriteria || !doneCriteria.classList.contains("hidden") || getComputedStyle(doneCriteria).display !== "none") {
+      throw new Error("DONE milestone criteria remain expanded");
+    }
+    const collapsedHeight = doneRow.getBoundingClientRect().height;
+    doneRow.querySelector(".milestone-toggle").click();
+    if (doneCriteria.classList.contains("hidden") || getComputedStyle(doneCriteria).display === "none" || doneRow.getBoundingClientRect().height <= collapsedHeight) throw new Error("completed milestone does not expand");
+    doneRow.querySelector(".milestone-toggle").click();
+    if (!doneCriteria.classList.contains("hidden")) throw new Error("completed milestone does not collapse");
     click("#btn-direction-close");
 
     // A reload must be cancelled by the native navigation policy, leaving this
@@ -156,6 +242,15 @@
     click("#btn-direction-save");
     await wait("legacy promoted", () => find("#status-text").textContent.includes("PROJECT_DIRECTION.md") && find("#direction-file-label").textContent.includes("PROJECT_DIRECTION.md"));
     click("#btn-direction-close");
+    const oldThreads = document.querySelectorAll(".thread-row").length;
+    find("#prompt-input").value = "Finish while new thread waits";
+    click("#btn-send");
+    await wait("turn before new thread", () => !find("#btn-cancel").classList.contains("hidden"));
+    shortcut("n");
+    await wait("new thread queued", () => find("#status-text").textContent.includes("New thread will open"));
+    await wait("queued new thread completes", () => document.querySelectorAll(".thread-row").length === oldThreads + 1 && find("#transcript").innerText === "");
+    click("#btn-new-session");
+    await wait("new thread after completion", () => document.querySelectorAll(".thread-row").length === oldThreads + 2);
     report("");
   } catch (error) {
     report(String(error) + " " + error.stack);

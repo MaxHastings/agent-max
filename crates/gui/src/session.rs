@@ -94,15 +94,26 @@ pub fn session_title(root: &Path, session_id: &str) -> String {
 
 fn summarize_prompt(prompt: &str) -> String {
     let first_line = prompt.lines().find(|l| !l.trim().is_empty()).unwrap_or("").trim();
-    // Collapse boilerplate discovery headers into concise labels.
-    if first_line.starts_with("Build the next step for this workspace.") {
-        return "Build · next step".to_string();
-    }
-    if first_line.starts_with("Maintain this workspace.") {
-        return "Maintain · review".to_string();
-    }
-    if first_line.starts_with("Run the auto direction loop") {
-        return "Auto · direction loop".to_string();
+    // Internal discovery instructions are harness boilerplate, not user-authored
+    // thread names. Give every generated flow a concise label instead of exposing
+    // its first instructions in the sidebar.
+    let internal_title = [
+        ("Build the next step for this workspace.", "Build · next step"),
+        ("Maintain this workspace.", "Maintain · review"),
+        ("Run the auto direction loop", "Auto · direction loop"),
+        ("Read PROJECT_DIRECTION.md. The roadmap has no CURRENT milestone.", "Build · roadmap decision"),
+        ("Given the same context, suggest one different next step", "Suggest another step"),
+        ("Inspect this interrupted task read-only.", "Recover · interrupted task"),
+        ("Decisions:", "Decision · follow-up"),
+        ("Roadmap decision:", "Decision · roadmap"),
+        ("Dig deeper on this decision", "Decision · dig deeper"),
+        ("Choose the cleanest reversible option", "Decision · let agent decide"),
+        ("Choose the cleanest, most reversible option", "Decision · let agent decide"),
+    ]
+    .into_iter()
+    .find_map(|(prefix, title)| first_line.starts_with(prefix).then_some(title));
+    if let Some(title) = internal_title {
+        return title.to_string();
     }
     let normalized: String = first_line.split_whitespace().collect::<Vec<_>>().join(" ");
     let mut chars = normalized.chars();
@@ -318,6 +329,38 @@ mod tests {
         transcript.apply(&Event::TurnStarted { turn_id: 2, prompt: "live turn".to_string() });
         replay_session(&scratch.0, "20269999-000000-000-9", &mut transcript);
         assert_eq!(transcript.rows().last().unwrap(), &Row::Prompt("live turn".to_string()));
+    }
+
+    #[test]
+    fn internal_discovery_prompts_never_become_thread_titles() {
+        let cases = [
+            (crate::build::prompt(None), "Build · next step"),
+            (crate::maintain::prompt(None), "Maintain · review"),
+            (crate::auto::prompt(None), "Auto · direction loop"),
+            (
+                "Read PROJECT_DIRECTION.md. The roadmap has no CURRENT milestone. Preserve all prior milestones. Ask the operator via a Decision block how to resume or extend it before proposing implementation.".to_string(),
+                "Build · roadmap decision",
+            ),
+            (
+                "Given the same context, suggest one different next step via propose_task (only ONE call), or output a Decision block if a major one-way-door choice is unsettled. Do not write to the workspace and do not run commands.".to_string(),
+                "Suggest another step",
+            ),
+            (
+                "Inspect this interrupted task read-only. Check current files first. Previous actions may already have succeeded. Do not repeat them. Propose only remaining work for explicit approval. Ask if uncertain.".to_string(),
+                "Recover · interrupted task",
+            ),
+            (crate::decision::format_decision_reply(&[("Where?".into(), "Here".into())]), "Decision · follow-up"),
+            (crate::decision::roadmap_followup(crate::decision::ROADMAP_QUESTION, "Three stages"), "Decision · roadmap"),
+            (crate::decision::dig_deeper_prompt("Where should this live?"), "Decision · dig deeper"),
+            (crate::decision::let_pi_decide_prompt(&[]), "Decision · let agent decide"),
+            (crate::decision::let_pi_decide_prompt(&["Where?".into()]), "Decision · let agent decide"),
+        ];
+        for (prompt, expected) in cases {
+            assert_eq!(summarize_prompt(&prompt), expected, "prompt leaked: {prompt}");
+        }
+
+        assert_eq!(summarize_prompt("Review sample.rs"), "Review sample.rs");
+        assert_eq!(summarize_prompt("Build the roadmap with my team"), "Build the roadmap with my team");
     }
 
     #[test]

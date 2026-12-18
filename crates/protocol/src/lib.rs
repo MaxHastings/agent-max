@@ -105,7 +105,21 @@ pub enum Request {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Event {
-    ContextUsage { tokens: usize, limit: Option<usize>, measured: bool, model: String },
+    /// Provider usage for the latest completed turn. `tokens` retains the original
+    /// prompt-count field; the optional totals and exact USD string are omitted when
+    /// usage or catalog pricing is incomplete.
+    ContextUsage {
+        tokens: usize,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        prompt_tokens: Option<usize>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        completion_tokens: Option<usize>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cost: Option<String>,
+        limit: Option<usize>,
+        measured: bool,
+        model: String,
+    },
     TurnStarted { turn_id: u64, prompt: String },
     /// One streamed slice of assistant text, in the order it arrived.
     AssistantDelta { turn_id: u64, text: String },
@@ -259,6 +273,53 @@ mod tests {
     fn shutdown_request_round_trips() {
         let line = r#"{"type":"shutdown"}"#;
         assert_eq!(Request::from_line(line).unwrap(), Request::Shutdown);
+    }
+
+    #[test]
+    fn context_usage_round_trips_counts_and_exact_cost() {
+        let event = Event::ContextUsage {
+            tokens: 321,
+            prompt_tokens: Some(500),
+            completion_tokens: Some(75),
+            cost: Some("$0.000675".into()),
+            limit: Some(65_536),
+            measured: true,
+            model: "smoke-builder".into(),
+        };
+        let line = event.to_line().unwrap();
+        let value: serde_json::Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(value["prompt_tokens"], 500);
+        assert_eq!(value["completion_tokens"], 75);
+        assert_eq!(value["cost"], "$0.000675");
+        assert_eq!(serde_json::from_str::<Event>(&line).unwrap(), event);
+    }
+
+    #[test]
+    fn context_usage_is_backward_compatible_and_quiet_without_a_price() {
+        let event = Event::ContextUsage {
+            tokens: 321,
+            prompt_tokens: Some(321),
+            completion_tokens: None,
+            cost: None,
+            limit: None,
+            measured: true,
+            model: "unpriced-model".into(),
+        };
+        let line = event.to_line().unwrap();
+        assert!(!line.contains("cost"));
+        assert!(!line.contains("completion_tokens"));
+        assert_eq!(serde_json::from_str::<Event>(&line).unwrap(), event);
+
+        let old = r#"{"type":"context_usage","tokens":12,"limit":null,"measured":false,"model":"local"}"#;
+        assert_eq!(serde_json::from_str::<Event>(old).unwrap(), Event::ContextUsage {
+            tokens: 12,
+            prompt_tokens: None,
+            completion_tokens: None,
+            cost: None,
+            limit: None,
+            measured: false,
+            model: "local".into(),
+        });
     }
 
     #[test]

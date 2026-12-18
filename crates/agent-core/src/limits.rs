@@ -29,6 +29,11 @@ fn capacity(data: &Value, model: &str) -> Option<usize> {
 }
 
 impl Limits {
+    #[cfg(test)]
+    pub fn enabled_for_test() -> Self {
+        Self { enabled: true, ..Default::default() }
+    }
+
     pub fn discover(&mut self, settings: &Settings) {
         *self = Self {
             enabled: true,
@@ -41,18 +46,22 @@ impl Limits {
             return;
         };
         let key = settings.api_key().map(str::to_owned);
-        let catalog = self.catalog.clone();
-        std::thread::spawn(move || {
-            if let Some(data) = http::models(endpoint, key) {
-                let _ = catalog.set(data);
-            }
-        });
+        if let Some(data) = http::models(endpoint, key) {
+            let _ = self.catalog.set(data);
+        }
     }
 
     pub fn tokens(&self, model: &str) -> Option<usize> {
         crate::settings::context_tokens()
             .or_else(|| self.catalog.get().and_then(|data| capacity(data, model)))
     }
+
+    /// Exact cost for all provider rounds in a completed turn, or `None` when any
+    /// round has missing usage or incomplete catalog pricing.
+    pub fn turn_cost(&self, rounds: &[crate::pricing::UsageRound]) -> Option<String> {
+        self.catalog.get().and_then(|data| crate::pricing::calculate_cost(rounds, data))
+    }
+
     pub fn record(&mut self, model: &str, bytes: usize, tokens: usize) {
         if tokens > 0 {
             self.measured.insert(model.into(), (bytes, tokens));

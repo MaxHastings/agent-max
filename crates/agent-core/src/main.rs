@@ -43,6 +43,7 @@ mod direction;
 mod http;
 mod limits;
 mod llm;
+mod pricing;
 mod tools;
 mod settings;
 mod turn;

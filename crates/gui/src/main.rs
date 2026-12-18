@@ -70,6 +70,7 @@ struct WorkspaceRuntime {
     agent: Option<agent::Agent>,
     updates: Option<Receiver<agent::Update>>,
     streaming_turn: Option<u64>,
+    new_thread_pending: bool,
     turn_started_at: Option<Instant>,
     turn_durations: HashMap<usize, u64>,
     notice: Option<&'static str>,
@@ -115,6 +116,7 @@ impl Default for WorkspaceRuntime {
             agent: None,
             updates: None,
             streaming_turn: None,
+            new_thread_pending: false,
             turn_started_at: None,
             turn_durations: HashMap::new(),
             notice: None,
@@ -546,6 +548,15 @@ fn handle_ui_message(delegate: &AppDelegate, msg: &Value) {
 
     match kind {
         "attach_images" => attach_images(delegate),
+        "smoke_titles" if std::env::var_os("AGENT_MAX_SMOKE").is_some() => {
+            // The Python host owns the smoke fixture assertions. Keep the rendered
+            // titles available to it without putting test-only state in the UI.
+            if let Some(titles) = msg["titles"].as_array() {
+                for title in titles.iter().filter_map(Value::as_str) {
+                    println!("Smoke sidebar title: {title}");
+                }
+            }
+        }
         "smoke_result" if std::env::var_os("AGENT_MAX_SMOKE").is_some() => {
             let error = msg["error"].as_str().unwrap_or("missing result");
             if !error.is_empty() {
@@ -693,14 +704,21 @@ fn handle_ui_message(delegate: &AppDelegate, msg: &Value) {
         "new_session" => {
             let mut state = ivars.state.borrow_mut();
             state.auto.active = false;
-            state.dismissed_decision_row = None;
-            if let Some(handle) = state.agent.clone() {
-                handle.new_session();
+            if !state.new_thread_pending {
+                if state.agent.as_ref().is_some_and(agent::Agent::new_session) {
+                    state.new_thread_pending = true;
+                    state.status = Some(if state.streaming_turn.is_some() {
+                        "New thread will open when the current turn ends."
+                    } else { "Opening new thread…" }.into());
+                } else {
+                    state.status = Some("Agent is not running. Reopen this workspace to start a thread.".into());
+                }
             }
         }
         "open_session" => {
             if let Some(sid) = msg["session_id"].as_str() {
                 let mut state = ivars.state.borrow_mut();
+                if state.new_thread_pending { return; }
                 state.auto.active = false;
                 state.dismissed_decision_row = None;
                 if let Some(handle) = state.agent.clone() {
@@ -1040,6 +1058,7 @@ fn apply_update(state: &mut WorkspaceRuntime, update: agent::Update) {
                     });
                     state.notice = None;
                     state.streaming_turn = Some(turn_id);
+                    state.usage = None;
                     state.turn_started_at = Some(Instant::now());
                     state.status = None;
                     state.plan_steps.clear();
@@ -1082,8 +1101,16 @@ fn apply_update(state: &mut WorkspaceRuntime, update: agent::Update) {
                     state.base_url = base_url;
                     state.model = model;
                 }
-                Event::ContextUsage {tokens,limit,measured,model} => {
-                    state.usage=Some(json!({"tokens":tokens,"limit":limit,"measured":measured,"model":model}));
+                Event::ContextUsage { tokens, prompt_tokens, completion_tokens, cost, limit, measured, model } => {
+                    state.usage = Some(json!({
+                        "tokens": tokens,
+                        "prompt_tokens": prompt_tokens,
+                        "completion_tokens": completion_tokens,
+                        "cost": cost,
+                        "limit": limit,
+                        "measured": measured,
+                        "model": model,
+                    }));
                 }
                 Event::Preferences { has_api_key, auto_commit, verify_command, director_model } => {
                     state.director_model = director_model;
@@ -1095,6 +1122,8 @@ fn apply_update(state: &mut WorkspaceRuntime, update: agent::Update) {
                     state.direction = text;
                 }
                 Event::SessionStarted { session_id } => {
+                    state.new_thread_pending = false;
+                    state.status = None;
                     state.roadmap_at_start=None;
                     state.usage=None;
                     state.active_session = Some(session_id.clone());
@@ -1185,12 +1214,14 @@ fn apply_update(state: &mut WorkspaceRuntime, update: agent::Update) {
         agent::Update::Failed(msg) => {
             workflow::load_pending(state);
             state.streaming_turn = None;
+            state.new_thread_pending = false;
             state.auto.active = false;
             state.status = Some(msg);
         }
         agent::Update::Exited(status) => {
             workflow::load_pending(state);
             state.streaming_turn = None;
+            state.new_thread_pending = false;
             state.auto.active = false;
             state.status = Some(format!("agent-core exited ({status})"));
         }
@@ -1436,6 +1467,7 @@ fn paint(delegate: &AppDelegate) {
             "active_milestone": milestone_json["active_milestone"],
             "milestones": milestone_json["milestones"],
             "streaming": state.streaming_turn.is_some(),
+            "new_thread_pending": state.new_thread_pending,
             "auto_active": state.auto.active,
             "auto_label": state.auto.phase,
             "plan_steps": state.plan_steps,

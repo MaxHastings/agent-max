@@ -14,7 +14,9 @@
         <button class="sidebar-action" id="btn-new-session" title="Start a new thread (⌘N)">
           <span class="icon">+</span><span>New thread</span>
         </button>
-        <button class="sidebar-action" id="btn-quick">Search threads &amp; files · ⌘K</button>
+        <button class="sidebar-action" id="btn-quick" title="Search threads and files (⌘K)">
+          <span class="icon">⌕</span><span>Search threads &amp; files · ⌘K</span>
+        </button>
         <button class="sidebar-action" id="btn-open-workspace" title="Open another workspace folder">
           <span class="icon">⌘</span><span>Open workspace…</span>
         </button>
@@ -122,7 +124,7 @@
               <button id="btn-attach" class="btn-chip file-attach-label" title="Attach image">+ Image</button>
             </div>
             <div class="composer-right">
-              <span id="tokens" class="muted" title="Approximate transcript and draft tokens, excluding images"></span>
+              <span id="tokens" class="muted" ></span>
               <button class="btn-ghost btn-sm hidden" id="btn-cancel">Stop</button>
               <button class="btn-primary btn-sm" id="btn-send">Send</button>
             </div>

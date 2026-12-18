@@ -35,6 +35,7 @@ impl ToolCall {
 #[derive(Debug, Clone)]
 pub struct Completion {
     pub prompt_tokens: Option<usize>,
+    pub completion_tokens: Option<usize>,
     /// Concatenated assistant text.
     pub content: String,
     /// Tool calls requested by the model, in the order it emitted them.
@@ -167,6 +168,7 @@ impl Provider for ChatClient {
             response => response?,
         };
         let mut prompt_tokens=None;
+        let mut completion_tokens=None;
 
         let mut content = String::new();
         let mut pending: Vec<PendingToolCall> = Vec::new();
@@ -191,7 +193,8 @@ impl Provider for ChatClient {
             if let Some(error) = chunk.get("error").filter(|e| !e.is_null()) {
                 return Err(HttpError::Status { code: 200, body: error.to_string() });
             }
-            if let Some(n)=chunk["usage"]["prompt_tokens"].as_u64().filter(|n|*n>0){prompt_tokens=Some(n as usize);}
+            if let Some(n)=chunk["usage"]["prompt_tokens"].as_u64().and_then(|n|usize::try_from(n).ok()){prompt_tokens=Some(n);}
+            if let Some(n)=chunk["usage"]["completion_tokens"].as_u64().and_then(|n|usize::try_from(n).ok()){completion_tokens=Some(n);}
             let choice = &chunk["choices"][0];
             if let Some(reasoning) = choice["delta"]["reasoning_content"]
                 .as_str()
@@ -240,7 +243,7 @@ impl Provider for ChatClient {
             })
             .collect();
 
-        Ok(Completion { content, tool_calls, prompt_tokens })
+        Ok(Completion { content, tool_calls, prompt_tokens, completion_tokens })
     }
 }
 

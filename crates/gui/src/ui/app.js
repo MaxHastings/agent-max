@@ -210,15 +210,17 @@
   $("btn-auto").addEventListener("click", () => post({ kind: "auto" }));
   $("transcript-scroll").addEventListener("scroll", () => {
     const el = $("transcript-scroll");
-    state.stickToBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 64;
+    state.stickToBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 8;
   });
   if (typeof ResizeObserver !== "undefined") {
-    new ResizeObserver(() => {
+    const observer = new ResizeObserver(() => {
       if (state.stickToBottom) {
         const el = $("transcript-scroll");
         el.scrollTop = el.scrollHeight;
       }
-    }).observe($("transcript-scroll"));
+    });
+    observer.observe($("transcript-scroll"));
+    observer.observe($("transcript"));
   }
 
   $("btn-pause-auto").addEventListener("click", () => post({ kind: "pause_auto" }));
@@ -376,19 +378,22 @@
     }
   };
 
-  let transcriptLength = 0;
   function updateTokens() {
     const usage = state.usage;
-    $("tokens").title = usage ? usage.model + " · Last request " + (usage.measured ? "(provider)" : "(estimate)") : "Estimated from visible text";
-    if (usage) {
-      $("tokens").textContent = (usage.measured ? "" : "~") + usage.tokens.toLocaleString() +
-        (usage.limit ? " / " + usage.limit.toLocaleString() : "") + " tokens";
+    const el = $("tokens");
+    if (!usage?.measured) {
+      el.textContent = "";
+      el.title = "";
       return;
     }
-    const tokens = Math.ceil((transcriptLength + $("prompt-input").value.length) / 4);
-    $("tokens").textContent = "~" + tokens.toLocaleString() + " tokens";
+    el.textContent = usage.tokens.toLocaleString() +
+      (usage.limit ? " / " + usage.limit.toLocaleString() : "") + " tokens" +
+      (usage.cost != null ? " · " + usage.cost : "");
+    el.title = usage.model + " · Last provider request" +
+      (usage.prompt_tokens != null && usage.completion_tokens != null
+        ? " · Turn totals: " + usage.prompt_tokens.toLocaleString() + " input, " + usage.completion_tokens.toLocaleString() + " output"
+        : "") + (usage.cost != null ? " · Catalog rates for reported tokens, not an invoice" : "");
   }
-  $("prompt-input").addEventListener("input", updateTokens);
 
   // Keyboard shortcuts
   $("prompt-input").addEventListener("keydown", (e) => {
@@ -423,6 +428,7 @@
   });
 
   function sendPrompt() {
+    if (state.newThreadPending || state.streaming) return;
     const input = $("prompt-input");
     const text = input.value.trim();
     if (!text && state.pendingImages.length === 0) return;
@@ -767,20 +773,32 @@
         const status = String(m.status || "").toUpperCase();
         const cls = status === "CURRENT" ? "current" : status === "DONE" ? "done" : "";
         const criteria = typeof m.exit_criteria === "string" && m.exit_criteria
-          ? `<div class="milestone-criteria">${escapeHtml("Exit criteria: " + m.exit_criteria)}</div>`
+          ? `<div class="milestone-criteria ${cls === "done" ? "hidden" : ""}">${escapeHtml("Exit criteria: " + m.exit_criteria)}</div>`
           : "";
         return `
-          <div class="milestone-row ${cls}">
+          <div class="milestone-row ${cls}" ${cls === "done" ? 'data-collapsed="true"' : ""}>
             <div class="milestone-row-head">
               <span class="milestone-number">${escapeHtml("M" + m.number)}</span>
               <span class="milestone-title">${escapeHtml(m.title)}</span>
               <span class="milestone-status ${escapeHtml(status.toLowerCase())}">${escapeHtml(status)}</span>
+              ${cls === "done" && criteria ? '<button class="milestone-toggle btn-ghost btn-sm" aria-expanded="false" aria-label="Expand completed milestone">▸</button>' : ""}
             </div>
             ${criteria}
           </div>
         `;
       })
       .join("");
+    $("milestones-list").querySelectorAll(".milestone-toggle").forEach(button => {
+      button.onclick = () => {
+        const row = button.closest(".milestone-row");
+        const expanded = row.dataset.collapsed === "true";
+        row.dataset.collapsed = String(!expanded);
+        row.querySelector(".milestone-criteria").classList.toggle("hidden", !expanded);
+        button.setAttribute("aria-expanded", String(expanded));
+        button.setAttribute("aria-label", expanded ? "Collapse completed milestone" : "Expand completed milestone");
+        button.textContent = expanded ? "▾" : "▸";
+      };
+    });
   }
 
   function renderFileList() {
@@ -1040,6 +1058,11 @@
       }
       selectThread(p);
       state.streaming = Boolean(p.streaming);
+      state.newThreadPending = Boolean(p.new_thread_pending);
+      $("btn-new-session").disabled = state.newThreadPending;
+      $("btn-send").disabled = state.streaming || state.newThreadPending;
+      $("btn-build").disabled = state.streaming || state.newThreadPending;
+      $("btn-maintain").disabled = state.streaming || state.newThreadPending;
       $("recovery").classList.toggle("hidden", !p.pending || state.streaming || p.auto_active);
       if (p.pending) {
         $("pending-title").textContent = "Interrupted · " + p.pending.title + " · " + p.pending.stage;
@@ -1164,7 +1187,7 @@
       } else {
         liveEl.classList.add("hidden");
       }
-      $("btn-auto").disabled = state.streaming || Boolean(p.auto_active);
+      $("btn-auto").disabled = state.streaming || state.newThreadPending || Boolean(p.auto_active);
       $("btn-auto").classList.toggle("active", Boolean(p.auto_active));
       $("auto-banner").classList.toggle("hidden", !p.auto_active);
       if (p.auto_label) $("auto-banner-text").textContent = p.auto_label;
@@ -1237,6 +1260,7 @@
     patchTranscript(rows) {
       const scroll = $("transcript-scroll");
       const shouldStick = state.stickToBottom;
+      const readingPosition = scroll.scrollTop;
       const root = $("transcript");
 
       while (root.children.length > rows.length) {
@@ -1260,10 +1284,10 @@
         }
       });
 
-      transcriptLength = root.textContent.length;
-      updateTokens();
       if (shouldStick) {
         scroll.scrollTop = scroll.scrollHeight;
+      } else {
+        scroll.scrollTop = readingPosition;
       }
     },
   };

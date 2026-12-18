@@ -20,12 +20,17 @@ class Provider(http.server.BaseHTTPRequestHandler):
         assert self.path == "/v1/models"
         self.send_response(200)
         self.end_headers()
-        self.wfile.write(b'{"data":[{"id":"smoke-builder","context_length":65536}]}')
+        self.wfile.write(b'{"data":[{"id":"smoke-builder","context_length":65536,"pricing":{"prompt":"0.000001","completion":"0.000002"}}]}')
 
     def do_POST(self):
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         requests.append(body)
-        time.sleep(2 if len(requests) == 1 else 3)
+        prompt = body["messages"][-1]["content"]
+        if isinstance(prompt, list):
+            prompt = prompt[0]["text"]
+        is_long_stream = prompt == "Long streaming scroll check"
+        if not is_long_stream:
+            time.sleep(2 if len(requests) == 1 else 3)
         text = """Open sample.rs for [details](sample.rs#L1).
 
 Decision: Which file should we review?
@@ -39,15 +44,31 @@ Evidence: The sample is ready.
 - Advance (Recommended) — Start the next milestone
 - Stay — Keep reviewing
 Rule: Confirm before editing."""
-        event = {"choices": [{"delta": {"content": text}, "finish_reason": "stop"}]}
+        if prompt == "Estimate this turn":
+            text = "Open sample.rs for [details](sample.rs#L1). Provider usage is unavailable."
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
         self.end_headers()
-        usage = {"choices": [], "usage": {"prompt_tokens": 321}}
-        self.wfile.write(f"data: {json.dumps(event)}\n\ndata: {json.dumps(usage)}\n\ndata: [DONE]\n\n".encode())
+
+        def send_event(event):
+            self.wfile.write(f"data: {json.dumps(event)}\n\n".encode())
+            self.wfile.flush()
+
+        if is_long_stream:
+            # Keep this turn open long enough for WKWebView scrolling checks. No
+            # usage event means the composer must stay quiet.
+            for index in range(1, 61):
+                send_event({"choices": [{"delta": {"content": f"scroll-delta-{index:02d} " + ("streaming transcript line\n\n" * 4)}, "finish_reason": None}]})
+                time.sleep(0.12)
+            send_event({"choices": [{"delta": {}, "finish_reason": "stop"}]})
+        else:
+            send_event({"choices": [{"delta": {"content": text}, "finish_reason": "stop"}]})
+            if prompt != "Estimate this turn":
+                send_event({"choices": [], "usage": {"prompt_tokens": 321, "completion_tokens": 80}})
+        self.wfile.write(b"data: [DONE]\n\n")
 
 
-with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp, http.server.ThreadingHTTPServer(("127.0.0.1", 0), Provider) as server:
+with tempfile.TemporaryDirectory() as tmp, http.server.ThreadingHTTPServer(("127.0.0.1", 0), Provider) as server:
     threading.Thread(target=server.serve_forever, daemon=True).start()
     home = Path(tmp).resolve()
     work = home / "alpha"
@@ -58,13 +79,40 @@ with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp, http.server
     subprocess.run(["git", "init", "-q", work], check=True)
     (work / "sample.rs").write_text("fn sample() {}\n")
     subprocess.run(["sips", "-Z", "32", ROOT / "assets/icon.png", "--out", work / "sample.png"], check=True)
-    thread = work / ".pi/sessions/20260101-000000-000-1"
+    thread = work / ".pi/sessions/20260102-000000-000-1"
     thread.mkdir(parents=True)
     (thread / "events.ndjson").touch()
+    beta_thread = other / ".pi/sessions/20260102-000000-000-1"
+    beta_thread.mkdir(parents=True)
+    (beta_thread / "events.ndjson").touch()
+    internal_prompts = [
+        "Build the next step for this workspace. Read PROJECT_DIRECTION.md; do not edit files.",
+        "Maintain this workspace. Inspect existing code for one concrete defect.",
+        "Run the auto direction loop for this workspace. Read PROJECT_DIRECTION.md.",
+        "Read PROJECT_DIRECTION.md. The roadmap has no CURRENT milestone. Preserve all prior milestones.",
+        "Given the same context, suggest one different next step via propose_task (only ONE call).",
+        "Inspect this interrupted task read-only. Check current files first. Do not repeat them.",
+        "Decisions:\n- Where should Settings live? → Modal dialog\nProceed with the next step via propose_task.",
+        "Roadmap decision: Approve a milestone roadmap for this workspace? → Three stages",
+        "Dig deeper on this decision without changing any files: Where should Settings live?",
+        "Choose the cleanest, most reversible option for each open decision (Where?) and immediately propose the next step via propose_task.",
+    ]
+    expected_internal_titles = [
+        "Build · next step", "Maintain · review", "Auto · direction loop",
+        "Build · roadmap decision", "Suggest another step", "Recover · interrupted task",
+        "Decision · follow-up", "Decision · roadmap", "Decision · dig deeper",
+        "Decision · let agent decide",
+    ]
+    for index, prompt in enumerate(internal_prompts, 2):
+        internal_thread = other / f".pi/sessions/20260101-000000-{index:03d}-1"
+        # Older than the main thread: replaying the latest session stays deterministic.
+        internal_thread.mkdir(parents=True)
+        event = {"type": "turn_started", "turn_id": index, "prompt": prompt}
+        (internal_thread / "events.ndjson").write_text(json.dumps(event) + "\n")
     pending = thread / "pending.json"
     pending.write_text(json.dumps({"title":"Recover sample", "description":"Check sample", "stage":"Started exec"}))
     roadmap = work / "PROJECT_DIRECTION.md"
-    original = "## Milestones\n### Milestone 1 (CURRENT): Sample\n### Milestone 2 (UPCOMING): Release\n### Milestone 3 (UPCOMING): Obsolete\n"
+    original = "## Milestones\n### Milestone 1 (CURRENT): Sample\nExit criteria: The initial sample is complete.\n### Milestone 2 (UPCOMING): Release\n### Milestone 3 (UPCOMING): Obsolete\n"
     roadmap.write_text(original)
     legacy = other / ".pi/direction.md"
     legacy.parent.mkdir(parents=True, exist_ok=True)
@@ -80,7 +128,12 @@ with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp, http.server
         print("Select the PNG in the panel, then paste and drop one PNG each.", flush=True)
     print("Image fixture", work / "sample.png", flush=True)
     run = subprocess.run([APP], cwd=work, env=env, check=True, stdout=subprocess.PIPE,
-                         timeout=240 if env["AGENT_MAX_SMOKE"] != "auto" else 60)
+                         timeout=240 if env["AGENT_MAX_SMOKE"] != "auto" else 90)
+    sidebar_titles = [
+        line.removeprefix("Smoke sidebar title: ")
+        for line in run.stdout.decode().splitlines()
+        if line.startswith("Smoke sidebar title: ")
+    ]
     assert b"WKWebView checks completed" in run.stdout, "App exited before the smoke checks finished"
     if "--bundle" not in sys.argv:
         assert b"Dock fallback" in run.stdout, run.stdout
@@ -90,9 +143,7 @@ with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp, http.server
     for name in [b"alpha", b"beta"]:
         # An unfocused smoke run can also notify on the final alpha recovery Decision.
         assert run.stdout.count(b"Notification: " + name + b" Decision") >= 1, run.stdout
-    assert len(requests) == 3, "Unexpected provider request count"
-    assert requests[-1]["model"] == "smoke-director"
-    assert "Inspect this interrupted task" in requests[-1]["messages"][-1]["content"]
+    assert any(request["model"] == "smoke-director" and "Inspect this interrupted task" in request["messages"][-1]["content"] for request in requests)
     assert not pending.exists()
     advanced = original.replace("CURRENT","DONE", 1).replace("UPCOMING","CURRENT", 1)
     edited = advanced.replace("Sample", "Sample polished").replace(
@@ -106,6 +157,11 @@ with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp, http.server
     assert parts[0]["text"] == "Review sample.rs"
     assert len(parts) == 4 and all(p["image_url"]["url"].startswith("data:image/png;base64,") for p in parts[1:])
     assert any(p.read_text() == "Renamed <sample>" for p in work.glob(".pi/sessions/*/title.txt"))
+    # These are the actual titles rendered by the WKWebView sidebar, reported over
+    # the same bridge as the smoke result. The host checks every generated flow.
+    assert set(expected_internal_titles).issubset(sidebar_titles), sidebar_titles
+    assert len(requests) == 6, f"Unexpected provider request count: {len(requests)}"
+    assert any(request["messages"][-1]["content"] == "Long streaming scroll check" for request in requests)
     # Give exiting PTY shells time to flush their final history before cleanup.
     time.sleep(0.5)
     print("macOS smoke passed")

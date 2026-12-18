@@ -91,6 +91,11 @@ pub fn run_turn(
     // Files this turn changed with successful `write`/`edit` calls, reported as
     // `FilesChanged` when the turn completes.
     let mut changed_files: Vec<String> = Vec::new();
+    // Cost needs complete prompt and completion counts for every provider round.
+    // The composer's prompt count is still measured when the provider supplies it,
+    // even if a provider omits the completion count needed for exact cost.
+    let mut usage_rounds = Some(Vec::new());
+
     let mut budget = limits.budget(client.model(),byte_budget);
     loop {
         let specs = tools.specs_for(read_only);
@@ -140,9 +145,16 @@ pub fn run_turn(
             limits.record(client.model(),bytes,tokens);
             budget=budget.min(limits.budget(client.model(),byte_budget));
         }
-        if limits.enabled {
-            emit(Event::ContextUsage{tokens:completion.prompt_tokens.unwrap_or(bytes.div_ceil(4)),
-                limit:limits.tokens(client.model()), measured:completion.prompt_tokens.is_some(),model:client.model().into()});
+        if let (Some(prompt_tokens), Some(completion_tokens)) = (completion.prompt_tokens, completion.completion_tokens) {
+            if let Some(rounds) = usage_rounds.as_mut() {
+                rounds.push(crate::pricing::UsageRound {
+                    model: client.model().to_string(),
+                    prompt_tokens,
+                    completion_tokens,
+                });
+            }
+        } else {
+            usage_rounds = None;
         }
         if completion.tool_calls.is_empty() {
             if !completion.content.is_empty() {
@@ -177,6 +189,29 @@ pub fn run_turn(
             if approved {changed_files.retain(|p|originals.get(p)!=Some(&digest(p)));}
             if !changed_files.is_empty() {
                 emit(Event::FilesChanged { turn_id, files: changed_files.clone() });
+            }
+            if limits.enabled {
+                let (prompt_tokens, completion_tokens, cost) = match usage_rounds {
+                    Some(ref rounds) if !rounds.is_empty() => {
+                        let input = rounds.iter().try_fold(0usize, |sum, round| sum.checked_add(round.prompt_tokens));
+                        let output = rounds.iter().try_fold(0usize, |sum, round| sum.checked_add(round.completion_tokens));
+                        match (input, output) {
+                            (Some(input), Some(output)) => (Some(input), Some(output), limits.turn_cost(rounds)),
+                            _ => (None, None, None),
+                        }
+                    }
+                    _ => (None, None, None),
+                };
+                let measured = completion.prompt_tokens.is_some();
+                emit(Event::ContextUsage {
+                    tokens: completion.prompt_tokens.unwrap_or(0),
+                    prompt_tokens,
+                    completion_tokens,
+                    cost,
+                    limit: limits.tokens(client.model()),
+                    measured,
+                    model: client.model().into(),
+                });
             }
             if !approved { emit(Event::TurnCompleted { turn_id }); }
             return Ok(());
@@ -411,5 +446,72 @@ pub fn system_prompt_for(tools: &ToolRegistry, direction: Option<&str>, read_onl
              Follow it on this and every later turn:\n{text}",
         ),
         None => base,
+    }
+}
+
+#[cfg(test)]
+mod usage_tests {
+    use super::*;
+    use crate::llm::{Completion, Provider, StreamChunk};
+    use crate::tools::ToolRegistry;
+
+    struct PartialUsageProvider;
+
+    impl Provider for PartialUsageProvider {
+        fn model(&self) -> &str { "partial-usage" }
+        fn specs(&self, tools: &[Value]) -> Vec<Value> { tools.to_vec() }
+        fn stream(
+            &self,
+            _messages: &[Value],
+            _tools: &[Value],
+            _cancel: &CancelFlag,
+            _on_delta: &mut dyn FnMut(&str),
+        ) -> Result<Completion, HttpError> {
+            unreachable!("the turn uses stream_events")
+        }
+        fn stream_events(
+            &self,
+            _messages: &[Value],
+            _tools: &[Value],
+            _cancel: &CancelFlag,
+            _on_chunk: &mut dyn FnMut(StreamChunk<'_>),
+        ) -> Result<Completion, HttpError> {
+            Ok(Completion {
+                prompt_tokens: Some(321),
+                completion_tokens: None,
+                content: "done".into(),
+                tool_calls: Vec::new(),
+            })
+        }
+    }
+
+    #[test]
+    fn partial_provider_usage_stays_measured_without_inventing_cost_totals() {
+        let tools = ToolRegistry::new();
+        let mut limits = crate::limits::Limits::enabled_for_test();
+        let mut messages = Vec::new();
+        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut events = Vec::new();
+        let result = run_turn(Turn {
+            turn_id: 1,
+            prompt: "test",
+            images: &[],
+            messages: &mut messages,
+            byte_budget: 192 * 1024,
+            limits: &mut limits,
+            client: &PartialUsageProvider,
+            tools: &tools,
+            cancel: &cancel,
+            read_only: false,
+            task: None,
+        }, &mut |event| events.push(event), &mut |_| false);
+        assert!(result.is_ok());
+        let usage = events.iter().find_map(|event| match event {
+            Event::ContextUsage { tokens, prompt_tokens, completion_tokens, cost, measured, .. } => Some((
+                *tokens, *prompt_tokens, *completion_tokens, cost.clone(), *measured,
+            )),
+            _ => None,
+        }).expect("usage event");
+        assert_eq!(usage, (321, None, None, None, true));
     }
 }
