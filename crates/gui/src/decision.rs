@@ -2,6 +2,7 @@
 use serde_json::{Value,json};
 pub use protocol::planning::{Choice as DecisionFork,OptionItem as DecisionOption};
 
+pub fn selected_text(option:&DecisionOption)->String{format!("{} — {}",option.label,option.detail)}
 pub fn forks_to_json(forks:&[DecisionFork])->Value{json!(forks)}
 pub fn format_decision_reply(answers:&[(String,String)])->String{
     let mut out=String::from("Decisions:\n");

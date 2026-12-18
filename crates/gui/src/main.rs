@@ -1010,6 +1010,7 @@ fn handle_ui_message(delegate: &AppDelegate, msg: &Value) {
             let mut state = ivars.state.borrow_mut();
             let Some((_,forks))=active_decision(&state)else{return;};
             if forks.len()!=answers.len()||!forks.iter().zip(&answers).all(|(fork,(q,a))|fork.question==*q&&fork.options.iter().any(|o|o.label==*a)){state.status=Some("Choose the displayed product options.".into());return;}
+            let answers:Vec<_>=forks.iter().zip(&answers).filter_map(|(fork,(q,a))|fork.options.iter().find(|o|o.label==*a).map(|o|(q.clone(),decision::selected_text(o)))).collect();
             queue_workspace_choice(&mut state,|mode|if mode==protocol::planning::Mode::Roadmap{build::roadmap_followup(&answers)}else{decision::format_decision_reply(&answers)});
         }
         "decision_dig_deeper"=>{
@@ -1596,14 +1597,16 @@ fn desk_chat_prompt(delegate: &AppDelegate, prompt: &str) -> String {
             else if r.pending.is_some() || protocol::recovery::has_unresolved(path) { "Needs recovery review" }
             else { r.notice.unwrap_or("Idle") }
         });
-        let direction=protocol::direction::read(path).map(|d|d.text).unwrap_or_default();
+        let snapshot=protocol::direction::snapshot(path);
+        let readable=snapshot.is_ok();
+        let direction=snapshot.ok().and_then(|s|s.authoritative.or(s.legacy)).unwrap_or_default();
         let plan=protocol::milestones::state(&direction);
         let running=runtime.is_some_and(|r|r.dispatch_pending||r.streaming_turn.is_some()||r.auto.active);
         let identity=runtime.and_then(|r|r.active_session.as_deref().zip(r.streaming_turn));
         let path=path.display().to_string();
         let run=runs.get(path.as_str());
         let linked_current=run.is_some_and(|r|identity.is_some_and(|(session,turn)|r.session==session&&r.turn==turn));
-        json!({"workspace":path,"runtime":status,"direction_state":plan.label(),"active_milestone":plan.active().map(|m|m.number),"verify_configured":protocol::task_scope::verify_command(&direction).is_some(),"current_session":identity.map(|(session,_)|session),"current_turn":identity.map(|(_,turn)|turn),"latest_linked_run":run.map(|r|compact_linked_run(r,running&&!linked_current))})
+        json!({"workspace":path,"runtime":status,"direction_state":if readable{plan.label()}else{"unreadable"},"active_milestone":plan.active().map(|m|m.number),"verify_configured":protocol::task_scope::verify_command(&direction).is_some(),"current_session":identity.map(|(session,_)|session),"current_turn":identity.map(|(_,turn)|turn),"latest_linked_run":run.map(|r|compact_linked_run(r,running&&!linked_current))})
 
     }).collect();
     format!("{prompt}{}{}",protocol::desk::CONTEXT_MARKER,json!({"app_version":running_bundle_version(),"registered":known.len(),"workspaces":statuses,"note":"Runtime state is observed; historical linked outcomes are not current actions. Use inspect_workspace for Git evidence."}))

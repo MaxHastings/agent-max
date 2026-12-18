@@ -184,7 +184,7 @@ fn resolve_choices(forks:&[decision::DecisionFork],choices:&[protocol::desk::Cho
         let selected=choices.iter().filter(|c|c.question==i+1).collect::<Vec<_>>();
         if selected.len()!=1{return None;}
         let option=fork.options.get(selected[0].option.checked_sub(1)?)?;
-        Some((fork.question.clone(),option.label.clone()))
+        Some((fork.question.clone(),decision::selected_text(option)))
     }).collect()
 }
 /// Exact current linked outcome, single-use and bound to its originating Desk
@@ -1032,7 +1032,7 @@ fn actual_outcome_separates_discovery_verified_commit_and_blocked_commit(){
         protocol::planning::Choice{question:"Storage?".into(),evidence:None,options:vec![protocol::planning::OptionItem{label:"Option A".into(),detail:"Files".into(),recommended:true},protocol::planning::OptionItem{label:"Option B".into(),detail:"SQLite".into(),recommended:false}],rule:None},
     ];
     let choices=[protocol::desk::ChoiceAnswer{question:2,option:2},protocol::desk::ChoiceAnswer{question:1,option:1}];
-    assert_eq!(resolve_choices(&forks,&choices),Some(vec![("Stack?".into(),"Option A".into()),("Storage?".into(),"Option B".into())]));
+    assert_eq!(resolve_choices(&forks,&choices),Some(vec![("Stack?".into(),"Option A — GUI".into()),("Storage?".into(),"Option B — SQLite".into())]));
     assert!(resolve_choices(&forks,&choices[..1]).is_none());
 
     let duplicate=[protocol::desk::ChoiceAnswer{question:1,option:1},protocol::desk::ChoiceAnswer{question:1,option:2}];
