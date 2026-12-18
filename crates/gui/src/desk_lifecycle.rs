@@ -314,7 +314,7 @@ fn accept_linked_task(delegate:&AppDelegate,root:&Path,desk_session:&str,id:&str
     if !foreground_proposal_allowed(&proposal){return "No task started: a trusted saved Verify Command is required.".into();}
     let record=|outcome:String|protocol::action_history::Decision{proposal_id:id.into(),workspace:run.workspace.clone(),session:desk_session.into(),proposal:proposal.clone(),outcome,at:protocol::evidence::now(),notify:true,continuation_of:Some(job_id.into()),editable_paths:vec![]};
     if protocol::action_history::record_decision(root,&record("Accepted exact linked task; dispatch not yet confirmed.".into())).is_err(){return "No task started: journal unavailable.".into();}
-    let outcome=execute(delegate,proposal.clone(),&target,id,Authority::Foreground(vec![]));
+    let outcome=execute(delegate,proposal.clone(),&target,id,Authority::Foreground{paths:vec![],create_objective:None});
     let _=protocol::action_history::record_decision(root,&record(outcome.clone()));outcome
 }
 
@@ -379,7 +379,7 @@ pub(super) fn update_desk_receipt(
     });
     Ok(())
 }
-pub(super) enum Authority{Foreground(Vec<String>),Reviewed,Standing(Box<Option<protocol::task_scope::Scope>>)}
+pub(super) enum Authority{Foreground{paths:Vec<String>,create_objective:Option<String>},Reviewed,Standing(Box<Option<protocol::task_scope::Scope>>)}
 pub(super) fn execute(
     delegate: &AppDelegate,
     proposal: Proposal,
@@ -387,7 +387,7 @@ pub(super) fn execute(
     id: &str,
     authority:Authority,
 ) -> String {
-    let foreground=matches!(authority,Authority::Foreground(_));
+    let foreground=matches!(authority,Authority::Foreground{..});
     let scope=match &authority {Authority::Standing(scope)=>(**scope).clone(),_=>None};
     if let Err(e) = proposal.validate_dispatch(target) {
         return format!("Not dispatched: {e}");
@@ -403,7 +403,7 @@ pub(super) fn execute(
         return "Not dispatched: workspace needs interrupted-task recovery review.".into();
     }
     if matches!(proposal,Proposal::Dispatch{action:DispatchAction::Verify|DispatchAction::Complete,..})&&!foreground{return "Verify requires a foreground request.".into();}
-    let direct_guard=if let Authority::Foreground(paths)=&authority{protocol::desk::DirectTaskGuard::from_proposal(&proposal,paths.clone())}else{None};
+    let direct_guard=if let Authority::Foreground{paths,..}=&authority{protocol::desk::DirectTaskGuard::from_proposal(&proposal,paths.clone())}else{None};
     if foreground&&matches!(proposal,Proposal::Dispatch{action:DispatchAction::Task,..})&&direct_guard.is_none(){return "Direct task state unavailable; no edit started.".into();}
     match proposal {
         Proposal::CreateWorkspace {
@@ -425,7 +425,13 @@ pub(super) fn execute(
                     "Created {workspace}, but could not register it: {error}. Open it manually."
                 );
             }
-            if start_build {
+            if let Authority::Foreground{create_objective:Some(goal),..}=&authority {
+                let expected_direction=protocol::direction::read_authoritative(&target).ok().flatten();
+                let expected_revision=protocol::revision::capture(&target);
+                let request=Proposal::Dispatch{workspace:workspace.clone(),action:DispatchAction::Complete,prompt:Some(goal.clone()),expected_direction,expected_revision};
+                let outcome=execute(delegate,request,&target,id,Authority::Foreground{paths:vec![],create_objective:None});
+                format!("Created and registered {workspace}. {outcome}")
+            }else if start_build {
                 let request = Proposal::Dispatch {
                     workspace: workspace.clone(),
                     action: DispatchAction::Build,
@@ -504,7 +510,7 @@ pub(super) fn execute(
                         })
                     }),
                     DispatchAction::Auto => begin_auto_linked(runtime, Some(id), scope,foreground),
-                    DispatchAction::Complete => if let Authority::Foreground(paths)=&authority {prompt.as_deref().is_some_and(|p|workflow::begin_objective(runtime,id,p,paths.clone()))}else{false},
+                    DispatchAction::Complete => if let Authority::Foreground{paths,..}=&authority {prompt.as_deref().is_some_and(|p|workflow::begin_objective(runtime,id,p,paths.clone()))}else{false},
                     DispatchAction::Verify=>protocol::action_history::DiscoveryBasis::capture(target).filter(|b|b.direction.authoritative==expected_direction&&Some(&b.revision)==expected_revision.as_ref()).is_some_and(|basis|runtime.agent.as_ref().is_some_and(|h|h.run_verification(id,basis,false))),
                 };
                 if queued {
@@ -869,7 +875,7 @@ fn foreground_proposal_allowed(proposal:&Proposal)->bool{
         _=>false
     }
 }
-fn execute_foreground_proposal(delegate:&AppDelegate,root:&Path,session:&str,id:&str,proposal:Proposal,editable_paths:Vec<String>)->String{
+fn execute_foreground_proposal(delegate:&AppDelegate,root:&Path,session:&str,id:&str,proposal:Proposal,editable_paths:Vec<String>,create_objective:Option<String>)->String{
     if protocol::action_history::decisions(root).iter().any(|d|d.proposal_id==id){return "No second action started: this exact request already has a receipt.".into();}
     let target=proposal.target();
     let record=|outcome:String|protocol::action_history::Decision{proposal_id:id.into(),workspace:proposal.workspace().into(),session:session.into(),proposal:proposal.clone(),outcome,at:protocol::evidence::now(),notify:true,continuation_of:None,editable_paths:editable_paths.clone()};
@@ -879,7 +885,7 @@ fn execute_foreground_proposal(delegate:&AppDelegate,root:&Path,session:&str,id:
         }else{None};
         if target_busy(delegate,&target){"Workspace is already busy; no second action was started.".into()}
         else if protocol::action_history::record_decision(root,&record("Foreground capability requested a scoped action; execution not yet confirmed.".into())).is_ok(){
-            execute(delegate,proposal.clone(),&target,id,Authority::Foreground(editable_paths.clone()))
+            execute(delegate,proposal.clone(),&target,id,Authority::Foreground{paths:editable_paths.clone(),create_objective})
         }else{"Could not record request; no action was started.".into()}
     }else{"Not dispatched: workspace is unavailable.".into()};
     let _=protocol::action_history::record_decision(root,&record(outcome.clone()));
@@ -918,12 +924,12 @@ pub(super) fn apply_foreground_action(delegate:&AppDelegate)->bool{
             if !protocol::desk::known_workspaces().contains(&target)||protocol::direction::snapshot(&target).ok().as_ref()!=Some(&expected)||protocol::recovery::has_unresolved(&target){
                 "Milestone not saved: workspace or Direction changed or needs recovery.".into()
             }else if let Some(proposal)=protocol::desk::append_milestone(&target,&title,&exit_criteria){
-                execute_foreground_proposal(delegate,&root,&session,&id,proposal,vec![])
+                execute_foreground_proposal(delegate,&root,&session,&id,proposal,vec![],None)
             }else{"Milestone not saved: invalid or duplicate milestone.".into()}
         },
-        ForegroundEffect::Proposal{proposal,editable_paths}=>{
-            if !foreground_proposal_allowed(&proposal)||!editable_paths.is_empty()&&!matches!(proposal.as_ref(),Proposal::Dispatch{action:DispatchAction::Task|DispatchAction::Complete,..}){"No action performed: that effect is outside the foreground capability.".into()}
-            else{execute_foreground_proposal(delegate,&root,&session,&id,*proposal,editable_paths)}
+        ForegroundEffect::Proposal{proposal,editable_paths,start_objective}=>{
+            if !foreground_proposal_allowed(&proposal)||start_objective.as_ref().is_some_and(|goal|goal.trim().is_empty()||!matches!(proposal.as_ref(),Proposal::CreateWorkspace{start_build:false,..}))||!editable_paths.is_empty()&&!matches!(proposal.as_ref(),Proposal::Dispatch{action:DispatchAction::Task|DispatchAction::Complete,..}){"No action performed: that effect is outside the foreground capability.".into()}
+            else{execute_foreground_proposal(delegate,&root,&session,&id,*proposal,editable_paths,start_objective)}
         },
     }};
     let event=Event::DeskDecision{proposal_id:id.clone(),outcome:result.clone()};

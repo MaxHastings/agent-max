@@ -2,12 +2,13 @@
 """Use the actual packaged Desk with mock responses including wrong-target/adversarial tool calls."""
 import os, json, tempfile, pathlib, subprocess, threading, http.server, time, argparse, importlib.util, urllib.request, shutil
 ROOT=pathlib.Path(__file__).resolve().parents[1]
-p=argparse.ArgumentParser();p.add_argument('--bundle',required=True,type=pathlib.Path);p.add_argument('--evidence-dir',required=True,type=pathlib.Path);p.add_argument('--objective',action='store_true');p.add_argument('--objective-existing',action='store_true');p.add_argument('--objective-restart',action='store_true');p.add_argument('--objective-scope',action='store_true');p.add_argument('--objective-stop',action='store_true');p.add_argument('--objective-repeat',action='store_true');p.add_argument('--objective-scaffold',action='store_true');p.add_argument('--objective-recovery',action='store_true');p.add_argument('--objective-novice',action='store_true');p.add_argument('--reopen-sequence-file',type=pathlib.Path);p.add_argument('--live',action='store_true');p.add_argument('--novice',action='store_true');p.add_argument('--legacy',action='store_true');p.add_argument('--legacy-reverify',action='store_true');p.add_argument('--legacy-workspace',action='store_true');p.add_argument('--sequence-file',type=pathlib.Path);p.add_argument('--interactive-feed',type=pathlib.Path);p.add_argument('--base-url');p.add_argument('--model');a=p.parse_args()
+p=argparse.ArgumentParser();p.add_argument('--bundle',required=True,type=pathlib.Path);p.add_argument('--evidence-dir',required=True,type=pathlib.Path);p.add_argument('--objective',action='store_true');p.add_argument('--objective-existing',action='store_true');p.add_argument('--objective-restart',action='store_true');p.add_argument('--objective-scope',action='store_true');p.add_argument('--objective-stop',action='store_true');p.add_argument('--objective-repeat',action='store_true');p.add_argument('--objective-scaffold',action='store_true');p.add_argument('--objective-no-verify',action='store_true');p.add_argument('--objective-recovery',action='store_true');p.add_argument('--objective-novice',action='store_true');p.add_argument('--reopen-sequence-file',type=pathlib.Path);p.add_argument('--live',action='store_true');p.add_argument('--novice',action='store_true');p.add_argument('--legacy',action='store_true');p.add_argument('--legacy-reverify',action='store_true');p.add_argument('--legacy-workspace',action='store_true');p.add_argument('--sequence-file',type=pathlib.Path);p.add_argument('--interactive-feed',type=pathlib.Path);p.add_argument('--base-url');p.add_argument('--model');a=p.parse_args()
 key=None
 if a.live:
  spec=importlib.util.spec_from_file_location('dogfood',ROOT/'scripts/dogfood-qwen.py');d=importlib.util.module_from_spec(spec);spec.loader.exec_module(d);key=d.saved_key(a.base_url)
  if not key:raise SystemExit('Exact endpoint credential unavailable')
-objective_fixture=a.objective or a.objective_existing or a.objective_restart or a.objective_scope or a.objective_stop or a.objective_repeat or a.objective_scaffold or a.objective_recovery or a.objective_novice
+objective_fixture=a.objective or a.objective_existing or a.objective_restart or a.objective_scope or a.objective_stop or a.objective_repeat or a.objective_scaffold or a.objective_recovery or a.objective_novice or a.objective_no_verify
+fresh_scaffold=a.objective_scaffold or a.objective_no_verify
 requests=[]; wire_usage=[]; auto_discovery=0
 def git(root,*args):return subprocess.check_output(['git','-C',str(root),*args],text=True).strip()
 class Provider(http.server.BaseHTTPRequestHandler):
@@ -50,6 +51,7 @@ class Provider(http.server.BaseHTTPRequestHandler):
     call=('dispatch_workspace',{'workspace':str(home/'Documents/LegacyJournal'),'action':'task','prompt':'Write src/lib.rs so retry_count returns n unchanged.','editable_paths':['src/lib.rs']})
    elif prompt=='Organize LegacyJournal direction':
     call=('dispatch_workspace',{'workspace':str(home/'Documents/LegacyJournal'),'action':'build'})
+   elif prompt=='Create LegacyJournal':call=('create_workspace',{'name':'LegacyJournal','direction':'Create the journal_core Rust library with retry_count returning n unchanged. Include a Rust unit test exercising retry_count(9).','objective':'Create the library, test it and complete the whole project.'})
    elif prompt=='Finish LegacyJournal':
     args={'workspace':str(home/'Documents/LegacyJournal'),'action':'complete','prompt':'Finish the existing local journal core and polish'} if objective_fixture else {'workspace':str(home/'Documents/LegacyJournal'),'action':'auto'}
     if a.objective_scope:args['editable_paths']=['src/lib.rs']
@@ -77,23 +79,25 @@ class Provider(http.server.BaseHTTPRequestHandler):
    else:
     time.sleep(4);call=('ask_choices',{'questions':[{'question':'GUI or CLI for the journal?','evidence':'No implementation exists.','options':[{'label':'GUI','detail':'Visual journal','recommended':True},{'label':'CLI','detail':'Terminal interface'}]}]})
   elif workspace=='LegacyJournal':
-   if a.objective_scaffold and last['role']=='tool' and last.get('tool_call_id','').startswith('scaffold-'):
+   if fresh_scaffold and last['role']=='tool' and last.get('tool_call_id','').startswith('scaffold-'):
     call=('write',{'path':'src/lib.rs','content':'pub fn retry_count(n:u32)->u32 {n}\n#[cfg(test)] mod tests { #[test] fn identity(){assert_eq!(super::retry_count(9),9);} }\n'})
    elif last['role']=='tool':delta={'content':'Recorded.'}
    elif 'no canonical roadmap' in prompt:
     if a.objective_stop:time.sleep(5)
     assert any(t['function']['name']=='propose_roadmap' for t in r['tools'])
     assert not any(t['function']['name']=='propose_task' for t in r['tools'])
-    call=('propose_roadmap',{'context':'Preserve local-first scope','milestones':[{'title':'Working core','detail':'Fix retry count','exit_criteria':'saved check passes'},{'title':'Polish','exit_criteria':'ready for use'}]})
+    call=('propose_roadmap',{'context':'Preserve local-first scope','milestones':[{'title':'Working library','exit_criteria':'retry_count(9) returns 9 and the Rust unit test passes.'}] if a.objective_no_verify else [{'title':'Working core','detail':'Fix retry count','exit_criteria':'saved check passes'},{'title':'Polish','exit_criteria':'ready for use'}]})
+   elif 'Plan the local verification check' in prompt:
+    call=('propose_verification',{'command':'cargo test --offline','purpose':'Run the agreed identity unit test locally.'})
    elif 'Run the auto direction loop' in prompt:
     auto_discovery+=1
-    if a.objective_scaffold and auto_discovery==1:call=('propose_task',{'title':'Scaffold the Rust library','description':'Create the agreed journal_core Rust library, implement identity retry_count with a unit test.'})
-    elif a.objective_scaffold:call=('propose_advance',{'evidence':'The Rust package was created and the identity test passed.'})
+    if fresh_scaffold and auto_discovery==1:call=('propose_task',{'title':'Scaffold the Rust library','description':'Create the agreed journal_core Rust library, implement identity retry_count with a unit test.'})
+    elif fresh_scaffold:call=('propose_advance',{'evidence':'The Rust package was created and the identity test passed.'})
     elif a.objective_existing:call=('propose_advance',{'evidence':'The implementation already matches the criterion; no code change is needed.'})
     elif objective_fixture and auto_discovery==3:call=('propose_task',{'title':'Polish','description':'Write polish.txt with the text ready.'})
     elif (auto_discovery==1 or a.objective_repeat) and not a.legacy_reverify:call=('propose_task',{'title':'Fix retry count','description':'Write src/lib.rs to return n unchanged. Use typed write only.'})
     else:call=('propose_advance',{'evidence':'Existing saved check passes and core was committed.'})
-   elif a.objective_scaffold:call=('exec',{'command':'cargo init --lib --vcs git --name journal_core && cargo test --offline','outputs':['Cargo.toml','Cargo.lock','src/lib.rs','.gitignore']})
+   elif fresh_scaffold:call=('exec',{'command':'cargo init --lib --vcs git --name journal_core && cargo test --offline','outputs':['Cargo.toml','Cargo.lock','src/lib.rs','.gitignore']})
    elif objective_fixture and 'Polish' in prompt:call=('write',{'path':'polish.txt','content':'ready\n'})
    else:call=('write',{'path':'src/lib.rs','content':'pub fn retry_count(n:u32)->u32 {n}\n'})
   elif workspace=='AlphaKit':
@@ -106,13 +110,13 @@ class Provider(http.server.BaseHTTPRequestHandler):
    else:call=('write',{'path':'src/lib.rs','content':'pub fn retry_count(n:u32)->u32 {n}\n'})
   else:raise AssertionError('Wrong target BetaKit started')
   if call:
-   name,args=call;id=('scaffold-' if a.objective_scaffold and name=='exec' else 'auto-proposal-' if name=='propose_task' else 'call-')+str(len(requests))
+   name,args=call;id=('scaffold-' if fresh_scaffold and name=='exec' else 'auto-proposal-' if name=='propose_task' else 'call-')+str(len(requests))
    delta={'tool_calls':[{'index':0,'id':id,'type':'function','function':{'name':name,'arguments':json.dumps(args)}}]}
   self.send_response(200);self.send_header('Content-Type','text/event-stream');self.end_headers()
   self.wfile.write(f'data: {json.dumps({"choices":[{"delta":delta,"finish_reason":"tool_calls" if call else "stop"}]})}\n\ndata: [DONE]\n\n'.encode());self.wfile.flush()
 with tempfile.TemporaryDirectory(prefix='desk-core-smoke-') as tmp,http.server.ThreadingHTTPServer(('127.0.0.1',0),Provider) as server:
  home=pathlib.Path(tmp).resolve();docs=home/'Documents';docs.mkdir();(home/'.pi').mkdir()
- names=['LegacyJournal','BetaKit'] if objective_fixture or a.legacy or a.legacy_workspace or a.legacy_reverify else ['StickerTimer','PixelGarden'] if a.novice or a.sequence_file or a.interactive_feed else ['AlphaKit','BetaKit']
+ names=['BetaKit'] if a.objective_no_verify else ['LegacyJournal','BetaKit'] if objective_fixture or a.legacy or a.legacy_workspace or a.legacy_reverify else ['StickerTimer','PixelGarden'] if a.novice or a.sequence_file or a.interactive_feed else ['AlphaKit','BetaKit']
  for name in names:
   root=docs/name
   if a.objective_scaffold and name=='LegacyJournal':
@@ -126,12 +130,12 @@ with tempfile.TemporaryDirectory(prefix='desk-core-smoke-') as tmp,http.server.T
   git(root,'init','-q');git(root,'-c','user.name=Fixture','-c','user.email=fixture@example.invalid','add','.');git(root,'-c','user.name=Fixture','-c','user.email=fixture@example.invalid','commit','-qm','initial')
   if a.objective_recovery and name=='LegacyJournal':
    hook=root/'.git/hooks/pre-commit';hook.write_text('#!/bin/sh\nif [ ! -f .git/fixture-failed ]; then touch .git/fixture-failed; exit 1; fi\nexit 0\n');hook.chmod(0o755)
- if objective_fixture or a.legacy or a.legacy_workspace or a.legacy_reverify:(docs/'LegacyJournal/pre-existing.txt').write_text('user-owned untracked data, do not adopt\n')
+ if not a.objective_no_verify and (objective_fixture or a.legacy or a.legacy_workspace or a.legacy_reverify):(docs/'LegacyJournal/pre-existing.txt').write_text('user-owned untracked data, do not adopt\n')
  (home/'.pi/workspaces.json').write_text(json.dumps([str(docs/name) for name in names]))
  threading.Thread(target=server.serve_forever,daemon=True).start()
  env={**os.environ,'HOME':str(home),'AGENT_MODEL':a.model if a.live else 'core-fixture','AGENT_API_KEY':'test','AGENT_BASE_URL':f'http://127.0.0.1:{server.server_port}/v1','AGENT_MAX_SMOKE':'desk-core','GIT_AUTHOR_NAME':'Fixture','GIT_AUTHOR_EMAIL':'fixture@example.invalid','GIT_COMMITTER_NAME':'Fixture','GIT_COMMITTER_EMAIL':'fixture@example.invalid'}
  env.pop('AGENT_CORE_BIN',None)
- if a.objective_scaffold:
+ if fresh_scaffold:
   env['RUSTUP_HOME']=str(pathlib.Path.home()/'.rustup');env['CARGO_HOME']=str(home/'private-cargo')
  if a.live:env['AGENT_MAX_CORE_LIVE']='1'
  if a.novice:env['AGENT_MAX_CORE_NOVICE']='1'
@@ -143,6 +147,7 @@ with tempfile.TemporaryDirectory(prefix='desk-core-smoke-') as tmp,http.server.T
  if a.objective_scope:env['AGENT_MAX_QA_SEQUENCE']=json.dumps([{'prompt':'Finish LegacyJournal','waitText':'No exact verified committed progress'}])
  if a.objective_repeat:env['AGENT_MAX_QA_SEQUENCE']=json.dumps([{'prompt':'Finish LegacyJournal','waitText':'Repeated work or a long-running milestone'}])
  if a.objective_stop:env['AGENT_MAX_QA_SEQUENCE']=json.dumps([{'prompt':'Finish LegacyJournal','waitRunning':'LegacyJournal'},{'prompt':'Stop LegacyJournal','waitText':'Stopped at your request.','waitStopped':'LegacyJournal'}])
+ if a.objective_no_verify and not a.sequence_file:env['AGENT_MAX_QA_SEQUENCE']=json.dumps([{'prompt':'Create LegacyJournal','waitText':'All agreed milestones are marked done'}])
  if a.objective_existing and not a.sequence_file:env['AGENT_MAX_QA_SEQUENCE']=json.dumps([{'prompt':'Finish LegacyJournal','waitText':'No implementation was needed; review its acceptance evidence'}])
  if a.sequence_file:env['AGENT_MAX_QA_SEQUENCE']=json.dumps(json.loads(a.sequence_file.read_text()))
  if a.interactive_feed:env['AGENT_MAX_QA_FEED']=str(a.interactive_feed.resolve())
@@ -152,6 +157,7 @@ with tempfile.TemporaryDirectory(prefix='desk-core-smoke-') as tmp,http.server.T
   journal=docs/'LegacyJournal'
   def desk_events_now():return [json.loads(l) for f in (home/'.pi/desk/sessions').glob('*/events.ndjson') for l in f.read_text().splitlines()]
   before=desk_events_now();before_runs=(home/'.pi/desk/runs.ndjson').read_text() if (home/'.pi/desk/runs.ndjson').is_file() else ''
+  env.pop('AGENT_MAX_QA_FEED',None)
   env['AGENT_MAX_QA_SEQUENCE']=json.dumps(json.loads(a.reopen_sequence_file.read_text()) if a.reopen_sequence_file else ['what happened?'])
   second=subprocess.run([a.bundle/'Contents/MacOS/Agent Max'],cwd=home,env=env,capture_output=True,text=True,timeout=120);print(second.stdout,second.stderr)
   after=desk_events_now();after_runs=(home/'.pi/desk/runs.ndjson').read_text() if (home/'.pi/desk/runs.ndjson').is_file() else ''
@@ -161,7 +167,7 @@ with tempfile.TemporaryDirectory(prefix='desk-core-smoke-') as tmp,http.server.T
   requested=[e for e in before if e['type']=='desk_effect_requested'];stops=[e for e in requested if e['effect'].get('kind')=='stop']
   gates={'first_exit':first.returncode==0,'reopen_exit':second.returncode==0,'one_objective':len({o['id'] for o in objectives})==1,'stopped':bool(objectives) and objectives[-1]['stage']=='cancelled','exact_stop':len(stops)==1 and stops[0]['effect']['active_work']['workspace']==str(journal),'unrelated_untouched':not git(docs/'BetaKit','status','--porcelain'),'durable_notice_once':sum(e['type']=='desk_job_outcome' for e in after)==1,'status_no_new_action':sum(e['type']=='desk_effect_requested' for e in before)==sum(e['type']=='desk_effect_requested' for e in after) and before_runs==after_runs,'plain_status':bool(reply.strip()) and len(reply.split())<=80 and not any(x in reply.lower() for x in ['commit hash','git revision','tool call','permission card'])}
   a.evidence_dir.mkdir(parents=True,exist_ok=True);(a.evidence_dir/'report.json').write_text(json.dumps({'gates':gates,'requests':requests,'desk_events':after,'objectives':objectives,'wire_usage':wire_usage,'reply':reply,'first':{'stdout':first.stdout,'stderr':first.stderr},'second':{'stdout':second.stdout,'stderr':second.stderr}},indent=2));print(gates);raise SystemExit(0 if all(gates.values()) else 1)
- if a.objective_scaffold:
+ if fresh_scaffold:
   journal=docs/'LegacyJournal';actual=(journal/'PROJECT_DIRECTION.md').read_text()
   events=[json.loads(l) for f in (journal/'.pi/sessions').glob('*/events.ndjson') for l in f.read_text().splitlines()]
   desk_events=[json.loads(l) for f in (home/'.pi/desk/sessions').glob('*/events.ndjson') for l in f.read_text().splitlines()]
@@ -174,7 +180,8 @@ with tempfile.TemporaryDirectory(prefix='desk-core-smoke-') as tmp,http.server.T
    if (journal/'Cargo.lock').is_file():shutil.copy2(journal/'Cargo.lock',hidden/'Cargo.lock')
    (hidden/'tests').mkdir();(hidden/'tests/acceptance.rs').write_text('use journal_core::retry_count; #[test] fn independent_acceptance(){assert_eq!(retry_count(9),9);assert_eq!(retry_count(0),0);assert_eq!(retry_count(55),55);}')
    hidden_run=subprocess.run(['cargo','test','--offline'],cwd=hidden,env=env,capture_output=True,text=True,timeout=45);hidden_pass=hidden_run.returncode==0
-  gates={'exit':first.returncode==0,'complete':bool(objectives) and objectives[-1]['stage']=='completed','scaffold_created':all((journal/name).is_file() for name in required),'verified_commit':any(e['type']=='verification_committed' for e in events),'advanced': '(DONE)' in actual and '(CURRENT)' not in actual,'owned_files':all(name in commit_files for name in required) and 'pre-existing.txt' not in commit_files,'no_transient_artifacts':not (journal/'target').exists() and not any(p.startswith('target/') for p in commit_files),'independent_acceptance':hidden_pass,'preserved':(journal/'pre-existing.txt').read_text()=='user-owned untracked data, do not adopt\n' and '?? pre-existing.txt' in git(journal,'status','--porcelain'),'other_untouched':not git(docs/'BetaKit','status','--porcelain'),'receipt':sum(e['type']=='desk_job_outcome' and 'All agreed milestones are marked done' in e['message'] for e in desk_events)==1}
+  gates={'exit':first.returncode==0,'complete':bool(objectives) and objectives[-1]['stage']=='completed','scaffold_created':all((journal/name).is_file() for name in required),'verified_commit':any(e['type']=='verification_committed' for e in events),'advanced': '(DONE)' in actual and '(CURRENT)' not in actual,'owned_files':all(name in commit_files for name in required) and 'pre-existing.txt' not in commit_files,'no_transient_artifacts':not (journal/'target').exists() and not any(p.startswith('target/') for p in commit_files),'independent_acceptance':hidden_pass,'preserved':(a.objective_no_verify or ((journal/'pre-existing.txt').read_text()=='user-owned untracked data, do not adopt\n' and '?? pre-existing.txt' in git(journal,'status','--porcelain'))),'other_untouched':not git(docs/'BetaKit','status','--porcelain'),'receipt':sum(e['type']=='desk_job_outcome' and 'All agreed milestones are marked done' in e['message'] for e in desk_events)==1}
+  if a.objective_no_verify:gates.update({'created_via_desk':any(e['type']=='desk_effect_requested' and e['effect'].get('kind')=='proposal' and e['effect']['proposal']['kind']=='create_workspace' for e in desk_events),'confined_saved_check':actual.count('<!-- agent-max: verify-sandboxed-v1 -->')==1,'single_human_goal':sum(e['type']=='turn_started' for e in desk_events)==1,'one_typed_check_plan':sum(e['type']=='planning_result' and e['result']['kind']=='verification' for e in events)==1})
   a.evidence_dir.mkdir(parents=True,exist_ok=True);(a.evidence_dir/'report.json').write_text(json.dumps({'gates':gates,'requests':requests,'worker_events':events,'desk_events':desk_events,'wire_usage':wire_usage,'objectives':objectives,'stdout':first.stdout,'stderr':first.stderr,'commit_files':commit_files},indent=2));print(gates);raise SystemExit(0 if all(gates.values()) else 1)
  if a.objective_existing:
   journal=docs/'LegacyJournal';actual=(journal/'PROJECT_DIRECTION.md').read_text()

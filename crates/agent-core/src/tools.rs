@@ -417,6 +417,8 @@ impl ToolRegistry {
     pub(crate) fn write_direction(&self,expected:&protocol::direction::Snapshot,name:&str,args:&Value)->Result<ToolOutcome,String>{
         let old=expected.authoritative.as_deref();
         let updated=if name=="edit"{let previous=old.ok_or("Direction did not exist at turn start")?;let old_text=required_str(args,"old_text")?;let new_text=args["new_text"].as_str().ok_or("Missing new_text")?;if previous.matches(&old_text).count()!=1{return Err("Direction edit must match exactly once".into());}previous.replacen(&old_text,new_text,1)}else{args["content"].as_str().ok_or("Missing content")?.to_owned()};
+        let original_verify=old.or(expected.legacy.as_deref()).and_then(protocol::task_scope::verify_spec);
+        if original_verify!=protocol::task_scope::verify_spec(&updated){return Err("Model edits may not establish or change verification authority. The host or human owns that decision.".into());}
         protocol::direction::write_snapshot(&self.root,expected,&updated).map_err(|e|format!("Direction not changed: {e}. Re-read the current approved Direction before another turn."))?;
         Ok(ToolOutcome{output:if name=="edit"{"edited PROJECT_DIRECTION.md".into()}else{format!("wrote {} bytes to PROJECT_DIRECTION.md",updated.len())},diff:old.and_then(|previous|unified_diff("PROJECT_DIRECTION.md",previous,&updated))})
     }
@@ -618,7 +620,7 @@ impl ToolRegistry {
         if let Ok(relative)=candidate.strip_prefix(&self.root){
             for component in relative.components(){
                 let name=component.as_os_str().to_string_lossy();
-                if matches!(name.as_ref(),".git"|".pi") || name.starts_with(".env") {return Err("Private workspace metadata is not a model tool target.".into());}
+                if name.eq_ignore_ascii_case(".git")||name.eq_ignore_ascii_case(".pi") || name.to_ascii_lowercase().starts_with(".env") {return Err("Private workspace metadata is not a model tool target.".into());}
                 cursor.push(component);
                 if cursor.symlink_metadata().is_ok_and(|m|m.file_type().is_symlink()){return Err("Symbolic links are not model tool targets.".into());}
                 #[cfg(unix)] {use std::os::unix::fs::MetadataExt; if cursor.symlink_metadata().is_ok_and(|m|m.is_file()&&m.nlink()!=1){return Err("Hard links are not model tool targets.".into());}}
@@ -821,6 +823,20 @@ mod tests {
         assert!(!is_destructive("read"));
         assert!(!is_destructive(""));
     }
+    #[test]
+    fn model_cannot_change_saved_verification_mode_or_command(){
+        let scratch=Scratch::new("verify-authority");
+        let registry=ToolRegistry{root:scratch.path().to_path_buf()};
+        let original=protocol::task_scope::append_sandboxed_verify("## Goal\nOld\n","true").unwrap();
+        std::fs::write(scratch.path().join("PROJECT_DIRECTION.md"),&original).unwrap();
+        let basis=protocol::direction::snapshot(scratch.path()).unwrap();
+        assert!(registry.write_direction(&basis,"write",&json!({"content":"## Goal\nOld\n## Verify Command\ntrue\n"})).is_err());
+        assert!(registry.write_direction(&basis,"write",&json!({"content":original.replace("true","false")})).is_err());
+        assert_eq!(std::fs::read_to_string(scratch.path().join("PROJECT_DIRECTION.md")).unwrap(),original);
+        assert!(registry.write_direction(&basis,"write",&json!({"content":original.replace("Old","New")})).is_ok());
+        assert!(registry.resolve(".PI/sessions/private").is_err());
+    }
+
     #[test]
     fn a_write_over_an_existing_file_reports_its_old_vs_new_diff() {
         let scratch = Scratch::new("write-diff");

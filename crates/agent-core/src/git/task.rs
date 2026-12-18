@@ -101,7 +101,7 @@ impl Scratch{
 }
 impl Drop for Scratch{fn drop(&mut self){let _=fs::remove_dir_all(&self.0);}}
 fn public_relative(path:&str)->bool{
-    !path.is_empty()&&Path::new(path).components().all(|c|if let std::path::Component::Normal(n)=c{let n=n.to_string_lossy();!matches!(n.as_ref(),".git"|".pi")&&!n.starts_with(".env")}else{false})&&Path::new(path).components().collect::<PathBuf>().to_str()==Some(path)
+    !path.is_empty()&&Path::new(path).components().all(|c|if let std::path::Component::Normal(n)=c{let n=n.to_string_lossy();!n.eq_ignore_ascii_case(".git")&&!n.eq_ignore_ascii_case(".pi")&&!n.to_ascii_lowercase().starts_with(".env")}else{false})&&Path::new(path).components().collect::<PathBuf>().to_str()==Some(path)
 }
 fn output_path(raw:&str)->Option<String>{
     let mut path=PathBuf::new();for part in Path::new(raw).components(){match part{std::path::Component::CurDir=>{},std::path::Component::Normal(value)=>path.push(value),_=>return None}}
@@ -238,7 +238,7 @@ impl Task {
         let root=self.root.clone();
         if self.conflict.is_some(){return Err("Task has an ownership conflict; review first".into());}
         let declared=declared.iter().map(|p|output_path(p).ok_or_else(||format!("Invalid declared output path: {p}"))).collect::<Result<BTreeSet<_>>>()?;
-        if declared.iter().any(|path|!public_relative(path)||path==protocol::direction::AUTHORITATIVE_FILE||!allowed(path)){return Err("Declared output outside task's approved regular file paths; command not run".into());}
+        if declared.iter().any(|path|!public_relative(path)||path.eq_ignore_ascii_case(protocol::direction::AUTHORITATIVE_FILE)||!allowed(path)){return Err("Declared output outside task's approved regular file paths; command not run".into());}
         let isolated=Isolated::new(&root)?;
         let stage=&isolated.stage;let original=&isolated.inputs;
         let (passed,output)=isolated.run(&root,command,cancel)?;

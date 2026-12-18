@@ -269,3 +269,22 @@ fn resume_exact_recovery_reverifies_and_commits_only_owned_files(){
         assert_eq!(Pending::load(work.path(),"pending-test").is_some(),stale);
     }
 }
+
+#[cfg(target_os="macos")]
+#[test]
+fn saved_sandboxed_verify_mode_never_runs_with_trusted_external_authority(){
+    let work=TempWorkspace::new("verify-confined");let home=TempWorkspace::new("verify-confined-home");let outside=TempWorkspace::new("verify-confined-outside");
+    let marker=outside.path().join("must-not-exist");
+    let command=format!("touch '{}'",marker.display());
+    let document=protocol::task_scope::append_sandboxed_verify("## Goal\nCheck only\n",&command).unwrap();
+    std::fs::write(work.path().join("PROJECT_DIRECTION.md"),&document).unwrap();
+    assert!(Command::new("git").args(["init","-q"]).current_dir(work.path()).status().unwrap().success());
+    let basis=protocol::action_history::DiscoveryBasis::capture(work.path()).unwrap();
+    let request=Request::RunVerification{proposal_id:"confined-check".into(),basis,advance_after_pass:false};
+    let (events,code,stderr)=support::run_stdin_with_env(work.path(),"http://127.0.0.1:1",&[serde_json::to_string(&request).unwrap(),r#"{"type":"shutdown"}"#.into()],&[("HOME",home.path().display().to_string())]);
+    assert_eq!(code,Some(0),"{stderr}");
+    assert!(!marker.exists(),"model-planned check escalated to trusted execution");
+    assert!(events.iter().any(|e|matches!(e,Event::VerificationObserved{passed:false,..})));
+    assert!(!events.iter().any(|e|matches!(e,Event::MilestoneAdvanced{..}|Event::CommitResult{..})));
+    assert_eq!(std::fs::read_to_string(work.path().join("PROJECT_DIRECTION.md")).unwrap(),document);
+}

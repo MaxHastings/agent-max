@@ -22,9 +22,11 @@ pub struct VerifySpec { pub command:String, pub mode:VerifyMode }
 const SANDBOXED_VERIFY_MARKER:&str="<!-- agent-max: verify-sandboxed-v1 -->";
 pub fn verify_spec(document:&str)->Option<VerifySpec> {
     let (start,end)=crate::milestones::named_section_bounds(document,"## Verify Command").ok()??;
-    let mut lines = document[start..end].lines().skip(1).map(str::trim);
+    let section=&document[start..end];
+    let marker_count=section.lines().filter(|line|line.trim().starts_with("<!-- agent-max: verify-")).count();
+    let mut lines = section.lines().skip(1).map(str::trim);
     let first = lines.find(|line| !line.is_empty())?;
-    let (mode,first)=if first==SANDBOXED_VERIFY_MARKER{(VerifyMode::Sandboxed,lines.find(|line|!line.is_empty())?)}else if first.starts_with("<!-- agent-max: verify-"){return None;}else{(VerifyMode::Trusted,first)};
+    let (mode,first)=if first==SANDBOXED_VERIFY_MARKER&&marker_count==1{(VerifyMode::Sandboxed,lines.find(|line|!line.is_empty())?)}else if marker_count!=0{return None;}else{(VerifyMode::Trusted,first)};
     let command = if first.starts_with("```") {
         let mut command = Vec::new();
         loop {
@@ -74,7 +76,7 @@ fn safe_relative(raw: &str) -> Result<PathBuf, String> {
     {
         return Err("Use explicit, workspace-relative files or folders.".into());
     }
-    if path.components().any(|c|matches!(c,Component::Normal(n) if n.to_string_lossy().starts_with('.') || n=="PROJECT_DIRECTION.md")){
+    if path.components().any(|c|matches!(c,Component::Normal(n) if n.to_string_lossy().starts_with('.') || n.to_string_lossy().eq_ignore_ascii_case("PROJECT_DIRECTION.md"))){
         return Err("Standing grants cannot edit project direction or hidden/private files.".into());
     }
     Ok(path.to_owned())
@@ -261,4 +263,19 @@ mod tests {
         assert!(scope.validate(&root).is_err());
         std::fs::remove_dir_all(root).unwrap();
     }
+}
+
+#[test]
+fn planned_verification_preserves_prose_and_cannot_escalate_or_overwrite(){
+    let original="## Goal\nA small app\n";
+    let saved=append_sandboxed_verify(original,"cargo test --offline").unwrap();
+    assert!(saved.starts_with(original));
+    assert_eq!(verify_spec(&saved),Some(VerifySpec{command:"cargo test --offline".into(),mode:VerifyMode::Sandboxed}));
+    assert_eq!(verify_spec("## Verify Command\ncargo test\n").unwrap().mode,VerifyMode::Trusted);
+    assert!(append_sandboxed_verify(&saved,"anything else").is_none());
+    assert!(append_sandboxed_verify("## Verify Command\n","cargo test").is_none());
+    assert!(append_sandboxed_verify(original,"echo okay\n## Goal").is_none());
+    assert!(verify_spec("## Verify Command\ncargo test\n<!-- agent-max: verify-sandboxed-v1 -->").is_none());
+    assert!(verify_spec("## Verify Command\n<!-- agent-max: verify-sandboxed-v2 -->\ncargo test").is_none());
+    assert!(verify_spec("## Verify Command\n<!-- agent-max: verify-sandboxed-v1 -->\n<!-- agent-max: verify-sandboxed-v1 -->\ncargo test").is_none());
 }

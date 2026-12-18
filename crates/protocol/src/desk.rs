@@ -336,7 +336,7 @@ pub struct ChoiceAnswer {pub question:usize,pub option:usize}
 #[derive(Clone,Debug,Serialize,Deserialize,PartialEq,Eq)]
 #[serde(tag="kind",rename_all="snake_case")]
 pub enum ForegroundEffect {
-    Proposal { proposal: Box<Proposal>, #[serde(default)] editable_paths:Vec<String> },
+    Proposal { proposal: Box<Proposal>, #[serde(default)] editable_paths:Vec<String>, #[serde(default)] start_objective:Option<String> },
     Stop { active_work: ActiveWork },
     Answer { job_id:String, answers:Vec<ChoiceAnswer> },
     Roadmap {job_id:String},
@@ -358,7 +358,10 @@ pub fn foreground_specs(mut specs:Vec<Value>)->Vec<Value>{
         match function["name"].as_str(){
             Some("propose_workspace_create")=>{
                 function["name"]=json!("create_workspace");
-                function["description"]=json!("Create a NEW empty folder and register a workspace with the user's neutral goal. This mechanical action does not choose a stack, form factor, or start implementation. Use when the human has requested creation and selected a project idea; do not wait for implementation choices. Interpret the human conversation naturally, including a confirmation of a prior offer. The host validates the local effect.");
+                function["description"]=json!("Create a NEW empty folder and register a workspace with the user's neutral goal. Plain setup never starts implementation. Use only when the human requested creation and selected a project idea. If the same human explicitly requests creating AND finishing the project, include the exact desired outcome in objective to start its durable scoped workflow after creation; omit for brainstorming, setup-only, or not-yet-coding requests. The host validates the local effect.");
+                function["parameters"]["properties"]["start_build"]["description"]=json!("Optional read-only planning kickoff only; false or omitted for plain setup, omitted when objective is supplied.");
+                function["parameters"]["properties"]["objective"]=json!({"type":"string","description":"Optional exact whole-project outcome when the human explicitly asked to create and finish it now. Omit for ordinary setup or idea discussion."});
+                function["parameters"]["required"]=json!(["name","direction"]);
             },
             Some("propose_workspace_dispatch")=>{
                 function["name"]=json!("dispatch_workspace");
@@ -394,7 +397,7 @@ pub fn proposal_from_tool(name: &str, args: &Value) -> Result<Proposal, String> 
         return Ok(Proposal::CreateWorkspace {
             workspace,
             direction: if name=="create_workspace" {format!("## Goal\n{}\n",field("direction")?.split_whitespace().collect::<Vec<_>>().join(" "))} else {field("direction")?},
-            start_build: args["start_build"].as_bool().ok_or("Missing start_build")?,
+            start_build: if name=="create_workspace"{args["objective"].as_str().is_none_or(|s|s.trim().is_empty())&&args["start_build"].as_bool().unwrap_or(false)}else{args["start_build"].as_bool().ok_or("Missing start_build")?},
         });
     }
     let raw = field("workspace")?;
@@ -541,9 +544,13 @@ impl DirectTaskGuard {
         if named_paths.iter().any(|raw|{
             let path=Path::new(raw);
             raw.is_empty()||!path.components().all(|c|matches!(c,std::path::Component::Normal(_)))
-                || path.starts_with(".pi")||path.starts_with(".git")||raw==crate::direction::AUTHORITATIVE_FILE
+                || path.starts_with(".pi")||path.starts_with(".git")||raw.eq_ignore_ascii_case(crate::direction::AUTHORITATIVE_FILE)
         }){return None;}
         Some(Self{workspace:workspace.clone(),direction:expected_direction.clone(),revision:revision.clone(),named_paths})
+    }
+    pub fn validate_authority(&self,root:&Path)->Result<(),String>{
+        if root!=Path::new(&self.workspace)||!registered_workspace(root)||crate::direction::read_authoritative(root).ok()!=Some(self.direction.clone()){return Err("Workspace or Direction authority changed; no further task action is allowed.".into());}
+        Ok(())
     }
     pub fn validate(&self,root:&Path)->Result<(),String>{
         if root!=Path::new(&self.workspace)||crate::direction::read_authoritative(root).ok()!=Some(self.direction.clone())||crate::revision::capture(root).as_ref()!=Some(&self.revision){
@@ -552,7 +559,7 @@ impl DirectTaskGuard {
         Ok(())
     }
     pub fn allows_path(&self,path:&str)->bool{
-        path!=crate::direction::AUTHORITATIVE_FILE && (self.named_paths.is_empty() || self.named_paths.iter().any(|p|p==path))
+        !path.eq_ignore_ascii_case(crate::direction::AUTHORITATIVE_FILE) && (self.named_paths.is_empty() || self.named_paths.iter().any(|p|p==path))
     }
 }
 pub fn append_milestone(target:&Path,title:&str,criteria:&str) -> Option<Proposal> {

@@ -84,6 +84,7 @@ pub fn run_turn(
     if tools.is_desk(){crate::research::redact_prior_source_results(messages);}
     let approved = task.is_some();
     let mut direction_at_start=(!tools.is_desk()).then(||protocol::direction::snapshot(tools.root()).ok()).flatten();
+    let verify_sandboxed=direction_at_start.as_ref().and_then(|snapshot|snapshot.authoritative.as_deref().or(snapshot.legacy.as_deref())).and_then(protocol::task_scope::verify_spec).is_some_and(|spec|spec.mode==protocol::task_scope::VerifyMode::Sandboxed);
     // Snapshot the gate before any model edits to the direction file.
     let verify = if let Some(scope)=scope {
         Some(scope.validate_authorization(tools.root()).map_err(HttpError::Policy)?)
@@ -224,10 +225,11 @@ pub fn run_turn(
                 messages.push(json!({ "role": "assistant", "content": completion.content }));
             }
             if let Some(scope)=scope{scope.validate_authorization(tools.root()).map_err(HttpError::Policy)?;}
+            if let Some(guard)=direct_guard{guard.validate_authority(tools.root()).map_err(HttpError::Policy)?;}
             if let Some(command) = &verify {
                 attempt += 1;
                 if let Some(task)=task.as_deref_mut(){task.checkpoint_stage("Started verify. Check its result.").map_err(HttpError::Policy)?;}
-                let (passed,output,_)=run_saved_check(turn_id,attempt,SavedCheck{command,sandboxed:false},tools,cancel,emit,||scope.is_none_or(|scope|scope.validate_authorization(tools.root()).is_ok()))?;
+                let (passed,output,_)=run_saved_check(turn_id,attempt,SavedCheck{command,sandboxed:verify_sandboxed},tools,cancel,emit,||scope.is_none_or(|scope|scope.validate_authorization(tools.root()).is_ok())&&direct_guard.is_none_or(|guard|guard.validate_authority(tools.root()).is_ok()))?;
                 if !passed {
                     let snapshot:Vec<_>=originals.keys().map(|p:&String| (p.clone(),digest(p))).collect();
                     if !failed_at.insert((output.clone(),snapshot)) {
@@ -354,7 +356,7 @@ pub fn run_turn(
                             let effect=if call.name=="append_milestone" {
                                 let protocol::desk::Proposal::Direction{workspace,expected,expected_legacy,..}=proposal else{unreachable!()};
                                 protocol::desk::ForegroundEffect::AppendMilestone{workspace,title:args["title"].as_str().unwrap_or_default().into(),exit_criteria:args["exit_criteria"].as_str().unwrap_or_default().into(),expected:protocol::direction::Snapshot{authoritative:expected,legacy:expected_legacy}}
-                            }else{protocol::desk::ForegroundEffect::Proposal{proposal:Box::new(proposal),editable_paths:if args.get("editable_paths").is_some(){match serde_json::from_value(args["editable_paths"].clone()){Ok(paths)=>paths,Err(_)=>vec![String::new()]}}else{vec![]}}};
+                            }else{protocol::desk::ForegroundEffect::Proposal{proposal:Box::new(proposal),start_objective:(call.name=="create_workspace").then(||args["objective"].as_str().map(str::trim).filter(|s|!s.is_empty()).map(str::to_owned)).flatten(),editable_paths:if args.get("editable_paths").is_some(){match serde_json::from_value(args["editable_paths"].clone()){Ok(paths)=>paths,Err(_)=>vec![String::new()]}}else{vec![]}}};
                             emit(Event::DeskEffectRequested{turn_id,proposal_id:proposal_id.clone(),effect,invocation_id:invocation_id.unwrap_or_default().into(),deadline_ms:deadline});
                             foreground_result(host_action(&proposal_id,deadline),messages,round_start)?
                         },
@@ -465,6 +467,7 @@ pub fn run_turn(
                 if call.name=="exec" {false}
                 else{call.arguments_value()["path"].as_str().is_some_and(|path|scope.allows_write(tools.root(),path).is_ok())}
             } else if let Some(guard)=direct_guard.filter(|_|is_destructive(&call.name)){
+                guard.validate_authority(tools.root()).map_err(HttpError::Policy)?;
                 call.name=="exec" || call.arguments_value()["path"].as_str().and_then(|p|tools.resolve(p).ok()).is_some_and(|p|guard.allows_path(&tools.display(&p)))
             } else if is_destructive(&call.name) {
                 emit(Event::ApprovalRequest {
@@ -496,7 +499,7 @@ pub fn run_turn(
                 originals.entry(path.clone()).or_insert_with(||digest(path));
                 task.before_write(path);
             }
-            let outcome = if allowed && path.as_deref()==Some(protocol::direction::AUTHORITATIVE_FILE) && protocol::direction::snapshot(tools.root()).ok().as_ref()!=direction_at_start.as_ref(){ToolOutcome::new("error: Direction changed. Review again.".into())}
+            let outcome = if allowed && path.as_deref().is_some_and(|p|p.eq_ignore_ascii_case(protocol::direction::AUTHORITATIVE_FILE)) && protocol::direction::snapshot(tools.root()).ok().as_ref()!=direction_at_start.as_ref(){ToolOutcome::new("error: Direction changed. Review again.".into())}
             else if allowed && path.is_some() && task.as_deref().is_some_and(|t|!t.can_write()){
                 ToolOutcome::new("error: Existing user-owned or conflicting edits; task will not overwrite them. Review before continuing.".into())
             }else if allowed && call.name=="exec" && task.is_some(){
@@ -507,7 +510,7 @@ pub fn run_turn(
                     Ok((output,paths))=>{for path in paths {if !changed_files.contains(&path){changed_files.push(path);}}ToolOutcome::new(output)},
                     Err(error)=>ToolOutcome::new(format!("error: {error}")),
                 }
-            }else if allowed && path.as_deref()==Some(protocol::direction::AUTHORITATIVE_FILE){
+            }else if allowed && path.as_deref().is_some_and(|p|p.eq_ignore_ascii_case(protocol::direction::AUTHORITATIVE_FILE)){
                 match direction_at_start.as_ref().ok_or_else(||"Cannot pin Direction".to_owned()).and_then(|expected|tools.write_direction(expected,&call.name,&call.arguments_value())){
                     Ok(outcome)=>{direction_at_start=protocol::direction::snapshot(tools.root()).ok();outcome},
                     Err(error)=>ToolOutcome::new(format!("error: {error}")),

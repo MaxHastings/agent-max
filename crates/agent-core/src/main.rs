@@ -212,7 +212,7 @@ fn main() {
                     continue;
                 }
                 if let Some(guard)=&direct_guard{
-                    if protocol::recovery::has_unresolved(tools.root()) || guard.validate(tools.root()).is_err(){
+                    if protocol::recovery::has_unresolved(tools.root()) || guard.validate(tools.root()).is_err()||guard.validate_authority(tools.root()).is_err(){
                         if !write_event(&mut stdout,&mut event_log,&Event::TurnFailed{turn_id,error:"Direct task state changed or needs recovery; no edit started.".into()}){std::process::exit(1);}
                         continue;
                     }
@@ -272,7 +272,7 @@ fn main() {
                         }
                         let _=task.checkpoint_stage("Task returned. Check Review and Git history before continuing.");
                         let mut commit_blocked=false;
-                        if settings.auto_commit() && verified_revision.is_some() && verified_revision==protocol::revision::capture(tools.root()) && !cancel.load(Ordering::SeqCst) && scope.as_ref().is_none_or(|s|s.validate_authorization(tools.root()).is_ok()) {
+                        if settings.auto_commit() && verified_revision.is_some() && verified_revision==protocol::revision::capture(tools.root()) && !cancel.load(Ordering::SeqCst) && scope.as_ref().is_none_or(|s|s.validate_authorization(tools.root()).is_ok()) && direct_guard.as_ref().is_none_or(|g|g.validate_authority(tools.root()).is_ok()) {
                             let result = match task.commit(&title) {
                                 Ok(Some((hash, subject))) => Some(Event::CommitResult {
                                     hash: Some(hash), subject: Some(subject), error: None,
@@ -310,7 +310,7 @@ fn main() {
                     let command=protocol::task_scope::verify_command(old).ok_or_else(||HttpError::Policy("No trusted saved Verify Command.".into()))?;
                     let next=if advance_after_pass{Some(protocol::milestones::advance(old).ok_or_else(||HttpError::Policy("No valid current milestone.".into()))?)}else{None};
                     let mut emit=|event|{if !write_event(&mut stdout,&mut event_log,&event){std::process::exit(1);}};
-                    let (passed,_,revision)=turn::run_saved_check(turn_id,1,turn::SavedCheck{command:&command,sandboxed:false},&tools,&cancel,&mut emit,||basis.current(tools.root()))?;
+                    let (passed,_,revision)=turn::run_saved_check(turn_id,1,turn::SavedCheck{command:&command,sandboxed:basis.direction.authoritative.as_deref().and_then(protocol::task_scope::verify_spec).is_some_and(|spec|spec.mode==protocol::task_scope::VerifyMode::Sandboxed)},&tools,&cancel,&mut emit,||basis.current(tools.root()))?;
                     if revision.as_ref()!=Some(&basis.revision){return Err(HttpError::Policy("Verification revision unavailable or changed.".into()));}
                     if !cancellation.begin_finalize(turn_id){return Err(HttpError::Cancelled);}
                     if let Some(content)=next.filter(|_|passed){
@@ -345,7 +345,7 @@ fn main() {
                     task.attach_checkpoint(pending_session.clone(),pending.clone()).map_err(HttpError::Policy)?;
                     task.checkpoint_stage("Reverifying exact retained task outputs").map_err(HttpError::Policy)?;
                     let mut emit=|event|{if !write_event(&mut stdout,&mut event_log,&event){std::process::exit(1);}};
-                    let (passed,_,revision)=turn::run_saved_check(turn_id,1,turn::SavedCheck{command:&command,sandboxed:false},&tools,&cancel,&mut emit,||valid()&&basis.current(tools.root()))?;
+                    let (passed,_,revision)=turn::run_saved_check(turn_id,1,turn::SavedCheck{command:&command,sandboxed:basis.direction.authoritative.as_deref().and_then(protocol::task_scope::verify_spec).is_some_and(|spec|spec.mode==protocol::task_scope::VerifyMode::Sandboxed)},&tools,&cancel,&mut emit,||valid()&&basis.current(tools.root()))?;
                     if !passed||revision.as_ref()!=Some(&basis.revision){return Err(HttpError::Policy("Saved check failed or revision changed; retained task still needs review.".into()));}
                     if !cancellation.begin_finalize(turn_id){return Err(HttpError::Cancelled);}
                     if !valid()||!basis.current(tools.root()){return Err(HttpError::Policy("Task authority or revision changed before commit.".into()));}
