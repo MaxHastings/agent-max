@@ -48,6 +48,10 @@ impl Agent {
     }
 
     /// Ask the agent to run one turn with attached image data URLs.
+    pub fn start_desk_turn(&self, prompt: &str) -> bool {
+        self.requests.send(Request::StartDeskTurn { prompt: prompt.to_owned() }).is_ok()
+    }
+
     pub fn start_turn_with_images(&self, prompt: &str, images: Vec<String>) -> bool {
         self.requests.send(Request::StartTurnWithImages {
             prompt: prompt.to_string(),

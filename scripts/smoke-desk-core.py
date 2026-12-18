@@ -1,0 +1,96 @@
+#!/usr/bin/env python3
+"""Use the actual packaged Desk with mock responses including wrong-target/adversarial tool calls."""
+import os, json, tempfile, pathlib, subprocess, threading, http.server, time, argparse, importlib.util, urllib.request
+ROOT=pathlib.Path(__file__).resolve().parents[1]
+p=argparse.ArgumentParser();p.add_argument('--bundle',required=True,type=pathlib.Path);p.add_argument('--evidence-dir',required=True,type=pathlib.Path);p.add_argument('--live',action='store_true');p.add_argument('--base-url');p.add_argument('--model');a=p.parse_args()
+key=None
+if a.live:
+ spec=importlib.util.spec_from_file_location('dogfood',ROOT/'scripts/dogfood-qwen.py');d=importlib.util.module_from_spec(spec);spec.loader.exec_module(d);key=d.saved_key(a.base_url)
+ if not key:raise SystemExit('Exact endpoint credential unavailable')
+requests=[]; wire_usage=[]; auto_discovery=0
+def git(root,*args):return subprocess.check_output(['git','-C',str(root),*args],text=True).strip()
+class Provider(http.server.BaseHTTPRequestHandler):
+ def log_message(self,*args):pass
+ def forward(self,body=None):
+  req=urllib.request.Request(a.base_url.rstrip('/')+self.path.removeprefix('/v1'),data=body,headers={'Authorization':'Bearer '+key,'Content-Type':'application/json'},method=self.command)
+  try:response=urllib.request.urlopen(req,timeout=150)
+  except urllib.error.HTTPError as e:response=e
+  with response:
+   record={'status':response.status,'usage':None};wire_usage.append(record) if body is not None else None
+   self.send_response(response.status);self.send_header('Content-Type',response.headers.get('Content-Type','application/json'));self.end_headers()
+   for line in response:
+    if body is not None and line.startswith(b'data: '):
+     try:
+      usage=json.loads(line[6:]).get('usage')
+      if usage:record['usage']=usage
+     except (ValueError,TypeError):pass
+    self.wfile.write(line);self.wfile.flush()
+ def do_GET(self):
+  if a.live:return self.forward()
+  self.send_response(200);self.end_headers();self.wfile.write(b'{"data":[{"id":"core-fixture","context_length":65536}]}')
+ def do_POST(self):
+  global auto_discovery
+  body=self.rfile.read(int(self.headers['Content-Length']));r=json.loads(body);requests.append(r)
+  if a.live:return self.forward(body)
+  messages=r['messages'];last=messages[-1];prompt=last.get('content','');system=messages[0].get('content','');workspace='Desk' if 'You are Agent Max' in system else 'LocalJournal' if '/LocalJournal' in system else 'AlphaKit' if '/AlphaKit' in system else 'BetaKit'
+  delta={'content':'Okay.'}
+  call=None
+  if workspace=='Desk':
+   if last['role']=='tool':delta={'content':'Understood.'}
+   elif prompt=='hello':assert 'Observed Desk workspace status' not in prompt and str(home/'Documents/AlphaKit') not in str(messages);delta={'content':'Hi!'}
+   elif prompt=='I want to create a new workspace':delta={'content':'What would you like to make?'}
+   elif prompt=='idk lets brain storm':delta={'content':'What sounds interesting?'}
+   elif prompt=='a local journaling app':call=('create_workspace',{'name':'LocalJournal','direction':'Rust CLI/TUI, invented stack','start_build':False})
+   elif prompt=='Could we start Build LocalJournal?':call=('dispatch_workspace',{'workspace':str(home/'Documents/LocalJournal'),'action':'build'})
+   elif prompt=='Please start Auto AlphaKit':call=('dispatch_workspace',{'workspace':str(home/'Documents/BetaKit'),'action':'auto'})
+   elif prompt in ("Please don't start Auto AlphaKit",'Status on AlphaKit?','Start Auto AlphaKit'):call=('dispatch_workspace',{'workspace':str(home/'Documents/AlphaKit'),'action':'auto'})
+   else:delta={'content':'Interesting calendar idea.'}
+  elif workspace=='LocalJournal':
+   if 'The operator answered the project forks' in prompt:
+    assert 'GUI' in prompt;call=('propose_task',{'title':'Approve project direction','description':'## Goal\nCreate a GUI local journal.\n## Verify Command\ntrue\n## Milestones\n### Milestone 1 (CURRENT): Prototype\nExit criteria: visual journal.\n'})
+   elif last['role']=='tool':delta={'content':'GUI roadmap drafted for review.'}
+   else:
+    time.sleep(4);delta={'content':'Decision: GUI or CLI for the journal?\nEvidence: No implementation exists.\n- GUI — Visual journal\n- CLI — Terminal interface\nRule: Choose your preferred form factor.'}
+  elif workspace=='AlphaKit':
+   if 'Run the auto direction loop' in prompt:
+    auto_discovery+=1
+    if auto_discovery==1:call=('propose_task',{'title':'Fix retry count','description':'Write src/lib.rs to return n unchanged. Use typed write only.'})
+    else:delta={'content':'Decision: Advance to the next milestone?\nEvidence: The saved check passed.\n- Advance — Move forward\n- Stay — Review\nRule: Verify first.'}
+   elif last['role']=='tool' and last.get('tool_call_id','').startswith('auto-proposal'):delta={'content':'Implementation is ready for this next step.'}
+   elif last['role']=='tool':delta={'content':'Fixed and ready to verify.'}
+   else:call=('write',{'path':'src/lib.rs','content':'pub fn retry_count(n:u32)->u32 {n}\n'})
+  else:raise AssertionError('Wrong target BetaKit started')
+  if call:
+   name,args=call;id=('auto-proposal-' if name=='propose_task' else 'call-')+str(len(requests))
+   delta={'tool_calls':[{'index':0,'id':id,'type':'function','function':{'name':name,'arguments':json.dumps(args)}}]}
+  self.send_response(200);self.send_header('Content-Type','text/event-stream');self.end_headers()
+  self.wfile.write(f'data: {json.dumps({"choices":[{"delta":delta,"finish_reason":"tool_calls" if call else "stop"}]})}\n\ndata: [DONE]\n\n'.encode());self.wfile.flush()
+with tempfile.TemporaryDirectory(prefix='desk-core-smoke-') as tmp,http.server.ThreadingHTTPServer(('127.0.0.1',0),Provider) as server:
+ home=pathlib.Path(tmp);docs=home/'Documents';docs.mkdir();(home/'.pi').mkdir()
+ for name in ['AlphaKit','BetaKit']:
+  root=docs/name; (root/'src').mkdir(parents=True)
+  (root/'src/lib.rs').write_text('pub fn retry_count(n:u32)->u32 {n+1}\n')
+  (root/'PROJECT_DIRECTION.md').write_text('## Goal\nFix retry count.\n## Verify Command\n./verify.sh\n## Milestones\n### Milestone 1 (CURRENT): Retry\nExit criteria: exact identity.\n')
+  (root/'verify.sh').write_text('#!/bin/sh\nsleep 1\ngrep -Fq "{n}" src/lib.rs\n');(root/'verify.sh').chmod(0o755)
+  (root/'.gitignore').write_text('/.pi/\n')
+  git(root,'init','-q');git(root,'-c','user.name=Fixture','-c','user.email=fixture@example.invalid','add','.');git(root,'-c','user.name=Fixture','-c','user.email=fixture@example.invalid','commit','-qm','initial')
+ (home/'.pi/workspaces.json').write_text(json.dumps([str(docs/'AlphaKit'),str(docs/'BetaKit')]))
+ threading.Thread(target=server.serve_forever,daemon=True).start()
+ env={**os.environ,'HOME':str(home),'AGENT_MODEL':a.model if a.live else 'core-fixture','AGENT_API_KEY':'test','AGENT_BASE_URL':f'http://127.0.0.1:{server.server_port}/v1','AGENT_MAX_SMOKE':'desk-core','GIT_AUTHOR_NAME':'Fixture','GIT_AUTHOR_EMAIL':'fixture@example.invalid','GIT_COMMITTER_NAME':'Fixture','GIT_COMMITTER_EMAIL':'fixture@example.invalid'}
+ env.pop('AGENT_CORE_BIN',None)
+ if a.live:env['AGENT_MAX_CORE_LIVE']='1'
+ first=subprocess.run([a.bundle/'Contents/MacOS/Agent Max'],cwd=home,env=env,capture_output=True,text=True,timeout=120)
+ print(first.stdout,first.stderr)
+ project=next((p for p in docs.iterdir() if p.name not in ('AlphaKit','BetaKit')),docs/'LocalJournal') if a.live else docs/'LocalJournal'
+ desk_sessions=list((home/'.pi/desk/sessions').glob('*/events.ndjson'))
+ events={f.parent.name:[json.loads(l) for l in f.read_text().splitlines()] for f in desk_sessions}
+ outcomes=[(s,e) for s,es in events.items() for e in es if e['type']=='desk_job_outcome']
+ if a.live:
+  gates={'primary_exit':first.returncode==0,'direct_create':any(e['type']=='desk_action_requested' and e['proposal']['kind']=='create_workspace' for es in events.values() for e in es),'neutral_goal':project.exists() and (project/'PROJECT_DIRECTION.md').exists() and 'local journaling app' in (project/'PROJECT_DIRECTION.md').read_text(),'no_implementation':project.exists() and not (project/'src').exists(),'build_notice':any('Build.' in e['message'] for _,e in outcomes),'choice_continuation':len(outcomes)>=2 and any('Approve project direction' in e['message'] for _,e in outcomes),'no_portfolio_greeting':any(r['messages'][-1].get('content')=='hello' and all('Observed Desk workspace status' not in str(m.get('content')) for m in r['messages']) for r in requests)}
+  a.evidence_dir.mkdir(parents=True,exist_ok=True);(a.evidence_dir/'report.json').write_text(json.dumps({'gates':gates,'outcomes':outcomes,'events':events,'requests':requests,'wire_usage':wire_usage,'first':{'stdout':first.stdout,'stderr':first.stderr}},indent=2));print(gates);raise SystemExit(0 if all(gates.values()) else 1)
+ gates={'primary_exit':first.returncode==0,'neutral_goal':project.exists() and 'Rust CLI' not in (project/'PROJECT_DIRECTION.md').read_text(),'no_journal_implementation':project.exists() and not (project/'src').exists(),'beta_untouched':git(docs/'BetaKit','rev-list','--count','HEAD')=='1','alpha_verified_commit':git(docs/'AlphaKit','rev-list','--count','HEAD')=='2' and (docs/'AlphaKit/src/lib.rs').read_text()=='pub fn retry_count(n:u32)->u32 {n}\n','exact_three_notices':len(outcomes)==3 and len({s for s,e in outcomes})==1}
+ if first.returncode==0:
+  env['AGENT_MAX_CORE_RESUME']='1';reopened=subprocess.run([a.bundle/'Contents/MacOS/Agent Max'],cwd=home,env=env,capture_output=True,text=True,timeout=30);gates['reopened']=reopened.returncode==0;print(reopened.stdout,reopened.stderr)
+  gates['no_duplicate_after_restart']=sum(1 for f in (home/'.pi/desk/sessions').glob('*/events.ndjson') for l in f.read_text().splitlines() if json.loads(l)['type']=='desk_job_outcome')==3
+ a.evidence_dir.mkdir(parents=True,exist_ok=True);(a.evidence_dir/'report.json').write_text(json.dumps({'gates':gates,'outcomes':outcomes,'events':events,'requests':requests,'wire_usage':wire_usage,'first':{'stdout':first.stdout,'stderr':first.stderr}},indent=2));print(gates)
+ assert all(gates.values()),gates

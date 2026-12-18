@@ -597,6 +597,7 @@ pub fn source_receipt(output: &str) -> String {
     let Ok(mut result) = serde_json::from_str::<Value>(output) else {
         return output.to_owned();
     };
+    if result.get("workspace_status").is_some(){result["workspace_status"]=json!("Runtime snapshot inspected in an earlier turn; call workspace_status again for current state.");}
     if result.get("data").is_some() {
         result["data"] = json!("Source inspected this turn; re-read to inspect current contents.");
     }
@@ -634,7 +635,7 @@ pub fn redact_prior_source_results(messages: &mut [Value]) {
                     for call in calls {
                         if matches!(
                             call["function"]["name"].as_str(),
-                            Some("source_workspace" | "workspace_history" | "inspect_workspace")
+                            Some("source_workspace" | "workspace_history" | "inspect_workspace" | "workspace_status")
                         ) {
                             if let Some(id) = call["id"].as_str() {
                                 ids.insert(id.to_owned());

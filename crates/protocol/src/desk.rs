@@ -298,16 +298,137 @@ pub fn reaction_emoji(args:&Value)->Option<&str>{
 pub fn tool_specs() -> Vec<Value> {
     let workspace = json!({"type":"string","description":"Exact absolute workspace path from the observed status list."});
     vec![
+        json!({"type":"function","function":{"name":"workspace_status","description":"Inspect current runtime and compact registered workspace facts when the user asks about projects or needs a target; not needed for ordinary conversation.","parameters":{"type":"object","properties":{},"additionalProperties":false}}}),
         json!({"type":"function","function":{"name":"source_workspace","description":"Read actual source, search, list changed paths or inspect a diff for a known workspace without approval or editing. Use for recent code or concrete diagnosis. Source is limited to the workspace's configured Builder provider; use investigate_workspace if Desk uses another provider.","parameters":{"type":"object","properties":{"workspace":workspace,"operation":{"type":"string","enum":["list","search","read","changes","diff"]},"path":{"type":"string"},"pattern":{"type":"string","description":"Substring or exact identifier when symbol is true."},"symbol":{"type":"boolean","description":"Match case-sensitive whole identifier boundaries; lexical hits include comments and strings."},"start_line":{"type":"integer"},"end_line":{"type":"integer"},"scope":{"type":"string","enum":["worktree","recent"]}},"required":["workspace","operation"],"additionalProperties":false}}}),
         json!({"type":"function","function":{"name":"investigate_workspace","description":"Ask one fresh, independent read-only source investigator using the known workspace's Builder provider. Returns grounded findings and citations in this conversation, no task/approval, writes or commands. Use for broad investigations or cross-provider source privacy.","parameters":{"type":"object","properties":{"workspace":workspace,"question":{"type":"string"}},"required":["workspace","question"],"additionalProperties":false}}}),
         json!({"type":"function","function":{"name":"react","description":"Acknowledge the current user's message with one emoji instead of a text reply, only when that is the complete conversational response (e.g. thanks or a joke). Never use to approve, confirm work, answer a question, or substitute for a needed reply. Use as the only tool call.","parameters":{"type":"object","properties":{"emoji":{"type":"string","enum":["👍","❤️","😂","🎉","🙌","🙂"]}},"required":["emoji"],"additionalProperties":false}}}),
-        json!({"type":"function","function":{"name":"propose_workspace_create","description":"After the user wants a new project, propose a NEW folder directly under their Documents, initialize an empty Git repository, save initial PROJECT_DIRECTION.md, register it and optionally start read-only Build. No changes happen until one explicit approval. Do not use for existing folders.","parameters":{"type":"object","properties":{"name":{"type":"string","description":"Single new folder name, not a path"},"direction":{"type":"string","description":"Exact initial PROJECT_DIRECTION.md, concise goal; include a Verify Command only when known, not invented"},"start_build":{"type":"boolean","description":"Whether to immediately begin read-only Build discovery after approval"}},"required":["name","direction","start_build"],"additionalProperties":false}}}),
+        json!({"type":"function","function":{"name":"propose_workspace_create","description":"After the user wants a new project, propose a NEW folder directly under their Documents, initialize an empty Git repository, save initial PROJECT_DIRECTION.md, register it and optionally start read-only Build. If the user actually requested creation, quote their current message in user_request and optionally the earlier exact creation request in prior_request; only a fresh folder and neutral goal are created. Otherwise propose for approval. Do not use for existing folders.","parameters":{"type":"object","properties":{"name":{"type":"string","description":"Single new folder name, not a path"},"direction":{"type":"string","description":"Exact initial PROJECT_DIRECTION.md, concise goal; include a Verify Command only when known, not invented"},"start_build":{"type":"boolean","description":"Whether to immediately begin read-only Build discovery after approval"},"user_request":{"type":"string","description":"Exact current user message authorizing creation, not a status or brainstorm suggestion."},"prior_request":{"type":"string","description":"Optional verbatim recent user request to create a project, if the current message supplies its idea."}},"required":["name","direction","start_build"],"additionalProperties":false}}}),
         json!({"type":"function","function":{"name":"propose_self_update","description":"Propose preparing a verified candidate of Agent Max from the known Agent Max source workspace. Does not build, replace or restart anything. The operator must approve the candidate build and explicitly install the verified result.","parameters":{"type":"object","properties":{"workspace":workspace},"required":["workspace"],"additionalProperties":false}}}),
         json!({"type":"function","function":{"name":"workspace_history","description":"Read recent distinct historical observations, decisions and actual runs. Page with next_offset; evidence_id retrieves an original observation, proposal_id retrieves original action transitions.","parameters":{"type":"object","properties":{"workspace":workspace,"evidence_id":{"type":"integer"},"proposal_id":{"type":"string"},"offset":{"type":"integer","description":"Page offset (default 0)."}},"required":["workspace"],"additionalProperties":false}}}),
         json!({"type":"function","function":{"name":"inspect_workspace","description":"Read only the current Git facts, direction and actual historical verification evidence of a known workspace. No source files, secrets, edits or commands.","parameters":{"type":"object","properties":{"workspace":workspace},"required":["workspace"],"additionalProperties":false}}}),
         json!({"type":"function","function":{"name":"propose_direction_update","description":"Propose replacement PROJECT_DIRECTION.md for a known workspace. Does not write it. Human approval comes first.","parameters":{"type":"object","properties":{"workspace":workspace,"content":{"type":"string","description":"Exact complete replacement document"},"summary":{"type":"string","description":"Why the direction should change"}},"required":["workspace","content","summary"],"additionalProperties":false}}}),
-        json!({"type":"function","function":{"name":"propose_workspace_dispatch","description":"Propose a Build, Maintain, a task or Auto for a known workspace. Does not dispatch it. Human approval comes first.","parameters":{"type":"object","properties":{"workspace":workspace,"action":{"type":"string","enum":["build","maintain","task","auto"]},"prompt":{"type":"string","description":"Optional focus; required for task"}},"required":["workspace","action"],"additionalProperties":false}}}),
+        json!({"type":"function","function":{"name":"propose_workspace_dispatch","description":"Route requested read-only Build/Maintain or an already scoped Auto, otherwise propose for approval. Auto requires no prompt and an agreed CURRENT milestone. Quote the exact current user request only if it authorizes this action; status is not authorization.","parameters":{"type":"object","properties":{"workspace":workspace,"action":{"type":"string","enum":["build","maintain","task","auto"]},"prompt":{"type":"string","description":"Optional focus; required for task, omit for Auto"},"user_request":{"type":"string","description":"Exact current user request for this action; omit for suggestions."}},"required":["workspace","action"],"additionalProperties":false}}}),
     ]
+}
+
+fn direct_action_clause(s:&str)->String{
+    let normalized=s.trim().trim_end_matches(['?','.','!']).to_ascii_lowercase().replace('’',"'");
+    let mut rest=normalized.as_str();
+    for suffix in [" please"," now"] {if let Some(s)=rest.strip_suffix(suffix){rest=s;}}
+    for prefix in ["please ","can you ","could you ","can we ","could we ","would you ","i'd like you to ","i want to ","i need to ","let's "] {
+        if let Some(s)=rest.strip_prefix(prefix){rest=s;break;}
+    }
+    rest.strip_prefix("just ").unwrap_or(rest).to_owned()
+}
+
+fn creation_clause(s:&str,name:Option<&str>)->bool{
+    let normalized=direct_action_clause(s);
+    let Some(mut rest)=["create ","make ","start ","set up ","add "].iter().find_map(|p|normalized.strip_prefix(p))else{return false;};
+    for prefix in ["a ","an ","new "] {if let Some(t)=rest.strip_prefix(prefix){rest=t;}}
+    let Some(t)=["workspace","project","folder"].iter().find_map(|word|rest.strip_prefix(word).filter(|r|r.is_empty()||r.starts_with(' '))) else{return false;};
+    let mut tail=t.trim();
+    if let Some(t)=tail.strip_suffix(" and start build").or_else(||tail.strip_suffix(" and build it")){tail=t;}
+    for prefix in ["named ","called ","for "] {if let Some(t)=tail.strip_prefix(prefix){tail=t;break;}}
+    match name {Some(name)=>!name.is_empty()&&tail==name,None=>tail.is_empty()}
+}
+
+/// Actual prior user messages only, newest first. Cancelled or consumed
+/// creation requests are not submitted again.
+pub fn pending_creation_request(recent:&[String])->Option<&str>{
+    // Continue only through an adjacent conversation about choosing an idea.
+    // Any other human turn expires the generic creation request; do not guess
+    // whether an old request is still active after unrelated discussion.
+    for s in recent {
+        if creation_clause(s,None){return Some(s);}
+        let normalized=direct_action_clause(s).replace("brain storm","brainstorm");
+        let mut rest=normalized.as_str();
+        for prefix in ["idk ","i don't know ","lets ","let's "]{
+            if let Some(t)=rest.strip_prefix(prefix){rest=t;}
+        }
+        if !matches!(rest,"brainstorm"|"brainstorm ideas"){break;}
+    }
+    None
+}
+
+/// Interactive contracts describe an actual narrowly scoped request; scheduled
+/// reviews keep the proposal contracts. Both share the same validated effect.
+pub fn foreground_specs(mut specs:Vec<Value>)->Vec<Value>{
+    for spec in &mut specs{
+        let function=&mut spec["function"];
+        match function["name"].as_str(){
+            Some("propose_workspace_create")=>{
+                function["name"]=json!("create_workspace");
+                if let Some(props)=function["parameters"]["properties"].as_object_mut(){props.remove("user_request");props.remove("prior_request");}
+                function["description"]=json!("Create a NEW empty folder and register a workspace with the user's neutral goal. This mechanical action does not choose a stack, form factor, or start implementation. Use when a genuine user request to create a workspace has a selected project idea; do not wait for implementation choices. Rust binds the actual current human message and pending creation request; no need to copy conversational authorization. Rust validates before effect.");
+            },
+            Some("propose_workspace_dispatch")=>{
+                function["name"]=json!("dispatch_workspace");
+                if let Some(props)=function["parameters"]["properties"].as_object_mut(){props.remove("user_request");}
+                function["description"]=json!("Route an actually requested workspace Build, Maintain, or existing milestone Auto; Build/Maintain are read-only discovery. Rust binds actual current human message. Auto must have an agreed current milestone and no prompt. Do not call for status or brainstorming. Rust validates target, authority and scope.");
+            },
+            _=>{}
+        }
+    }
+    specs
+}
+
+/// The model interprets conversation, but cannot invent a user turn or grant
+/// arbitrary permission. These narrowly scoped effects have no standing grant.
+/// Lexical action evidence is deliberately conservative; ambiguous language
+/// falls back to the existing explicit approval path.
+pub fn interactive_request(proposal:&Proposal, current:&str, recent_user:&[String], args:&Value) -> bool {
+    if args["user_request"].as_str()!=Some(current) || current.trim().is_empty() {return false;}
+    let tokens=|s:&str|s.replace(['\'','’'],"").split(|c:char|!c.is_alphanumeric()).filter(|s|!s.is_empty()).map(str::to_ascii_lowercase).collect::<Vec<_>>();
+    let contrary=|s:&str|tokens(s).iter().any(|x|matches!(x.as_str(),"not"|"never"|"dont"|"avoid"|"disable"|"prevent"|"without"|"if"|"later"|"hypothetically"|"status"|"whether"|"already"|"cancel"|"stop"|"explain"|"tell"|"what"|"why"));
+    // These are intentionally direct-action clauses, not a general natural
+    // language classifier. The model interprets intent; uncertain action
+    // phrasing stays conversational rather than mutating a workspace.
+    let requested=|s:&str, actions:&[&str]|{
+        if contrary(s) || s.contains('"') || s.contains('`') {return false;}
+        tokens(&direct_action_clause(s)).first().is_some_and(|x|actions.contains(&x.as_str()))
+    };
+    match proposal {
+        Proposal::CreateWorkspace{workspace,start_build,..}=>{
+            if contrary(current) {return false;}
+            // A named fresh folder can be created directly; an elliptical idea
+            // resolves a preceding actual creation request, not an invented one.
+            let name=Path::new(workspace).file_name().and_then(|n|n.to_str()).unwrap_or_default().to_ascii_lowercase();
+            let explicit=creation_clause(current,Some(&name));
+            let prior=args["prior_request"].as_str().is_some_and(|prior| {
+                pending_creation_request(recent_user)==Some(prior)
+                && !current.contains('?') && tokens(current).len()>=2
+                && !tokens(current).iter().any(|w|matches!(w.as_str(),"or"|"maybe"))
+                // A bare selected project idea is a narrow noun-phrase form,
+                // or an explicit positive "make/build/create ..." clause.
+                // General unrelated chat is not automatic creation authority.
+                && (tokens(current).first().is_some_and(|w|matches!(w.as_str(),"a"|"an"|"the"))
+                    || ["make ","build ","create "].iter().any(|prefix|direct_action_clause(current).starts_with(prefix)))
+            });
+            (explicit||prior) && (!start_build || direct_action_clause(current).ends_with(" and start build") || direct_action_clause(current).ends_with(" and build it"))
+        },
+        Proposal::Dispatch{action:DispatchAction::Build,..}=>requested(current,&["build","discover","find","start"]),
+        Proposal::Dispatch{action:DispatchAction::Maintain,..}=>requested(current,&["maintain","review","inspect","check"]),
+        Proposal::Dispatch{workspace,action:DispatchAction::Auto,prompt:None,expected_direction:Some(direction),..}=>{
+            // Mutating Auto is deliberately a small positive command grammar,
+            // not a blacklist or a claim to understand arbitrary natural language.
+            let normalized=direct_action_clause(current);
+            let clause=normalized.as_str();
+            let target=Path::new(workspace).file_name().and_then(|n|n.to_str()).unwrap_or_default().to_ascii_lowercase();
+            let mut tail=None;
+            for prefix in ["start auto","run auto","enable auto","turn on auto","auto","have it auto"] {
+                if let Some(rest)=clause.strip_prefix(prefix).filter(|r|r.is_empty()||r.starts_with(' ')){
+                    tail=Some(rest.trim());break;
+                }
+            }
+            let explicit_put=!target.is_empty()&&clause==format!("put {target} on auto");
+            let exact=explicit_put||tail.is_some_and(|t|{
+                let t=t.strip_prefix("for ").or_else(||t.strip_prefix("on ")).unwrap_or(t);
+                t.is_empty()||!target.is_empty()&&t==target
+            });
+            exact && crate::milestones::parse(direction).active().is_some()
+        },
+        _=>false,
+    }
 }
 
 pub fn proposal_from_tool(name: &str, args: &Value) -> Result<Proposal, String> {
@@ -318,7 +439,7 @@ pub fn proposal_from_tool(name: &str, args: &Value) -> Result<Proposal, String> 
             .map(str::to_owned)
             .ok_or_else(|| format!("Missing {key}"))
     };
-    if name == "propose_workspace_create" {
+    if matches!(name,"propose_workspace_create"|"create_workspace") {
         let workspace = new_workspace_target(&field("name")?)?
             .to_string_lossy()
             .into_owned();
@@ -356,7 +477,7 @@ pub fn proposal_from_tool(name: &str, args: &Value) -> Result<Proposal, String> 
                 expected_legacy: expected.legacy,
             })
         }
-        "propose_workspace_dispatch" => {
+        "propose_workspace_dispatch" | "dispatch_workspace" => {
             let action: DispatchAction = serde_json::from_value(args["action"].clone())
                 .map_err(|_| "Unknown dispatch action")?;
             let prompt = args["prompt"]
@@ -757,4 +878,39 @@ fn direct_stop_requires_one_explicit_named_target() {
     assert!(direct_stop("Stop AlphaKit and BetaKit",&known).is_none());
     assert!(direct_stop("Stop unknown",&known).is_none());
     assert!(direct_stop("Stop BetaKit",&[known[1].clone(),PathBuf::from("/other/BetaKit")]).is_none());
+}
+
+#[test]
+fn foreground_scoped_actions_require_current_affirmative_request_and_creation_provenance(){
+    let create=Proposal::CreateWorkspace{workspace:"/fixture/LocalJournal".into(),direction:"neutral".into(),start_build:false};
+    let prior="I want to create a new workspace";
+    let idea="a local journaling app";
+    let args=json!({"user_request":idea,"prior_request":prior});
+    assert!(interactive_request(&create,idea,&["idk lets brain storm".into(),prior.into()],&args));
+    assert!(!interactive_request(&create,idea,&[],&args));
+    assert!(!interactive_request(&create,"idk lets brain storm",&[prior.into()],&json!({"user_request":"idk lets brain storm","prior_request":prior})));
+    for unrelated in ["thank you very much","Good morning","I need coffee","hello there","My PC is loud","No thanks","sounds good","an offline calendar or a journaling app","a local journaling app, or maybe a budget app"]{
+        assert!(!interactive_request(&create,unrelated,&[prior.into()],&json!({"user_request":unrelated,"prior_request":prior})));
+    }
+    for pivot in ["nevermind","I changed my mind","instead let's discuss my PC","cancel.","Good morning"]{
+        assert_eq!(pending_creation_request(&[pivot.into(),prior.into()]),None);
+        assert!(!interactive_request(&create,idea,&[pivot.into(),prior.into()],&args));
+    }
+    for request in ["Create a new workspace named LocalJournal","Can you make a workspace called LocalJournal please"] {
+        assert!(interactive_request(&create,request,&[],&json!({"user_request":request})),"{request}");
+    }
+    for request in ["Can you show me how to create a workspace named LocalJournal?","Can you teach me to create a project LocalJournal?","Please create a workspace called LocalJournal after lunch","Would we create a workspace LocalJournal?"] {
+        assert!(!interactive_request(&create,request,&[],&json!({"user_request":request})),"{request}");
+    }
+    assert!(!interactive_request(&create,idea,&["never mind".into(),prior.into()],&args));
+    assert!(!interactive_request(&create,"status on journal?",&[prior.into()],&json!({"user_request":"status on journal?","prior_request":prior})));
+    let direction="## Goal\nJournal\n## Milestones\n### Milestone 1 (CURRENT): Journal\nExit criteria: works.\n";
+    let auto=Proposal::Dispatch{workspace:"/fixture/LocalJournal".into(),action:DispatchAction::Auto,prompt:None,expected_direction:Some(direction.into()),expected_revision:None};
+    for request in ["Could we just have it auto?","Please start Auto LocalJournal","Auto LocalJournal","Can you run Auto for LocalJournal please","Let's put LocalJournal on auto","I'd like you to start Auto for LocalJournal","Auto LocalJournal now"]{
+        assert!(interactive_request(&auto,request,&[],&json!({"user_request":request})),"{request}");
+    }
+    for request in ["Please don't Auto LocalJournal","Could we avoid Auto LocalJournal?","Can you explain Auto?","Could we start Auto if it works?","Could we start Auto later?","status on auto","What if we start Auto?","I want to disable Auto LocalJournal","Can you show me how to start Auto LocalJournal?","Can you teach me to start Auto LocalJournal?","Would we start Auto LocalJournal?","Would we start Auto LocalJournal tomorrow?","Please start Auto LocalJournal only after I say yes","Could you write a guide on how to start Auto LocalJournal?","Start Auto AnotherProject"]{
+        assert!(!interactive_request(&auto,request,&[],&json!({"user_request":request})),"{request}");
+    }
+    assert!(!interactive_request(&auto,"hello",&[],&json!({"user_request":"start Auto LocalJournal"})));
 }

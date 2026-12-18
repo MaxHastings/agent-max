@@ -337,7 +337,7 @@
     if (find("#transcript").textContent.includes("Observed Desk workspace status")) throw new Error("Desk leaked context into user transcript");
     click('.desk-proposal [data-action="desk-approve"]');
     await wait("Desk direction approved", () => find(".desk-proposal .dc-resolved")?.textContent.includes("Direction saved")&&find("#btn-cancel").classList.contains("hidden")&&!find("#btn-send").disabled);
-    find("#prompt-input").value = "Dispatch beta Maintain";
+    find("#prompt-input").value = "Propose beta Maintain";
     click("#btn-send");
     await wait("Desk dispatch proposal", () => document.querySelectorAll(".desk-proposal").length === 2 && find('.desk-proposal [data-action="desk-approve"]'));
     await wait("Desk dispatch proposal completes", () => find("#btn-cancel").classList.contains("hidden"));

@@ -140,6 +140,13 @@ impl Task {
         }
     }
 
+    /// Shell-generated/unattributed changes intentionally cannot become owned
+    /// merely because the model subsequently edits them. Surface this early.
+    pub fn unowned_paths(&self)->Vec<String>{
+        let (Ok(start),Ok(now))=(&self.start,Snapshot::read(&self.root)) else{return vec![];};
+        now.dirty.difference(&start.dirty).filter(|p|!self.owned.contains_key(*p)).cloned().collect()
+    }
+
     pub fn commit(&self, title: &str) -> Result<Option<(String, String)>> {
         let Ok(start) = &self.start else {
             if run_git(&self.root, &["rev-parse", "--git-dir"]).is_ok() {

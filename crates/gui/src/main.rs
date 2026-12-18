@@ -82,6 +82,8 @@ struct WorkspaceRuntime {
     stop_requested: bool,
     proactive: Option<desk_lifecycle::ProactiveRun>,
     desk_draft: bool,
+    pending_desk_action: Option<(String,protocol::desk::Proposal,String)>,
+    outcome_ready: bool,
     turn_started_at: Option<Instant>,
     turn_durations: HashMap<usize, u64>,
     notice: Option<&'static str>,
@@ -139,6 +141,8 @@ impl Default for WorkspaceRuntime {
             stop_requested: false,
             proactive: None,
             desk_draft: false,
+            pending_desk_action: None,
+            outcome_ready:false,
             turn_started_at: None,
             turn_durations: HashMap::new(),
             notice: None,
@@ -298,6 +302,8 @@ define_class!(
                         } else { evaluate(self,"window.webkit.messageHandlers.pi.postMessage(JSON.stringify({kind:'smoke_result',error:'missing sidebar persistence fixture'}));"); }
                     },
                     Ok("first-launch")=>evaluate(self,include_str!("ui/smoke-first-launch.js")),
+                    Ok("desk-core")=>{if std::env::var_os("AGENT_MAX_CORE_RESUME").is_some(){evaluate(self,"window.coreResume=true;");}
+                        if std::env::var_os("AGENT_MAX_CORE_LIVE").is_some(){evaluate(self,"window.coreLive=true;");}evaluate(self,include_str!("ui/smoke-desk-core.js"));},
                     Ok("first-session")=>{if std::env::var_os("AGENT_MAX_STATUS_ONLY").is_some(){evaluate(self,"window.statusOnly=true;");}evaluate(self,include_str!("ui/smoke-first-session.js"));},
                     Ok("desk-multitask")=>{if std::env::var_os("AGENT_MAX_MULTITASK_RESUME").is_some(){evaluate(self,"window.multitaskResume=true;");}evaluate(self,include_str!("ui/smoke-desk-multitask.js"));},
                     Ok("queued-direction")=>evaluate(self,include_str!("ui/smoke-queued-direction.js")),
@@ -747,7 +753,7 @@ fn handle_ui_message(delegate: &AppDelegate, msg: &Value) {
             state.dismissed_decision_row = Some(state.transcript.rows().len());
             if let Some(handle) = state.agent.clone() {
                 state.auto.active=false;
-                state.dispatch_pending=handle.start_turn(&prompt);
+                state.dispatch_pending=if state.workspace.as_deref().is_some_and(protocol::desk::is_desk) {handle.start_desk_turn(&prompt)} else {handle.start_turn(&prompt)};
             } else {
                 state.status = Some("agent-core is not running".to_string());
             }
@@ -1227,7 +1233,18 @@ fn drain_runtime(state: &mut WorkspaceRuntime, background: bool, focused: bool,
         let pending = state.dispatch_pending;
         let completed = matches!(update, agent::Update::Event(Event::TurnCompleted { .. }));
         let failed = matches!(update, agent::Update::Event(Event::TurnFailed { .. }));
+        let terminal=match &update {
+            agent::Update::Event(Event::TurnCompleted{turn_id}|Event::TurnFailed{turn_id,..}|Event::TurnCancelled{turn_id})=>Some(*turn_id),
+            _=>None,
+        };
+        let worker_exited=matches!(&update,agent::Update::Failed(_)|agent::Update::Exited(_));
         apply_update(state, update);
+        if terminal.is_some() || worker_exited {
+            state.outcome_ready=true;
+            if !state.auto.active && state.auto.desk_id.is_some(){
+                desk_lifecycle::finish_auto_outcome(state,terminal);
+            }
+        }
         if running && (completed || failed) && !state.auto.active && state.proactive.is_none() && (background || !focused) {
             let notice = if failed { "Failed" } else if active_decision(state).is_some() {
                 "Decision"
@@ -1247,6 +1264,7 @@ fn apply_update(state: &mut WorkspaceRuntime, update: agent::Update) {
             let reload=matches!(event,Event::Config{..}|Event::SessionStarted{..}|Event::TurnCompleted{..}|Event::TurnFailed{..}|Event::TurnCancelled{..});
             match event {
                 Event::TurnStarted { turn_id, .. } => {
+                    state.pending_desk_action=None;
                     state.direction_at_start=state.workspace.as_deref().and_then(|r|protocol::direction::snapshot(r).ok());
                     state.roadmap_at_start = state.workspace.as_ref().and_then(|root| {
                         std::fs::read_to_string(root.join(protocol::direction::AUTHORITATIVE_FILE)).ok()
@@ -1326,7 +1344,10 @@ fn apply_update(state: &mut WorkspaceRuntime, update: agent::Update) {
                     state.new_thread_pending = false;
                     state.status = None;
                     state.roadmap_at_start=None;
-                    state.bootstrap = None;
+                    // A fresh worker may acknowledge its initial session after
+                    // Desk already queued a Build bootstrap. Preserve only that
+                    // in-flight dispatch; genuine session switches clear it.
+                    if !state.dispatch_pending {state.bootstrap = None;}
                     state.usage=None;
                     state.active_session = Some(session_id.clone());
                     if let Some(root)=state.workspace.as_deref().filter(|p|protocol::desk::is_desk(p)){
@@ -1379,6 +1400,11 @@ fn apply_update(state: &mut WorkspaceRuntime, update: agent::Update) {
                         }
                     }
                 }
+                Event::DeskActionRequested { proposal_id,proposal,user_request,.. } => {
+                    if state.workspace.as_deref().is_some_and(protocol::desk::is_desk) && state.proactive.is_none() {
+                        state.pending_desk_action=Some((proposal_id,*proposal,user_request));
+                    }
+                }
                 Event::Proposal { turn_id, title, description } => {
                     if state.auto.active && !state.auto.running {
                         state.auto.pending_proposal = Some((turn_id, title, description));
@@ -1398,6 +1424,7 @@ fn apply_update(state: &mut WorkspaceRuntime, update: agent::Update) {
                     advance_auto_loop(state);
                 }
                 Event::TurnFailed { error, .. } => {
+                    state.pending_desk_action=None;
                     state.stop_requested = false;
                     if let Some(run) = state.proactive.as_mut() { run.failed = true; }
                     state.dispatch_pending = false;
@@ -1409,6 +1436,7 @@ fn apply_update(state: &mut WorkspaceRuntime, update: agent::Update) {
                     }
                 }
                 Event::TurnCancelled { .. } => {
+                    state.pending_desk_action=None;
                     state.stop_requested = false;
                     state.dispatch_pending = false;
                     state.notice = Some("Cancelled");
@@ -1425,6 +1453,7 @@ fn apply_update(state: &mut WorkspaceRuntime, update: agent::Update) {
             if reload {workflow::load_pending(state);}
         }
         agent::Update::Failed(msg) => {
+            state.pending_desk_action=None;
             state.stop_requested = false;
                     if let Some(run) = state.proactive.as_mut() { run.failed = true; }
             workflow::load_pending(state);
@@ -1436,6 +1465,7 @@ fn apply_update(state: &mut WorkspaceRuntime, update: agent::Update) {
             state.status = Some(msg);
         }
         agent::Update::Exited(status) => {
+            state.pending_desk_action=None;
             state.stop_requested = false;
                     if let Some(run) = state.proactive.as_mut() { run.failed = true; }
             workflow::load_pending(state);
@@ -2123,7 +2153,7 @@ Exit criteria: Build stays focused on the active milestone.
     fn compact_desk_facts_keep_terminal_and_evidence_provenance() {
         use protocol::{action_history::{Run,Check},desk::DispatchAction,evidence::{Observation,Snapshot,Verification},revision::Revision};
         let revision=Revision{head:"0123456789abcdef".into(),branch:Some("main".into()),fingerprint:"EXACT_FINGERPRINT".into(),content_fingerprint:Some("EXACT_CONTENT".into())};
-        let mut run=Run{proposal_id:"p1".into(),workspace:"fixture".into(),session:"worker".into(),turn:2,action:DispatchAction::Task,phase:"finished".into(),at:17,check:Some(Check{command:Some("cargo test".into()),passed:Some(true),revision:Some(revision.clone()),committed_revision:Some(revision.clone())}),commit:Some(revision.head.clone())};
+        let mut run=Run{proposal_id:"p1".into(),workspace:"fixture".into(),session:"worker".into(),turn:2,action:DispatchAction::Task,phase:"finished".into(),at:17,check:Some(Check{command:Some("cargo test".into()),passed:Some(true),revision:Some(revision.clone()),committed_revision:Some(revision.clone())}),commit:Some(revision.head.clone()),workflow_end:None};
         let finished=compact_linked_run(&run,true);
         assert!(finished.contains("Historical linked Task finished")&&finished.contains("check passed")&&finished.contains("verified commit 0123456789ab")&&finished.contains("proposal p1, session worker, turn 2"));
         assert!(!finished.contains("EXACT_")&&!finished.contains("0123456789abcdef"));

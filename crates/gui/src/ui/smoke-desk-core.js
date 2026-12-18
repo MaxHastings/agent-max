@@ -1,0 +1,66 @@
+// Actual native Desk route, including foreground interpretation and off-thread outcome.
+(async()=>{
+  const q=s=>document.querySelector(s),post=m=>window.webkit.messageHandlers.pi.postMessage(JSON.stringify(m));
+  const text=()=>q('#transcript').innerText, idle=()=>q('#btn-cancel').classList.contains('hidden')&&!q('#btn-send').disabled;
+  const wait=async(label,ready)=>{const end=Date.now()+45000;while(!ready()){if(Date.now()>end)throw Error(label+': '+text().slice(-500));await new Promise(r=>setTimeout(r,50));}};
+  const send=async p=>{q('#prompt-input').value=p;q('#btn-send').click();await wait('prompt '+p,()=>text().includes(p));await wait('idle '+p,idle);};
+  const noCards=()=>!q('[data-action="desk-approve"]');
+  const running=n=>q('[data-ws-path$="/'+n+'"] .activity-dot');
+  try {
+    await wait('Desk ready',()=>q('#workspace-name').textContent==='Desk'&&(window.coreLive?q('#config-pill').textContent.length>0:q('#config-pill').textContent==='core-fixture'));
+    if(window.coreResume){
+      await wait('replayed outcome',()=>text().includes('Auto stopped'));
+      if((text().match(/Auto stopped/g)||[]).length!==1)throw Error('duplicated Auto outcome on restart');
+      post({kind:'smoke_result',error:''});return;
+    }
+    await send('hello');
+    if(text().includes('AlphaKit')||text().includes('recovery'))throw Error('greeting leaked portfolio');
+    await send('I want to create a new workspace');
+    await send('idk lets brain storm');
+    await send('a local journaling app');
+    if(window.coreLive){
+      if(!noCards())throw Error('selected idea generated an approval card');
+      const newProject=()=>[...document.querySelectorAll('[data-ws-path]')].find(e=>!['alphakit','betakit','desk'].includes(e.dataset.wsPath.split('/').at(-1).toLowerCase()));
+      await wait('selected idea created without approval',()=>newProject()&&text().includes('Created and registered'));
+      const name=newProject().dataset.wsPath.split('/').at(-1);
+      await send('Could we start Build '+name+'?');
+      await wait('Build outcome',()=>text().includes(name+': Build.')&&!running(name));
+      if(!noCards())throw Error('Build requested redundant approval');
+      const notice=[...document.querySelectorAll('.desk-outcome')].map(e=>e.innerText).find(t=>t.includes(name+': Build.'));
+      const choices=[...(notice||'').matchAll(/Options: ([^—]+) — /g)].map(m=>m[1].trim());
+      if(choices.length){
+        await send(choices.join(', '));
+        await wait('real choice continuation',()=>text().includes('drafting the roadmap')&&text().includes('Approve project direction')&&!running(name));
+        if(!noCards())throw Error('Choice created redundant Desk card');
+      }
+      post({kind:'smoke_result',error:''});return;
+    }
+    await wait('created without approval',()=>q('[data-ws-path$="/LocalJournal"]')&&text().includes('Created and registered'));
+    if(!noCards())throw Error('creation requested redundant approval');
+    await send('Could we start Build LocalJournal?');
+    await wait('Build active',()=>running('LocalJournal'));
+    const original=q('.thread-row.active .thread-item').dataset.sid;
+    q('#btn-new-session').click();
+    await wait('new conversation',()=>q('.thread-row.active .thread-item')?.dataset.sid!==original&&text()==='');
+    await send('A different idea: offline calendar.');
+    await wait('Build settled',()=>!running('LocalJournal'));
+    if(text().includes('waiting for a product decision'))throw Error('outcome leaked into different thread');
+    q('.thread-item[data-sid="'+original+'"]').click();
+    await wait('originating decision delivered',()=>text().includes('waiting for a product decision')&&text().includes('GUI — Visual journal')&&text().includes('CLI — Terminal interface'));
+    await send('GUI');
+    await wait('same worker roadmap returned',()=>text().includes('Approve project direction')&&!running('LocalJournal'));
+    if(!noCards())throw Error('creative choice caused redundant approval');
+    await send('Please start Auto AlphaKit');
+    if(running('BetaKit')||!noCards())throw Error('wrong target authorized or approval clutter');
+    await send("Please don't start Auto AlphaKit");
+    if(running('AlphaKit')||!noCards())throw Error('negative intent authorized or approval clutter');
+    await send('Status on AlphaKit?');
+    if(running('AlphaKit')||!noCards())throw Error('status caused action');
+    await send('Start Auto AlphaKit');
+    await wait('Auto running',()=>running('AlphaKit'));
+    await wait('Auto final outcome',()=>text().includes('Auto stopped')&&!running('AlphaKit'));
+    if((text().match(/Auto stopped/g)||[]).length!==1||!text().includes('1 step(s) have verified commits'))throw Error('bad Auto outcome');
+    if(!noCards())throw Error('redundant approvals');
+    post({kind:'smoke_result',error:''});
+  }catch(e){post({kind:'smoke_result',error:String(e)});}
+})();

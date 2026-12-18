@@ -69,7 +69,7 @@ Rule: Prefer early playable feedback."""
             assert body["model"]=="smoke-director"
             send_event({"choices":[{"delta":{"content":"Give the primary action more room. The screenshot is a good starting point."},"finish_reason":"stop"}]})
         elif prompt.startswith("Recommend beta direction"):
-            assert "Observed Desk workspace status" in prompt and str(home / "beta") in prompt
+            assert "Observed Desk workspace status" not in prompt
             assert "Legacy polished" in (home / "beta/PROJECT_DIRECTION.md").read_text()
             call = {"index":0,"id":"desk-inspect","type":"function","function":{
                 "name":"inspect_workspace","arguments":json.dumps({"workspace":str(home / "beta")})
@@ -101,8 +101,8 @@ Rule: Prefer early playable feedback."""
                 "name":"propose_workspace_dispatch","arguments":json.dumps({"workspace":str(home / target),"action":action})
             }}
             send_event({"choices":[{"delta":{"tool_calls":[call]},"finish_reason":"tool_calls"}]})
-        elif prompt.startswith("Dispatch beta Maintain"):
-            assert "Observed Desk workspace status" in prompt and "Direction saved to PROJECT_DIRECTION.md" in prompt
+        elif prompt.startswith("Propose beta Maintain"):
+            assert "Observed Desk workspace status" not in prompt
             call = {"index":0,"id":"desk-dispatch","type":"function","function":{
                 "name":"propose_workspace_dispatch","arguments":json.dumps({"workspace":str(home / "beta"),"action":"maintain"})
             }}

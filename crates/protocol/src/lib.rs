@@ -22,6 +22,8 @@ pub mod recovery;
 pub enum Request {
     /// Ask the agent to run one turn against a user prompt.
     StartTurn { prompt: String },
+    /// A foreground human Desk message, never a background review.
+    StartDeskTurn { prompt: String },
     RecordDeskDirect {prompt:String,proposal_id:String,proposal:desk::Proposal,outcome:String},
     RecordDeskReceipt {prompt:String,message:String},
     /// Ask the agent to run one turn with attached image data URLs (e.g. pasted screenshots).
@@ -159,6 +161,10 @@ pub enum Event {
     DeskProposal { turn_id: u64, proposal_id: String, proposal: desk::Proposal },
     /// Durable receipt: recorded before effects, and again with the observed outcome.
     DeskDecision { proposal_id: String, outcome: String },
+    /// A typed interactive action request; the GUI validates and records its effect.
+    DeskActionRequested { turn_id: u64, proposal_id: String, proposal: Box<desk::Proposal>, user_request: String },
+    /// Durable background result delivered to the originating Desk conversation.
+    DeskJobOutcome { proposal_id: String, message: String, #[serde(default)] model_receipt:String },
     /// One non-authorizing acknowledgement attached to this exact user turn.
     DeskReaction { turn_id: u64, emoji: String },
     DeskDispatchLinked { proposal_id: String, action: desk::DispatchAction, turn_id: u64, session_id: String },

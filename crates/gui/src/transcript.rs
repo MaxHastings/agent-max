@@ -82,12 +82,12 @@ impl Transcript {
             },
 
             Event::ToolCall { name, input, .. } => {
-                if matches!(name.as_str(), "propose_direction_update" | "propose_workspace_dispatch" | "propose_workspace_create" | "react") { return; }
+                if matches!(name.as_str(), "propose_direction_update" | "propose_workspace_dispatch" | "propose_workspace_create" | "create_workspace" | "dispatch_workspace" | "react") { return; }
                 self.rows.push(Row::ToolCall { name: name.clone(), input: input.clone() });
             }
 
             Event::ToolResult { name, output, .. } => {
-                if matches!(name.as_str(), "propose_direction_update" | "propose_workspace_dispatch" | "propose_workspace_create" | "react") { return; }
+                if matches!(name.as_str(), "propose_direction_update" | "propose_workspace_dispatch" | "propose_workspace_create" | "create_workspace" | "dispatch_workspace" | "react") { return; }
                 self.rows.push(Row::ToolResult { name: name.clone(), output: output.clone() });
             }
 
@@ -116,17 +116,20 @@ impl Transcript {
                 decision: None,
             }),
 
+            Event::DeskJobOutcome { message,.. } => self.rows.push(Row::DeskOutcome(message.clone())),
+            Event::DeskActionRequested { .. } => {},
             Event::DeskProposal { proposal_id, proposal, .. } => self.rows.push(Row::DeskProposal {
                 proposal_id: proposal_id.clone(), proposal: proposal.clone(), outcome: None,
             }),
             Event::DeskDecision { proposal_id, outcome } => {
                 let mut completed_queue=false;
+                let mut found=false;
                 for row in &mut self.rows {
                     if let Row::DeskProposal { proposal_id: id, outcome: result, .. } = row {
-                        if id == proposal_id {completed_queue=result.as_deref()==Some(protocol::desk::QUEUED_DIRECTION)&&outcome!=protocol::desk::QUEUED_DIRECTION;*result = Some(outcome.clone());}
+                        if id == proposal_id {found=true;completed_queue=result.as_deref()==Some(protocol::desk::QUEUED_DIRECTION)&&outcome!=protocol::desk::QUEUED_DIRECTION;*result = Some(outcome.clone());}
                     }
                 }
-                if completed_queue{self.rows.push(Row::DeskOutcome(outcome.clone()));}
+                if completed_queue || !found {self.rows.push(Row::DeskOutcome(outcome.clone()));}
             }
 
             // The saved direction gets its own row so the window shows the direction

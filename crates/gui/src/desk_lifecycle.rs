@@ -18,6 +18,9 @@ pub(super) struct Control {
     pub policy: Policy,
     pub review: ReviewState,
     last_queue_check: Option<std::time::Instant>,
+    outcomes_initialized:bool,
+    delivered_outcomes:std::collections::HashSet<String>,
+    outcome_retry:Option<std::time::Instant>,
 }
 impl Control {
     pub fn load(&mut self, root: &Path) {
@@ -129,7 +132,7 @@ pub(super) fn request_stop(runtime: &mut WorkspaceRuntime) -> String {
         runtime.stop_requested=true;
         return "Stop requested for the queued dispatch; waiting for the worker to start.".into();
     }
-    if was_auto { "Auto paused.".into() } else { "No active work to stop.".into() }
+    if was_auto {runtime.status=Some("Auto paused at your request.".into());runtime.outcome_ready=true;finish_auto_outcome(runtime,None); "Auto paused.".into() } else { "No active work to stop.".into() }
 }
 
 fn stoppable_linked_run(runs: Vec<protocol::action_history::Run>, target: &Path, worker_session: &str, turn: u64) -> Option<protocol::action_history::Run> {
@@ -137,6 +140,57 @@ fn stoppable_linked_run(runs: Vec<protocol::action_history::Run>, target: &Path,
     // requested/started row whose event is still waiting in the GUI channel.
     runs.into_iter().rev().find(|r|Path::new(&r.workspace)==target&&r.session==worker_session&&r.turn==turn)
         .filter(|r|matches!(r.phase.as_str(),"requested"|"started"))
+}
+
+/// Answer one actual, unambiguous creative choice from the immediately
+/// preceding Build outcome, without reopening the workspace or asking twice.
+fn exact_build_answers(forks:&[decision::DecisionFork],prompt:&str)->Option<Vec<(String,String)>>{
+    if forks.is_empty(){return None;}
+    let answers:Vec<_>=if forks.len()==1{vec![prompt]}else{prompt.split([',',';']).collect()};
+    if answers.len()!=forks.len(){return None;}
+    forks.iter().zip(answers).map(|(fork,answer)|{
+        let answer=answer.trim().trim_end_matches(['.','!']);
+        let options:Vec<_>=fork.options.iter().filter(|o|o.label.eq_ignore_ascii_case(answer)
+            || o.label.strip_prefix("Option ").is_some_and(|label|label.eq_ignore_ascii_case(answer))).collect();
+        (options.len()==1).then(||(fork.question.clone(),options[0].label.clone()))
+    }).collect()
+}
+
+fn linked_build_choice(root:&Path,desk_session:&str,prompt:&str)->Option<(protocol::action_history::Run,Vec<(String,String)>)>{
+    let events=session::session_events(root,desk_session)?;
+    let mut outcomes=events.iter().rev().take_while(|e|!matches!(e,Event::TurnStarted{..})).filter_map(|e|if let Event::DeskJobOutcome{proposal_id,..}=e{Some(proposal_id)}else{None});
+    let id=outcomes.next()?;
+    if outcomes.next().is_some(){return None;}
+    let run=protocol::action_history::runs(root).into_iter().rev().find(|r|r.proposal_id==*id && r.action==DispatchAction::Build && r.phase=="finished")?;
+    let findings=session::session_events(Path::new(&run.workspace),&run.session)?.iter().filter_map(|e|if let Event::AssistantDelta{turn_id,text}=e{(*turn_id==run.turn).then_some(text.as_str())}else{None}).collect::<String>();
+    let forks=decision::parse_decisions(&findings);
+    let answers=exact_build_answers(&forks,prompt)?;
+    Some((run,answers))
+}
+
+fn route_build_choice(delegate:&AppDelegate,root:&Path,desk_session:&str,agent:&agent::Agent,prompt:&str,choice:(protocol::action_history::Run,Vec<(String,String)>))->bool{
+    let (run,answers)=choice;
+    let selected=answers.iter().map(|(_,answer)|answer.as_str()).collect::<Vec<_>>().join(", ");
+    let target=PathBuf::from(&run.workspace);
+    let id=format!("direct-{}-{}",std::process::id(),protocol::evidence::timestamp());
+    let choice=build::bootstrap_followup(&answers);
+    let proposal=Proposal::Dispatch{workspace:run.workspace.clone(),action:DispatchAction::Build,prompt:Some(format!("Answered linked discovery: {selected}")),expected_direction:None,expected_revision:None};
+    let decision=|outcome:String|protocol::action_history::Decision{proposal_id:id.clone(),workspace:run.workspace.clone(),session:desk_session.into(),proposal:proposal.clone(),outcome,at:protocol::evidence::now(),notify:true};
+    let queued=desk_runtime(delegate,&target,|runtime|{
+        if busy(runtime)||runtime.active_session.as_deref()!=Some(run.session.as_str()) || runtime.bootstrap.as_ref().is_none_or(|b|b.answered || protocol::direction::snapshot(&target).ok().as_ref()!=Some(&b.expected)){
+            return false;
+        }
+        let valid=active_decision(runtime).is_some_and(|(_,forks)|forks.len()==answers.len()&&forks.iter().zip(&answers).all(|(fork,(question,answer))|fork.question==*question&&fork.options.iter().any(|o|o.label==*answer)));
+        if !valid || protocol::action_history::record_decision(root,&decision("User answered the linked Build decision; continuation not yet confirmed.".into())).is_err(){return false;}
+        let sent=runtime.agent.as_ref().is_some_and(|h|h.start_desk_discovery(&id,DispatchAction::Build,&choice));
+        if sent{runtime.bootstrap.as_mut().unwrap().answered=true;runtime.dismissed_decision_row=Some(runtime.transcript.rows().len());runtime.dispatch_pending=true;}
+        sent
+    }).unwrap_or(false);
+    if !queued{return false;}
+    let outcome=format!("Dispatched Build to {}: drafting the roadmap with your {selected} choice(s).",target.file_name().unwrap_or_default().to_string_lossy());
+    let _=protocol::action_history::record_decision(root,&decision(outcome.clone()));
+    delegate.ivars().state.borrow_mut().dispatch_pending=agent.record_desk_direct(prompt,&id,proposal,outcome);
+    true
 }
 
 pub(super) fn direct_request(delegate: &AppDelegate, prompt: &str) -> bool {
@@ -153,6 +207,13 @@ pub(super) fn direct_request(delegate: &AppDelegate, prompt: &str) -> bool {
         return false;
     }
     let known = protocol::desk::known_workspaces();
+    if let Some(choice)=linked_build_choice(&root,&session,prompt){
+        drop(state);
+        if route_build_choice(delegate,&root,&session,&agent,prompt,choice){return true;}
+        let mut state=ivars.state.borrow_mut();
+        state.dispatch_pending=agent.record_desk_receipt(prompt,"That choice belongs to the earlier Build. Its worker or project Direction changed; run a fresh Build against the current state before accepting a roadmap.".into());
+        return true;
+    }
     if let Some(target)=protocol::desk::direct_stop(prompt,&known) {
         drop(state);
         let (outcome,identity,requested)=desk_runtime(delegate,&target,|runtime|{
@@ -215,6 +276,7 @@ pub(super) fn direct_request(delegate: &AppDelegate, prompt: &str) -> bool {
         proposal: proposal.clone(),
         outcome,
         at: protocol::evidence::now(),
+        notify:true,
     };
     let queue = matches!(proposal, Proposal::Direction { .. })
         && (target_busy(delegate, &target) || protocol::recovery::has_unresolved(&target));
@@ -270,6 +332,7 @@ pub(super) fn update_desk_receipt(
             proposal: proposal.clone(),
             outcome: outcome.clone(),
             at: protocol::evidence::now(),
+            notify: protocol::action_history::decisions(root).into_iter().rev().find(|d|d.proposal_id==*proposal_id).map_or(outcome=="Approved — result not yet confirmed",|d|d.notify),
         },
     )
     .map_err(|e| e.to_string())?;
@@ -585,10 +648,196 @@ fn apply_queued_directions(delegate: &AppDelegate, root: &Path) -> bool {
     }
     changed
 }
+/// A linked Auto run spans many discovery/implementation turns. Only the
+/// workflow transition that actually stops it emits a final receipt.
+pub(super) fn finish_auto_outcome(state:&mut WorkspaceRuntime,turn:Option<u64>){
+    let (Some(id),Some(workspace),Some(root))=(state.auto.desk_id.as_deref(),state.workspace.as_ref(),protocol::desk::root()) else{return;};
+    let mut runs=protocol::action_history::runs(&root);
+    let Some(run)=runs.iter_mut().rev().find(|r|r.proposal_id==id && Path::new(&r.workspace)==workspace && turn.is_none_or(|t|r.turn==t))else{return;};
+    if run.workflow_end.is_some(){return;}
+    run.workflow_end=Some(state.status.clone().unwrap_or_else(||if run.phase=="cancelled"{"Auto cancelled.".into()}else{"Auto paused; inspect the linked result.".into()}));
+    if protocol::action_history::record_run(&root,run).is_ok(){state.auto.desk_id=None;state.outcome_ready=true;}
+}
+
+fn short_text(s:&str,max:usize)->String{s.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(max).collect()}
+
+/// The user sees the local worker's exact result; no additional LLM round and
+/// no raw worker text forwarded into the Desk provider's history.
+fn job_message(run:&protocol::action_history::Run,events:&[Event],auto_verified:usize)->String{
+    let project=Path::new(&run.workspace).file_name().unwrap_or_default().to_string_lossy();
+    let title=run.action.label();
+    let mut findings=String::new();
+    let mut proposed=None;
+    let mut commit_error=None;
+    let mut failure=None;
+    for e in events{
+        match e{
+            Event::AssistantDelta{turn_id,text} if *turn_id==run.turn=>findings.push_str(text),
+            Event::Proposal{turn_id,title,description} if *turn_id==run.turn=>proposed=Some((title,description)),
+            Event::CommitResult{error:Some(error),..}=>commit_error=Some(error),
+            Event::TurnFailed{turn_id,error} if *turn_id==run.turn=>failure=Some(error),
+            _=>{}
+        }
+    }
+    let verified=run.check.as_ref().is_some_and(|c|c.passed==Some(true)&&c.committed_revision.is_some()) && run.commit.is_some();
+    let detail=if run.phase=="cancelled" {"Cancelled; existing edits are preserved for review.".into()}
+    else if run.phase=="failed" {format!("Failed: {}",failure.map_or("inspect worker result".into(),|e|short_text(e,300)))}
+    else if run.phase!="finished" {"Interrupted or not confirmed; no completed result is recorded.".into()}
+    else if verified {format!("Verification passed and changes were committed ({}).",run.commit.as_deref().unwrap_or_default())}
+    else if let Some(error)=commit_error {format!("{}Commit blocked: {}. Inspect the preserved changes.",if run.check.as_ref().is_some_and(|c|c.passed==Some(true)){"Verification passed. "}else{""},short_text(error,260))}
+    else if let Some((title,desc))=proposed {format!("Discovery found a next step: {title}. {} It is waiting for a decision; no implementation was performed.",short_text(desc,360))}
+    else if !decision::parse_decisions(&findings).is_empty() {
+        let forks=decision::parse_decisions(&findings);
+        let questions=forks.iter().map(|f|format!("{} Options: {}.",f.question,f.options.iter().map(|o|format!("{} — {}",o.label,short_text(&o.detail,160))).collect::<Vec<_>>().join(" / "))).collect::<Vec<_>>().join(" ");
+        format!("Discovery is waiting for a product decision: {questions} No implementation was performed.")
+    }
+    else if matches!(run.action,DispatchAction::Build|DispatchAction::Maintain){format!("Discovery finished without implementation. {}",short_text(&findings,400))}
+    else if run.check.as_ref().is_some_and(|c|c.passed==Some(false)){"Verification failed; no verified commit is recorded.".into()}
+    else if run.check.as_ref().is_some_and(|c|c.passed==Some(true)){"Verification passed, but no verified commit is recorded. Review the changes.".into()}
+    else {"Turn ended without a verified commit; inspect the result.".into()};
+    if run.action==DispatchAction::Auto {
+        format!("{project}: Auto stopped. {} {detail} {auto_verified} step(s) have verified commits.",run.workflow_end.as_deref().unwrap_or("Workflow continuation was not confirmed."))
+    }else{format!("{project}: {title}. {detail}")}
+}
+
+fn deliver_job_outcomes(delegate:&AppDelegate,root:&Path)->bool{
+    let ivars=delegate.ivars();
+    let fresh={let mut c=ivars.desk_control.borrow_mut();let retry=c.outcome_retry.is_some_and(|t|t<=std::time::Instant::now());if retry{c.outcome_retry=None;}let fresh=!c.outcomes_initialized;c.outcomes_initialized=true;fresh||retry};
+    let changed={let mut active=ivars.state.borrow_mut();std::mem::take(&mut active.outcome_ready)};
+    let mut triggered=fresh||changed;
+    for r in ivars.background.borrow_mut().values_mut(){triggered|=std::mem::take(&mut r.outcome_ready);}
+    if !triggered{return false;}
+    // One originating decision per job. Only new, explicitly subscribed user
+    // actions are routed; old and optional proactive reviews remain quiet.
+    let mut latest=std::collections::BTreeMap::new();
+    let mut dispatched=std::collections::BTreeSet::new();
+    for d in protocol::action_history::decisions(root){if d.notify&&(d.outcome.starts_with("Dispatched ")||d.outcome.contains(". Dispatched ")){dispatched.insert(d.proposal_id.clone());}latest.insert(d.proposal_id.clone(),d);}
+    let runs=protocol::action_history::runs(root);
+    let mut dirty=false;
+    for (id,d) in latest {
+        if !d.notify || ivars.desk_control.borrow().delivered_outcomes.contains(&id){continue;}
+        if desk_runtime(delegate,root,|r|r.active_session.as_deref()==Some(d.session.as_str())&&busy(r)).unwrap_or(false){continue;}
+        if session::session_events(root,&d.session).is_some_and(|events|events.iter().any(|e|matches!(e,Event::DeskJobOutcome{proposal_id,..}if proposal_id==&id))){
+            ivars.desk_control.borrow_mut().delivered_outcomes.insert(id.clone());
+            continue;
+        }
+        let workspace=Path::new(&d.workspace);
+        let live=target_busy(delegate,workspace);
+        let linked:Vec<_>=runs.iter().filter(|r|r.proposal_id==id&&r.workspace==d.workspace).collect();
+        if !dispatched.contains(&id)&&linked.is_empty(){continue;}
+        let Some(run)=linked.last() else{
+            // App crash before worker acknowledged: do not invent a terminal result.
+            if !live && session::append_job_outcome_once(root,&d.session,&id,&format!("{}: Dispatch was recorded but the worker never confirmed it; inspect before retrying.",workspace.file_name().unwrap_or_default().to_string_lossy()),"Dispatch recorded; no worker confirmation.").unwrap_or(false) {
+                let event=Event::DeskJobOutcome{proposal_id:id.clone(),message:format!("{}: Dispatch was recorded but the worker never confirmed it; inspect before retrying.",workspace.file_name().unwrap_or_default().to_string_lossy()),model_receipt:"Dispatch recorded; no worker confirmation.".into()};
+                desk_runtime(delegate,root,|r|if r.active_session.as_deref()==Some(d.session.as_str()){r.transcript.apply(&event);});dirty=true;
+            }
+            continue;
+        };
+        if live && (run.action==DispatchAction::Auto||!matches!(run.phase.as_str(),"finished"|"failed"|"cancelled")){continue;}
+        if !matches!(run.phase.as_str(),"finished"|"failed"|"cancelled") && !live && workspace.is_dir() && protocol::lease::acquire(workspace).is_err(){
+            ivars.desk_control.borrow_mut().outcome_retry=Some(std::time::Instant::now()+std::time::Duration::from_secs(2));
+            continue;
+        }
+        let events=session::session_events(workspace,&run.session).unwrap_or_default();
+        // Choose exact worker turn segment, including CommitResult which has no turn ID.
+        let mut matching=Vec::new();let mut inside=false;
+        for e in events{
+            if let Event::TurnStarted{turn_id,..}=&e{inside=*turn_id==run.turn;}
+            if inside{matching.push(e);}
+        }
+        let mut verified=std::collections::BTreeSet::new();
+        for r in &linked{
+            if r.check.as_ref().is_some_and(|c|c.passed==Some(true)&&c.committed_revision.is_some())&&r.commit.is_some(){verified.insert((r.session.clone(),r.turn));}
+        }
+        let message=job_message(run,&matching,verified.len());
+        let proposed=matching.iter().any(|e|matches!(e,Event::Proposal{turn_id,..}if *turn_id==run.turn));
+        let blocked=matching.iter().any(|e|matches!(e,Event::CommitResult{error:Some(_),..}));
+        let findings=matching.iter().filter_map(|e|if let Event::AssistantDelta{text,..}=e{Some(text.as_str())}else{None}).collect::<String>();
+        let choice=!decision::parse_decisions(&findings).is_empty();
+        let stage=if run.action==DispatchAction::Auto{format!("workflow stopped after {} verified step(s); last worker turn {}",verified.len(),run.phase)}
+            else if matches!(run.action,DispatchAction::Build|DispatchAction::Maintain){format!("discovery {}",run.phase)}
+            else{run.phase.clone()};
+        let model_receipt=format!("{}: {} {}. Last turn check {:?}; verified commit {:?}. {}",
+            workspace.file_name().unwrap_or_default().to_string_lossy(),run.action.label(),stage,
+            run.check.as_ref().and_then(|c|c.passed),run.check.as_ref().and_then(|c|c.committed_revision.as_ref()).map(|v|v.head.as_str()),
+            if blocked{"Commit was blocked; existing changes need review."}else if proposed||choice{"Discovery awaits a product/work decision; no implementation in that turn."}else{""});
+        if session::append_job_outcome_once(root,&d.session,&id,&message,&model_receipt).unwrap_or(false){
+            ivars.desk_control.borrow_mut().delivered_outcomes.insert(id.clone());
+            let event=Event::DeskJobOutcome{proposal_id:id,message,model_receipt};
+            desk_runtime(delegate,root,|r|if r.active_session.as_deref()==Some(d.session.as_str()){r.transcript.apply(&event);});
+            dirty=true;
+        }
+    }
+    dirty
+}
+
+/// Consume a foreground model interpretation only after the actual human turn
+/// completes. The model does not execute side effects and its statement is not
+/// a receipt. Require exact last human request and a uniquely grounded target.
+fn apply_interactive_request(delegate:&AppDelegate, root:&Path)->bool {
+    let pending=desk_runtime(delegate,root,|r|{
+        if busy(r)||r.proactive.is_some(){return None;}
+        let (id,proposal,request)=r.pending_desk_action.take()?;
+        let session=r.active_session.clone()?;
+        let last=r.transcript.rows().iter().rev().find_map(|row|if let transcript::Row::Prompt(s)=row{Some(s)}else{None})?;
+        (last==&request).then_some((session,id,proposal,request))
+    }).flatten();
+    let Some((session,id,proposal,request))=pending else{return false;};
+    if protocol::action_history::decisions(root).iter().any(|d|d.proposal_id==id){return false;}
+    let target=proposal.target();
+    let grounded=match &proposal {
+        Proposal::CreateWorkspace{..}=>true,
+        _=>{
+            let text=request.to_ascii_lowercase();
+            let named:Vec<_>=protocol::desk::known_workspaces().into_iter().filter(|p|p.file_name().and_then(|n|n.to_str()).is_some_and(|n|{
+                let n=n.to_ascii_lowercase();
+                text.match_indices(&n).any(|(i,_)| {
+                    let left=text[..i].chars().next_back().is_none_or(|c|!c.is_alphanumeric());
+                    let right=text[i+n.len()..].chars().next().is_none_or(|c|!c.is_alphanumeric());
+                    left&&right
+                })
+            })).collect();
+            if named.len()==1 {named[0].as_path()==Path::new(proposal.workspace())}
+            else if named.is_empty(){
+                // Elliptical "it" may bind only to an actual job receipt in
+                // the immediately previous conversational turn, never an old
+                // project from the same long-lived thread.
+                let mut recent_ids=std::collections::BTreeSet::new();
+                let mut user_turns=0;
+                for e in session::session_events(root,&session).unwrap_or_default().iter().rev(){
+                    match e {
+                        Event::TurnStarted{..}=>{user_turns+=1;if user_turns>=2{break;}},
+                        Event::DeskDecision{proposal_id,outcome} if outcome.starts_with("Dispatched ")||outcome.starts_with("Created and registered ")=>{recent_ids.insert(proposal_id.clone());},
+                        _=>{}
+                    }
+                }
+                let targets:std::collections::BTreeSet<_>=protocol::action_history::decisions(root).into_iter().filter(|d|d.session==session&&recent_ids.contains(&d.proposal_id)).map(|d|d.workspace).collect();
+                targets.len()==1 && targets.contains(proposal.workspace())
+            }else{false}
+        }
+    };
+    let record=|outcome:String|protocol::action_history::Decision{proposal_id:id.clone(),workspace:proposal.workspace().into(),session:session.clone(),proposal:proposal.clone(),outcome,at:protocol::evidence::now(),notify:true};
+    let result=if !grounded{"Not dispatched: please identify the workspace you mean.".into()}
+        else if let Ok(target)=target {
+            if target_busy(delegate,&target) {"Workspace is already busy; no second action was started.".into()}
+            else if protocol::action_history::record_decision(root,&record("Foreground user request authorized this scoped action; execution not yet confirmed.".into())).is_ok(){
+                execute(delegate,proposal.clone(),&target,&id,None)
+            }else{"Could not record authorization; no action was started.".into()}
+        }else{"Not dispatched: workspace is unavailable.".into()};
+    let _=protocol::action_history::record_decision(root,&record(result.clone()));
+    let event=Event::DeskDecision{proposal_id:id,outcome:result};
+    if session::append_desk_event(root,&session,&event).is_ok(){
+        desk_runtime(delegate,root,|r|if r.active_session.as_deref()==Some(&session){r.transcript.apply(&event);});
+    }
+    true
+}
+
 pub(super) fn tick(delegate: &AppDelegate, focused: bool) -> bool {
     let Some(root) = protocol::desk::root().and_then(|p| p.canonicalize().ok()) else {
         return false;
     };
+    let outcome_changed=deliver_job_outcomes(delegate,&root);
+    let interactive_changed=apply_interactive_request(delegate,&root);
     let queued_changed = apply_queued_directions(delegate, &root);
     let ivars = delegate.ivars();
     // Complete a scheduled review even if the user has switched to another workspace.
@@ -615,7 +864,7 @@ pub(super) fn tick(delegate: &AppDelegate, focused: bool) -> bool {
         Some((run, proposals))
     })
     .flatten();
-    let mut dirty = queued_changed;
+    let mut dirty = queued_changed || interactive_changed || outcome_changed;
     if let Some((run, proposals)) = completed {
         let rows = run.rows;
         let failed = run.failed;
@@ -706,8 +955,27 @@ pub(super) fn tick(delegate: &AppDelegate, focused: bool) -> bool {
 #[test]
 fn terminal_linked_receipt_cannot_be_reopened_by_a_stale_stop() {
     let target=Path::new("/fixture/AlphaKit");
-    let mut run=protocol::action_history::Run{proposal_id:"dispatch".into(),workspace:target.display().to_string(),session:"worker".into(),turn:1,action:DispatchAction::Task,phase:"started".into(),at:1,check:None,commit:None};
+    let mut run=protocol::action_history::Run{proposal_id:"dispatch".into(),workspace:target.display().to_string(),session:"worker".into(),turn:1,action:DispatchAction::Task,phase:"started".into(),at:1,check:None,commit:None,workflow_end:None};
     assert!(stoppable_linked_run(vec![run.clone()],target,"worker",1).is_some());
     let started=run.clone();run.phase="finished".into();run.at=2;
     assert!(stoppable_linked_run(vec![started,run],target,"worker",1).is_none());
+}
+
+#[test]
+fn actual_outcome_separates_discovery_verified_commit_and_blocked_commit(){
+    let mut run=protocol::action_history::Run{proposal_id:"p".into(),workspace:"/fixture/Journal".into(),session:"worker".into(),turn:1,action:DispatchAction::Build,phase:"finished".into(),at:1,check:None,commit:None,workflow_end:None};
+    let proposal=Event::Proposal{turn_id:1,title:"Choose desktop form".into(),description:"Decide a GUI or CLI.".into()};
+    let text=job_message(&run,&[proposal],0);
+    assert!(text.contains("waiting for a decision")&&text.contains("no implementation"));
+    let forks=decision::parse_decisions("Decision: Stack?\n- Option A — GUI\n- Option B — CLI\nRule: Choose.\nDecision: Storage?\n- Option A — Files\n- Option B — SQLite\nRule: Choose.");
+    assert_eq!(exact_build_answers(&forks,"A, B"),Some(vec![("Stack?".into(),"Option A".into()),("Storage?".into(),"Option B".into())]));
+    assert!(exact_build_answers(&forks,"A").is_none());
+    run.action=DispatchAction::Auto;
+    run.check=Some(protocol::action_history::Check{command:Some("cargo test".into()),passed:Some(true),revision:None,committed_revision:None});
+    run.workflow_end=Some("Commit skipped".into());
+    let text=job_message(&run,&[Event::CommitResult{hash:None,subject:None,error:Some("unattributed source".into())}],0);
+    assert!(text.contains("Verification passed. Commit blocked: unattributed source"));
+    assert!(!text.contains("changes were committed"));
+    run.phase="cancelled".into();run.check=None;
+    assert!(job_message(&run,&[],0).contains("Cancelled; existing edits are preserved"));
 }

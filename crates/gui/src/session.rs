@@ -167,6 +167,26 @@ pub fn append_desk_event(root: &Path, session_id: &str, event: &Event) -> std::i
     file.sync_data()
 }
 
+/// Read the exact local session events, rejecting invalid session paths.
+pub fn session_events(root:&Path,session_id:&str)->Option<Vec<Event>>{
+    if !list_sessions(root).iter().any(|id|id==session_id){return None;}
+    let base=protocol::desk::sessions(root).canonicalize().ok()?;
+    let dir=base.join(session_id).canonicalize().ok()?;
+    if !dir.starts_with(&base){return None;}
+    let file=dir.join("events.ndjson");
+    if !file.symlink_metadata().ok()?.is_file(){return None;}
+    let text=fs::read_to_string(file).ok()?;
+    Some(text.lines().filter_map(|line|serde_json::from_str::<Event>(line).ok()).collect())
+}
+
+pub fn append_job_outcome_once(root:&Path,session_id:&str,id:&str,message:&str,model_receipt:&str)->std::io::Result<bool>{
+    let _lease=protocol::lease::acquire_named(root,"desk-outcome.lock")?;
+    let events=session_events(root,session_id).ok_or_else(||std::io::Error::other("Originating Desk session unavailable"))?;
+    if events.iter().any(|e|matches!(e,Event::DeskJobOutcome{proposal_id,..} if proposal_id==id)){return Ok(false);}
+    append_desk_event(root,session_id,&Event::DeskJobOutcome{proposal_id:id.into(),message:message.into(),model_receipt:model_receipt.into()})?;
+    Ok(true)
+}
+
 /// The name of the most recent session directory under `.pi/sessions/`.
 ///
 /// Session ids begin with a UTC stamp, so the lexicographically greatest
