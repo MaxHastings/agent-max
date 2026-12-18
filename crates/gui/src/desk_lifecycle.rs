@@ -1033,7 +1033,7 @@ pub(super) fn apply_foreground_action(delegate:&AppDelegate)->bool{
         },
         ForegroundEffect::Proposal{proposal,editable_paths,start_objective,bounded_outcome,continuation}=>{
             if !foreground_proposal_allowed(&proposal)||start_objective.as_ref().is_some_and(|goal|goal.trim().is_empty()||!matches!(proposal.as_ref(),Proposal::CreateWorkspace{start_build:false,..}))||!editable_paths.is_empty()&&!matches!(proposal.as_ref(),Proposal::Dispatch{action:DispatchAction::Task|DispatchAction::Complete,..}){"No action performed: that effect is outside the foreground capability.".into()}
-            else{execute_foreground_proposal(delegate,&root,&session,&id,*proposal,Authority::Foreground{paths:editable_paths,create_objective:start_objective,bounded_outcome,resume:continuation})}
+            else{execute_foreground_proposal(delegate,&root,&session,&id,*proposal,Authority::Foreground{paths:editable_paths,create_objective:start_objective,bounded_outcome,resume:continuation.map(|c|*c)})}
         },
     }};
     let event=Event::DeskDecision{proposal_id:id.clone(),outcome:result.clone()};
