@@ -8,10 +8,29 @@ use std::{
 };
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Ownership {
+    pub head: String,
+    pub branch: String,
+    pub initial_dirty: std::collections::BTreeSet<String>,
+    pub initial_staged: std::collections::BTreeSet<String>,
+    pub owned: std::collections::BTreeMap<String, String>,
+    #[serde(default)]
+    pub conflict: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Pending {
+    #[serde(default)]
+    pub task_id: Option<String>,
+    #[serde(default)]
+    pub authority: Option<crate::desk::TaskAuthority>,
+    #[serde(default)]
+    pub direction: Option<crate::direction::Snapshot>,
     pub title: String,
     pub description: String,
     pub stage: String,
+    #[serde(default)]
+    pub ownership: Option<Ownership>,
 }
 
 fn path(root: &Path, id: &str) -> io::Result<PathBuf> {
@@ -73,9 +92,13 @@ fn checkpoint_survives_restart_and_stale_clear_is_refused() {
     let root = std::env::temp_dir().join(format!("recovery-{}", std::process::id()));
     fs::create_dir_all(root.join(".pi/sessions/test")).unwrap();
     let mut task = Pending {
+        task_id: None,
+        authority: None,
+        direction: None,
         title: "Example".into(),
         description: "Fix tests".into(),
         stage: "Starting".into(),
+        ownership: None,
     };
     task.save(&root, "test").unwrap();
     let old = Pending::load(&root, "test").unwrap();

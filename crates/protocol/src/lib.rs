@@ -46,6 +46,8 @@ pub enum Request {
     RunDeskTask {proposal_id:String,action:desk::DispatchAction,title:String,description:String,authority:desk::TaskAuthority},
     /// Host-owned saved verification, optionally completing the exact accepted milestone.
     RunVerification{proposal_id:String,basis:action_history::DiscoveryBasis,advance_after_pass:bool},
+    /// Reverify and finalize only an exact previously authorized task manifest.
+    ResumeVerifiedTask{proposal_id:String,pending_session:String,task_id:String,basis:action_history::DiscoveryBasis},
     /// Abandon the in-flight turn: the agent stops streaming and reports it as cancelled.
     Cancel { turn_id: u64 },
     /// Answer one pending tool approval. `call_id` names the tool call the agent

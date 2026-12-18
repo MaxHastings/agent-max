@@ -240,7 +240,7 @@ fn busy_worker_cannot_overwrite_newly_approved_direction() {
 }
 
 #[test]
-fn direct_task_cannot_run_model_shell_or_edit_outside_named_paths() {
+fn direct_isolated_task_cannot_import_shell_or_typed_writes_outside_named_paths() {
     let (home, _workspace, _desk, root) = fixture("direct-guard");
     fs::write(
         root.join("PROJECT_DIRECTION.md"),
@@ -304,7 +304,7 @@ fn direct_task_cannot_run_model_shell_or_edit_outside_named_paths() {
     );
     assert_eq!(code, Some(0));
     let initial = request_from(&mut server);
-    assert!(!initial["tools"].to_string().contains("\"name\":\"exec\""));
+    assert!(initial["tools"].to_string().contains("\"name\":\"exec\""));
     assert!(!root.join("forbidden-shell-marker").exists());
     assert!(!root.join("other.rs").exists());
     assert!(

@@ -241,3 +241,30 @@ fn cancelling_host_only_verification_cannot_advance(){
     assert!(!events.iter().any(|e|matches!(e,Event::MilestoneAdvanced{..}|Event::CommitResult{..})));
     assert_eq!(std::fs::read_to_string(work.path().join("PROJECT_DIRECTION.md")).unwrap(),document);
 }
+
+#[cfg(unix)]
+#[test]
+fn resume_exact_recovery_reverifies_and_commits_only_owned_files(){
+    use std::os::unix::fs::PermissionsExt;
+    use protocol::{recovery::{Pending,Ownership},desk::TaskAuthority,action_history::DiscoveryBasis};
+    for stale in [false,true]{
+        let work=TempWorkspace::new("resume-owned");let home=TempWorkspace::new("resume-home");
+        let git=|args:&[&str]|{let r=Command::new("git").args(args).current_dir(work.path()).output().unwrap();assert!(r.status.success(),"{r:?}");String::from_utf8(r.stdout).unwrap().trim().to_owned()};
+        git(&["init","-q"]);git(&["config","user.email","fixture@example.invalid"]);git(&["config","user.name","Fixture"]);
+        std::fs::write(work.path().join("PROJECT_DIRECTION.md"),"## Verify Command\ntest \"$(cat tracked.txt)\" = owned\n").unwrap();std::fs::write(work.path().join("tracked.txt"),"original").unwrap();git(&["add","."]);git(&["commit","-qm","initial"]);
+        std::fs::write(work.path().join("human.txt"),"untouched").unwrap();
+        let initial=protocol::revision::capture(work.path()).unwrap();let direction=protocol::direction::snapshot(work.path()).unwrap();
+        std::fs::write(work.path().join("tracked.txt"),"owned").unwrap();
+        let hash=format!("{}:{:o}",git(&["hash-object","--no-filters","--","tracked.txt"]),std::fs::metadata(work.path().join("tracked.txt")).unwrap().permissions().mode()&0o777);
+        std::fs::create_dir_all(work.path().join(".pi/sessions/pending-test")).unwrap();
+        Pending{task_id:Some("original-task".into()),authority:Some(TaskAuthority::Reviewed),direction:Some(direction),title:"Finish retained change".into(),description:"original scope".into(),stage:"Commit blocked".into(),ownership:Some(Ownership{head:initial.head,branch:initial.branch.unwrap(),initial_dirty:["human.txt".into()].into_iter().collect(),initial_staged:Default::default(),owned:[("tracked.txt".into(),hash)].into_iter().collect(),conflict:None})}.save(work.path(),"pending-test").unwrap();
+        if stale{std::fs::write(work.path().join("tracked.txt"),"human override").unwrap();}
+        let basis=DiscoveryBasis::capture(work.path()).unwrap();let r=Request::ResumeVerifiedTask{proposal_id:"resume".into(),pending_session:"pending-test".into(),task_id:"original-task".into(),basis};
+        let (events,code,stderr)=support::run_stdin_with_env(work.path(),"http://127.0.0.1:1",&[serde_json::to_string(&r).unwrap(),r#"{"type":"shutdown"}"#.into()],&[("HOME",home.path().display().to_string())]);assert_eq!(code,Some(0),"{stderr}");
+        assert_eq!(events.iter().any(|e|matches!(e,Event::CommitResult{hash:Some(_),..})),!stale,"{events:?}");
+        assert!(!events.iter().any(|e|matches!(e,Event::ContextUsage{..})));
+        assert_eq!(git(&["rev-list","--count","HEAD"]),if stale{"1"}else{"2"});
+        assert_eq!(std::fs::read_to_string(work.path().join("human.txt")).unwrap(),"untouched");
+        assert_eq!(Pending::load(work.path(),"pending-test").is_some(),stale);
+    }
+}

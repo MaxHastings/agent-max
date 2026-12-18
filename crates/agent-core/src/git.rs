@@ -349,7 +349,7 @@ mod tests {
     // touches the git binary holds this lock to keep the two from racing.
     static GIT_TESTS_LOCK: Mutex<()> = Mutex::new(());
 
-    fn lock_git_tests() -> MutexGuard<'static, ()> {
+    pub(super) fn lock_git_tests() -> MutexGuard<'static, ()> {
         GIT_TESTS_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 

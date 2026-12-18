@@ -115,6 +115,10 @@ fn main() {
     spawn_request_reader(requests, tty, approvals, Arc::clone(&cancellation));
 
     while let Ok(request) = received.recv() {
+        let task_authority=match &request{
+            Request::RunDeskTask{proposal_id,authority,..}=>Some((proposal_id.clone(),authority.clone())),
+            Request::RunScopedTask{scope,..}=>Some((format!("local-{}-{}",event_log.session_id,next_turn_id),protocol::desk::TaskAuthority::Standing{scope:scope.clone()})),
+            Request::RunApprovedTask{..}|Request::AcceptProposal{..}=>Some((format!("local-{}-{}",event_log.session_id,next_turn_id),protocol::desk::TaskAuthority::Reviewed)),_=>None};
         let direct_guard=match &request{Request::RunDeskTask{authority:protocol::desk::TaskAuthority::Foreground{guard},..}=>Some(guard.clone()),_=>None};
         let direct_task=matches!(&request,Request::RunDeskTask{authority:protocol::desk::TaskAuthority::Foreground{..},..});
         let invocation_id=match &request { Request::StartDeskTurn{invocation_id,..}=>Some(invocation_id.clone()),_=>None };
@@ -126,6 +130,7 @@ fn main() {
             Request::StartTurn { prompt } => (Request::StartTurnWithImages { prompt,images:vec![] },None),
             Request::StartDeskDiscovery{proposal_id,action,prompt,mode}=>(Request::StartDiscovery{prompt,fresh_context:true,mode},Some((proposal_id,action))),
             Request::RunDeskTask{proposal_id,action,title,description,authority}=>(if let protocol::desk::TaskAuthority::Standing{scope}=authority{Request::RunScopedTask{title,description,scope}}else{Request::RunApprovedTask{title,description}},Some((proposal_id,action))),
+            Request::ResumeVerifiedTask{ref proposal_id,..}=>{let id=proposal_id.clone();(request,Some((id,protocol::desk::DispatchAction::Task)))},
             Request::RunVerification{ref proposal_id,..}=>{let id=proposal_id.clone();(request,Some((id,protocol::desk::DispatchAction::Verify)))},
             other=>(other,None),
         };
@@ -212,14 +217,19 @@ fn main() {
                         continue;
                     }
                 }
+                if protocol::recovery::has_unresolved(tools.root()){
+                    if !write_event(&mut stdout,&mut event_log,&Event::TurnFailed{turn_id,error:"Workspace has a preserved prior task; inspect or resume exact ownership before new edits.".into()}){std::process::exit(1);}
+                    continue;
+                }
                 let mut verified_revision=None;
                 let mut task = git::task::Task::begin(tools.root());
                 let thread=event_log.session_id.clone();
-                let mut pending=protocol::recovery::Pending{title:title.clone(),description,stage:"Starting task".into()};
-                let checkpoint=|pending:&protocol::recovery::Pending|{
-                    if let Err(e)=pending.save(tools.root(),&thread){eprintln!("Checkpoint unavailable: {e}");}
-                };
-                checkpoint(&pending);
+                let (task_id,authority)=task_authority.map_or((None,None),|(id,a)|(Some(id),Some(a)));
+                let pending=protocol::recovery::Pending{title:title.clone(),description,stage:"Starting task".into(),ownership:None,task_id,authority,direction:protocol::direction::snapshot(tools.root()).ok()};
+                if let Err(error)=task.attach_checkpoint(thread,pending){
+                    if !write_event(&mut stdout,&mut event_log,&Event::TurnFailed{turn_id,error}){std::process::exit(1);}
+                    continue;
+                }
                 let outcome = turn::run_turn(
                     turn::Turn {
                         turn_id, prompt: &prompt, images: &[], messages: &mut fresh_context,
@@ -228,12 +238,6 @@ fn main() {
                     },
                     &mut |event| {
                         if let Event::VerificationObserved{passed,revision,..}=&event {verified_revision=if *passed{revision.clone()}else{None};}
-                        if let Event::ToolCall{name,..}=&event {
-                            if matches!(name.as_str(),"write"|"edit"|"exec"|"verify"){
-                                pending.stage=format!("Started {name}. Check its result.");
-                                checkpoint(&pending);
-                            }
-                        }
                         if autonomous && matches!(event, Event::ApprovalRequest { .. }) { return; }
                         if !write_event(&mut stdout, &mut event_log, &event) {
                             std::process::exit(1);
@@ -262,20 +266,19 @@ fn main() {
                         // one arriving once close-out started cannot cancel a later turn
                         // or pretend a completed commit was undone.
                         if !cancellation.begin_finalize(turn_id) {
-                            pending.stage="Stopped before task close-out. Review current edits and verification before resuming.".into();
-                            checkpoint(&pending);
+                            let _=task.checkpoint_stage("Stopped before task close-out. Review current edits and verification before resuming.");
                             if !write_event(&mut stdout,&mut event_log,&Event::TurnCancelled{turn_id}) {std::process::exit(1);}
                             continue;
                         }
-                        pending.stage="Task returned. Check Review and Git history before continuing.".into();
-                        checkpoint(&pending);
+                        let _=task.checkpoint_stage("Task returned. Check Review and Git history before continuing.");
+                        let mut commit_blocked=false;
                         if settings.auto_commit() && verified_revision.is_some() && verified_revision==protocol::revision::capture(tools.root()) && !cancel.load(Ordering::SeqCst) && scope.as_ref().is_none_or(|s|s.validate_authorization(tools.root()).is_ok()) {
                             let result = match task.commit(&title) {
                                 Ok(Some((hash, subject))) => Some(Event::CommitResult {
                                     hash: Some(hash), subject: Some(subject), error: None,
                                 }),
                                 Ok(None) => None,
-                                Err(error) => Some(Event::CommitResult { hash: None, subject: None, error: Some(error) }),
+                                Err(error) => {commit_blocked=true;Some(Event::CommitResult { hash: None, subject: None, error: Some(error) })},
                             };
                             if let Some(event)=result{
                                 let committed_hash=match &event{Event::CommitResult{hash,..}=>hash.as_deref(),_=>None};
@@ -286,7 +289,8 @@ fn main() {
                                 }
                             }
                         }
-                        if let Err(e)=pending.clear(tools.root(),&thread){eprintln!("Checkpoint cleanup: {e}");}
+                        if commit_blocked || settings.auto_commit() && task.has_changes() {let _=task.checkpoint_stage("Commit or verification unresolved. Exact ownership retained for recovery review.");}
+                        else if let Err(e)=task.clear_checkpoint(){eprintln!("Checkpoint cleanup: {e}");}
                         if !write_event(&mut stdout, &mut event_log, &Event::TurnCompleted { turn_id }) {
                             std::process::exit(1);
                         }
@@ -316,6 +320,43 @@ fn main() {
                         emit(Event::MilestoneAdvanced{turn_id});
                     }
                     Ok(())
+                })();
+                let terminal=match result{Ok(())=>Event::TurnCompleted{turn_id},Err(HttpError::Cancelled)=>Event::TurnCancelled{turn_id},Err(error)=>Event::TurnFailed{turn_id,error:error.to_string()}};
+                if !write_event(&mut stdout,&mut event_log,&terminal){std::process::exit(1);}
+            },
+
+            Request::ResumeVerifiedTask{pending_session,task_id,basis,..}=>{
+                let turn_id=next_turn_id;next_turn_id+=1;
+                let _active=cancellation.start(turn_id);let tools=ToolRegistry::new();
+                if !write_event(&mut stdout,&mut event_log,&Event::TurnStarted{turn_id,prompt:"Reverify and finalize the exact interrupted task".into()}){std::process::exit(1);}
+                let result=(||->Result<(),HttpError>{
+                    if tools.is_desk()||!basis.current(tools.root())||!settings.auto_commit(){return Err(HttpError::Policy("Resume basis changed or auto-commit is disabled.".into()));}
+                    let pending=protocol::recovery::Pending::load(tools.root(),&pending_session).filter(|p|p.task_id.as_deref()==Some(task_id.as_str())).ok_or_else(||HttpError::Policy("Exact interrupted task not found.".into()))?;
+                    if pending.direction.as_ref()!=Some(&basis.direction){return Err(HttpError::Policy("Saved Direction or verification authority changed since interrupted task.".into()));}
+                    let authority=pending.authority.as_ref().ok_or_else(||HttpError::Policy("Original task authority unavailable.".into()))?;
+                    let command=basis.direction.authoritative.as_deref().and_then(protocol::task_scope::verify_command).ok_or_else(||HttpError::Policy("No saved verification command.".into()))?;
+                    let valid=||match authority{
+                        protocol::desk::TaskAuthority::Reviewed=>true,
+                        protocol::desk::TaskAuthority::Standing{scope}=>scope.validate_authorization(tools.root()).as_ref()==Ok(&command)&&pending.ownership.as_ref().is_some_and(|m|m.owned.keys().all(|p|scope.allows_write(tools.root(),p).is_ok())),
+                        protocol::desk::TaskAuthority::Foreground{guard}=>protocol::desk::registered_workspace(tools.root())&&guard.workspace==tools.root().to_string_lossy()&&guard.direction==basis.direction.authoritative&&pending.ownership.as_ref().is_some_and(|m|m.owned.keys().all(|p|guard.allows_path(p))),
+                    };
+                    if !valid(){return Err(HttpError::Policy("Original task authority changed or revoked.".into()));}
+                    let mut task=git::task::Task::resume(tools.root(),&pending).map_err(HttpError::Policy)?;
+                    task.attach_checkpoint(pending_session.clone(),pending.clone()).map_err(HttpError::Policy)?;
+                    task.checkpoint_stage("Reverifying exact retained task outputs").map_err(HttpError::Policy)?;
+                    let mut emit=|event|{if !write_event(&mut stdout,&mut event_log,&event){std::process::exit(1);}};
+                    let (passed,_,revision)=turn::run_saved_check(turn_id,1,&command,&tools,&cancel,&mut emit,||valid()&&basis.current(tools.root()))?;
+                    if !passed||revision.as_ref()!=Some(&basis.revision){return Err(HttpError::Policy("Saved check failed or revision changed; retained task still needs review.".into()));}
+                    if !cancellation.begin_finalize(turn_id){return Err(HttpError::Cancelled);}
+                    if !valid()||!basis.current(tools.root()){return Err(HttpError::Policy("Task authority or revision changed before commit.".into()));}
+                    match task.commit(&pending.title){
+                        Ok(Some((hash,subject)))=>{emit(Event::CommitResult{hash:Some(hash.clone()),subject:Some(subject),error:None});if let Some(committed)=protocol::revision::capture(tools.root()){
+                            if committed.head.starts_with(&hash)&&basis.revision.content_fingerprint.is_some()&&committed.content_fingerprint==basis.revision.content_fingerprint{emit(Event::VerificationCommitted{turn_id,tested:basis.revision.clone(),committed});}
+                        }},
+                        Ok(None)=>return Err(HttpError::Policy("No exact task-owned dirty files remain to commit.".into())),
+                        Err(error)=>{emit(Event::CommitResult{hash:None,subject:None,error:Some(error.clone())});return Err(HttpError::Policy(error));}
+                    }
+                    task.clear_checkpoint().map_err(HttpError::Policy)?;Ok(())
                 })();
                 let terminal=match result{Ok(())=>Event::TurnCompleted{turn_id},Err(HttpError::Cancelled)=>Event::TurnCancelled{turn_id},Err(error)=>Event::TurnFailed{turn_id,error:error.to_string()}};
                 if !write_event(&mut stdout,&mut event_log,&terminal){std::process::exit(1);}

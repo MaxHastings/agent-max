@@ -482,6 +482,35 @@ impl ToolRegistry {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
 
+        self.run_process(cmd,cancel,false)
+    }
+
+    /// Run a task shell command in a disposable filesystem copy. The macOS
+    /// kernel restricts external writes and network; no original HOME/env.
+    #[cfg(target_os="macos")]
+    pub(crate) fn isolated_command(original:&Path,stage:&Path,scratch:&Path,command:&str,cancel:&CancelFlag)->Result<(bool,String),String>{
+        let home=std::env::var_os("HOME").map(PathBuf::from).ok_or("HOME unavailable")?;
+        let tool_home=if home.join(".cargo/bin/cargo").is_file(){home.clone()}else{
+            std::env::var_os("PATH").and_then(|v|std::env::split_paths(&v).find_map(|p|if p.ends_with(".cargo/bin")&&p.join("cargo").is_file(){p.parent()?.parent().map(Path::to_path_buf)}else{None})).unwrap_or_else(||home.clone())
+        };
+        let scratch=scratch.canonicalize().map_err(|e|e.to_string())?;
+        let stage=stage.canonicalize().map_err(|e|e.to_string())?;
+        let private_home=scratch.join("home");
+        std::fs::create_dir_all(&private_home).map_err(|e|e.to_string())?;
+        let quote=|p:&Path|serde_json::to_string(&p.to_string_lossy()).unwrap_or_default();
+        let profile=format!("(version 1)(allow default)(deny network*)(deny appleevent-send)(deny mach-lookup)(deny signal)(deny file-write*)(deny file-read-data (subpath \"/Users\") (subpath \"/Volumes\") (subpath \"/private/tmp\") (subpath \"/private/var/folders\") (subpath {}) (subpath {}))(allow file-read-data (literal \"/private/tmp\") (literal \"/Users\") (literal {}) (literal {}) (literal {}) (subpath {}) (subpath {}) (subpath {}))(allow file-write* (subpath {}) (literal \"/dev/null\"))",quote(original),quote(&home),quote(&home),quote(&tool_home),quote(&tool_home.join(".cargo")),quote(&scratch),quote(&tool_home.join(".rustup")),quote(&tool_home.join(".cargo/bin")),quote(&scratch));
+        let mut cmd=Command::new("/usr/bin/sandbox-exec");
+        cmd.arg("-p").arg(profile).arg("/bin/sh").arg("-c").arg(command).current_dir(&stage)
+            .env_clear().env("HOME",&private_home).env("TMPDIR",&private_home).env("CARGO_HOME",&private_home)
+            .env("RUSTUP_HOME",tool_home.join(".rustup")).env("PATH",format!("{}:/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin:/usr/local/bin",tool_home.join(".cargo/bin").display()))
+            .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        let registry=Self{root:stage};registry.run_process(cmd,cancel,true)
+    }
+    #[cfg(not(target_os="macos"))]
+    pub(crate) fn isolated_command(_original:&Path,_stage:&Path,_scratch:&Path,_command:&str,_cancel:&CancelFlag)->Result<(bool,String),String>{Err("Isolated task shell is not supported on this platform; use typed file edits.".into())}
+
+    fn run_process(&self,mut cmd:Command,cancel:&CancelFlag,isolated:bool)->Result<(bool,String),String>{
+        if cancel.load(Ordering::SeqCst){return Err("command cancelled".into());}
         #[cfg(unix)]
         {
             use std::os::unix::process::CommandExt;
@@ -531,6 +560,7 @@ impl ToolRegistry {
             thread::sleep(Duration::from_millis(20));
         };
 
+        if isolated { kill_process_tree(pid,&mut child); }
         let out_bytes = out_reader.join().unwrap_or_default();
         let err_bytes = err_reader.join().unwrap_or_default();
         let stdout = String::from_utf8_lossy(&out_bytes).into_owned();

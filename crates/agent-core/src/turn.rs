@@ -103,7 +103,7 @@ pub fn run_turn(
     // when the history has none, and refresh it otherwise so a changed or resumed
     // direction reaches the model on the next turn.
     let scoped_note=scope.map(|s|format!("\nStanding authorization is restricted to editable paths {:?}. No model shell commands; the harness runs its saved verification. Stop if other actions are needed.",s.editable_paths))
-        .or_else(||direct_guard.map(|_|"\nDirect task authorization permits confined source edits, not model shell commands or Direction changes. The harness runs the saved verification.".into())).unwrap_or_default();
+        .or_else(||direct_guard.map(|_|"\nDirect task authorization permits confined source edits and disposable isolated shell outputs within approved paths, not live shell or Direction changes. The harness runs saved verification.".into())).unwrap_or_default();
     let system = json!({
         "role": "system",
         "content": format!("{}{scoped_note}",system_prompt_for(tools, direction_with_milestone().as_deref(), read_only)),
@@ -146,8 +146,9 @@ pub fn run_turn(
     // An executing task is not a discovery round and cannot propose another task.
     let mut specs = tools.specs_for(read_only);
     if tools.is_desk()&&interactive_desk {specs=protocol::desk::foreground_specs(specs);}
-    if scope.is_some()||direct_guard.is_some(){specs.retain(|spec|spec["function"]["name"]!="exec");}
+    if scope.is_some(){specs.retain(|spec|spec["function"]["name"]!="exec");}
     if approved { specs.retain(|spec| spec["function"]["name"] != "propose_task"); }
+    if approved{for spec in &mut specs{if spec["function"]["name"]=="exec"{spec["function"]["description"]=json!("Run a local command in a disposable isolated copy of this project's visible files. Successful regular-file outputs inside task scope are imported if the original revision is unchanged. No network, live Git history, private metadata, external writes, deletions, or unowned dirty-file edits. Use read/grep for source and typed edits when possible.");}}}
     if let Some(mode)=planning_mode {
         use protocol::planning::Mode;
         if mode!=Mode::Work {specs.retain(|spec|spec["function"]["name"]!="propose_task");}
@@ -219,6 +220,7 @@ pub fn run_turn(
             if let Some(scope)=scope{scope.validate_authorization(tools.root()).map_err(HttpError::Policy)?;}
             if let Some(command) = &verify {
                 attempt += 1;
+                if let Some(task)=task.as_deref_mut(){task.checkpoint_stage("Started verify. Check its result.").map_err(HttpError::Policy)?;}
                 let (passed,output,_)=run_saved_check(turn_id,attempt,command,tools,cancel,emit,||scope.is_none_or(|scope|scope.validate_authorization(tools.root()).is_ok()))?;
                 if !passed {
                     let snapshot:Vec<_>=originals.keys().map(|p:&String| (p.clone(),digest(p))).collect();
@@ -450,7 +452,7 @@ pub fn run_turn(
                 if call.name=="exec" {false}
                 else{call.arguments_value()["path"].as_str().is_some_and(|path|scope.allows_write(tools.root(),path).is_ok())}
             } else if let Some(guard)=direct_guard.filter(|_|is_destructive(&call.name)){
-                call.name!="exec" && call.arguments_value()["path"].as_str().and_then(|p|tools.resolve(p).ok()).is_some_and(|p|guard.allows_path(&tools.display(&p)))
+                call.name=="exec" || call.arguments_value()["path"].as_str().and_then(|p|tools.resolve(p).ok()).is_some_and(|p|guard.allows_path(&tools.display(&p)))
             } else if is_destructive(&call.name) {
                 emit(Event::ApprovalRequest {
                     turn_id,
@@ -474,11 +476,23 @@ pub fn run_turn(
                 call.arguments_value()["path"].as_str()
                     .and_then(|p| tools.resolve(p).ok()).map(|p| tools.display(&p))
             } else { None };
+            if allowed && is_destructive(&call.name) {
+                if let Some(task)=task.as_deref_mut(){task.checkpoint_stage(&format!("Started {}. Check its result.",call.name)).map_err(HttpError::Policy)?;}
+            }
             if let (Some(task), Some(path)) = (task.as_deref_mut(), &path) {
                 originals.entry(path.clone()).or_insert_with(||digest(path));
                 task.before_write(path);
             }
-            let mut outcome = if allowed && path.as_deref()==Some(protocol::direction::AUTHORITATIVE_FILE){
+            let outcome = if allowed && path.as_deref()==Some(protocol::direction::AUTHORITATIVE_FILE) && protocol::direction::snapshot(tools.root()).ok().as_ref()!=direction_at_start.as_ref(){ToolOutcome::new("error: Direction changed. Review again.".into())}
+            else if allowed && path.is_some() && task.as_deref().is_some_and(|t|!t.can_write()){
+                ToolOutcome::new("error: Existing user-owned or conflicting edits; task will not overwrite them. Review before continuing.".into())
+            }else if allowed && call.name=="exec" && task.is_some(){
+                let command=call.arguments_value()["command"].as_str().unwrap_or_default().to_owned();
+                match task.as_deref_mut().unwrap().isolated_exec(&command,cancel,|path|direct_guard.is_none_or(|g|g.allows_path(path))){
+                    Ok((output,paths))=>{for path in paths {if !changed_files.contains(&path){changed_files.push(path);}}ToolOutcome::new(output)},
+                    Err(error)=>ToolOutcome::new(format!("error: {error}")),
+                }
+            }else if allowed && path.as_deref()==Some(protocol::direction::AUTHORITATIVE_FILE){
                 match direction_at_start.as_ref().ok_or_else(||"Cannot pin Direction".to_owned()).and_then(|expected|tools.write_direction(expected,&call.name,&call.arguments_value())){
                     Ok(outcome)=>{direction_at_start=protocol::direction::snapshot(tools.root()).ok();outcome},
                     Err(error)=>ToolOutcome::new(format!("error: {error}")),
@@ -490,14 +504,6 @@ pub fn run_turn(
                 ToolOutcome::new(if scope.is_some() {"Denied: standing permission only allows the approved paths and harness-owned Verify Command.".into()} else if direct_guard.is_some(){"Denied: direct Desk tasks can use root-confined typed edits within named files and the harness-owned Verify Command, not model shell jobs or Direction writes.".into()} else {DENIED_OUTPUT.to_string()})
             };
 
-            if call.name=="exec" {
-                if let Some(task)=task.as_deref(){
-                    let unowned=task.unowned_paths();
-                    if !unowned.is_empty(){
-                        outcome.output.push_str(&format!("\nHarness notice: shell-created or otherwise unattributed paths {:?} cannot be automatically committed. Do not overwrite/adopt them as owned edits; preserve and report for review. Use typed write/edit tools for project scaffolding.",unowned.iter().take(12).collect::<Vec<_>>()));
-                    }
-                }
-            }
             check_cancelled(cancel, messages, round_start)?;
 
             emit(Event::ToolResult { turn_id, call_id: call.id.clone(), name: call.name.clone(), output: outcome.output.clone() });
