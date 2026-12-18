@@ -27,8 +27,8 @@ const STEP_PATH: &str = "PROJECT_DIRECTION.md";
 const TITLE: &str = "Create the roadmap";
 const DESCRIPTION: &str = "Write PROJECT_DIRECTION.md describing the minimal next step";
 const PROPOSE_INPUT: &str = r#"{"title":"Create the roadmap","description":"Write PROJECT_DIRECTION.md describing the minimal next step"}"#;
-const WRITE_INPUT: &str = r####"{"path":"PROJECT_DIRECTION.md","content":"## Milestones\n### Milestone 1 (CURRENT): Bootstrap\nExit criteria: Runs\n### Milestone 2 (UPCOMING): UI\n### Milestone 3 (UPCOMING): Ship"}"####;
-const STEP_CONTENT: &str = "## Milestones\n### Milestone 1 (CURRENT): Bootstrap\nExit criteria: Runs\n### Milestone 2 (UPCOMING): UI\n### Milestone 3 (UPCOMING): Ship";
+const WRITE_INPUT: &str = r####"{"path":"PROJECT_DIRECTION.md","content":"## Milestones\n### Milestone 1 (CURRENT): Bootstrap\nExit criteria: Runs\n### Milestone 2 (UPCOMING): UI\nExit criteria: UI works\n### Milestone 3 (UPCOMING): Ship\nExit criteria: Package verified"}"####;
+const STEP_CONTENT: &str = "## Milestones\n### Milestone 1 (CURRENT): Bootstrap\nExit criteria: Runs\n### Milestone 2 (UPCOMING): UI\nExit criteria: UI works\n### Milestone 3 (UPCOMING): Ship\nExit criteria: Package verified";
 
 #[test]
 fn a_build_turn_proposes_against_the_saved_direction_and_writes_no_files() {
@@ -82,11 +82,11 @@ fn a_build_turn_proposes_against_the_saved_direction_and_writes_no_files() {
                 transcript.apply(&Event::TurnStarted { turn_id: 1, prompt: prompt.clone() });
             }
             // The planning turn planned the step: the window shows it as Accept/Decline.
-            Ok(agent::Update::Event(Event::Proposal { turn_id, title, description })) => {
+            Ok(agent::Update::Event(Event::PlanningResult {turn_id,result:protocol::planning::Result::Work{title,description}})) => {
                 assert_eq!(turn_id, 1, "the step belongs to the planning turn");
                 assert_eq!(title, TITLE);
                 assert_eq!(description, DESCRIPTION);
-                transcript.apply(&Event::Proposal { turn_id, title: title.clone(), description: description.clone() });
+                transcript.apply(&Event::PlanningResult{turn_id,result:protocol::planning::Result::Work{title:title.clone(),description:description.clone()}});
                 saw_proposal = true;
             }
             // The one question the flow may answer is the accepted turn's write: the

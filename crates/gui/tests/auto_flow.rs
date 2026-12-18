@@ -86,11 +86,11 @@ fn an_auto_turn_is_accepted_and_run_without_an_operator_press() {
             // The planning turn proposed a step: the card is recorded, and the auto path
             // answers it here — no press, the way `drain_updates` answers every proposal
             // while the auto flag is set.
-            Ok(agent::Update::Event(Event::Proposal { turn_id, title, description })) => {
+            Ok(agent::Update::Event(Event::PlanningResult {turn_id,result:protocol::planning::Result::Work{title,description}})) => {
                 assert_eq!(turn_id, 1, "the step belongs to the planning turn");
                 assert_eq!(title, TITLE);
                 assert_eq!(description, DESCRIPTION);
-                transcript.apply(&Event::Proposal { turn_id, title: title.clone(), description: description.clone() });
+                transcript.apply(&Event::PlanningResult{turn_id,result:protocol::planning::Result::Work{title:title.clone(),description:description.clone()}});
                 assert!(
                     transcript.decide_proposal(turn_id, &title, &description, true),
                     "a pending proposal card should be waiting for the auto path"
@@ -145,7 +145,7 @@ fn an_auto_turn_is_accepted_and_run_without_an_operator_press() {
     let mut cards = 0;
     for row in transcript.rows() {
         match row {
-            transcript::Row::Proposal { decision, title, .. } => {
+            transcript::Row::Planning{decision,result:protocol::planning::Result::Work{title,..},..} => {
                 cards += 1;
                 assert_eq!(title, TITLE);
                 assert_eq!(*decision, Some(transcript::Decision::Accept), "the auto path should have accepted the proposal card");

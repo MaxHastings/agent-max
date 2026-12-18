@@ -1,375 +1,517 @@
-//! Structured milestone parsing for a workspace's `PROJECT_DIRECTION.md`.
-//!
-//! A workspace may declare an ordered milestone roadmap under a `## Milestones`
-//! section: `### Milestone N (STATUS): Title` headings where STATUS is `CURRENT`,
-//! `UPCOMING`, or `DONE`, and each milestone may carry an `Exit criteria:` line.
-//! This module is pure logic — parse text, find the active milestone — so both
-//! the agent process (system-prompt seeding) and the window (discovery prompts)
-//! share exactly one parser. Missing file, blank file, and malformed or
-//! contradictory content all degrade to "no milestones" instead of failing.
-
+//! The canonical roadmap is one versioned, strict section of PROJECT_DIRECTION.md.
+//! Free-form Direction prose and Verify remain outside it and are preserved.
 use std::path::Path;
 
-/// The status of one milestone in a workspace's roadmap.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MilestoneStatus {
-    /// The milestone the agent is currently working toward.
     Current,
-    /// A later milestone, not yet started.
     Upcoming,
-    /// A milestone already completed.
     Done,
 }
-
 impl MilestoneStatus {
-    /// The status keyword as it appears in a `### Milestone N (STATUS): Title` heading.
     pub fn as_str(&self) -> &'static str {
         match self {
-            MilestoneStatus::Current => "CURRENT",
-            MilestoneStatus::Upcoming => "UPCOMING",
-            MilestoneStatus::Done => "DONE",
+            Self::Current => "CURRENT",
+            Self::Upcoming => "UPCOMING",
+            Self::Done => "DONE",
         }
     }
 }
-
-/// One milestone in the roadmap.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Milestone {
-    /// The milestone number from the heading (`### Milestone 1 ...` → `1`).
     pub number: u32,
-    /// The milestone status parsed from the heading.
     pub status: MilestoneStatus,
-    /// The milestone title after the colon in the heading, trimmed.
     pub title: String,
-    /// The milestone's `Exit criteria:` line, trimmed, when the section carries one.
     pub exit_criteria: Option<String>,
 }
-
-/// The ordered milestone roadmap parsed from a direction document.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct MilestonePlan {
-    /// Milestones in the order their headings appear in the document.
     pub milestones: Vec<Milestone>,
 }
-
 impl MilestonePlan {
-    /// The CURRENT milestone: the first heading marked `CURRENT`. A document
-    /// marking several milestones `CURRENT` still yields the first one — the
-    /// roadmap stays usable instead of failing on the contradiction.
     pub fn active(&self) -> Option<&Milestone> {
         self.milestones
             .iter()
-            .find(|milestone| milestone.status == MilestoneStatus::Current)
+            .find(|m| m.status == MilestoneStatus::Current)
     }
-
-    /// The first milestone after `active` in document order, for advancing.
     pub fn next(&self) -> Option<&Milestone> {
         let active = self.active()?;
-        self.milestones
-            .iter()
-            .find(|milestone| milestone.number > active.number)
+        self.milestones.iter().find(|m| m.number > active.number)
+    }
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum State {
+    Unstructured,
+    Ready(MilestonePlan),
+    Exhausted(MilestonePlan),
+    Invalid,
+}
+impl State {
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Unstructured => "unstructured",
+            Self::Ready(_) => "ready",
+            Self::Exhausted(_) => "exhausted",
+            Self::Invalid => "invalid",
+        }
+    }
+    pub fn active(&self) -> Option<&Milestone> {
+        if let Self::Ready(p) = self {
+            p.active()
+        } else {
+            None
+        }
+    }
+    pub fn plan(&self) -> Option<&MilestonePlan> {
+        match self {
+            Self::Ready(p) | Self::Exhausted(p) => Some(p),
+            _ => None,
+        }
     }
 }
 
-/// Strict write path. A malformed roadmap remains readable but cannot be advanced.
-pub fn advance(document: &str) -> Option<String> {
-    use MilestoneStatus::*;
-    let mut result = String::new();
-    let (mut inside, mut seen, mut advanced, mut promoted) = (false, false, false, false);
-    let mut previous = None;
+/// Structural Markdown headings outside fenced code, with exact byte offsets.
+fn structural_lines(document: &str) -> Vec<(usize, &str)> {
+    let mut fence: Option<(char, usize)> = None;
+    let mut offset = 0;
+    let mut out = Vec::new();
     for line in document.split_inclusive('\n') {
-        if let Some(header) = line.strip_prefix("## ") {
-            inside = header.trim() == "Milestones";
-            if inside && seen { return None; }
-            seen |= inside;
-        }
-        if inside && line.starts_with("### ") && line[4..].trim_start().starts_with("Milestone") {
-            let item = parse_heading(&line[4..])?;
-            if previous.is_some_and(|n| n >= item.number) { return None; }
-            previous = Some(item.number);
-            match item.status {
-                Current if !advanced => {
-                    advanced = true;
-                    result.push_str(&line.replacen("CURRENT", "DONE", 1));
-                    continue;
-                }
-                Upcoming if advanced && !promoted => {
-                    promoted = true;
-                    result.push_str(&line.replacen("UPCOMING", "CURRENT", 1));
-                    continue;
-                }
-                Done if !advanced => {}
-                Upcoming if promoted => {}
-                _ => return None,
+        let trimmed = line.trim_start();
+        let first = trimmed.chars().next();
+        let count = first.map_or(0, |c| trimmed.chars().take_while(|x| *x == c).count());
+        if let Some((marker, n)) = fence {
+            if first == Some(marker)
+                && count >= n
+                && trimmed.chars().skip(count).all(char::is_whitespace)
+            {
+                fence = None;
             }
+        } else if matches!(first, Some('`' | '~')) && count >= 3 {
+            fence = Some((first.unwrap(), count));
+        } else {
+            out.push((offset, line));
         }
-        result.push_str(line);
+        offset += line.len();
     }
-    advanced.then_some(result)
+    out
 }
-
-/// Reject stale Decision Cards and replace the file in its own directory.
-pub fn persist_advance(root: &Path, expected: &str) -> std::io::Result<()> {
-    use std::{fs, io::{Error, Write}};
-    let path = root.join("PROJECT_DIRECTION.md");
-    let meta = path.symlink_metadata()?;
-    if !meta.is_file() { return Err(Error::other("Expected a regular direction file")); }
-    let next = advance(expected).ok_or_else(|| Error::other("Check the milestone order"))?;
-    let tmp = root.join(format!(".direction-{}.tmp", std::process::id()));
-    let mut file = fs::File::create_new(&tmp)?;
-    let result = (|| {
-        file.set_permissions(meta.permissions())?;
-        file.write_all(next.as_bytes())?;
-        file.sync_all()?;
-        if fs::read_to_string(&path)? != expected { return Err(Error::other("Roadmap changed. Review again.")); }
-        fs::rename(&tmp, path)
-    })();
-    if result.is_err() { let _ = fs::remove_file(tmp); }
-    result
-}
-
-#[test]
-fn strict_transition_preserves_document_bytes_and_rejects_stale_cards() {
-    let doc = "## Milestones\r\n### Milestone 1 (CURRENT): CURRENT\r\n### Milestone 2 (UPCOMING): B\n## Other\n(CURRENT)";
-    let next = advance(doc).unwrap();
-    assert_eq!(next, doc.replacen("CURRENT","DONE",1).replacen("UPCOMING","CURRENT",1));
-    assert!(advance(&advance(&next).unwrap()).is_none());
-    for invalid in [doc.replace("UPCOMING","CURRENT"), doc.replace("2 ", "1 "), doc.replace("UPCOMING","BAD")] {
-        assert!(advance(&invalid).is_none());
-    }
-    let root = std::env::temp_dir().join(format!("advance-{}",std::process::id()));
-    std::fs::create_dir_all(&root).unwrap();
-    let path = root.join("PROJECT_DIRECTION.md");
-    std::fs::write(&path,doc).unwrap();
-    persist_advance(&root,doc).unwrap();
-    assert!(persist_advance(&root,doc).is_err());
-    assert_eq!(std::fs::read_to_string(path).unwrap(),next);
-    std::fs::remove_dir_all(root).unwrap();
-}
-
-/// Parse a direction document's text into a milestone roadmap.
-///
-/// Tolerant by construction: text without a `## Milestones` section, headings
-/// that do not match the `### Milestone N (STATUS): Title` shape, unknown
-/// statuses, and blank documents all parse to milestones that were actually
-/// found — never an error. Heading text outside the `## Milestones` section
-/// (including later `##` sections) is ignored.
-pub fn parse(document: &str) -> MilestonePlan {
-    let mut plan = MilestonePlan::default();
-    let mut in_milestones = false;
-    // The milestone currently under assembly: its exit criteria line, when the
-    // section carries one, is appended as it is read.
-    let mut current: Option<Milestone> = None;
-    let mut exit_criteria: Option<String> = None;
-
-    for line in document.lines() {
-        let trimmed = line.trim_end();
-
-        if let Some(heading) = trimmed.strip_prefix("## ") {
-            // Any level-2 heading ends the Milestones section; re-entering it is
-            // supported so a second `## Milestones` section still parses.
-            in_milestones = heading.trim() == "Milestones";
-            if !in_milestones {
-                flush(&mut plan, current.take(), exit_criteria.take());
+/// Exactly one canonical heading, bounded before the next section.
+pub fn named_section_bounds(
+    document: &str,
+    heading: &str,
+) -> Result<Option<(usize, usize)>, &'static str> {
+    let mut start = None;
+    let mut end = document.len();
+    for (offset, line) in structural_lines(document) {
+        if line.trim_end() == heading {
+            if start.is_some() {
+                return Err("Duplicate canonical sections");
             }
-            continue;
-        }
-
-        if !in_milestones {
-            continue;
-        }
-
-        if let Some(heading) = trimmed.strip_prefix("### ") {
-            flush(&mut plan, current.take(), exit_criteria.take());
-            if let Some(milestone) = parse_heading(heading) {
-                current = Some(milestone);
-            }
-            continue;
-        }
-
-        // An `Exit criteria:` line belongs to the milestone under assembly.
-        if let Some(rest) = trimmed.strip_prefix("Exit criteria:") {
-            let criteria = rest.trim();
-            if let Some(slot) = &mut exit_criteria {
-                if !criteria.is_empty() {
-                    slot.push(' ');
-                    slot.push_str(criteria);
-                }
-            } else if !criteria.is_empty() {
-                exit_criteria = Some(criteria.to_string());
-            }
+            start = Some(offset);
+        } else if start.is_some() && line.starts_with("## ") && end == document.len() {
+            end = offset;
         }
     }
-
-    flush(&mut plan, current.take(), exit_criteria.take());
-    plan
+    Ok(start.map(|start| (start, end)))
 }
-
-/// Read and parse the resolved direction document under `root`, tolerating a
-/// missing, unreadable, or blank file as "no milestones". The legacy document
-/// is a read-only fallback when the authoritative file is absent.
-pub fn read_from(root: &Path) -> Option<MilestonePlan> {
-    let document = crate::direction::read(root)?;
-    Some(parse(&document.text))
+pub fn section_bounds(document: &str) -> Result<Option<(usize, usize)>, &'static str> {
+    named_section_bounds(document, "## Milestones")
 }
-
-/// Append one assembled milestone to the plan when it carries a parseable shape.
-fn flush(plan: &mut MilestonePlan, milestone: Option<Milestone>, exit_criteria: Option<String>) {
-    if let Some(mut milestone) = milestone {
-        milestone.exit_criteria = exit_criteria;
-        plan.milestones.push(milestone);
-    }
-}
-
-/// Parse one `### ` heading body into a milestone, or `None` when it does not
-/// match `Milestone N (STATUS): Title` with a known status and a non-empty title.
-fn parse_heading(heading: &str) -> Option<Milestone> {
-    let heading = heading.trim();
-    let rest = heading.strip_prefix("Milestone ")?;
-
+fn heading(line: &str) -> Option<Milestone> {
+    let rest = line.trim_end().strip_prefix("### Milestone ")?;
     let (number, rest) = rest.split_once(' ')?;
-    let number: u32 = number.trim().parse().ok()?;
-
-    let rest = rest.trim();
-    let rest = rest.strip_prefix('(')?;
-    let (status, rest) = rest.split_once(')')?;
-
-    let status = match status.trim() {
+    let number = number.parse::<u32>().ok()?;
+    if number == 0 {
+        return None;
+    }
+    let (status, title) = rest.strip_prefix('(')?.split_once("): ")?;
+    let status = match status {
         "CURRENT" => MilestoneStatus::Current,
         "UPCOMING" => MilestoneStatus::Upcoming,
         "DONE" => MilestoneStatus::Done,
         _ => return None,
     };
-
-    let title = rest.trim().strip_prefix(':')?.trim().to_string();
+    let title = title.trim();
     if title.is_empty() {
         return None;
     }
+    Some(Milestone {
+        number,
+        status,
+        title: title.into(),
+        exit_criteria: None,
+    })
+}
+fn decode(section: &str) -> Option<MilestonePlan> {
+    let mut plan = MilestonePlan::default();
+    let mut version = false;
+    for (_, line) in structural_lines(section) {
+        if line.starts_with("<!-- agent-max roadmap:") {
+            if version
+                || line.trim_end() != "<!-- agent-max roadmap:v1 -->"
+                || !plan.milestones.is_empty()
+            {
+                return None;
+            }
+            version = true;
+        } else if line.starts_with("### ") {
+            plan.milestones.push(heading(line)?);
+        } else if let Some(criteria) = line.strip_prefix("Exit criteria:") {
+            let item = plan.milestones.last_mut()?;
+            if item.exit_criteria.is_some() || criteria.trim().is_empty() {
+                return None;
+            }
+            item.exit_criteria = Some(criteria.trim().into());
+        }
+    }
+    if plan.milestones.is_empty() {
+        return None;
+    }
+    let mut previous = 0;
+    let mut phase = 0;
+    for item in &plan.milestones {
+        let status = match item.status {
+            MilestoneStatus::Done => 0,
+            MilestoneStatus::Current => 1,
+            MilestoneStatus::Upcoming => 2,
+        };
+        if item.number <= previous
+            || status < phase
+            || status == 1 && phase == 1
+            || status != 0 && item.exit_criteria.is_none()
+        {
+            return None;
+        }
+        previous = item.number;
+        phase = status;
+    }
+    if plan.active().is_none()
+        && plan
+            .milestones
+            .iter()
+            .any(|m| m.status != MilestoneStatus::Done)
+    {
+        return None;
+    }
+    Some(plan)
+}
+pub fn state(document: &str) -> State {
+    let section = match section_bounds(document) {
+        Ok(None) => return State::Unstructured,
+        Ok(Some((a, b))) => &document[a..b],
+        Err(_) => return State::Invalid,
+    };
+    let Some(plan) = decode(section) else {
+        return State::Invalid;
+    };
+    if plan.active().is_some() {
+        State::Ready(plan)
+    } else {
+        State::Exhausted(plan)
+    }
+}
+/// Compatibility view of the same strict codec; invalid/imported prose never
+/// yields an execution milestone.
+pub fn parse(document: &str) -> MilestonePlan {
+    state(document).plan().cloned().unwrap_or_default()
+}
+pub fn read_from(root: &Path) -> Option<MilestonePlan> {
+    let document = crate::direction::read(root)?;
+    state(&document.text).plan().cloned()
+}
 
-    Some(Milestone { number, status, title, exit_criteria: None })
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RoadmapDraft {
+    #[serde(default)]
+    pub context: String,
+    pub milestones: Vec<RoadmapItem>,
+}
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RoadmapItem {
+    pub title: String,
+    #[serde(default)]
+    pub detail: String,
+    pub exit_criteria: String,
+}
+fn line(s: &str) -> String {
+    s.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+impl RoadmapDraft {
+    pub fn render(&self) -> Option<String> {
+        if self.milestones.is_empty() {
+            return None;
+        }
+        let mut out = "## Milestones\n<!-- agent-max roadmap:v1 -->\n".to_owned();
+        let context = line(&self.context);
+        if !context.is_empty() {
+            out.push_str(&format!("\nAgreed project decisions: {context}\n"));
+        }
+        for (index, item) in self.milestones.iter().enumerate() {
+            let title = line(&item.title);
+            let criteria = line(&item.exit_criteria);
+            let detail = line(&item.detail);
+            if title.is_empty() || criteria.is_empty() {
+                return None;
+            }
+            out.push_str(&format!(
+                "\n### Milestone {} ({}): {}\n",
+                index + 1,
+                if index == 0 { "CURRENT" } else { "UPCOMING" },
+                title
+            ));
+            if !detail.is_empty() {
+                out.push_str(&format!("Detail: {detail}\n"));
+            }
+            out.push_str(&format!("Exit criteria: {criteria}\n"));
+        }
+        initial_section(&out).then_some(out)
+    }
+}
+pub fn initial_section(section: &str) -> bool {
+    if section_bounds(section) != Ok(Some((0, section.len()))) {
+        return false;
+    }
+    let State::Ready(plan) = state(section) else {
+        return false;
+    };
+    plan.milestones.iter().enumerate().all(|(i, m)| {
+        m.number as usize == i + 1
+            && m.status
+                == if i == 0 {
+                    MilestoneStatus::Current
+                } else {
+                    MilestoneStatus::Upcoming
+                }
+            && m.exit_criteria.as_ref().is_some_and(|x| !x.is_empty())
+    })
+}
+/// Historical migration: exact section only, not arbitrary task titles/prose.
+pub fn legacy_section(document: &str) -> Option<String> {
+    let (a, b) = section_bounds(document).ok()??;
+    let section = &document[a..b];
+    initial_section(section).then(|| section.to_owned())
+}
+pub fn initialize(document: &str, section: &str) -> Option<String> {
+    if state(document) != State::Unstructured || !initial_section(section) {
+        return None;
+    }
+    let mut out = document.to_owned();
+    if !out.is_empty() {
+        if !out.ends_with('\n') {
+            out.push('\n');
+        }
+        out.push('\n');
+    }
+    if structural_lines(section)
+        .iter()
+        .any(|(_, line)| line.trim_end() == "<!-- agent-max roadmap:v1 -->")
+    {
+        out.push_str(section);
+    } else {
+        let (_, body) = section.split_once('\n')?;
+        out.push_str("## Milestones\n<!-- agent-max roadmap:v1 -->\n");
+        out.push_str(body);
+    }
+    if crate::task_scope::verify_command(&out) != crate::task_scope::verify_command(document) {
+        return None;
+    }
+    matches!(state(&out), State::Ready(_)).then_some(out)
+}
+/// Append an agreed milestone through the same codec; existing bytes outside
+/// the canonical section are never rewritten.
+pub fn append(document: &str, title: &str, criteria: &str) -> Option<String> {
+    let title = line(title);
+    let criteria = line(criteria);
+    if title.is_empty() || criteria.is_empty() {
+        return None;
+    }
+    let plan = match state(document) {
+        State::Invalid => return None,
+        State::Unstructured => {
+            let section = RoadmapDraft {
+                context: String::new(),
+                milestones: vec![RoadmapItem {
+                    title,
+                    detail: String::new(),
+                    exit_criteria: criteria,
+                }],
+            }
+            .render()?;
+            return initialize(document, &section);
+        }
+        State::Ready(plan) | State::Exhausted(plan) => plan,
+    };
+    if plan
+        .milestones
+        .iter()
+        .any(|m| m.title == title || m.exit_criteria.as_deref() == Some(criteria.as_str()))
+    {
+        return None;
+    }
+    let number = plan.milestones.last()?.number.checked_add(1)?;
+    let status = if plan.active().is_some() {
+        "UPCOMING"
+    } else {
+        "CURRENT"
+    };
+    let (_, end) = section_bounds(document).ok()??;
+    let mut out = document[..end].to_owned();
+    if !out.ends_with('\n') {
+        out.push('\n');
+    }
+    out.push_str(&format!(
+        "\n### Milestone {number} ({status}): {title}\nExit criteria: {criteria}\n\n"
+    ));
+    out.push_str(&document[end..]);
+    if crate::task_scope::verify_command(&out) != crate::task_scope::verify_command(document) {
+        return None;
+    }
+    matches!(state(&out), State::Ready(_)).then_some(out)
+}
+/// Only the actual canonical heading bytes change; free-form prose and Verify
+/// remain exactly intact. Runtime assigns transition status, not an LLM.
+pub fn advance(document: &str) -> Option<String> {
+    let State::Ready(plan) = state(document) else {
+        return None;
+    };
+    let current = plan.active()?;
+    let next = plan.next();
+    let (a, b) = section_bounds(document).ok()??;
+    let mut result = document.to_owned();
+    let lines = structural_lines(&document[a..b]);
+    for (offset, line) in lines.into_iter().rev() {
+        if let Some(item) = heading(line) {
+            let replacement = if item.number == current.number {
+                Some(("CURRENT", "DONE"))
+            } else if next.is_some_and(|m| m.number == item.number) {
+                Some(("UPCOMING", "CURRENT"))
+            } else {
+                None
+            };
+            if let Some((from, to)) = replacement {
+                result.replace_range(
+                    a + offset..a + offset + line.len(),
+                    &line.replacen(&format!("({from})"), &format!("({to})"), 1),
+                );
+            }
+        }
+    }
+    if crate::task_scope::verify_command(&result) != crate::task_scope::verify_command(document) {
+        return None;
+    }
+    matches!(state(&result), State::Ready(_) | State::Exhausted(_)).then_some(result)
+}
+pub fn persist_advance(root: &Path, expected: &str) -> std::io::Result<()> {
+    let snapshot = crate::direction::snapshot(root)?;
+    if snapshot.authoritative.as_deref() != Some(expected) {
+        return Err(std::io::Error::other("Roadmap changed. Review again."));
+    }
+    let next =
+        advance(expected).ok_or_else(|| std::io::Error::other("Check the milestone order"))?;
+    crate::direction::write_snapshot(root, &snapshot, &next)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    const DOCUMENT: &str = "# Project Direction\n\n## Goal\nMake the harness a daily driver.\n\n\
-## Milestones\n\n\
-### Milestone 1 (CURRENT): Structured Milestones\nExit criteria: Opening any repo with Milestones \
-keeps Build focused on the active milestone.\n\n\
-### Milestone 2 (UPCOMING): Verification Gate\nExit criteria: A failing verify blocks auto-commit.\n\n\
-### Milestone 3 (UPCOMING): Roadmap Planner\n\n\
-### Milestone 4 (DONE): Bootstrap\n";
-
+    const LEGACY: &str = "# Local-first notes\n\n## Scope\nKeep entries locally.\n\n## Milestone 1 — Core\nCreate and view entries.\n\n## Verify Command\n`cargo test`\n";
+    const PLAN: &str = "## Milestones\n<!-- agent-max roadmap:v1 -->\n### Milestone 1 (CURRENT): Core\nExit criteria: tests pass\n### Milestone 2 (UPCOMING): Polish\nExit criteria: usable\n";
     #[test]
-    fn a_full_roadmap_parses_in_order_with_statuses_and_exit_criteria() {
-        let plan = parse(DOCUMENT);
-
+    fn imported_prose_is_not_a_runtime_plan_and_initialization_preserves_bytes() {
+        assert_eq!(state(LEGACY), State::Unstructured);
+        let doc = initialize(LEGACY, PLAN).unwrap();
+        assert!(doc.starts_with(LEGACY));
         assert_eq!(
-            plan.milestones.len(),
-            4,
-            "every milestone heading should parse, got {:?}",
-            plan.milestones
+            crate::task_scope::verify_command(&doc).as_deref(),
+            Some("cargo test")
         );
-        assert_eq!(plan.milestones[0].number, 1);
-        assert_eq!(plan.milestones[0].status, MilestoneStatus::Current);
-        assert_eq!(plan.milestones[0].title, "Structured Milestones");
+        assert_eq!(state(&doc).active().unwrap().number, 1);
+        assert!(initialize(&doc, PLAN).is_none());
+    }
+    #[test]
+    fn malformed_or_duplicate_canonical_plan_never_grants_execution() {
+        for doc in [
+            PLAN.replace("Exit criteria: usable", ""),
+            PLAN.replace("CURRENT", "UPCOMING"),
+            PLAN.replace("CURRENT", "DONE"),
+            PLAN.replace("UPCOMING", "CURRENT"),
+            PLAN.replace("2 (UPCOMING)", "1 (UPCOMING)"),
+            PLAN.replace("UPCOMING", "BOGUS"),
+            format!("{PLAN}\n{PLAN}"),
+            PLAN.replace("roadmap:v1", "roadmap:v99"),
+        ] {
+            assert_eq!(state(&doc), State::Invalid);
+            assert!(advance(&doc).is_none());
+            assert!(initialize(&doc, PLAN).is_none());
+        }
+    }
+    #[test]
+    fn fenced_example_does_not_define_a_plan_or_get_advanced() {
+        let prose = format!("# Example\n```md\n{PLAN}```\n## Verify Command\ntrue\n");
+        assert_eq!(state(&prose), State::Unstructured);
+        let doc = initialize(&prose, PLAN).unwrap();
+        let next = advance(&doc).unwrap();
+        assert!(next.starts_with(&prose));
+        assert_eq!(state(&next).active().unwrap().number, 2);
+        assert!(matches!(
+            state(&advance(&next).unwrap()),
+            State::Exhausted(_)
+        ));
+    }
+    #[test]
+    fn typed_draft_assigns_status_and_rejects_invalid_items() {
+        let draft = RoadmapDraft {
+            context: "GUI selected".into(),
+            milestones: vec![
+                RoadmapItem {
+                    title: "Core".into(),
+                    detail: "Implement GUI".into(),
+                    exit_criteria: "works".into(),
+                },
+                RoadmapItem {
+                    title: "Polish".into(),
+                    detail: String::new(),
+                    exit_criteria: "usable".into(),
+                },
+            ],
+        };
+        let doc = draft.render().unwrap();
+        assert!(doc.contains("GUI selected"));
+        assert_eq!(state(&doc).active().unwrap().number, 1);
+        assert!(
+            RoadmapDraft {
+                context: String::new(),
+                milestones: vec![]
+            }
+            .render()
+            .is_none()
+        );
+    }
+    #[test]
+    fn historical_section_migration_ignores_title_and_preserves_only_valid_exact_plan() {
+        let proposed =
+            format!("A roadmap fragment, not an executable task.\n\n{PLAN}\n## Other\nUntrusted");
         assert_eq!(
-            plan.milestones[0].exit_criteria.as_deref(),
-            Some("Opening any repo with Milestones keeps Build focused on the active milestone.")
+            legacy_section(&proposed).as_deref(),
+            Some(format!("{PLAN}\n").as_str())
         );
-        assert_eq!(plan.milestones[1].status, MilestoneStatus::Upcoming);
-        assert_eq!(plan.milestones[2].exit_criteria, None, "a milestone without criteria carries none");
-        assert_eq!(plan.milestones[3].status, MilestoneStatus::Done);
+        assert!(legacy_section(&format!("{proposed}\n{PLAN}")).is_none());
+        assert!(legacy_section("Milestone 1: prose").is_none());
     }
-
     #[test]
-    fn the_active_milestone_is_the_current_one_and_next_follows_it() {
-        let plan = parse(DOCUMENT);
-
-        assert_eq!(plan.active().map(|m| m.title.as_str()), Some("Structured Milestones"));
-        assert_eq!(plan.next().map(|m| m.number), Some(2));
-    }
-
-    #[test]
-    fn a_document_without_a_milestones_section_has_no_milestones() {
-        let plan = parse("# Direction\n\n## Goal\nJust a goal, no roadmap.\n\n### Milestone 1 (CURRENT): Ignored\n");
-        assert!(plan.milestones.is_empty());
-        assert!(plan.active().is_none());
-    }
-
-    #[test]
-    fn a_blank_document_has_no_milestones() {
-        assert!(parse("").milestones.is_empty());
-        assert!(parse("   \n\n  ").milestones.is_empty());
-    }
-
-    #[test]
-    fn several_current_milestones_pick_the_first_without_failing() {
-        let document = "## Milestones\n\n\
-            ### Milestone 1 (CURRENT): First active\n\
-            ### Milestone 2 (CURRENT): Second active\n\
-            ### Milestone 3 (UPCOMING): Later\n";
-        let plan = parse(document);
-
-        assert_eq!(plan.milestones.len(), 3);
-        assert_eq!(plan.active().map(|m| m.number), Some(1), "the first CURRENT wins");
-        assert_eq!(plan.active().map(|m| m.title.as_str()), Some("First active"));
-    }
-
-    #[test]
-    fn malformed_headings_are_skipped_without_dropping_the_rest() {
-        let document = "## Milestones\n\n\
-            ### Milestone (CURRENT): No number\n\
-            ### Milestone 2 (LATER): Unknown status\n\
-            ### Milestone 3 (CURRENT):\n\
-            ### Milestone 4 (UPCOMING): Good title\n";
-        let plan = parse(document);
-
-        assert_eq!(plan.milestones.len(), 1, "only the well-formed heading parses, got {:?}", plan.milestones);
-        assert_eq!(plan.milestones[0].number, 4);
-        assert!(plan.active().is_none(), "no CURRENT survived the malformed headings");
-    }
-
-    #[test]
-    fn a_milestones_section_inside_the_document_stops_at_the_next_section() {
-        let document = "## Milestones\n\n### Milestone 1 (CURRENT): Active\n\n\
-            ## Other\n\n### Milestone 2 (UPCOMING): Not part of the roadmap\n";
-        let plan = parse(document);
-
-        assert_eq!(plan.milestones.len(), 1);
-        assert_eq!(plan.milestones[0].number, 1);
-    }
-
-    #[test]
-    fn exit_criteria_lines_under_a_milestone_attach_to_it() {
-        let document = "## Milestones\n\n\
-            ### Milestone 1 (CURRENT): Active\nExit criteria: tests pass.\nMore prose stays out.\n\n\
-            ### Milestone 2 (UPCOMING): Later\n";
-        let plan = parse(document);
-
-        assert_eq!(
-            plan.milestones[0].exit_criteria.as_deref(),
-            Some("tests pass."),
-            "only the Exit criteria line attaches, not surrounding prose"
-        );
-        assert_eq!(plan.milestones[1].exit_criteria, None);
-    }
-
-    #[test]
-    fn reading_a_missing_or_blank_file_yields_no_milestones() {
-        let dir = std::env::temp_dir().join(format!("protocol-milestones-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).expect("temp dir");
-
-        assert!(read_from(&dir).is_none(), "a missing file is not an error");
-
-        std::fs::write(dir.join("PROJECT_DIRECTION.md"), "   \n").expect("write blank file");
-        assert!(read_from(&dir).is_none(), "a blank file carries no milestones");
-
-        std::fs::write(dir.join("PROJECT_DIRECTION.md"), DOCUMENT).expect("write document");
-        let plan = read_from(&dir).expect("the document should parse");
-        assert_eq!(plan.active().map(|m| m.number), Some(1));
-
-        std::fs::remove_dir_all(&dir).ok();
+    fn strict_transition_rejects_stale_card() {
+        let root = std::env::temp_dir().join(format!(
+            "advance-{}-{}",
+            std::process::id(),
+            crate::evidence::timestamp()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let doc = initialize(LEGACY, PLAN).unwrap();
+        std::fs::write(root.join("PROJECT_DIRECTION.md"), &doc).unwrap();
+        persist_advance(&root, &doc).unwrap();
+        assert!(persist_advance(&root, &doc).is_err());
+        std::fs::remove_dir_all(root).unwrap();
     }
 }

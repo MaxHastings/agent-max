@@ -220,7 +220,7 @@ mod tests {
         let root = std::env::temp_dir().join(format!("desk-policy-{}", std::process::id()));
         fs::create_dir_all(root.join("src")).unwrap();
         let root = root.canonicalize().unwrap();
-        let direction="## Goal\nBuild\n## Verify Command\ntrue\n## Milestones\n### Milestone 1 (CURRENT): Test\n";
+        let direction="## Goal\nBuild\n## Verify Command\ntrue\n## Milestones\n### Milestone 1 (CURRENT): Test\nExit criteria: Saved check passes\n";
         fs::write(root.join("PROJECT_DIRECTION.md"), direction).unwrap();
         let policy=from_ui(&serde_json::json!({"enabled":true,"interval_minutes":60,"grants":[
             {"workspace":root,"action":"maintain"},

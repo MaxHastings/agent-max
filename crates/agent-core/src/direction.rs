@@ -151,7 +151,7 @@ mod tests {
 
         write_to(&scratch.0, "new authoritative document").unwrap();
         assert_eq!(read_from(&scratch.0).as_deref(), Some("new authoritative document"));
-        assert!(read_milestones_from(&scratch.0).is_some_and(|plan| plan.milestones.is_empty()));
+        assert!(read_milestones_from(&scratch.0).is_none());
     }
 
     #[test]

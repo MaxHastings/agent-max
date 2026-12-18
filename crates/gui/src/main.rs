@@ -65,11 +65,6 @@ mod desk_lifecycle;
 mod self_update;
 
 #[derive(Debug)]
-struct Bootstrap {
-    expected: protocol::direction::Snapshot,
-    answered: bool,
-}
-#[derive(Debug)]
 struct WorkspaceRuntime {
     workspace: Option<PathBuf>,
     active_session: Option<String>,
@@ -95,11 +90,8 @@ struct WorkspaceRuntime {
     base_url: String,
     model: String,
     has_api_key: bool,
-    roadmap_at_start: Option<String>,
-    direction_at_start: Option<protocol::direction::Snapshot>,
     direction_editor_snapshot: Option<protocol::direction::Snapshot>,
     direction_save_result: Option<String>,
-    bootstrap: Option<Bootstrap>,
     pending: Option<protocol::recovery::Pending>,
     usage: Option<Value>,
     auto_commit: bool,
@@ -155,11 +147,8 @@ impl Default for WorkspaceRuntime {
             base_url: String::new(),
             model: String::new(),
             has_api_key: false,
-            roadmap_at_start: None,
-            direction_at_start: None,
             direction_editor_snapshot: None,
             direction_save_result: None,
-            bootstrap: None,
             pending: None,
             usage: None,
             auto_commit: true,
@@ -307,6 +296,7 @@ define_class!(
                     Ok("desk-core")=>{if std::env::var_os("AGENT_MAX_CORE_RESUME").is_some(){evaluate(self,"window.coreResume=true;");}
                         if std::env::var_os("AGENT_MAX_CORE_LIVE").is_some(){evaluate(self,"window.coreLive=true;");}
                         if std::env::var_os("AGENT_MAX_CORE_NOVICE").is_some(){evaluate(self,"window.coreNovice=true;");}
+                        if let Ok(phase)=std::env::var("AGENT_MAX_CORE_LEGACY_PHASE"){evaluate(self,&format!("window.coreLegacy={};",json!(phase)));}
                         if let Ok(sequence)=std::env::var("AGENT_MAX_QA_SEQUENCE"){if let Ok(value)=serde_json::from_str::<Value>(&sequence){evaluate(self,&format!("window.coreSequence={};",value));}}
                         if std::env::var_os("AGENT_MAX_QA_FEED").is_some()&&std::env::var_os("AGENT_MAX_QA_BACKGROUND").is_some(){evaluate(self,"window.coreFeed=true;");}
                         evaluate(self,include_str!("ui/smoke-desk-core.js"));},
@@ -916,18 +906,9 @@ fn handle_ui_message(delegate: &AppDelegate, msg: &Value) {
                 }
             }
         }
-        "another_suggestion" => {
-            let mut state = ivars.state.borrow_mut();
-            state.auto.active = false;
-            state.dismissed_decision_row = Some(state.transcript.rows().len());
-            if let Some(handle) = state.agent.clone() {
-                handle.start_discovery(
-                    "Given the same context, suggest one different next step via propose_task \
-                     (only ONE call), or output a Decision block if a major one-way-door choice is unsettled. \
-                     Do not write to the workspace and do not run commands.",
-                    false,
-                );
-            }
+        "another_suggestion"=>{
+            let mut state=ivars.state.borrow_mut();
+            begin_discovery(&mut state,true,Some("Review a different concrete next step or roadmap; preserve the agreed Direction."));
         }
         "approval" => {
             let call_id = msg["call_id"].as_str().unwrap_or("");
@@ -944,45 +925,47 @@ fn handle_ui_message(delegate: &AppDelegate, msg: &Value) {
             let accepted = msg["accepted"].as_bool().unwrap_or(false);
             let mut state = ivars.state.borrow_mut();
             let proposal = match state.transcript.rows().get(row_index) {
-                Some(transcript::Row::Proposal { turn_id, title, description, decision: None }) => {
-                    Some((*turn_id, title.clone(), description.clone()))
-                }
-                _ => None,
+                Some(transcript::Row::Planning{turn_id,result,decision:None})=>result.proposal_text().map(|(title,description)|(*turn_id,title,description,result.clone())),
+                // Older cards remain readable but cannot become a different
+                // effect without explicit pinned legacy migration in Desk.
+                _=>None
             };
-            if let Some((turn_id, title, description)) = proposal {
-                if state.bootstrap.is_some() || title == build::BOOTSTRAP_TITLE {
-                    if !accepted {
-                        state.bootstrap = None;
-                        state.transcript.decide_proposal(turn_id, &title, &description, false);
-                    } else if let Some(bootstrap) = &state.bootstrap {
-                        if state.streaming_turn.is_some() {
-                            state.status = Some("Wait for the roadmap proposal to finish.".into());
-                        } else if !bootstrap.answered || title != build::BOOTSTRAP_TITLE ||
-                            !protocol::direction::validate_bootstrap(&description) {
-                            state.status = Some("Answer the project decisions and review a complete roadmap first.".into());
-                        } else if let Some(root) = &state.workspace {
-                            if let Err(err) = protocol::direction::write_snapshot(root, &bootstrap.expected, &description) {
-                                state.status = Some(format!("Could not save approved roadmap: {err}"));
-                            } else {
-                                state.bootstrap = None;
-                                state.transcript.decide_proposal(turn_id, &title, &description, true);
-                                state.status = Some("Approved roadmap saved to PROJECT_DIRECTION.md".into());
-                                if let Some(handle) = &state.agent { handle.list_changes(); }
-                            }
+            if let Some((turn_id,title,description,result))=proposal{
+                if !accepted{state.transcript.decide_proposal(turn_id,&title,&description,false);return;}
+                let Some(root)=state.workspace.clone()else{return;};
+                let Some(session)=state.active_session.clone()else{return;};
+                if state.streaming_turn.is_some()||state.dispatch_pending{return;}
+                let linked=current_local_discovery(&root,&session,turn_id);
+                let Some((desk,run))=linked else{state.status=Some("Planning result is stale; run Build again.".into());return;};
+                let basis=run.discovery_basis.as_ref();
+                let disposition=match (&result,basis){
+                    (protocol::planning::Result::Roadmap{draft},Some(basis))=>{
+                        let old=basis.direction.authoritative.as_deref().or(basis.direction.legacy.as_deref()).unwrap_or("");
+                        let Some(content)=draft.render().and_then(|section|protocol::milestones::initialize(old,&section))else{state.status=Some("Invalid roadmap; no changes saved.".into());return;};
+                        protocol::desk::Proposal::Direction{workspace:run.workspace.clone(),content,summary:"Save agreed roadmap without replacing existing direction".into(),expected:basis.direction.authoritative.clone(),expected_legacy:basis.direction.legacy.clone()}
+                    },
+                    _=>protocol::desk::Proposal::Dispatch{workspace:run.workspace.clone(),action:protocol::desk::DispatchAction::Task,prompt:Some(description.clone()),expected_direction:None,expected_revision:None}
+                };
+                let job=format!("local-task-{}-{}",std::process::id(),protocol::evidence::timestamp());
+                if !record_local_continuation(&desk,&run,&job,disposition){state.status=Some("Planning decision already resolved or journal unavailable.".into());return;}
+                match result{
+                    protocol::planning::Result::Roadmap{draft}=>{
+                        let Some(basis)=basis.filter(|b|b.current(&root))else{state.status=Some("Roadmap is stale; run Build again.".into());return;};
+                        let section=draft.render().unwrap_or_default();
+                        match desk_lifecycle::save_roadmap(&root,basis,&section){
+                            Ok(content)=>{finish_local_continuation(&desk,&job,"Agreed roadmap saved.");state.transcript.decide_proposal(turn_id,&title,&description,true);state.direction=content;state.status=Some("Agreed roadmap saved; previous Direction and Verify preserved.".into());if let Some(handle)=&state.agent{handle.list_changes();}},
+                            Err(error)=>{finish_local_continuation(&desk,&job,&format!("No roadmap saved: {error}"));state.status=Some(error)}
                         }
-                    } else { state.status = Some("This roadmap proposal expired. Run Build again.".into()); }
-                    drop(state);
-                    paint(delegate);
-                    return;
-                }
-                if state.transcript.decide_proposal(turn_id, &title, &description, accepted) {
-                    if accepted {
-                        if let Some(handle) = state.agent.clone() {
-                            handle.run_approved_task(&title, &description);
+                    },
+                    protocol::planning::Result::Work{..}=>{
+                        if basis.is_none_or(|b|!b.current(&root)){state.status=Some("Work proposal is stale; run Build again.".into());return;}
+                        if let Some(handle)=state.agent.clone(){
+                            if handle.run_desk_task(&job,protocol::desk::DispatchAction::Task,&title,&description,protocol::desk::TaskAuthority::Reviewed){
+                                finish_local_continuation(&desk,&job,"Task dispatched.");state.transcript.decide_proposal(turn_id,&title,&description,true);state.dispatch_pending=true;
+                            }else{finish_local_continuation(&desk,&job,"No task dispatched: worker unavailable.");state.status=Some("Worker unavailable; run Build again.".into());}
                         }
-                    } else {
-                        state.status = Some(format!("Declined: {title}"));
-                    }
+                    },
+                    _=>{}
                 }
             }
         }
@@ -992,13 +975,21 @@ fn handle_ui_message(delegate: &AppDelegate, msg: &Value) {
             if card != msg["card"] { state.status = Some("Roadmap changed. Review again.".into()); }
             else if msg["approved"] == true && card["valid"] == true {
                 let root = state.workspace.as_deref().unwrap();
-                match protocol::milestones::persist_advance(root, state.roadmap_at_start.as_deref().unwrap_or_default()) {
-                    Ok(()) => {
-                        state.status = Some("Milestone completed. Review PROJECT_DIRECTION.md.".into());
-                        state.dismissed_decision_row = Some(state.transcript.rows().len());
-                        if let Some(handle) = &state.agent { handle.list_changes(); }
-                    }
-                    Err(e) => state.status = Some(e.to_string()),
+                let job=card["job_id"].as_str().unwrap_or_default();
+                let result=current_local_discovery(root,card["session"].as_str().unwrap_or_default(),card["turn"].as_u64().unwrap_or_default()).filter(|(_,r)|r.proposal_id==job).ok_or("Original transition basis unavailable".to_string()).and_then(|(desk,run)|{
+                    let basis=run.discovery_basis.as_ref().ok_or("Original transition basis unavailable")?;
+                    let old=basis.direction.authoritative.as_deref().ok_or("No canonical Direction")?;
+                    let content=protocol::milestones::advance(old).ok_or("No valid transition")?;
+                    let proposal=protocol::desk::Proposal::Direction{workspace:run.workspace.clone(),content,summary:"Advance verified milestone".into(),expected:basis.direction.authoritative.clone(),expected_legacy:basis.direction.legacy.clone()};
+                    let id=format!("local-advance-{}-{}",std::process::id(),protocol::evidence::timestamp());
+                    if !record_local_continuation(&desk,&run,&id,proposal){return Err("Transition already resolved or journal unavailable.".into());}
+                    let result=desk_lifecycle::save_advance(root,basis);
+                    finish_local_continuation(&desk,&id,if result.is_ok(){"Verified milestone advanced."}else{"No milestone advanced."});
+                    result
+                });
+                match result {
+                    Ok(content)=>{state.direction=content;state.status=Some("Milestone advanced.".into());state.dismissed_decision_row=Some(state.transcript.rows().len());if let Some(handle)=&state.agent{handle.list_changes();}},
+                    Err(error)=>state.status=Some(error)
                 }
             } else { state.dismissed_decision_row = Some(state.transcript.rows().len()); }
         }
@@ -1016,67 +1007,21 @@ fn handle_ui_message(delegate: &AppDelegate, msg: &Value) {
                         .collect()
                 })
                 .unwrap_or_default();
-            let add_to_dir = msg["add_to_direction"].as_bool().unwrap_or(false);
             let mut state = ivars.state.borrow_mut();
-            if state.bootstrap.is_some() {
-                let valid = active_decision(&state).is_some_and(|(_, forks)| {
-                    (1..=2).contains(&forks.len()) && forks.len() == answers.len() &&
-                        forks.iter().zip(&answers).all(|(fork, (question, _))| fork.question == *question)
-                });
-                if !valid {
-                    state.status = Some("Choose the displayed consequential project decisions.".into());
-                    drop(state);
-                    paint(delegate);
-                    return;
-                }
-                if let Some(handle) = state.agent.clone() {
-                    state.bootstrap.as_mut().unwrap().answered = true;
-                    state.dismissed_decision_row = Some(state.transcript.rows().len());
-                    handle.start_discovery(&build::bootstrap_followup(&answers), false);
-                }
-                return;
-            }
-            state.dismissed_decision_row = Some(state.transcript.rows().len());
-            if let Some(handle) = state.agent.clone() {
-                if add_to_dir && !answers.is_empty() {
-                    let mut updated = state.direction.trim_end().to_string();
-                    for (q, a) in &answers {
-                        updated.push_str(&format!("\n- {q}: {a}"));
-                    }
-                    let expected=state.direction_at_start.clone();
-                    save_direction_expected(&mut state, updated, expected);
-                }
-                let followup = if let Some((q, a)) = answers.iter().find(|(q, _)| decision::is_roadmap_question(q)) {
-                    decision::roadmap_followup(q, a)
-                } else {
-                    decision::format_decision_reply(&answers)
-                };
-                handle.start_discovery(&followup, false);
-            }
+            let Some((_,forks))=active_decision(&state)else{return;};
+            if forks.len()!=answers.len()||!forks.iter().zip(&answers).all(|(fork,(q,a))|fork.question==*q&&fork.options.iter().any(|o|o.label==*a)){state.status=Some("Choose the displayed product options.".into());return;}
+            queue_workspace_choice(&mut state,|mode|if mode==protocol::planning::Mode::Roadmap{build::roadmap_followup(&answers)}else{decision::format_decision_reply(&answers)});
         }
-        "decision_dig_deeper" => {
-            let question = msg["question"].as_str().unwrap_or("");
-            let mut state = ivars.state.borrow_mut();
-            state.dismissed_decision_row = Some(state.transcript.rows().len());
-            if let Some(handle) = state.agent.clone() {
-                handle.start_discovery(&decision::dig_deeper_prompt(question), false);
-            }
+        "decision_dig_deeper"=>{
+            let question=msg["question"].as_str().unwrap_or("");
+            let mut state=ivars.state.borrow_mut();
+            if active_decision(&state).is_some_and(|(_,forks)|forks.iter().any(|f|f.question==question)){queue_workspace_choice(&mut state,|_|decision::dig_deeper_prompt(question));}
         }
-        "decision_let_pi_decide" => {
-            if ivars.state.borrow().bootstrap.is_some() {
-                ivars.state.borrow_mut().status = Some("Choose the project direction yourself before approving a roadmap.".into());
-                paint(delegate);
-                return;
-            }
-            let questions: Vec<String> = msg["questions"]
-                .as_array()
-                .map(|arr| arr.iter().filter_map(|v| v.as_str().map(str::to_string)).collect())
-                .unwrap_or_default();
-            let mut state = ivars.state.borrow_mut();
-            state.dismissed_decision_row = Some(state.transcript.rows().len());
-            if let Some(handle) = state.agent.clone() {
-                handle.start_discovery(&decision::let_pi_decide_prompt(&questions), false);
-            }
+        "decision_let_pi_decide"=>{
+            let mut state=ivars.state.borrow_mut();
+            let Some((_,forks))=active_decision(&state)else{return;};
+            let questions=forks.into_iter().map(|f|f.question).collect::<Vec<_>>();
+            queue_workspace_choice(&mut state,|_|decision::let_pi_decide_prompt(&questions));
         }
         // Instant local Files tab operations (never blocked by an in-flight agent turn!)
         "quick_files" => {
@@ -1297,10 +1242,6 @@ fn apply_update(state: &mut WorkspaceRuntime, update: agent::Update) {
             match event {
                 Event::TurnStarted { turn_id, .. } => {
                     state.pending_desk_action=None;if !state.dispatch_pending{state.foreground_invocation=None;}
-                    state.direction_at_start=state.workspace.as_deref().and_then(|r|protocol::direction::snapshot(r).ok());
-                    state.roadmap_at_start = state.workspace.as_ref().and_then(|root| {
-                        std::fs::read_to_string(root.join(protocol::direction::AUTHORITATIVE_FILE)).ok()
-                    });
                     state.notice = None;
                     state.dispatch_pending = false;
                     state.streaming_turn = Some(turn_id);
@@ -1375,11 +1316,10 @@ fn apply_update(state: &mut WorkspaceRuntime, update: agent::Update) {
                     state.session_ack=Some(session_id.clone());
                     state.new_thread_pending = false;
                     state.status = None;
-                    state.roadmap_at_start=None;
                     // A fresh worker may acknowledge its initial session after
                     // Desk already queued a Build bootstrap. Preserve only that
                     // in-flight dispatch; genuine session switches clear it.
-                    if !state.dispatch_pending {state.bootstrap = None;state.foreground_invocation=None;}
+                    if !state.dispatch_pending {state.foreground_invocation=None;}
                     state.usage=None;
                     state.active_session = Some(session_id.clone());
                     if let Some(root)=state.workspace.as_deref().filter(|p|protocol::desk::is_desk(p)){
@@ -1393,6 +1333,7 @@ fn apply_update(state: &mut WorkspaceRuntime, update: agent::Update) {
                     }
                     state.dismissed_decision_row = None;
                 }
+                Event::VerificationCommitted{..}=>{if state.auto.active&&state.auto.running{state.auto.verified=true;}},
                 Event::FilesChanged { files, .. } => {
                     state.auto.progress |= !files.is_empty();
                     state.status = Some(format!("Changed: {}", files.join(", ")));
@@ -1437,10 +1378,8 @@ fn apply_update(state: &mut WorkspaceRuntime, update: agent::Update) {
                         state.pending_desk_action=Some(desk_lifecycle::ForegroundRequest{turn_id,id:proposal_id,invocation_id,deadline_ms,effect});
                     }
                 }
-                Event::Proposal { turn_id, title, description } => {
-                    if state.auto.active && !state.auto.running {
-                        state.auto.pending_proposal = Some((turn_id, title, description));
-                    }
+                Event::PlanningResult{turn_id,result:protocol::planning::Result::Work{title,description}}=>{
+                    if state.auto.active&&!state.auto.running{state.auto.pending_proposal=Some((turn_id,title,description));}
                 }
                 Event::TurnCompleted { .. } => {
                     state.pending_desk_action=None;state.foreground_invocation=None;
@@ -1537,7 +1476,7 @@ fn save_direction_expected(state: &mut WorkspaceRuntime, text: String, expected:
             }
         }
         Err(err) => {
-            state.direction_save_result=Some("conflict".into());
+            state.direction_save_result=Some("invalid".into());
             state.status = Some(format!("Could not save PROJECT_DIRECTION.md: {err}"));
         }
     }
@@ -1550,9 +1489,10 @@ fn direction_source(state: &WorkspaceRuntime) -> Value {
     match protocol::direction::read(root) {
         Some(document) => json!({
             "authoritative": document.authoritative,
+            "roadmap_state":protocol::milestones::state(&document.text).label(),
             "path": document.path.file_name().map(|name| name.to_string_lossy().into_owned()),
         }),
-        None => json!({"authoritative": true, "path": protocol::direction::AUTHORITATIVE_FILE}),
+        None => json!({"authoritative": true, "path": protocol::direction::AUTHORITATIVE_FILE,"roadmap_state":if protocol::direction::snapshot(root).is_ok(){"unstructured"}else{"unreadable"}}),
     }
 }
 
@@ -1565,27 +1505,24 @@ fn begin_discovery_linked(state: &mut WorkspaceRuntime, is_build: bool, focus: O
     state.auto.active = false;
     state.dismissed_decision_row = Some(state.transcript.rows().len());
     let (Some(handle), Some(root)) = (state.agent.clone(), state.workspace.as_deref()) else { return false; };
-    let plan = read_milestone_plan(state);
-    let milestone = milestone_summary(plan.as_ref().and_then(MilestonePlan::active));
-    let expected = match protocol::direction::snapshot(root) {
-        Ok(value) => value,
-        Err(err) => { state.status = Some(format!("Cannot read Project Direction: {err}")); return false; }
+    let Ok(snapshot)=protocol::direction::snapshot(root)else{state.status=Some("Direction could not be read safely. Review its file before planning.".into());return false;};
+    let direction=snapshot.authoritative.or(snapshot.legacy).unwrap_or_default();
+    let classification=protocol::milestones::state(&direction);
+    let milestone=milestone_summary(classification.active());
+    use protocol::{milestones::State,planning::Mode};
+    let (mode,prompt)=match (is_build,&classification){
+        (true,State::Unstructured)=>(Mode::Roadmap,build::roadmap_prompt(&direction)),
+        (_,State::Invalid)=>{state.status=Some("Direction has an invalid canonical roadmap; review its structured milestones before planning.".into());return false;},
+        (true,State::Exhausted(_))=>(Mode::DecisionOnly,"The roadmap has no CURRENT milestone. Explain the next decision using ask_choices or finish_discovery; do not execute work.".into()),
+        (true,_)=>(Mode::Work,build::prompt(milestone.as_deref())),
+        (false,_)=>(Mode::Work,maintain::prompt(milestone.as_deref())),
     };
-    let direction = protocol::direction::read(root).map(|d| d.text).unwrap_or_default();
-    let prompt = if is_build && protocol::direction::needs_bootstrap(&direction) {
-        state.bootstrap = Some(Bootstrap { expected, answered: false });
-        build::bootstrap_prompt(&direction)
-    } else {
-        state.bootstrap = None;
-        if !is_build { maintain::prompt(milestone.as_deref()) }
-        else if milestone.is_none() && plan.is_some_and(|p| !p.milestones.is_empty()) {
-            "Read PROJECT_DIRECTION.md. The roadmap has no CURRENT milestone. Preserve all prior milestones. Ask the operator via a Decision block how to resume or extend it before proposing implementation.".into()
-        } else { build::prompt(milestone.as_deref()) }
-    };
-    let focus = focus.map(|text| format!("\n\nOperator-approved focus: {text}")).unwrap_or_default();
-    let text=format!("{prompt}\n\n{}{}", persistence::repo_snapshot(root, milestone.as_deref()), focus);
-    if let Some(id)=link{handle.start_desk_discovery(id,if is_build{protocol::desk::DispatchAction::Build}else{protocol::desk::DispatchAction::Maintain},&text)}
-    else{handle.start_discovery(&text,true)}
+    let focus=focus.map(|text|format!("\n\nOperator-approved focus: {text}")).unwrap_or_default();
+    let text=format!("{prompt}\n\n{}{}",persistence::repo_snapshot(root,milestone.as_deref()),focus);
+    let id=link.map(str::to_owned).unwrap_or_else(||format!("local-plan-{}-{}",std::process::id(),protocol::evidence::timestamp()));
+    let sent=handle.start_linked_planning(&id,if is_build{protocol::desk::DispatchAction::Build}else{protocol::desk::DispatchAction::Maintain},&text,mode);
+    if sent{state.dispatch_pending=true;}sent
+
 }
 fn begin_auto(state:&mut WorkspaceRuntime)->bool{begin_auto_linked(state,None,None,false)}
 fn begin_auto_linked(state: &mut WorkspaceRuntime,link:Option<&str>,scope:Option<protocol::task_scope::Scope>,foreground:bool) -> bool {
@@ -1593,13 +1530,12 @@ fn begin_auto_linked(state: &mut WorkspaceRuntime,link:Option<&str>,scope:Option
     state.dismissed_decision_row=Some(state.transcript.rows().len());
     let Some(handle)=state.agent.clone() else{return false;};
     let milestone=active_milestone_summary(state);
-    if milestone.is_none() && read_milestone_plan(state).is_some_and(|p|!p.milestones.is_empty()) {
-        state.status=Some("Auto needs a CURRENT milestone.".into());return false;
-    }
+    if milestone.is_none()||state.workspace.as_deref().and_then(protocol::direction::read).and_then(|d|protocol::task_scope::verify_command(&d.text)).is_none(){state.status=Some("Auto requires a valid CURRENT milestone and a saved Verify Command. Build can plan an unstructured Direction.".into());return false;}
     let text=auto::prompt(milestone.as_deref());
-    let queued=if let Some(id)=link{handle.start_desk_discovery(id,protocol::desk::DispatchAction::Auto,&text)}else{handle.start_discovery(&text,true)};
+    let id=link.map(str::to_owned).unwrap_or_else(||format!("local-auto-{}-{}",std::process::id(),protocol::evidence::timestamp()));
+    let queued=handle.start_linked_planning(&id,protocol::desk::DispatchAction::Auto,&text,protocol::planning::Mode::Work);
     if queued {
-        state.auto=AutoState{active:true,step:1,scope:milestone,direction_revision:state.workspace.as_deref().and_then(protocol::direction::read).map(|doc|doc.text),desk_id:link.map(str::to_owned),standing_scope:scope,foreground,phase:"Step 1 · Discovering next step…".into(),..Default::default()};
+        state.auto=AutoState{active:true,step:1,scope:milestone,direction_revision:state.workspace.as_deref().and_then(protocol::direction::read).map(|doc|doc.text),desk_id:Some(id),standing_scope:scope,foreground:foreground||link.is_none(),phase:"Step 1 · Discovering next step…".into(),..Default::default()};
         state.dispatch_pending=true;
     }
     queued
@@ -1660,18 +1596,18 @@ fn desk_chat_prompt(delegate: &AppDelegate, prompt: &str) -> String {
             else if r.pending.is_some() || protocol::recovery::has_unresolved(path) { "Needs recovery review" }
             else { r.notice.unwrap_or("Idle") }
         });
-        let milestone = if protocol::milestones::read_from(path).is_some_and(|p|p.active().is_some()){"CURRENT milestone present"}else{"no active milestone"};
+        let direction=protocol::direction::read(path).map(|d|d.text).unwrap_or_default();
+        let plan=protocol::milestones::state(&direction);
         let running=runtime.is_some_and(|r|r.dispatch_pending||r.streaming_turn.is_some()||r.auto.active);
         let identity=runtime.and_then(|r|r.active_session.as_deref().zip(r.streaming_turn));
-        let path = path.display().to_string();
+        let path=path.display().to_string();
         let run=runs.get(path.as_str());
         let linked_current=run.is_some_and(|r|identity.is_some_and(|(session,turn)|r.session==session&&r.turn==turn));
-        let active_identity=identity.filter(|_|!linked_current).map_or_else(String::new,|(session,turn)|format!(" | Current runtime {session}, turn {turn}"));
-        let linked=run.map_or_else(String::new,|r|format!(" | {}",compact_linked_run(r,running&&!linked_current)));
-        format!("- {path} | {status} | {milestone}{active_identity}{linked}")
+        json!({"workspace":path,"runtime":status,"direction_state":plan.label(),"active_milestone":plan.active().map(|m|m.number),"verify_configured":protocol::task_scope::verify_command(&direction).is_some(),"current_session":identity.map(|(session,_)|session),"current_turn":identity.map(|(_,turn)|turn),"latest_linked_run":run.map(|r|compact_linked_run(r,running&&!linked_current))})
+
     }).collect();
-    let app_version=running_bundle_version();
-    format!("{prompt}{}Agent Max running bundle: {app_version}. {} registered workspace(s). Runtime status is authoritative; receipts and timestamped Git evidence are historical, not live. Use inspect_workspace for current Git facts; workspace_history for exact evidence/proposal records. Local tags do not prove hosted releases.\n{}", protocol::desk::CONTEXT_MARKER,known.len(),if statuses.is_empty() { "No known workspaces.".into() } else { statuses.join("\n") })
+    format!("{prompt}{}{}",protocol::desk::CONTEXT_MARKER,json!({"app_version":running_bundle_version(),"registered":known.len(),"workspaces":statuses,"note":"Runtime state is observed; historical linked outcomes are not current actions. Use inspect_workspace for Git evidence."}))
+
 }
 
 fn running_bundle_version()->&'static str{
@@ -1721,7 +1657,8 @@ fn active_milestone_summary(state: &WorkspaceRuntime) -> Option<String> {
 /// open workspace root. `None` when no workspace is open or the file is missing,
 /// blank, or carries no `## Milestones` section.
 fn read_milestone_plan(state: &WorkspaceRuntime) -> Option<MilestonePlan> {
-    protocol::milestones::read_from(state.workspace.as_deref()?)
+    let doc=protocol::direction::read(state.workspace.as_deref()?)?;
+    match protocol::milestones::state(&doc.text){protocol::milestones::State::Ready(plan)|protocol::milestones::State::Exhausted(plan)=>Some(plan),_=>None}
 }
 
 /// The CURRENT milestone as a short summary for a discovery prompt: its quoted
@@ -1783,24 +1720,38 @@ fn active_milestone_label(plan: Option<&MilestonePlan>) -> Option<String> {
     Some(format!("Milestone {} · {}", milestone.number, milestone.title))
 }
 
-fn active_decision(state: &WorkspaceRuntime) -> Option<(usize, Vec<decision::DecisionFork>)> {
-    if state.streaming_turn.is_some() {
-        return None;
+fn current_local_discovery(root:&Path,session:&str,turn:u64)->Option<(PathBuf,protocol::action_history::Run)>{
+    let desk=protocol::desk::root()?;
+    if protocol::recovery::has_unresolved(root)||session::latest_session(root).as_deref()!=Some(session){return None;}
+    let events=session::session_events(root,session)?;
+    if events.iter().rev().find_map(|e|if let Event::TurnStarted{turn_id,..}=e{Some(*turn_id)}else{None})!=Some(turn){return None;}
+    let run=protocol::action_history::runs(&desk).into_iter().rev().find(|r|r.workspace==root.to_string_lossy()&&r.session==session&&r.turn==turn&&r.phase==protocol::action_history::RunPhase::Finished)?;
+    if !run.discovery_basis.as_ref().is_some_and(|b|b.current(root))||protocol::action_history::decisions(&desk).iter().any(|d|d.continuation_of.as_deref()==Some(run.proposal_id.as_str())){return None;}
+    Some((desk,run))
+}
+fn record_local_continuation(desk:&Path,run:&protocol::action_history::Run,id:&str,proposal:protocol::desk::Proposal)->bool{
+    if protocol::action_history::decisions(desk).iter().any(|d|d.continuation_of.as_deref()==Some(run.proposal_id.as_str())){return false;}
+    protocol::action_history::record_decision(desk,&protocol::action_history::Decision{proposal_id:id.into(),workspace:run.workspace.clone(),session:run.session.clone(),proposal,outcome:"Workspace planning decision requested; effect not yet confirmed.".into(),at:protocol::evidence::now(),notify:false,continuation_of:Some(run.proposal_id.clone()),editable_paths:vec![]}).is_ok()
+}
+fn finish_local_continuation(desk:&Path,id:&str,outcome:&str){
+    if let Some(mut decision)=protocol::action_history::decisions(desk).into_iter().rev().find(|d|d.proposal_id==id){
+        decision.outcome=outcome.to_owned();decision.at=protocol::evidence::now();let _=protocol::action_history::record_decision(desk,&decision);
     }
-    let rows = state.transcript.rows();
-    let (idx, row) = rows.iter().enumerate().rev().find(|(_, r)| matches!(r, transcript::Row::Assistant(_)))?;
-    if state.dismissed_decision_row.is_some_and(|d| d > idx) {
-        return None;
-    }
-    let transcript::Row::Assistant(text) = row else {
-        return None;
-    };
-    let forks = decision::parse_decisions(text);
-    // A replayed answer cannot authorize the next transition on a newer roadmap.
-    if state.roadmap_at_start.is_none() && forks.iter().any(|f|decision::is_advance_question(&f.question)) {
-        return None;
-    }
-    if forks.is_empty() { None } else { Some((idx, forks)) }
+}
+fn queue_workspace_choice(state:&mut WorkspaceRuntime,prompt:impl FnOnce(protocol::planning::Mode)->String){
+    let Some(root)=state.workspace.clone()else{return;};let Some(session)=state.active_session.clone()else{return;};
+    let Some((row,_))=active_decision(state)else{return;};
+    let Some(transcript::Row::Planning{turn_id,..})=state.transcript.rows().get(row)else{return;};
+    let Some((desk,run))=current_local_discovery(&root,&session,*turn_id)else{state.status=Some("Decision is stale; run Build again.".into());return;};
+    if run.discovery_basis.as_ref().is_none_or(|b|!b.current(&root)){state.status=Some("Direction changed; run Build again.".into());return;}
+    let mode=run.discovery_mode.unwrap_or_default();
+    if let Some(handle)=state.agent.clone(){let id=format!("local-plan-{}-{}",std::process::id(),protocol::evidence::timestamp());let text=prompt(mode);let proposal=protocol::desk::Proposal::Dispatch{workspace:run.workspace.clone(),action:run.action,prompt:Some(text.clone()),expected_direction:None,expected_revision:None};if record_local_continuation(&desk,&run,&id,proposal)&&handle.start_linked_planning(&id,run.action,&text,mode){finish_local_continuation(&desk,&id,"Planning continuation dispatched.");state.dismissed_decision_row=Some(state.transcript.rows().len());state.dispatch_pending=true;}}
+}
+fn active_decision(state:&WorkspaceRuntime)->Option<(usize,Vec<decision::DecisionFork>)>{
+    if state.streaming_turn.is_some(){return None;}
+    let (idx,row)=state.transcript.rows().iter().enumerate().rev().take_while(|(_,r)|!matches!(r,transcript::Row::Prompt(_))).find(|(_,r)|matches!(r,transcript::Row::Planning{..}))?;
+    if state.dismissed_decision_row.is_some_and(|d|d>idx){return None;}
+    if let transcript::Row::Planning{result:protocol::planning::Result::Choice{questions},..}=row{Some((idx,questions.clone()))}else{None}
 }
 
 fn paint(delegate: &AppDelegate) {
@@ -1984,7 +1935,7 @@ mod tests {
     use super::*;
 
     /// A roadmap fixture in document order: a finished milestone, the active one
-    /// with exit criteria, and a later one without any.
+    /// with exit criteria, and a later one with its own criteria.
     const PLAN_DOCUMENT: &str = "\
 ## Milestones
 
@@ -1995,6 +1946,7 @@ Exit criteria: The workbench launches.
 Exit criteria: Build stays focused on the active milestone.
 
 ### Milestone 3 (UPCOMING): Verification Gate
+Exit criteria: Checks run.
 ";
 
     fn fixture_plan() -> MilestonePlan {
@@ -2041,8 +1993,8 @@ Exit criteria: Build stays focused on the active milestone.
         );
         assert_eq!(
             milestones[2]["exit_criteria"],
-            Value::Null,
-            "a milestone without criteria carries none: {payload}"
+            json!("Checks run."),
+            "upcoming criteria are carried: {payload}"
         );
     }
 
@@ -2064,7 +2016,7 @@ Exit criteria: Build stays focused on the active milestone.
         let plan = protocol::milestones::parse("\
 ## Milestones
 
-### Milestone 1 (UPCOMING): Later work
+### Milestone 1 (DONE): Finished work
 ");
         let payload = payload_with_milestones(Some(&plan));
 
@@ -2131,46 +2083,17 @@ Exit criteria: Build stays focused on the active milestone.
         std::fs::remove_dir_all(root).ok();
     }
 
-    #[test]
-    fn the_decision_detection_matches_only_the_persistence_questions() {
-        // The bootstrap roadmap question the Build prompt mandates.
-        assert!(decision::is_roadmap_question("Approve a milestone roadmap for this workspace?"));
-        // Detection is tolerant of case and surrounding whitespace, but nothing else.
-        assert!(decision::is_roadmap_question("  approve a MILESTONE roadmap for this workspace?  "));
 
-        // The advance question the Build/Maintain/Auto prompts mandate.
-        assert!(decision::is_advance_question(decision::ADVANCE_QUESTION));
-        assert!(decision::is_advance_question("  advance to the NEXT milestone?  "));
-
-        // Each matcher matches its own question only.
-        assert!(
-            !decision::is_roadmap_question("Advance to the next milestone?"),
-            "the advance question must not match the roadmap follow-up"
-        );
-        assert!(
-            !decision::is_advance_question("Approve a milestone roadmap for this workspace?"),
-            "the roadmap question must not match the advance follow-up"
-        );
-        assert!(
-            !decision::is_roadmap_question("What is the review view's source of truth?")
-                && !decision::is_advance_question("What is the review view's source of truth?"),
-            "ordinary decisions must keep the generic follow-up"
-        );
-        assert!(
-            !decision::is_roadmap_question("") && !decision::is_advance_question(""),
-            "an empty question never matches"
-        );
-    }
 
     #[test]
     fn compact_desk_facts_keep_terminal_and_evidence_provenance() {
         use protocol::{action_history::{Run,Check},desk::DispatchAction,evidence::{Observation,Snapshot,Verification},revision::Revision};
         let revision=Revision{head:"0123456789abcdef".into(),branch:Some("main".into()),fingerprint:"EXACT_FINGERPRINT".into(),content_fingerprint:Some("EXACT_CONTENT".into())};
-        let mut run=Run{proposal_id:"p1".into(),workspace:"fixture".into(),session:"worker".into(),turn:2,action:DispatchAction::Task,phase:"finished".into(),at:17,check:Some(Check{command:Some("cargo test".into()),passed:Some(true),revision:Some(revision.clone()),committed_revision:Some(revision.clone())}),commit:Some(revision.head.clone()),workflow_end:None,discovery_basis:None};
+        let mut run=Run{proposal_id:"p1".into(),workspace:"fixture".into(),session:"worker".into(),turn:2,action:DispatchAction::Task,phase:protocol::action_history::RunPhase::Finished,at:17,check:Some(Check{command:Some("cargo test".into()),passed:Some(true),revision:Some(revision.clone()),committed_revision:Some(revision.clone())}),commit:Some(revision.head.clone()),workflow_end:None,discovery_basis:None,discovery_mode:None};
         let finished=compact_linked_run(&run,true);
         assert!(finished.contains("Historical linked Task finished")&&finished.contains("check passed")&&finished.contains("verified commit 0123456789ab")&&finished.contains("proposal p1, session worker, turn 2"));
         assert!(!finished.contains("EXACT_")&&!finished.contains("0123456789abcdef"));
-        run.phase="cancelled".into();run.check=None;run.commit=None;
+        run.phase=protocol::action_history::RunPhase::Cancelled;run.check=None;run.commit=None;
         let stopped=compact_linked_run(&run,false);
         assert!(stopped.contains("Latest linked Task cancelled")&&stopped.contains("no recorded check")&&stopped.contains("commit none"));
         let evidence=Observation{id:73,at:16,workspace:"fixture".into(),snapshot:Snapshot{head:Some(revision.head.clone()),branch:Some("main".into()),dirty:Some(true),commits:vec!["FULL_COMMIT_LIST".into()],tags_at_head:vec!["FULL_TAGS".into()],recent_tags:vec![],diff_stat:None,changed_paths:None,direction:None,verification:Some(Verification{session:"older".into(),turn:1,command:Some("cargo test".into()),passed:Some(true),terminal:"finished".into(),revision:Some(revision.clone()),observed_at:Some(16),reason:None,committed_revision:None}),revision:Some(revision),verification_current:Some(false),pending_recovery:true,coherent:true}};

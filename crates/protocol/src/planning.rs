@@ -1,0 +1,119 @@
+//! Typed discovery outputs. Display text is never an action tag.
+use crate::milestones::RoadmapDraft;
+use serde::{Deserialize, Serialize};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Mode {
+    #[default]
+    Work,
+    Roadmap,
+    DecisionOnly,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OptionItem {
+    pub label: String,
+    pub detail: String,
+    #[serde(default)]
+    pub recommended: bool,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Choice {
+    pub question: String,
+    #[serde(default)]
+    pub evidence: Option<String>,
+    pub options: Vec<OptionItem>,
+    #[serde(default)]
+    pub rule: Option<String>,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Result {
+    Work { title: String, description: String },
+    Roadmap { draft: RoadmapDraft },
+    Choice { questions: Vec<Choice> },
+    Advance { evidence: String },
+    NoWork { summary: String },
+}
+impl Result {
+    pub fn proposal_text(&self) -> Option<(String, String)> {
+        match self {
+            Self::Work { title, description } => Some((title.clone(), description.clone())),
+            Self::Roadmap { draft } => Some(("Project roadmap".into(), draft.render()?)),
+            _ => None,
+        }
+    }
+    pub fn allowed(&self, mode: Mode) -> bool {
+        let nonempty = |s: &str| !s.trim().is_empty();
+        match self {
+            Self::Work { title, description } => {
+                mode == Mode::Work && nonempty(title) && nonempty(description)
+            }
+            Self::Roadmap { draft } => mode == Mode::Roadmap && draft.render().is_some(),
+            Self::Choice { questions } => {
+                !questions.is_empty()
+                    && questions
+                        .iter()
+                        .enumerate()
+                        .all(|(i, q)| !questions[..i].iter().any(|p| p.question == q.question))
+                    && questions.iter().all(|q| {
+                        nonempty(&q.question)
+                            && q.options.len() >= 2
+                            && q.options
+                                .iter()
+                                .all(|o| nonempty(&o.label) && nonempty(&o.detail))
+                            && q.options
+                                .iter()
+                                .enumerate()
+                                .all(|(i, o)| !q.options[..i].iter().any(|p| p.label == o.label))
+                    })
+            }
+            Self::Advance { evidence } => mode == Mode::Work && nonempty(evidence),
+            Self::NoWork { summary } => nonempty(summary),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn output_kind_is_enforced_by_invocation_not_display_text() {
+        let work = Result::Work {
+            title: "Approve project direction".into(),
+            description: "## Milestones\nThis is still a work result.".into(),
+        };
+        let draft = Result::Roadmap {
+            draft: RoadmapDraft {
+                context: "GUI chosen".into(),
+                milestones: vec![crate::milestones::RoadmapItem {
+                    title: "Core".into(),
+                    detail: String::new(),
+                    exit_criteria: "Tests pass".into(),
+                }],
+            },
+        };
+        assert!(work.allowed(Mode::Work));
+        assert!(!work.allowed(Mode::Roadmap) && !work.allowed(Mode::DecisionOnly));
+        assert!(
+            draft.allowed(Mode::Roadmap)
+                && !draft.allowed(Mode::Work)
+                && !draft.allowed(Mode::DecisionOnly)
+        );
+        assert!(
+            !Result::Advance {
+                evidence: "looks done".into()
+            }
+            .allowed(Mode::DecisionOnly)
+        );
+        assert!(
+            Result::NoWork {
+                summary: "No changes justified".into()
+            }
+            .allowed(Mode::DecisionOnly)
+        );
+    }
+}

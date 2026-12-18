@@ -676,7 +676,7 @@ fn latest_report(desk: &Path, workspace: &Path) -> Option<Value> {
         .rev()
         .find(|r| {
             Path::new(&r.workspace) == workspace
-                && matches!(r.phase.as_str(), "finished" | "failed" | "cancelled")
+                && r.phase.terminal()
         })?;
     if run.session.is_empty()
         || !run
@@ -696,6 +696,7 @@ fn latest_report(desk: &Path, workspace: &Path) -> Option<Value> {
         };
         match event{
         protocol::Event::AssistantDelta{turn_id,text}if turn_id==run.turn&&findings.len()<8192=>findings.push_str(&text),
+        protocol::Event::PlanningResult{turn_id,result}if turn_id==run.turn=>proposals.push(json!({"planning_result":result})),
         protocol::Event::Proposal{turn_id,title,description}if turn_id==run.turn=>proposals.push(json!({"title":title,"description":description.chars().take(2000).collect::<String>()})),_=>{}
     }
     }

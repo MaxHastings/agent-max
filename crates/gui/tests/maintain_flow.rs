@@ -77,11 +77,11 @@ fn a_maintain_turn_surfaces_a_fix_and_accepting_it_reports_the_changed_file() {
                 transcript.apply(&Event::TurnStarted { turn_id: 1, prompt: prompt.clone() });
             }
             // The review found a fix: the window shows it as Accept/Decline.
-            Ok(agent::Update::Event(Event::Proposal { turn_id, title, description })) => {
+            Ok(agent::Update::Event(Event::PlanningResult {turn_id,result:protocol::planning::Result::Work{title,description}})) => {
                 assert_eq!(turn_id, 1, "the fix belongs to the review turn");
                 assert_eq!(title, TITLE);
                 assert_eq!(description, DESCRIPTION);
-                transcript.apply(&Event::Proposal { turn_id, title: title.clone(), description: description.clone() });
+                transcript.apply(&Event::PlanningResult{turn_id,result:protocol::planning::Result::Work{title:title.clone(),description:description.clone()}});
                 saw_proposal = true;
             }
             // The accepted fix's write waits for the operator's answer.

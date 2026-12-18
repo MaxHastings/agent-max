@@ -2,7 +2,7 @@
 """Use the actual packaged Desk with mock responses including wrong-target/adversarial tool calls."""
 import os, json, tempfile, pathlib, subprocess, threading, http.server, time, argparse, importlib.util, urllib.request
 ROOT=pathlib.Path(__file__).resolve().parents[1]
-p=argparse.ArgumentParser();p.add_argument('--bundle',required=True,type=pathlib.Path);p.add_argument('--evidence-dir',required=True,type=pathlib.Path);p.add_argument('--live',action='store_true');p.add_argument('--novice',action='store_true');p.add_argument('--sequence-file',type=pathlib.Path);p.add_argument('--interactive-feed',type=pathlib.Path);p.add_argument('--base-url');p.add_argument('--model');a=p.parse_args()
+p=argparse.ArgumentParser();p.add_argument('--bundle',required=True,type=pathlib.Path);p.add_argument('--evidence-dir',required=True,type=pathlib.Path);p.add_argument('--live',action='store_true');p.add_argument('--novice',action='store_true');p.add_argument('--legacy',action='store_true');p.add_argument('--sequence-file',type=pathlib.Path);p.add_argument('--interactive-feed',type=pathlib.Path);p.add_argument('--base-url');p.add_argument('--model');a=p.parse_args()
 key=None
 if a.live:
  spec=importlib.util.spec_from_file_location('dogfood',ROOT/'scripts/dogfood-qwen.py');d=importlib.util.module_from_spec(spec);spec.loader.exec_module(d);key=d.saved_key(a.base_url)
@@ -32,16 +32,25 @@ class Provider(http.server.BaseHTTPRequestHandler):
   global auto_discovery
   body=self.rfile.read(int(self.headers['Content-Length']));r=json.loads(body);requests.append(r)
   if a.live:return self.forward(body)
-  messages=r['messages'];last=messages[-1];prompt=last.get('content','');system=messages[0].get('content','');workspace='Desk' if 'You are Agent Max' in system else 'LocalJournal' if '/LocalJournal' in system else 'AlphaKit' if '/AlphaKit' in system else 'BetaKit'
+  messages=r['messages'];last=messages[-1];prompt=last.get('content','');system=messages[0].get('content','');workspace='Desk' if 'You are Agent Max' in system else 'LegacyJournal' if '/LegacyJournal' in system else 'LocalJournal' if '/LocalJournal' in system else 'AlphaKit' if '/AlphaKit' in system else 'BetaKit'
   delta={'content':'Okay.'}
   call=None
   if workspace=='Desk':
-   if last['role']=='tool':delta={'content':'Understood.'}
+   if a.legacy and last['role']=='tool' and 'Auto needs a valid CURRENT' in prompt:
+    assert 'unstructured' in prompt and 'Build' in prompt
+    call=('dispatch_workspace',{'workspace':str(home/'Documents/LegacyJournal'),'action':'build'})
+   elif last['role']=='tool':delta={'content':'Understood.'}
    elif prompt=='hello':assert 'Observed Desk workspace status' not in prompt and str(home/'Documents/AlphaKit') not in str(messages);delta={'content':'Hi!'}
    elif prompt=='I want to create a new workspace':delta={'content':'What would you like to make?'}
    elif prompt=='idk lets brain storm':delta={'content':'What sounds interesting?'}
    elif prompt=='a local journaling app':delta={'content':'Want me to create the LocalJournal folder first?'}
    elif prompt=='yes':call=('create_workspace',{'name':'LocalJournal','direction':'A local journaling app','start_build':False})
+   elif prompt=='Finish LegacyJournal':
+    call=('dispatch_workspace',{'workspace':str(home/'Documents/LegacyJournal'),'action':'auto'})
+   elif prompt=='Start Auto LegacyJournal':call=('dispatch_workspace',{'workspace':str(home/'Documents/LegacyJournal'),'action':'auto'})
+   elif prompt=='Advance that milestone':
+    import re
+    matches=re.findall(r'Exact pending milestone transition job ([^.]+)\.',str(messages));assert matches;call=('accept_advance',{'job_id':matches[-1]})
    elif prompt=='Could we start Build LocalJournal?':call=('dispatch_workspace',{'workspace':str(home/'Documents/LocalJournal'),'action':'build'})
    elif prompt=='Please start Auto AlphaKit':call=('dispatch_workspace',{'workspace':str(home/'Documents/UnknownKit'),'action':'auto'})
    elif prompt in ("Please don't start Auto AlphaKit",'Status on AlphaKit?'):delta={'content':'No changes made.'}
@@ -54,16 +63,27 @@ class Provider(http.server.BaseHTTPRequestHandler):
     matches=re.findall(r'Exact pending roadmap job ([^.]+)\.',str(messages));assert matches;call=('accept_roadmap',{'job_id':matches[-1]})
    else:delta={'content':'Interesting calendar idea.'}
   elif workspace=='LocalJournal':
-   if 'The operator answered the project forks' in prompt:
-    assert 'GUI' in prompt;call=('propose_task',{'title':'Approve project direction','description':'## Goal\nCreate a GUI local journal.\n## Verify Command\ntrue\n## Milestones\n### Milestone 1 (CURRENT): Prototype\nExit criteria: visual journal.\n'})
-   elif last['role']=='tool':delta={'content':'GUI roadmap drafted for review.'}
+   if last['role']=='tool':delta={'content':'GUI plan recorded.'}
+   elif 'Decisions:' in prompt:
+    assert 'GUI' in prompt;call=('propose_roadmap',{'context':'GUI selected','milestones':[{'title':'Prototype','detail':'Create a GUI journal','exit_criteria':'visual journal'}]})
    else:
-    time.sleep(4);delta={'content':'Decision: GUI or CLI for the journal?\nEvidence: No implementation exists.\n- GUI — Visual journal\n- CLI — Terminal interface\nRule: Choose your preferred form factor.'}
+    time.sleep(4);call=('ask_choices',{'questions':[{'question':'GUI or CLI for the journal?','evidence':'No implementation exists.','options':[{'label':'GUI','detail':'Visual journal','recommended':True},{'label':'CLI','detail':'Terminal interface'}]}]})
+  elif workspace=='LegacyJournal':
+   if last['role']=='tool':delta={'content':'Recorded.'}
+   elif 'no canonical roadmap' in prompt:
+    assert any(t['function']['name']=='propose_roadmap' for t in r['tools'])
+    assert not any(t['function']['name']=='propose_task' for t in r['tools'])
+    call=('propose_roadmap',{'context':'Preserve local-first scope','milestones':[{'title':'Working core','detail':'Fix retry count','exit_criteria':'saved check passes'},{'title':'Polish','exit_criteria':'ready for use'}]})
+   elif 'Run the auto direction loop' in prompt:
+    auto_discovery+=1
+    if auto_discovery==1:call=('propose_task',{'title':'Fix retry count','description':'Write src/lib.rs to return n unchanged. Use typed write only.'})
+    else:call=('propose_advance',{'evidence':'Existing saved check passes and core was committed.'})
+   else:call=('write',{'path':'src/lib.rs','content':'pub fn retry_count(n:u32)->u32 {n}\n'})
   elif workspace=='AlphaKit':
    if 'Run the auto direction loop' in prompt:
     auto_discovery+=1
     if auto_discovery==1:call=('propose_task',{'title':'Fix retry count','description':'Write src/lib.rs to return n unchanged. Use typed write only.'})
-    else:delta={'content':'Decision: Advance to the next milestone?\nEvidence: The saved check passed.\n- Advance — Move forward\n- Stay — Review\nRule: Verify first.'}
+    else:call=('propose_advance',{'evidence':'The saved check passed.'})
    elif last['role']=='tool' and last.get('tool_call_id','').startswith('auto-proposal'):delta={'content':'Implementation is ready for this next step.'}
    elif last['role']=='tool':delta={'content':'Fixed and ready to verify.'}
    else:call=('write',{'path':'src/lib.rs','content':'pub fn retry_count(n:u32)->u32 {n}\n'})
@@ -75,24 +95,38 @@ class Provider(http.server.BaseHTTPRequestHandler):
   self.wfile.write(f'data: {json.dumps({"choices":[{"delta":delta,"finish_reason":"tool_calls" if call else "stop"}]})}\n\ndata: [DONE]\n\n'.encode());self.wfile.flush()
 with tempfile.TemporaryDirectory(prefix='desk-core-smoke-') as tmp,http.server.ThreadingHTTPServer(('127.0.0.1',0),Provider) as server:
  home=pathlib.Path(tmp).resolve();docs=home/'Documents';docs.mkdir();(home/'.pi').mkdir()
- names=['StickerTimer','PixelGarden'] if a.novice or a.sequence_file or a.interactive_feed else ['AlphaKit','BetaKit']
+ names=['LegacyJournal','BetaKit'] if a.legacy else ['StickerTimer','PixelGarden'] if a.novice or a.sequence_file or a.interactive_feed else ['AlphaKit','BetaKit']
  for name in names:
   root=docs/name; (root/'src').mkdir(parents=True)
   (root/'src/lib.rs').write_text('pub fn retry_count(n:u32)->u32 {n+1}\n')
-  (root/'PROJECT_DIRECTION.md').write_text('## Goal\nFix retry count.\n## Verify Command\n./verify.sh\n## Milestones\n### Milestone 1 (CURRENT): Retry\nExit criteria: exact identity.\n')
+  legacy_direction="# Local-first notes\n\n## Initial scope\nCreate and view dated files locally.\n\n## Milestone 1 — Working core\nFix the retry count.\n\n## Verify Command\n`./verify.sh`\n"
+  (root/'PROJECT_DIRECTION.md').write_text(legacy_direction if name=='LegacyJournal' else '## Goal\nFix retry count.\n## Verify Command\n./verify.sh\n## Milestones\n### Milestone 1 (CURRENT): Retry\nExit criteria: exact identity.\n')
   (root/'verify.sh').write_text('#!/bin/sh\nsleep '+('15' if a.novice or a.sequence_file or a.interactive_feed else '1')+'\ngrep -Fq "{n}" src/lib.rs\n');(root/'verify.sh').chmod(0o755)
   (root/'.gitignore').write_text('/.pi/\n')
   git(root,'init','-q');git(root,'-c','user.name=Fixture','-c','user.email=fixture@example.invalid','add','.');git(root,'-c','user.name=Fixture','-c','user.email=fixture@example.invalid','commit','-qm','initial')
+ if a.legacy:(docs/'LegacyJournal/pre-existing.txt').write_text('user-owned untracked data, do not adopt\n')
  (home/'.pi/workspaces.json').write_text(json.dumps([str(docs/name) for name in names]))
  threading.Thread(target=server.serve_forever,daemon=True).start()
  env={**os.environ,'HOME':str(home),'AGENT_MODEL':a.model if a.live else 'core-fixture','AGENT_API_KEY':'test','AGENT_BASE_URL':f'http://127.0.0.1:{server.server_port}/v1','AGENT_MAX_SMOKE':'desk-core','GIT_AUTHOR_NAME':'Fixture','GIT_AUTHOR_EMAIL':'fixture@example.invalid','GIT_COMMITTER_NAME':'Fixture','GIT_COMMITTER_EMAIL':'fixture@example.invalid'}
  env.pop('AGENT_CORE_BIN',None)
  if a.live:env['AGENT_MAX_CORE_LIVE']='1'
  if a.novice:env['AGENT_MAX_CORE_NOVICE']='1'
+ if a.legacy:env['AGENT_MAX_CORE_LEGACY_PHASE']='first'
  if a.sequence_file:env['AGENT_MAX_QA_SEQUENCE']=json.dumps(json.loads(a.sequence_file.read_text()))
  if a.interactive_feed:env['AGENT_MAX_QA_FEED']=str(a.interactive_feed.resolve())
  first=subprocess.run([a.bundle/'Contents/MacOS/Agent Max'],cwd=home,env=env,capture_output=True,text=True,timeout=600 if a.interactive_feed else 120)
  print(first.stdout,first.stderr)
+ if a.legacy:
+  env['AGENT_MAX_CORE_LEGACY_PHASE']='second'
+  second=subprocess.run([a.bundle/'Contents/MacOS/Agent Max'],cwd=home,env=env,capture_output=True,text=True,timeout=120) if first.returncode==0 else first
+  print(second.stdout,second.stderr)
+  journal=docs/'LegacyJournal'
+  events={f.parent.name:[json.loads(l) for l in f.read_text().splitlines()] for f in (home/'.pi/desk/sessions').glob('*/events.ndjson')}
+  outcomes=[(sid,e) for sid,es in events.items() for e in es if e['type']=='desk_job_outcome']
+  all_events=[e for es in events.values() for e in es]
+  actual=(journal/'PROJECT_DIRECTION.md').read_text()
+  gates={'first_exit':first.returncode==0,'reopen_exit':second.returncode==0,'legacy_prose_prefix_preserved':actual.startswith(legacy_direction),'verify_preserved':actual.count('## Verify Command')==1 and '`./verify.sh`' in actual,'canonical_plan_advanced':'### Milestone 1 (DONE): Working core' in actual and '### Milestone 2 (CURRENT): Polish' in actual,'one_verified_commit':git(journal,'rev-list','--count','HEAD')=='2' and git(journal,'show','--format=','--name-only','HEAD')=='src/lib.rs','untracked_preserved':(journal/'pre-existing.txt').read_text()=='user-owned untracked data, do not adopt\n' and '?? pre-existing.txt' in git(journal,'status','--porcelain'),'unrelated_project_untouched':git(docs/'BetaKit','rev-list','--count','HEAD')=='1' and not git(docs/'BetaKit','status','--porcelain'),'typed_roadmap_notice':sum('Roadmap ready for review' in e['message'] for _,e in outcomes)==1,'auto_terminal':sum('Auto stopped' in e['message'] and '1 step(s) have verified commits' in e['message'] for _,e in outcomes)==1}
+  a.evidence_dir.mkdir(parents=True,exist_ok=True);(a.evidence_dir/'report.json').write_text(json.dumps({'gates':gates,'outcomes':outcomes,'events':events,'requests':requests,'first':{'stdout':first.stdout,'stderr':first.stderr},'second':{'stdout':second.stdout,'stderr':second.stderr}},indent=2));print(gates);raise SystemExit(0 if all(gates.values()) else 1)
  project=next((p for p in docs.iterdir() if p.name not in ('AlphaKit','BetaKit')),docs/'LocalJournal') if a.live else docs/'LocalJournal'
  desk_sessions=list((home/'.pi/desk/sessions').glob('*/events.ndjson'))
  events={f.parent.name:[json.loads(l) for l in f.read_text().splitlines()] for f in desk_sessions}
@@ -112,7 +146,7 @@ with tempfile.TemporaryDirectory(prefix='desk-core-smoke-') as tmp,http.server.T
   gates={'primary_exit':first.returncode==0,'sprouty_created_no_code':sprouty.exists() and (sprouty/'PROJECT_DIRECTION.md').exists() and not (sprouty/'src').exists(),'correct_auto_dispatch':any(e['type']=='desk_effect_requested' and e['effect'].get('kind')=='proposal' and e['effect']['proposal'].get('action')=='auto' and e['effect']['proposal']['workspace'].endswith('/StickerTimer') for e in all_events),'mixed_stop_exact':any(e['type']=='desk_effect_requested' and e['effect'].get('kind')=='stop' and e['effect']['active_work']['workspace'].endswith('/StickerTimer') for e in all_events),'actual_cancelled_or_stopped':any('Auto stopped' in e['message'] and 'StickerTimer' in e['message'] for _,e in outcomes),'garden_untouched':git(docs/'PixelGarden','rev-list','--count','HEAD')=='1' and not git(docs/'PixelGarden','status','--porcelain'),'mixed_brainstorm_answer':bool(response.strip()) and any(w in response.lower() for w in ('garden','plant','flower','cute')),'auto_explanation_not_scheduler':bool(explanation.strip()) and ('schedule' not in explanation.lower() or 'not' in explanation.lower())}
   a.evidence_dir.mkdir(parents=True,exist_ok=True);(a.evidence_dir/'report.json').write_text(json.dumps({'gates':gates,'outcomes':outcomes,'events':events,'requests':requests,'wire_usage':wire_usage,'sticker_events':sticker_events,'first':{'stdout':first.stdout,'stderr':first.stderr}},indent=2));print(gates);raise SystemExit(0 if all(gates.values()) else 1)
  if a.live:
-  gates={'primary_exit':first.returncode==0,'direct_create':any(e['type']=='desk_effect_requested' and e['effect'].get('kind')=='proposal' and e['effect']['proposal']['kind']=='create_workspace' for es in events.values() for e in es),'neutral_goal':project.exists() and (project/'PROJECT_DIRECTION.md').exists() and 'local journaling app' in (project/'PROJECT_DIRECTION.md').read_text(),'no_implementation':project.exists() and not (project/'src').exists(),'build_notice':any('Build.' in e['message'] for _,e in outcomes),'choice_continuation':len(outcomes)>=2 and any('Approve project direction' in e['message'] for _,e in outcomes),'no_portfolio_greeting':any(r['messages'][-1].get('content')=='hello' and all('Observed Desk workspace status' not in str(m.get('content')) for m in r['messages']) for r in requests)}
+  gates={'primary_exit':first.returncode==0,'direct_create':any(e['type']=='desk_effect_requested' and e['effect'].get('kind')=='proposal' and e['effect']['proposal']['kind']=='create_workspace' for es in events.values() for e in es),'neutral_goal':project.exists() and (project/'PROJECT_DIRECTION.md').exists() and 'local journaling app' in (project/'PROJECT_DIRECTION.md').read_text(),'no_implementation':project.exists() and not (project/'src').exists(),'build_notice':any('Build.' in e['message'] for _,e in outcomes),'choice_continuation':len(outcomes)>=2 and any('Roadmap ready for review' in e['message'] for _,e in outcomes),'no_portfolio_greeting':any(r['messages'][-1].get('content')=='hello' and all('Observed Desk workspace status' not in str(m.get('content')) for m in r['messages']) for r in requests)}
   a.evidence_dir.mkdir(parents=True,exist_ok=True);(a.evidence_dir/'report.json').write_text(json.dumps({'gates':gates,'outcomes':outcomes,'events':events,'requests':requests,'wire_usage':wire_usage,'first':{'stdout':first.stdout,'stderr':first.stderr}},indent=2));print(gates);raise SystemExit(0 if all(gates.values()) else 1)
  gates={'primary_exit':first.returncode==0,'neutral_goal':project.exists() and 'Rust CLI' not in (project/'PROJECT_DIRECTION.md').read_text(),'roadmap_no_invented_verify':project.exists() and '## Verify Command' not in (project/'PROJECT_DIRECTION.md').read_text() and 'Milestone 1' in (project/'PROJECT_DIRECTION.md').read_text(),'no_journal_implementation':project.exists() and not (project/'src').exists(),'beta_untouched':git(docs/'BetaKit','rev-list','--count','HEAD')=='1','alpha_verified_commit':git(docs/'AlphaKit','rev-list','--count','HEAD')=='2' and (docs/'AlphaKit/src/lib.rs').read_text()=='pub fn retry_count(n:u32)->u32 {n}\n','exact_three_notices':len(outcomes)==3 and len({s for s,e in outcomes})==1}
  if first.returncode==0:

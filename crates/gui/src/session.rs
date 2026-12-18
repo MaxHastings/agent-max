@@ -107,6 +107,8 @@ fn summarize_prompt(prompt: &str) -> String {
         ("Decisions:", "Decision · follow-up"),
         ("Roadmap decision:", "Decision · roadmap"),
         ("Dig deeper on this decision", "Decision · dig deeper"),
+        ("The operator delegates these product choices:", "Decision · let agent decide"),
+        ("The existing PROJECT_DIRECTION.md has no canonical roadmap", "Build · roadmap decision"),
         ("Choose the cleanest reversible option", "Decision · let agent decide"),
         ("Choose the cleanest, most reversible option", "Decision · let agent decide"),
     ]
@@ -388,7 +390,7 @@ mod tests {
                 "Recover · interrupted task",
             ),
             (crate::decision::format_decision_reply(&[("Where?".into(), "Here".into())]), "Decision · follow-up"),
-            (crate::decision::roadmap_followup(crate::decision::ROADMAP_QUESTION, "Three stages"), "Decision · roadmap"),
+            ("Roadmap decision: legacy decision → Three stages".into(), "Decision · roadmap"),
             (crate::decision::dig_deeper_prompt("Where should this live?"), "Decision · dig deeper"),
             (crate::decision::let_pi_decide_prompt(&[]), "Decision · let agent decide"),
             (crate::decision::let_pi_decide_prompt(&["Where?".into()]), "Decision · let agent decide"),

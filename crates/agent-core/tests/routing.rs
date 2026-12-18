@@ -13,7 +13,7 @@ fn discovery_uses_its_own_preset_endpoint_and_execution_stays_on_builder() {
     std::fs::write(home.path().join(".pi/presets.json"), serde_json::json!([{
         "name": "Director", "model":"director-model", "base_url":director.base_url, "api_key":"director-key"
     }]).to_string()).unwrap();
-    let discovery = || Request::StartDiscovery { prompt: "Plan".into(), fresh_context: true };
+    let discovery = || Request::StartDiscovery { prompt: "Plan".into(), fresh_context: true,mode:protocol::planning::Mode::Work };
     let set = |name: &str| Request::UpdatePreferences {
         api_key: None, auto_commit: Some(false), verify_command: None, director_preset: Some(name.into()),
     };

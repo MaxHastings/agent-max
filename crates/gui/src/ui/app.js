@@ -1373,11 +1373,16 @@
         $("direction-source-status").textContent = p.direction_source?.authoritative
           ? "Edits are saved to PROJECT_DIRECTION.md."
           : ".pi/direction.md is read-only. Saving creates PROJECT_DIRECTION.md and leaves the legacy file unchanged.";
+        const roadmapState=p.direction_source?.roadmap_state;
+        if(roadmapState==="invalid") $("direction-source-status").textContent="Roadmap needs repair. Check milestone order, one CURRENT milestone, and exit criteria.";
+        else if(roadmapState==="unstructured") $("direction-source-status").textContent+=" Build can turn this direction into milestones without replacing your notes.";
+        else if(roadmapState==="exhausted") $("direction-source-status").textContent+=" All milestones are done.";
+        else if(roadmapState==="unreadable") $("direction-source-status").textContent="Direction could not be read safely.";
       }
       if (state.directionSavePending && p.direction_save_result) {
         state.directionSavePending=false;
         if (p.direction_save_result==="saved") {state.lastDirectionKey="";state.directionRefresh=true;toggleDirection(false);}
-        else { $("direction-source-status").textContent="Direction changed externally. Your draft is kept; copy it before reopening to refresh."; }
+        else { $("direction-source-status").textContent=p.direction_save_result==="invalid"?"Direction was not saved: check the roadmap structure or file permissions. Your draft is kept.":"Direction changed externally. Your draft is kept; copy it before reopening to refresh."; }
       }
       if ((!state.directionOpen && typeof p.direction === "string") || state.directionRefresh || state.lastDirectionWorkspace !== p.workspace_path) {
         const input=$("direction-input");

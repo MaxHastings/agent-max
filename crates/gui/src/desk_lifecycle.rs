@@ -148,23 +148,36 @@ fn stoppable_linked_run(runs: Vec<protocol::action_history::Run>, target: &Path,
     // Do not skip a newer terminal receipt and accidentally revive an older
     // requested/started row whose event is still waiting in the GUI channel.
     runs.into_iter().rev().find(|r|Path::new(&r.workspace)==target&&r.session==worker_session&&r.turn==turn)
-        .filter(|r|matches!(r.phase.as_str(),"requested"|"started"))
+        .filter(|r|!r.phase.terminal())
 }
 
-/// Answer one actual, unambiguous creative choice from the immediately
-/// preceding Build outcome, without reopening the workspace or asking twice.
-/// A choice is bound to the exact completed discovery and originating Desk thread.
-fn linked_build_choice(root:&Path,desk_session:&str,job_id:&str,choices:&[protocol::desk::ChoiceAnswer])->Option<(protocol::action_history::Run,Vec<(String,String)>)>{
-    let owned=protocol::action_history::decisions(root).into_iter().any(|d|d.proposal_id==job_id&&d.session==desk_session&&d.notify);
-    if protocol::action_history::decisions(root).iter().any(|d|d.continuation_of.as_deref()==Some(job_id)){return None;}
-    if !owned{return None;}
-    let run=protocol::action_history::runs(root).into_iter().rev().find(|r|r.proposal_id==job_id && r.action==DispatchAction::Build && r.phase=="finished")?;
-    let findings=session::session_events(Path::new(&run.workspace),&run.session)?.iter().filter_map(|e|if let Event::AssistantDelta{turn_id,text}=e{(*turn_id==run.turn).then_some(text.as_str())}else{None}).collect::<String>();
-    let forks=decision::parse_decisions(&findings);
-    let answers=resolve_choices(&forks,choices)?;
-    Some((run,answers))
+/// Typed results are authoritative. A historical, uniquely linked proposal
+/// can be imported only by validating its canonical plan section against a
+/// pinned unstructured Direction; its display title has no meaning.
+#[derive(Clone,Debug)]
+enum LinkedPlan{Typed(protocol::planning::Result),LegacyRoadmap(String),LegacyWork{title:String,description:String}}
+impl LinkedPlan{
+    fn section(&self)->Option<String>{match self{Self::Typed(protocol::planning::Result::Roadmap{draft})=>draft.render(),Self::LegacyRoadmap(section)=>Some(section.clone()),_=>None}}
+    fn work(&self)->Option<(String,String)>{match self{Self::Typed(protocol::planning::Result::Work{title,description})|Self::LegacyWork{title,description}=>Some((title.clone(),description.clone())),_=>None}}
+    fn choices(&self)->Option<&[protocol::planning::Choice]>{if let Self::Typed(protocol::planning::Result::Choice{questions})=self{Some(questions)}else{None}}
 }
-
+fn linked_plan(run:&protocol::action_history::Run,events:&[Event])->Option<LinkedPlan>{
+    let mut results=events.iter().filter_map(|e|if let Event::PlanningResult{turn_id,result}=e{(*turn_id==run.turn).then_some(result)}else{None});
+    let mut legacy=events.iter().filter_map(|e|if let Event::Proposal{turn_id,title,description}=e{(*turn_id==run.turn).then_some((title,description))}else{None});
+    if let Some(result)=results.next(){
+        if results.next().is_some()||legacy.next().is_some()||!result.allowed(run.discovery_mode?){return None;}
+        return Some(LinkedPlan::Typed(result.clone()));
+    }
+    let (title,description)=legacy.next()?;
+    if legacy.next().is_some()||run.discovery_mode.is_some(){return None;}
+    let old=run.discovery_basis.as_ref().map(|b|b.direction.authoritative.as_deref().or(b.direction.legacy.as_deref()).unwrap_or(""));
+    if old.is_some_and(protocol::direction::needs_bootstrap){
+        return protocol::milestones::legacy_section(description).map(LinkedPlan::LegacyRoadmap);
+    }
+    // Historical ordinary work can be displayed; acceptance additionally
+    // requires its exact old basis and canonical state.
+    Some(LinkedPlan::LegacyWork{title:title.clone(),description:description.clone()})
+}
 fn resolve_choices(forks:&[decision::DecisionFork],choices:&[protocol::desk::ChoiceAnswer])->Option<Vec<(String,String)>>{
     if forks.is_empty() || forks.len()!=choices.len(){return None;}
     forks.iter().enumerate().map(|(i,fork)|{
@@ -174,129 +187,121 @@ fn resolve_choices(forks:&[decision::DecisionFork],choices:&[protocol::desk::Cho
         Some((fork.question.clone(),option.label.clone()))
     }).collect()
 }
-
+/// Exact current linked outcome, single-use and bound to its originating Desk
+/// thread and immutable discovery basis, not the visible title or latest prose.
+fn owned_discovery(root:&Path,desk_session:&str,job_id:&str)->Option<(protocol::action_history::Run,LinkedPlan)>{
+    let owned=protocol::action_history::decisions(root).into_iter().any(|d|d.proposal_id==job_id&&d.session==desk_session&&d.notify);
+    if !owned||protocol::action_history::decisions(root).iter().any(|d|d.continuation_of.as_deref()==Some(job_id)){return None;}
+    let run=protocol::action_history::runs(root).into_iter().rev().find(|r|r.proposal_id==job_id&&matches!(r.action,DispatchAction::Build|DispatchAction::Maintain|DispatchAction::Auto)&&r.phase==protocol::action_history::RunPhase::Finished)?;
+    let target=Path::new(&run.workspace);
+    if !protocol::desk::known_workspaces().contains(&target.to_path_buf())||protocol::recovery::has_unresolved(target)||session::latest_session(target).as_deref()!=Some(run.session.as_str()){return None;}
+    if !run.discovery_basis.as_ref().is_some_and(|b|b.current(target)){return None;}
+    let events=session::session_events(target,&run.session)?;
+    if events.iter().rev().find_map(|e|if let Event::TurnStarted{turn_id,..}=e{Some(*turn_id)}else{None})!=Some(run.turn){return None;}
+    let plan=linked_plan(&run,&events)?;
+    Some((run,plan))
+}
 fn restore_discovery_runtime(delegate:&AppDelegate,run:&protocol::action_history::Run)->bool{
     let target=PathBuf::from(&run.workspace);
-    let Some(basis)=run.discovery_basis.as_ref().filter(|basis|basis.current(&target))else{return false;};
-    if session::latest_session(&target).as_deref()!=Some(run.session.as_str()){return false;}
-    let Some(events)=session::session_events(&target,&run.session)else{return false;};
-    if events.iter().rev().find_map(|e|if let Event::TurnStarted{turn_id,..}=e{Some(*turn_id)}else{None})!=Some(run.turn){return false;}
     if desk_runtime(delegate,&target,|_|()).is_none(){
         let mut transcript=transcript::Transcript::default();session::replay_session(&target,&run.session,&mut transcript);
         delegate.ivars().background.borrow_mut().insert(target.clone(),WorkspaceRuntime{workspace:Some(target.clone()),active_session:Some(run.session.clone()),transcript,..Default::default()});
     }
     desk_runtime(delegate,&target,|runtime|{
         if busy(runtime)||runtime.active_session.as_deref()!=Some(run.session.as_str()){return false;}
-        if runtime.bootstrap.is_none()&&protocol::direction::needs_bootstrap(basis.direction.authoritative.as_deref().or(basis.direction.legacy.as_deref()).unwrap_or("")){
-            let roadmap=events.iter().any(|e|matches!(e,Event::Proposal{turn_id,title,..}if *turn_id==run.turn&&title==build::BOOTSTRAP_TITLE));
-            runtime.bootstrap=Some(Bootstrap{expected:basis.direction.clone(),answered:roadmap});
-        }
         if runtime.agent.is_none(){start_runtime(runtime);}
         runtime.agent.is_some()
     }).unwrap_or(false)
 }
 fn route_build_choice(delegate:&AppDelegate,root:&Path,desk_session:&str,id:&str,job_id:&str,choices:&[protocol::desk::ChoiceAnswer])->String{
-    let Some((run,answers))=linked_build_choice(root,desk_session,job_id,choices)else{return "No choice applied: this exact linked decision or its selected options are unavailable.".into();};
-    let selected=answers.iter().map(|(_,answer)|answer.as_str()).collect::<Vec<_>>().join(", ");
+    let Some((run,plan))=owned_discovery(root,desk_session,job_id)else{return "No choice applied: original discovery is stale or unavailable.".into();};
+    let Some(answers)=plan.choices().and_then(|forks|resolve_choices(forks,choices))else{return "No choice applied: exact question and option IDs required.".into();};
+    let Some(mode)=run.discovery_mode else{return "No typed choice available; run Build again.".into();};
+    if !restore_discovery_runtime(delegate,&run){return "No choice applied: workspace is busy or worker unavailable.".into();}
     let target=PathBuf::from(&run.workspace);
-    if !protocol::desk::known_workspaces().contains(&target){return "No choice applied: workspace is no longer registered.".into();}
-    if !restore_discovery_runtime(delegate,&run){return "No choice applied: discovery basis changed or worker is unavailable. Start a fresh Build.".into();}
-    let bootstrap=run.discovery_basis.as_ref().is_some_and(|b|protocol::direction::needs_bootstrap(b.direction.authoritative.as_deref().or(b.direction.legacy.as_deref()).unwrap_or("")));
-    let choice=if bootstrap{build::bootstrap_followup(&answers)}
-        else{format!("{}\nContinue the selected Build decision read-only; preserve existing Direction and propose the next concrete task if supported.",decision::format_decision_reply(&answers))};
-    let proposal=Proposal::Dispatch{workspace:run.workspace.clone(),action:DispatchAction::Build,prompt:Some(format!("Answered linked discovery {job_id}: {selected}")),expected_direction:None,expected_revision:None};
+    let choice=if mode==protocol::planning::Mode::Roadmap{build::roadmap_followup(&answers)}else{format!("{}\nContinue this decision read-only; use typed planning results.",decision::format_decision_reply(&answers))};
+    let proposal=Proposal::Dispatch{workspace:run.workspace.clone(),action:run.action,prompt:Some(choice.clone()),expected_direction:None,expected_revision:None};
     let record=|outcome:String|protocol::action_history::Decision{proposal_id:id.into(),workspace:run.workspace.clone(),session:desk_session.into(),proposal:proposal.clone(),outcome,at:protocol::evidence::now(),notify:true,continuation_of:Some(job_id.into()),editable_paths:vec![]};
     let queued=desk_runtime(delegate,&target,|runtime|{
-        if busy(runtime)||runtime.active_session.as_deref()!=Some(run.session.as_str()) || bootstrap && runtime.bootstrap.as_ref().is_none_or(|b|b.answered || protocol::direction::snapshot(&target).ok().as_ref()!=Some(&b.expected)){return false;}
-        let valid=active_decision(runtime).is_some_and(|(_,forks)|resolve_choices(&forks,choices).as_ref()==Some(&answers));
-        if !valid || protocol::action_history::record_decision(root,&record("Linked Build continuation requested; dispatch not yet confirmed.".into())).is_err(){return false;}
-        let sent=runtime.agent.as_ref().is_some_and(|h|h.start_desk_discovery(id,DispatchAction::Build,&choice));
-        if sent{if let Some(b)=runtime.bootstrap.as_mut(){b.answered=true;}runtime.dismissed_decision_row=Some(runtime.transcript.rows().len());runtime.dispatch_pending=true;}
+        if busy(runtime)||!run.discovery_basis.as_ref().is_some_and(|b|b.current(&target)){return false;}
+        if protocol::action_history::record_decision(root,&record("Linked planning continuation requested; dispatch not yet confirmed.".into())).is_err(){return false;}
+        let sent=runtime.agent.as_ref().is_some_and(|h|h.start_linked_planning(id,run.action,&choice,mode));
+        if sent{runtime.dismissed_decision_row=Some(runtime.transcript.rows().len());runtime.dispatch_pending=true;}
         sent
     }).unwrap_or(false);
-    if !queued{return "No choice applied: the prior discovery is no longer current. Start a fresh Build before accepting a roadmap.".into();}
-    let outcome=format!("Dispatched Build to {}: {}.",target.file_name().unwrap_or_default().to_string_lossy(),if bootstrap{"drafting the roadmap with your selected choices"}else{"continuing the selected decision read-only"});
+    if !queued{return "No choice applied: the prior discovery is no longer current.".into();}
+    let outcome=format!("Dispatched {} to {}: continuing the selected choices.",run.action.label(),target.file_name().unwrap_or_default().to_string_lossy());
     let _=protocol::action_history::record_decision(root,&record(outcome.clone()));
     outcome
 }
-
-/// Accept the particular worker's bootstrap, without granting executable shell
-/// authority from its proposed Verify section. Existing trusted Verify is
-/// retained only if identical; new or replaced commands remain explicit.
-fn roadmap_without_new_command(description:&str,old:&str)->Option<(String,bool)>{
-    if !protocol::direction::validate_bootstrap(description){return None;}
-    let prior=protocol::task_scope::verify_command(old);
-    let proposed=protocol::task_scope::verify_command(description)?;
-    if prior.as_deref()==Some(proposed.as_str()){return Some((description.into(),false));}
-    // Preserve visible product goal and roadmap; remove every line of the
-    // worker's proposed Verify, never introduce an executable new command.
-    let mut content=String::new();
-    let mut inside=false;
-    for line in description.split_inclusive('\n'){
-        if line.trim()=="## Verify Command"{inside=true;continue;}
-        if inside&&line.trim_start().starts_with("## "){inside=false;}
-        if !inside{content.push_str(line);}
-    }
-    if let Some(prior)=prior{
-        content.push_str(&format!("\n## Verify Command\n```sh\n{prior}\n```\n"));
-    }
-    if protocol::task_scope::verify_command(&content)!=protocol::task_scope::verify_command(old) || protocol::milestones::parse(&content)!=protocol::milestones::parse(description){return None;}
-    Some((content,true))
-}
-fn exact_linked_proposal(run:&protocol::action_history::Run,roadmap:bool)->Option<(String,String)>{
-    let target=Path::new(&run.workspace);
-    if session::latest_session(target).as_deref()!=Some(run.session.as_str()){return None;}
-    let events=session::session_events(target,&run.session)?;
-    if events.iter().rev().find_map(|e|if let Event::TurnStarted{turn_id,..}=e{Some(*turn_id)}else{None})!=Some(run.turn){return None;}
-    let mut proposals=events.into_iter().filter_map(|e|if let Event::Proposal{turn_id,title,description}=e{(turn_id==run.turn).then_some((title,description))}else{None});
-    let (title,description)=proposals.next()?;
-    if proposals.next().is_some()||((title==build::BOOTSTRAP_TITLE)!=roadmap){return None;}
-    Some((title,description))
+/// One save transition used by workspace and Desk; no whole document rewrite.
+pub(super) fn save_roadmap(target:&Path,basis:&protocol::action_history::DiscoveryBasis,section:&str)->Result<String,String>{
+    if !basis.current(target){return Err("Direction or workspace changed since discovery; run Build again.".into());}
+    let old=basis.direction.authoritative.as_deref().or(basis.direction.legacy.as_deref()).unwrap_or("");
+    let content=protocol::milestones::initialize(old,section).ok_or("Invalid or existing canonical roadmap; no change saved.")?;
+    protocol::direction::write_snapshot(target,&basis.direction,&content).map_err(|e|e.to_string())?;
+    Ok(content)
 }
 fn accept_roadmap(delegate:&AppDelegate,root:&Path,desk_session:&str,id:&str,job_id:&str)->String{
-    let owned=protocol::action_history::decisions(root).into_iter().any(|d|d.proposal_id==job_id&&d.session==desk_session&&d.notify);
-    if protocol::action_history::decisions(root).iter().any(|d|d.continuation_of.as_deref()==Some(job_id)){return "No roadmap saved: linked continuation already has a receipt.".into();}
-    if !owned{return "No roadmap saved: this conversation does not own that discovery.".into();}
-    let Some(run)=protocol::action_history::runs(root).into_iter().rev().find(|r|r.proposal_id==job_id&&r.action==DispatchAction::Build&&r.phase=="finished")else{return "No roadmap saved: linked Build unavailable.".into();};
+    let Some((run,plan))=owned_discovery(root,desk_session,job_id)else{return "No roadmap saved: original discovery is stale, resolved or unavailable.".into();};
+    let Some(section)=plan.section()else{return "No roadmap saved: linked outcome is not a validated roadmap.".into();};
     let target=PathBuf::from(&run.workspace);
-    if !protocol::desk::known_workspaces().contains(&target)||protocol::recovery::has_unresolved(&target){return "No roadmap saved: workspace unavailable or needs recovery.".into();}
-    let Some((title,description))=exact_linked_proposal(&run,true)else{return "No roadmap saved: exact worker proposal unavailable.".into();};
-    if !restore_discovery_runtime(delegate,&run){return "No roadmap saved: discovery basis changed or worker unavailable.".into();}
-    desk_runtime(delegate,&target,|runtime|{
-        if busy(runtime)||runtime.active_session.as_deref()!=Some(run.session.as_str()){return "No roadmap saved: workspace changed or is busy.".into();}
-        let Some(bootstrap)=runtime.bootstrap.as_ref().filter(|b|b.answered&&protocol::direction::needs_bootstrap(b.expected.authoritative.as_deref().or(b.expected.legacy.as_deref()).unwrap_or("")))else{return "No roadmap saved: the original discovery is no longer current.".into();};
-        if protocol::direction::snapshot(&target).ok().as_ref()!=Some(&bootstrap.expected){return "No roadmap saved: Direction changed since discovery.".into();}
-        if !runtime.transcript.rows().iter().any(|r|matches!(r,transcript::Row::Proposal{turn_id,title:t,description:d,decision:None}if *turn_id==run.turn&&t==&title&&d==&description)){return "No roadmap saved: proposal already resolved.".into();}
-        let old=bootstrap.expected.authoritative.as_deref().or(bootstrap.expected.legacy.as_deref()).unwrap_or("");
-        let Some((content,new_command))=roadmap_without_new_command(&description,old)else{return "No roadmap saved: roadmap is invalid.".into();};
-        let proposal=Proposal::Direction{workspace:run.workspace.clone(),content:content.clone(),summary:"Accept exact linked bootstrap roadmap".into(),expected:bootstrap.expected.authoritative.clone(),expected_legacy:bootstrap.expected.legacy.clone()};
-        let record=|outcome:String|protocol::action_history::Decision{proposal_id:id.into(),workspace:run.workspace.clone(),session:desk_session.into(),proposal:proposal.clone(),outcome,at:protocol::evidence::now(),notify:false,continuation_of:Some(job_id.into()),editable_paths:vec![]};
-        if protocol::action_history::record_decision(root,&record("Linked roadmap requested; save not yet confirmed.".into())).is_err(){return "No roadmap saved: journal unavailable.".into();}
-        let outcome=match protocol::direction::write_snapshot(&target,&bootstrap.expected,&content){
-            Ok(())=>{runtime.bootstrap=None;runtime.transcript.decide_proposal(run.turn,&title,&description,true);runtime.direction=content;if let Some(agent)=runtime.agent.as_ref(){agent.list_changes();}
-                if new_command{"Roadmap saved. The proposed new Verify command was not authorized; choose the exact command in the workspace before beginning scoped implementation.".into()}else{"Roadmap saved with the existing trusted Verify command.".into()}},
-            Err(e)=>format!("No roadmap saved: {e}")
-        };
-        let _=protocol::action_history::record_decision(root,&record(outcome.clone()));
-        outcome
-    }).unwrap_or_else(||"No roadmap saved: original discovery is not active; run a fresh Build.".into())
+    let Some(basis)=run.discovery_basis.as_ref()else{return "No roadmap saved: discovery basis unavailable.".into();};
+    if target_busy(delegate,&target){return "No roadmap saved: workspace is busy.".into();}
+    let _lease=if !desk_runtime(delegate,&target,|r|r.agent.is_some()).unwrap_or(false){match protocol::lease::acquire(&target){Ok(v)=>Some(v),Err(_)=>return "No roadmap saved: workspace is owned by another app.".into()}}else{None};
+    let old=basis.direction.authoritative.as_deref().or(basis.direction.legacy.as_deref()).unwrap_or("");
+    let Some(content)=protocol::milestones::initialize(old,&section)else{return "No roadmap saved: invalid or existing canonical roadmap.".into();};
+    let proposal=Proposal::Direction{workspace:run.workspace.clone(),content:content.clone(),summary:"Save exact linked roadmap, preserving existing Direction".into(),expected:basis.direction.authoritative.clone(),expected_legacy:basis.direction.legacy.clone()};
+    let record=|outcome:String|protocol::action_history::Decision{proposal_id:id.into(),workspace:run.workspace.clone(),session:desk_session.into(),proposal:proposal.clone(),outcome,at:protocol::evidence::now(),notify:false,continuation_of:Some(job_id.into()),editable_paths:vec![]};
+    if protocol::action_history::record_decision(root,&record("Linked roadmap requested; save not yet confirmed.".into())).is_err(){return "No roadmap saved: journal unavailable.".into();}
+    let outcome=match save_roadmap(&target,basis,&section){
+        Ok(content)=>{desk_runtime(delegate,&target,|r|{
+            r.direction=content;
+            if let LinkedPlan::Typed(result)=&plan{if let Some((title,description))=result.proposal_text(){r.transcript.decide_proposal(run.turn,&title,&description,true);}}
+            if let Some(handle)=&r.agent{handle.list_changes();}
+        });if protocol::task_scope::verify_command(old).is_some(){"Roadmap saved with the existing trusted Verify command. Auto is available.".into()}else{"Roadmap saved. Choose a trusted Verify Command before scoped implementation.".into()}},
+        Err(error)=>format!("No roadmap saved: {error}")
+    };
+    let _=protocol::action_history::record_decision(root,&record(outcome.clone()));outcome
 }
-
-fn accept_linked_task(delegate:&AppDelegate,root:&Path,desk_session:&str,id:&str,job_id:&str)->String{
-    let owned=protocol::action_history::decisions(root).into_iter().any(|d|d.proposal_id==job_id&&d.session==desk_session&&d.notify);
-    if !owned||protocol::action_history::decisions(root).iter().any(|d|d.continuation_of.as_deref()==Some(job_id)){return "No task started: linked proposal unavailable or already resolved.".into();}
-    let Some(run)=protocol::action_history::runs(root).into_iter().rev().find(|r|r.proposal_id==job_id&&matches!(r.action,DispatchAction::Build|DispatchAction::Maintain)&&r.phase=="finished")else{return "No task started: exact discovery unavailable.".into();};
+pub(super) fn verified_transition(target:&Path,basis:&protocol::action_history::DiscoveryBasis)->bool{
+    let command=basis.direction.authoritative.as_deref().and_then(protocol::task_scope::verify_command);
+    let evidence=protocol::evidence::snapshot(target);
+    evidence.coherent&&command.is_some()&&evidence.verification_current==Some(true)&&evidence.verification.as_ref().and_then(|v|v.command.as_ref())==command.as_ref()
+}
+pub(super) fn save_advance(target:&Path,basis:&protocol::action_history::DiscoveryBasis)->Result<String,String>{
+    if !basis.current(target){return Err("Direction or workspace changed since discovery.".into());}
+    if !verified_transition(target,basis){return Err("No passing saved verification for this exact workspace revision. Run the check before advancing.".into());}
+    let old=basis.direction.authoritative.as_deref().ok_or("No canonical Direction")?;
+    let content=protocol::milestones::advance(old).ok_or("No valid CURRENT transition")?;
+    protocol::direction::write_snapshot(target,&basis.direction,&content).map_err(|e|e.to_string())?;Ok(content)
+}
+fn accept_advance(delegate:&AppDelegate,root:&Path,desk_session:&str,id:&str,job_id:&str)->String{
+    let Some((run,plan))=owned_discovery(root,desk_session,job_id)else{return "No milestone advanced: discovery is stale, resolved or unavailable.".into();};
+    if !matches!(plan,LinkedPlan::Typed(protocol::planning::Result::Advance{..})){return "No milestone advanced: linked result is not a transition.".into();}
     let target=PathBuf::from(&run.workspace);
-    if !protocol::desk::known_workspaces().contains(&target)||protocol::recovery::has_unresolved(&target)||target_busy(delegate,&target){return "No task started: workspace unavailable, busy or needs recovery.".into();}
-    let Some(basis)=run.discovery_basis.as_ref().filter(|b|b.current(&target))else{return "No task started: original discovery is stale. Run Build again.".into();};
-    let Some((title,description))=exact_linked_proposal(&run,false)else{return "No task started: exact worker proposal unavailable.".into();};
+    let Some(basis)=run.discovery_basis.as_ref()else{return "No milestone advanced: basis unavailable.".into();};
+    if target_busy(delegate,&target){return "No milestone advanced: workspace is busy.".into();}
+    let _lease=if !desk_runtime(delegate,&target,|r|r.agent.is_some()).unwrap_or(false){match protocol::lease::acquire(&target){Ok(v)=>Some(v),Err(_)=>return "No milestone advanced: workspace is owned by another app.".into()}}else{None};
+    let Some(content)=basis.direction.authoritative.as_deref().and_then(protocol::milestones::advance)else{return "No milestone advanced: no valid transition.".into();};
+    let proposal=Proposal::Direction{workspace:run.workspace.clone(),content,summary:"Accept exact linked milestone transition".into(),expected:basis.direction.authoritative.clone(),expected_legacy:basis.direction.legacy.clone()};
+    let record=|outcome:String|protocol::action_history::Decision{proposal_id:id.into(),workspace:run.workspace.clone(),session:desk_session.into(),proposal:proposal.clone(),outcome,at:protocol::evidence::now(),notify:false,continuation_of:Some(job_id.into()),editable_paths:vec![]};
+    if protocol::action_history::record_decision(root,&record("Linked milestone transition requested; save not confirmed.".into())).is_err(){return "No milestone advanced: journal unavailable.".into();}
+    let outcome=match save_advance(&target,basis){Ok(content)=>{desk_runtime(delegate,&target,|r|{r.direction=content;if let Some(handle)=&r.agent{handle.list_changes();}});"Milestone advanced; previous Direction and Verify preserved.".into()},Err(error)=>format!("No milestone advanced: {error}")};
+    let _=protocol::action_history::record_decision(root,&record(outcome.clone()));outcome
+}
+fn accept_linked_task(delegate:&AppDelegate,root:&Path,desk_session:&str,id:&str,job_id:&str)->String{
+    let Some((run,plan))=owned_discovery(root,desk_session,job_id)else{return "No task started: linked discovery is stale, resolved or unavailable.".into();};
+    let Some((title,description))=plan.work()else{return "No task started: linked outcome is not work.".into();};
+    let target=PathBuf::from(&run.workspace);
+    if target_busy(delegate,&target){return "No task started: workspace is busy.".into();}
+    let Some(basis)=run.discovery_basis.as_ref()else{return "No task started: discovery basis unavailable.".into();};
     let proposal=Proposal::Dispatch{workspace:run.workspace.clone(),action:DispatchAction::Task,prompt:Some(format!("{title}: {description}")),expected_direction:basis.direction.authoritative.clone(),expected_revision:Some(basis.revision.clone())};
     if !foreground_proposal_allowed(&proposal){return "No task started: a trusted saved Verify Command is required.".into();}
     let record=|outcome:String|protocol::action_history::Decision{proposal_id:id.into(),workspace:run.workspace.clone(),session:desk_session.into(),proposal:proposal.clone(),outcome,at:protocol::evidence::now(),notify:true,continuation_of:Some(job_id.into()),editable_paths:vec![]};
     if protocol::action_history::record_decision(root,&record("Accepted exact linked task; dispatch not yet confirmed.".into())).is_err(){return "No task started: journal unavailable.".into();}
     let outcome=execute(delegate,proposal.clone(),&target,id,Authority::Foreground(vec![]));
-    let _=protocol::action_history::record_decision(root,&record(outcome.clone()));
-    outcome
+    let _=protocol::action_history::record_decision(root,&record(outcome.clone()));outcome
 }
 
 fn stop_workspace(delegate:&AppDelegate,root:&Path,target:&Path)->String{
@@ -677,7 +682,7 @@ pub(super) fn finish_auto_outcome(state:&mut WorkspaceRuntime,turn:Option<u64>){
     let mut runs=protocol::action_history::runs(&root);
     let Some(run)=runs.iter_mut().rev().find(|r|r.proposal_id==id && Path::new(&r.workspace)==workspace && turn.is_none_or(|t|r.turn==t))else{return;};
     if run.workflow_end.is_some(){return;}
-    run.workflow_end=Some(state.status.clone().unwrap_or_else(||if run.phase=="cancelled"{"Auto cancelled.".into()}else{"Auto paused; inspect the linked result.".into()}));
+    run.workflow_end=Some(state.status.clone().unwrap_or_else(||if run.phase==protocol::action_history::RunPhase::Cancelled{"Auto cancelled.".into()}else{"Auto paused; inspect the linked result.".into()}));
     if protocol::action_history::record_run(&root,run).is_ok(){state.auto.desk_id=None;state.outcome_ready=true;}
 }
 
@@ -689,31 +694,31 @@ fn job_message(run:&protocol::action_history::Run,events:&[Event],auto_verified:
     let project=Path::new(&run.workspace).file_name().unwrap_or_default().to_string_lossy();
     let title=run.action.label();
     let mut findings=String::new();
-    let mut proposed=None;
+    let plan=linked_plan(run,events);
     let mut commit_error=None;
     let mut failure=None;
     for e in events{
         match e{
             Event::AssistantDelta{turn_id,text} if *turn_id==run.turn=>findings.push_str(text),
-            Event::Proposal{turn_id,title,description} if *turn_id==run.turn=>proposed=Some((title,description)),
             Event::CommitResult{error:Some(error),..}=>commit_error=Some(error),
             Event::TurnFailed{turn_id,error} if *turn_id==run.turn=>failure=Some(error),
             _=>{}
         }
     }
-    let verified=run.check.as_ref().is_some_and(|c|c.passed==Some(true)&&c.committed_revision.is_some()) && run.commit.is_some();
-    let detail=if run.phase=="cancelled" {"Cancelled; existing edits are preserved for review.".into()}
-    else if run.phase=="failed" {format!("Failed: {}",failure.map_or("inspect worker result".into(),|e|short_text(e,300)))}
-    else if run.phase!="finished" {"Interrupted or not confirmed; no completed result is recorded.".into()}
+    let verified=run.verified_commit();
+    let detail=if run.phase==protocol::action_history::RunPhase::Cancelled {"Cancelled; existing edits are preserved for review.".into()}
+    else if run.phase==protocol::action_history::RunPhase::Failed {format!("Failed: {}",failure.map_or("inspect worker result".into(),|e|short_text(e,300)))}
+    else if run.phase!=protocol::action_history::RunPhase::Finished {"Interrupted or not confirmed; no completed result is recorded.".into()}
     else if verified {format!("Verification passed and changes were committed ({}).",run.commit.as_deref().unwrap_or_default())}
     else if let Some(error)=commit_error {format!("{}Commit blocked: {}. Inspect the preserved changes.",if run.check.as_ref().is_some_and(|c|c.passed==Some(true)){"Verification passed. "}else{""},short_text(error,260))}
-    else if let Some((title,desc))=proposed {format!("Discovery found a next step: {title}. {} It is waiting for a decision; no implementation was performed.",short_text(desc,360))}
-    else if !decision::parse_decisions(&findings).is_empty() {
-        let forks=decision::parse_decisions(&findings);
+    else if let Some(section)=plan.as_ref().and_then(LinkedPlan::section){format!("Roadmap ready for review. {} No implementation was performed.",short_text(&section,360))}
+    else if let Some((title,desc))=plan.as_ref().and_then(LinkedPlan::work){format!("Discovery found a next step: {title}. {} It is waiting for a decision; no implementation was performed.",short_text(&desc,360))}
+    else if let Some(forks)=plan.as_ref().and_then(LinkedPlan::choices){
         let questions=forks.iter().map(|f|format!("{} Options: {}.",f.question,f.options.iter().map(|o|format!("{} — {}",o.label,short_text(&o.detail,160))).collect::<Vec<_>>().join(" / "))).collect::<Vec<_>>().join(" ");
-        let hint=" You can answer naturally with your choices.";
-        format!("Discovery is waiting for a product decision: {questions}{hint} No implementation was performed.")
+        format!("Discovery is waiting for a product decision: {questions} You can answer naturally with your choices. No implementation was performed.")
     }
+    else if let Some(LinkedPlan::Typed(protocol::planning::Result::Advance{evidence}))=&plan{format!("Milestone ready for transition review: {}.",short_text(evidence,300))}
+    else if let Some(LinkedPlan::Typed(protocol::planning::Result::NoWork{summary}))=&plan{format!("No work proposed: {}.",short_text(summary,300))}
     else if matches!(run.action,DispatchAction::Build|DispatchAction::Maintain){format!("Discovery finished without implementation. {}",short_text(&findings,400))}
     else if run.check.as_ref().is_some_and(|c|c.passed==Some(false)){"Verification failed; no verified commit is recorded.".into()}
     else if run.check.as_ref().is_some_and(|c|c.passed==Some(true)){"Verification passed, but no verified commit is recorded. Review the changes.".into()}
@@ -756,8 +761,8 @@ fn deliver_job_outcomes(delegate:&AppDelegate,root:&Path)->bool{
             }
             continue;
         };
-        if live && (run.action==DispatchAction::Auto||!matches!(run.phase.as_str(),"finished"|"failed"|"cancelled")){continue;}
-        if !matches!(run.phase.as_str(),"finished"|"failed"|"cancelled") && !live && workspace.is_dir() && protocol::lease::acquire(workspace).is_err(){
+        if live && (run.action==DispatchAction::Auto||!run.phase.terminal()){continue;}
+        if !run.phase.terminal() && !live && workspace.is_dir() && protocol::lease::acquire(workspace).is_err(){
             ivars.desk_control.borrow_mut().outcome_retry=Some(std::time::Instant::now()+std::time::Duration::from_secs(2));
             continue;
         }
@@ -774,21 +779,18 @@ fn deliver_job_outcomes(delegate:&AppDelegate,root:&Path)->bool{
         }
         let mut verified=std::collections::BTreeSet::new();
         for r in &linked{
-            if r.check.as_ref().is_some_and(|c|c.passed==Some(true)&&c.committed_revision.is_some())&&r.commit.is_some(){verified.insert((r.session.clone(),r.turn));}
+            if r.verified_commit(){verified.insert((r.session.clone(),r.turn));}
         }
         let message=job_message(run,&matching,verified.len());
-        let proposed=matching.iter().any(|e|matches!(e,Event::Proposal{turn_id,..}if *turn_id==run.turn));
+        let plan=if run.phase==protocol::action_history::RunPhase::Finished{linked_plan(run,&matching)}else{None};
+        let proposed=plan.as_ref().is_some_and(|p|p.section().is_some()||p.work().is_some());
         let blocked=matching.iter().any(|e|matches!(e,Event::CommitResult{error:Some(_),..}));
-        let findings=matching.iter().filter_map(|e|if let Event::AssistantDelta{text,..}=e{Some(text.as_str())}else{None}).collect::<String>();
-        let forks=decision::parse_decisions(&findings);
-        let choice=!forks.is_empty();
+        let forks=plan.as_ref().and_then(LinkedPlan::choices);
+        let choice=forks.is_some();
         let stage=if run.action==DispatchAction::Auto{format!("workflow stopped after {} verified step(s); last worker turn {}",verified.len(),run.phase)}
-            else if matches!(run.action,DispatchAction::Build|DispatchAction::Maintain){format!("discovery {}",run.phase)}
-            else{run.phase.clone()};
-        let choices=if run.action==DispatchAction::Build&&choice{format!(" Pending choice job {id}: {}",forks.iter().enumerate().map(|(i,f)|format!("Question {}: {}. Options: {}.",i+1,short_text(&f.question,160),f.options.iter().enumerate().map(|(j,o)|format!("{}: {} — {}",j+1,short_text(&o.label,100),short_text(&o.detail,140))).collect::<Vec<_>>().join("; "))).collect::<Vec<_>>().join(" "))}else{String::new()};
-        let roadmap=matching.iter().find_map(|e|if let Event::Proposal{title,description,..}=e{
-            Some(if title==build::BOOTSTRAP_TITLE{format!(" Exact pending roadmap job {id}.")}else{format!(" Exact pending task job {id}: {} — {}.",short_text(title,100),short_text(description,260))})
-        }else{None}).unwrap_or_default();
+            else if matches!(run.action,DispatchAction::Build|DispatchAction::Maintain){format!("discovery {}",run.phase)}else{run.phase.to_string()};
+        let choices=forks.map_or(String::new(),|forks|format!(" Pending choice job {id}: {}",forks.iter().enumerate().map(|(i,f)|format!("Question {}: {}. Options: {}.",i+1,short_text(&f.question,160),f.options.iter().enumerate().map(|(j,o)|format!("{}: {} — {}",j+1,short_text(&o.label,100),short_text(&o.detail,140))).collect::<Vec<_>>().join("; "))).collect::<Vec<_>>().join(" ")));
+        let roadmap=plan.as_ref().map_or(String::new(),|p|if p.section().is_some(){format!(" Exact pending roadmap job {id}.")}else if let Some((title,description))=p.work(){format!(" Exact pending task job {id}: {} — {}.",short_text(&title,100),short_text(&description,260))}else if matches!(p,LinkedPlan::Typed(protocol::planning::Result::Advance{..})){format!(" Exact pending milestone transition job {id}.")}else{String::new()});
         let model_receipt=format!("{}: {} {}. Last turn check {:?}; verified commit {:?}. {}{choices}{roadmap}",
             workspace.file_name().unwrap_or_default().to_string_lossy(),run.action.label(),stage,
             run.check.as_ref().and_then(|c|c.passed),run.check.as_ref().and_then(|c|c.committed_revision.as_ref()).map(|v|v.head.as_str()),
@@ -817,7 +819,7 @@ fn foreground_proposal_allowed(proposal:&Proposal)->bool{
         Proposal::Dispatch{action,expected_direction:Some(direction),expected_revision:Some(_),prompt,..}=>{
             protocol::task_scope::verify_command(direction).is_some() && match action{
                 DispatchAction::Task=>prompt.as_ref().is_some_and(|p|!p.trim().is_empty()),
-                DispatchAction::Auto=>prompt.is_none()&&protocol::milestones::parse(direction).active().is_some(),
+                DispatchAction::Auto=>prompt.is_none()&&protocol::milestones::state(direction).active().is_some(),
                 _=>false
             }
         },
@@ -854,6 +856,7 @@ pub(super) fn apply_foreground_action(delegate:&AppDelegate)->bool{
     let id=request.id;
     let result=if !valid||self_update::blocked(delegate){"No action started: foreground request no longer active or update in progress.".into()}
     else{match request.effect{
+        ForegroundEffect::Advance{job_id}=>accept_advance(delegate,&root,&session,&id,&job_id),
         ForegroundEffect::Task{job_id}=>accept_linked_task(delegate,&root,&session,&id,&job_id),
         ForegroundEffect::Roadmap{job_id}=>accept_roadmap(delegate,&root,&session,&id,&job_id),
         ForegroundEffect::Answer{job_id,answers}=>route_build_choice(delegate,&root,&session,&id,&job_id,&answers),
@@ -1012,19 +1015,22 @@ pub(super) fn tick(delegate: &AppDelegate, focused: bool) -> bool {
 #[test]
 fn terminal_linked_receipt_cannot_be_reopened_by_a_stale_stop() {
     let target=Path::new("/fixture/AlphaKit");
-    let mut run=protocol::action_history::Run{proposal_id:"dispatch".into(),workspace:target.display().to_string(),session:"worker".into(),turn:1,action:DispatchAction::Task,phase:"started".into(),at:1,check:None,commit:None,workflow_end:None,discovery_basis:None};
+    let mut run=protocol::action_history::Run{proposal_id:"dispatch".into(),workspace:target.display().to_string(),session:"worker".into(),turn:1,action:DispatchAction::Task,phase:protocol::action_history::RunPhase::Started,at:1,check:None,commit:None,workflow_end:None,discovery_basis:None,discovery_mode:None};
     assert!(stoppable_linked_run(vec![run.clone()],target,"worker",1).is_some());
-    let started=run.clone();run.phase="finished".into();run.at=2;
+    let started=run.clone();run.phase=protocol::action_history::RunPhase::Finished;run.at=2;
     assert!(stoppable_linked_run(vec![started,run],target,"worker",1).is_none());
 }
 
 #[test]
 fn actual_outcome_separates_discovery_verified_commit_and_blocked_commit(){
-    let mut run=protocol::action_history::Run{proposal_id:"p".into(),workspace:"/fixture/Journal".into(),session:"worker".into(),turn:1,action:DispatchAction::Build,phase:"finished".into(),at:1,check:None,commit:None,workflow_end:None,discovery_basis:None};
+    let mut run=protocol::action_history::Run{proposal_id:"p".into(),workspace:"/fixture/Journal".into(),session:"worker".into(),turn:1,action:DispatchAction::Build,phase:protocol::action_history::RunPhase::Finished,at:1,check:None,commit:None,workflow_end:None,discovery_basis:None,discovery_mode:None};
     let proposal=Event::Proposal{turn_id:1,title:"Choose desktop form".into(),description:"Decide a GUI or CLI.".into()};
     let text=job_message(&run,&[proposal],0);
     assert!(text.contains("waiting for a decision")&&text.contains("no implementation"));
-    let forks=decision::parse_decisions("Decision: Stack?\n- Option A — GUI\n- Option B — CLI\nRule: Choose.\nDecision: Storage?\n- Option A — Files\n- Option B — SQLite\nRule: Choose.");
+    let forks=vec![
+        protocol::planning::Choice{question:"Stack?".into(),evidence:None,options:vec![protocol::planning::OptionItem{label:"Option A".into(),detail:"GUI".into(),recommended:true},protocol::planning::OptionItem{label:"Option B".into(),detail:"CLI".into(),recommended:false}],rule:None},
+        protocol::planning::Choice{question:"Storage?".into(),evidence:None,options:vec![protocol::planning::OptionItem{label:"Option A".into(),detail:"Files".into(),recommended:true},protocol::planning::OptionItem{label:"Option B".into(),detail:"SQLite".into(),recommended:false}],rule:None},
+    ];
     let choices=[protocol::desk::ChoiceAnswer{question:2,option:2},protocol::desk::ChoiceAnswer{question:1,option:1}];
     assert_eq!(resolve_choices(&forks,&choices),Some(vec![("Stack?".into(),"Option A".into()),("Storage?".into(),"Option B".into())]));
     assert!(resolve_choices(&forks,&choices[..1]).is_none());
@@ -1039,7 +1045,7 @@ fn actual_outcome_separates_discovery_verified_commit_and_blocked_commit(){
     let text=job_message(&run,&[Event::CommitResult{hash:None,subject:None,error:Some("unattributed source".into())}],0);
     assert!(text.contains("Verification passed. Commit blocked: unattributed source"));
     assert!(!text.contains("changes were committed"));
-    run.phase="cancelled".into();run.check=None;
+    run.phase=protocol::action_history::RunPhase::Cancelled;run.check=None;
     assert!(job_message(&run,&[],0).contains("Cancelled; existing edits are preserved"));
 
 }
@@ -1059,13 +1065,25 @@ fn pinned_stop_cannot_cancel_replacement_worker(){
 }
 
 #[test]
-fn host_capability_does_not_accept_generic_direction_or_new_verify(){
-    let arbitrary=Proposal::Direction{workspace:"/fixture".into(),content:"## Verify Command\nanything".into(),summary:"replace".into(),expected:None,expected_legacy:None};
-    assert!(!foreground_proposal_allowed(&arbitrary));
-    let verify="## Goal\nJournal\n## Verify Command\n./verify.sh\n## Milestones\n### Milestone 1 (CURRENT): Prototype\nExit criteria: works\n";
-    let (saved,changed)=roadmap_without_new_command(verify,"## Goal\nJournal\n").unwrap();
-    assert!(changed);assert!(protocol::task_scope::verify_command(&saved).is_none());assert!(saved.contains("Milestone 1"));
-    let (saved,changed)=roadmap_without_new_command(verify,"## Verify Command\nold-check\n").unwrap();
-    assert!(changed);assert_eq!(protocol::task_scope::verify_command(&saved).as_deref(),Some("old-check"));
-    assert_eq!(roadmap_without_new_command(verify,verify),Some((verify.into(),false)));
+fn roadmap_save_preserves_prior_verify(){
+    let doc="## Goal\nOriginal\n## Verify Command\nold-check\n";
+    let section="## Milestones\n### Milestone 1 (CURRENT): Prototype\nExit criteria: works\n";
+    let saved=protocol::milestones::initialize(doc,section).unwrap();
+    assert!(saved.starts_with(doc));assert_eq!(protocol::task_scope::verify_command(&saved).as_deref(),Some("old-check"));
+}
+
+#[test]
+fn exact_legacy_proposal_can_be_imported_without_title_magic(){
+    use protocol::action_history::{Run,RunPhase,DiscoveryBasis};
+    let old="# Goal\nLocal-first journal.\n\n## Milestone 1 — Working journal\nKeep all entries locally.\n\n## Verify Command\n`cargo test`\n";
+    let basis=DiscoveryBasis{revision:protocol::revision::Revision{head:"initial".into(),fingerprint:"exact".into(),branch:None,content_fingerprint:None},direction:protocol::direction::Snapshot{authoritative:Some(old.into()),legacy:None}};
+    let mut run=Run{proposal_id:"old-job".into(),workspace:"/fixture/Journal".into(),session:"old-session".into(),turn:4,action:DispatchAction::Build,phase:RunPhase::Finished,at:1,check:None,commit:None,workflow_end:None,discovery_basis:Some(basis),discovery_mode:None};
+    let historical=Event::Proposal{turn_id:4,title:"Milestone roadmap, different name".into(),description:"Some explanatory prose\n\n## Milestones\n### Milestone 1 (CURRENT): Core\nExit criteria: Check passes\n### Milestone 2 (UPCOMING): Polish\nExit criteria: Usable\n".into()};
+    let section=linked_plan(&run,std::slice::from_ref(&historical)).unwrap().section().unwrap();
+    let saved=protocol::milestones::initialize(old,&section).unwrap();
+    assert!(saved.starts_with(old));
+    assert_eq!(protocol::task_scope::verify_command(&saved).as_deref(),Some("cargo test"));
+    assert!(linked_plan(&run,&[historical.clone(),historical.clone()]).is_none());
+    run.discovery_mode=Some(protocol::planning::Mode::Roadmap);
+    assert!(linked_plan(&run,&[historical]).is_none());
 }

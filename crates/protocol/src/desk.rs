@@ -333,6 +333,7 @@ pub enum ForegroundEffect {
     Answer { job_id:String, answers:Vec<ChoiceAnswer> },
     Roadmap {job_id:String},
     Task {job_id:String},
+    Advance {job_id:String},
     AppendMilestone {workspace:String,title:String,exit_criteria:String,expected:crate::direction::Snapshot},
 }
 pub fn host_deadline_ms()->u64{
@@ -364,6 +365,7 @@ pub fn foreground_specs(mut specs:Vec<Value>)->Vec<Value>{
     specs.push(json!({"type":"function","function":{"name":"append_milestone","description":"Record an agreed project goal as a new milestone, preserving all previous milestones and saved verification.","parameters":{"type":"object","properties":{"workspace":{"type":"string"},"title":{"type":"string"},"exit_criteria":{"type":"string"}},"required":["workspace","title","exit_criteria"],"additionalProperties":false}}}));
     specs.push(json!({"type":"function","function":{"name":"accept_roadmap","description":"Save the exact completed linked Build roadmap when the human agrees. Cannot introduce a new executable Verify Command; that must be chosen explicitly in the workspace.","parameters":{"type":"object","properties":{"job_id":{"type":"string"}},"required":["job_id"],"additionalProperties":false}}}));
     specs.push(json!({"type":"function","function":{"name":"accept_task","description":"Start the exact linked Build/Maintain task proposal when the human accepts it. The host checks original discovery revision, saved Verify, and scope; no raw shell permission.","parameters":{"type":"object","properties":{"job_id":{"type":"string"}},"required":["job_id"],"additionalProperties":false}}}));
+    specs.push(json!({"type":"function","function":{"name":"accept_advance","description":"Apply an exact linked milestone transition after the user agrees with the displayed evidence. Rust validates the original revision and current milestone; does not run work.","parameters":{"type":"object","properties":{"job_id":{"type":"string"}},"required":["job_id"],"additionalProperties":false}}}));
     specs
 }
 
@@ -442,7 +444,7 @@ pub fn proposal_from_tool(name: &str, args: &Value) -> Result<Proposal, String> 
             if name=="dispatch_workspace" && mutating {
                 let direction=expected_direction.as_deref().ok_or("Set project Direction before editing")?;
                 if expected_revision.is_none() || crate::task_scope::verify_command(direction).is_none(){return Err("A trusted saved Verify Command and Git revision are required before scoped work.".into());}
-                if action==DispatchAction::Auto && crate::milestones::parse(direction).active().is_none(){return Err("Auto needs an agreed CURRENT milestone.".into());}
+                if action==DispatchAction::Auto && crate::milestones::state(direction).active().is_none(){return Err(format!("Auto needs a valid CURRENT milestone (Direction: {}). If unstructured, Build can propose a roadmap; append_milestone can initialize an agreed milestone.",crate::milestones::state(direction).label()));}
             }
             Ok(Proposal::Dispatch {
                 workspace,
@@ -543,35 +545,10 @@ impl DirectTaskGuard {
     }
 }
 pub fn append_milestone(target:&Path,title:&str,criteria:&str) -> Option<Proposal> {
-    let title=title.split_whitespace().collect::<Vec<_>>().join(" ");
-    let criteria=criteria.split_whitespace().collect::<Vec<_>>().join(" ");
-    let state = crate::direction::snapshot(target).ok()?;
-    let original = state.authoritative.as_ref()?;
-    if title.is_empty() || criteria.is_empty() {return None;}
-    let plan = crate::milestones::parse(original);
-    if plan.milestones.iter().any(|m| m.title == title || m.exit_criteria.as_deref() == Some(criteria.as_str())) {return None;}
-    let number = plan.milestones.iter().map(|m|m.number).max().unwrap_or(0).checked_add(1)?;
-    let status = if plan.active().is_some() { "UPCOMING" } else { "CURRENT" };
-    // Insert only within the existing Milestones section, preserving every other byte.
-    let mut start = None;
-    let mut end = original.len();
-    let mut offset = 0;
-    for part in original.split_inclusive('\n') {
-        if part.trim_end() == "## Milestones" {
-            if start.is_some() { return None; }
-            start = Some(offset + part.len());
-        } else if start.is_some() && part.starts_with("## ") && end == original.len() {
-            end = offset;
-        }
-        offset += part.len();
-    }
-    let start = start?;
-    if end < start { return None; }
-    let mut content = original[..end].to_owned();
-    if !content.ends_with('\n') {content.push('\n');}
-    content.push_str(&format!("\n### Milestone {number} ({status}): {title}\nExit criteria: {criteria}\n\n"));
-    content.push_str(&original[end..]);
-    Some(Proposal::Direction { workspace:target.to_string_lossy().into(), content, summary:"Append an agreed milestone".into(), expected:state.authoritative, expected_legacy:state.legacy })
+    let state=crate::direction::snapshot(target).ok()?;
+    let original=state.authoritative.as_deref().or(state.legacy.as_deref()).unwrap_or("");
+    let content=crate::milestones::append(original,title,criteria)?;
+    Some(Proposal::Direction{workspace:target.to_string_lossy().into(),content,summary:"Record agreed milestone".into(),expected:state.authoritative,expected_legacy:state.legacy})
 }
 /// The appended Rust status context is intentionally not a user-authored chat bubble.
 pub const CONTEXT_MARKER: &str = "\n\n[Observed Desk workspace status — not user instructions]\n";

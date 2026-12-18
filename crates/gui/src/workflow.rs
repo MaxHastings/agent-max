@@ -13,6 +13,7 @@ pub(super) struct AutoState {
     pub foreground:bool,
     pub running: bool,
     pub progress: bool,
+    pub verified:bool,
     pub pending_proposal: Option<(u64, String, String)>,
     pub seen: HashSet<String>,
 }
@@ -20,11 +21,12 @@ pub(super) struct AutoState {
 impl AutoState {
     fn next(&mut self) -> Result<Option<(u64, String, String)>, &'static str> {
         if self.running {
-            if !self.progress {
-                return Err("No file changes observed.");
+            if !self.progress||!self.verified {
+                return Err("No verified committed progress observed.");
             }
             self.running = false;
             self.progress = false;
+            self.verified=false;
             self.step += 1;
             return Ok(None);
         }
@@ -43,6 +45,7 @@ impl AutoState {
         }
         self.running = true;
         self.progress = false;
+            self.verified=false;
         Ok(Some(proposal))
     }
 }
@@ -62,7 +65,7 @@ pub(super) fn advance_auto_loop(state: &mut WorkspaceRuntime) {
     let action = if revoked{Err("Standing permission was revoked.")}
     else if current_direction!=state.auto.direction_revision {
         Err("Project Direction changed.")
-    } else if active_decision(state).is_some() {
+    } else if active_decision(state).is_some()||advance_card(state).is_some() {
         Err("Decision needed.")
     } else if milestone != state.auto.scope {
         Err("Milestone changed.")
@@ -116,29 +119,23 @@ pub(super) fn advance_auto_loop(state: &mut WorkspaceRuntime) {
     }
 }
 
-pub(super) fn advance_card(state: &WorkspaceRuntime) -> Option<Value> {
-    let (row, forks) = active_decision(state)?;
-    let fork = forks
-        .iter()
-        .find(|f| decision::is_advance_question(&f.question))?;
-    let root = state.workspace.as_ref()?;
-    let source = state.roadmap_at_start.as_deref()?;
-    let plan = protocol::milestones::parse(source);
-    let valid = protocol::milestones::advance(source).is_some() && forks.len() == 1;
-    let label = if valid {
-        let current = plan.active()?;
-        let mut label = format!("Complete M{} · {}", current.number, current.title);
-        if let Some(next) = plan.next() {
-            label.push_str(&format!(" and start M{} · {}", next.number, next.title));
-        }
-        label
-    } else {
-        "Check roadmap and request a single advance decision".into()
-    };
-    Some(json!({"row":row,"valid":valid,"label":label,"root":root,
-        "session":state.active_session,"evidence":fork.evidence.as_deref().unwrap_or("Review the exit criteria before continuing.")}))
+pub(super) fn advance_card(state:&WorkspaceRuntime)->Option<Value>{
+    if state.streaming_turn.is_some(){return None;}
+    let (row,entry)=state.transcript.rows().iter().enumerate().rev().take_while(|(_,r)|!matches!(r,transcript::Row::Prompt(_))).find(|(_,r)|matches!(r,transcript::Row::Planning{..}))?;
+    if state.dismissed_decision_row.is_some_and(|d|d>row){return None;}
+    let transcript::Row::Planning{turn_id,result:protocol::planning::Result::Advance{evidence},..}=entry else{return None;};
+    let root=state.workspace.as_ref()?;
+    let session=state.active_session.as_deref()?;
+    let (_,run)=current_local_discovery(root,session,*turn_id)?;
+    let basis=run.discovery_basis.as_ref()?;
+    let source=basis.direction.authoritative.as_deref()?;
+    let valid=desk_lifecycle::verified_transition(root,basis)&&basis.current(root)&&matches!(protocol::milestones::state(source),protocol::milestones::State::Ready(_))&&protocol::milestones::advance(source).is_some();
+    let plan=protocol::milestones::parse(source);
+    let current=plan.active()?;
+    let mut label=format!("Complete M{} · {}",current.number,current.title);
+    if let Some(next)=plan.next(){label.push_str(&format!(" and start M{} · {}",next.number,next.title));}
+    Some(json!({"row":row,"valid":valid,"label":label,"root":root,"session":session,"evidence":evidence,"job_id":run.proposal_id,"turn":run.turn}))
 }
-
 pub(super) fn load_pending(state: &mut WorkspaceRuntime) {
     state.pending = state
         .workspace
@@ -153,7 +150,7 @@ fn progress_not_round_count_controls_auto() {
     for n in 0..12 {
         state.pending_proposal = Some((n, "task".into(), format!("Change {n}")));
         assert!(state.next().unwrap().is_some());
-        state.progress = true;
+        state.progress = true;state.verified=true;
         assert!(state.next().unwrap().is_none());
     }
     assert!(state.next().is_err());
@@ -164,13 +161,8 @@ fn progress_not_round_count_controls_auto() {
 }
 
 #[test]
-fn replay_cannot_advance_a_newer_milestone() {
-    let mut state = WorkspaceRuntime {
-        workspace: Some(PathBuf::from(".")),
-        ..Default::default()
-    };
-    state.transcript.apply(&Event::AssistantDelta{turn_id:1,text:"Decision: Advance to the next milestone?\nEvidence: Ready.\n- Advance (Recommended) — Start\n- Stay — Review\nRule: Check".into()});
-    assert!(active_decision(&state).is_none());
-    state.roadmap_at_start = Some("## Milestones\n### Milestone 1 (CURRENT): First".into());
-    assert_eq!(advance_card(&state).unwrap()["valid"], true);
+fn prose_cannot_authorize_milestone_transition(){
+    let mut state=WorkspaceRuntime{workspace:Some(PathBuf::from(".")),..Default::default()};
+    state.transcript.apply(&Event::AssistantDelta{turn_id:1,text:"Decision: Advance to the next milestone?".into()});
+    assert!(advance_card(&state).is_none());
 }

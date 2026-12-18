@@ -34,6 +34,23 @@
       }
       post({kind:'smoke_result',error:''});return;
     }
+    if(window.coreLegacy==='first'){
+      await send('Finish LegacyJournal');
+      await wait('legacy typed roadmap result',()=>text().includes('LegacyJournal: Build. Roadmap ready for review')&&!running('LegacyJournal'));
+      if(!noCards())throw Error('legacy roadmap generated routine approval card');
+      post({kind:'smoke_result',error:''});return;
+    }
+    if(window.coreLegacy==='second'){
+      await wait('legacy result survives reopen',()=>text().includes('LegacyJournal: Build. Roadmap ready for review'));
+      await send('Save that roadmap');
+      await wait('existing verify retained',()=>text().includes('Roadmap saved with the existing trusted Verify command'));
+      await send('Start Auto LegacyJournal');
+      await wait('legacy Auto verified terminal',()=>text().includes('Auto stopped')&&text().includes('1 step(s) have verified commits')&&!running('LegacyJournal'));
+      await send('Advance that milestone');
+      await wait('milestone transition recorded',()=>text().includes('Milestone advanced; previous Direction and Verify preserved'));
+      if(!noCards())throw Error('legacy transition generated routine approval card');
+      post({kind:'smoke_result',error:''});return;
+    }
     if(window.coreResume){
       await wait('replayed outcome',()=>text().includes('Auto stopped'));
       if((text().match(/Auto stopped/g)||[]).length!==1)throw Error('duplicated Auto outcome on restart');
@@ -72,7 +89,7 @@
       const choices=[...(notice||'').matchAll(/Options: ([^—]+) — /g)].map(m=>m[1].trim());
       if(choices.length){
         await send(choices.map(label=>label.match(/^Option ([A-Za-z])(?:[:. )]|$)/i)?.[1]||label).join('; '));
-        await wait('real choice continuation',()=>text().includes('drafting the roadmap')&&text().includes('Approve project direction')&&!running(name));
+        await wait('real choice continuation',()=>text().includes('continuing the selected choices')&&text().includes('Roadmap ready for review')&&!running(name));
         if(!noCards())throw Error('Choice created redundant Desk card');
       }
       post({kind:'smoke_result',error:''});return;
@@ -90,10 +107,10 @@
     q('.thread-item[data-sid="'+original+'"]').click();
     await wait('originating decision delivered',()=>text().includes('waiting for a product decision')&&text().includes('GUI — Visual journal')&&text().includes('CLI — Terminal interface'));
     await send('GUI');
-    await wait('same worker roadmap returned',()=>text().includes('Approve project direction')&&!running('LocalJournal'));
+    await wait('same worker roadmap returned',()=>text().includes('Roadmap ready for review')&&!running('LocalJournal'));
     if(!noCards())throw Error('creative choice caused redundant approval');
     await send('Save that roadmap');
-    await wait('roadmap saved without new command',()=>text().includes('Roadmap saved. The proposed new Verify command was not authorized'));
+    await wait('roadmap saved without new command',()=>text().includes('Roadmap saved. Choose a trusted Verify Command'));
     await send('Please start Auto AlphaKit');
     if(running('BetaKit')||!noCards())throw Error('wrong target authorized or approval clutter');
     await send("Please don't start Auto AlphaKit");

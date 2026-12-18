@@ -13,8 +13,8 @@ pub struct Scope {
     pub editable_paths: Vec<String>,
 }
 pub fn verify_command(document: &str) -> Option<String> {
-    let mut lines = document.lines().map(str::trim);
-    lines.find(|line| *line == "## Verify Command")?;
+    let (start,end)=crate::milestones::named_section_bounds(document,"## Verify Command").ok()??;
+    let mut lines = document[start..end].lines().skip(1).map(str::trim);
     let first = lines.find(|line| !line.is_empty())?;
     let command = if first.starts_with("```") {
         let mut command = Vec::new();
@@ -182,6 +182,12 @@ impl Scope {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn verify_command_is_one_structural_section() {
+        assert_eq!(verify_command("# Example\n```md\n## Verify Command\necho fake\n```\n## Verify Command\n`cargo test`\n").as_deref(),Some("cargo test"));
+        assert!(verify_command("# Example\n```md\n## Verify Command\necho fake\n```\n").is_none());
+        assert!(verify_command("## Verify Command\ncargo test\n## Verify Command\necho nope").is_none());
+    }
     #[test]
     fn inline_markdown_verify_command_never_executes_explanation() {
         let doc = "## Verify Command\n\n`cargo test` (single test binary, `src/lib.rs` only; no services required)\n\n## Milestones";

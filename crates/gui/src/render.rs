@@ -401,10 +401,21 @@ fn render_row(idx: usize, row: &transcript::Row, strip_decision: bool) -> Option
                 ),
             })
         }
-        transcript::Row::Proposal { title, description, decision, .. } => {
-            let roadmap = title == crate::build::BOOTSTRAP_TITLE;
+        transcript::Row::Proposal { .. } | transcript::Row::Planning{..} => {
+            let (title,description,decision,roadmap)=match row{
+                transcript::Row::Proposal{title,description,decision,..}=>(title.clone(),description.clone(),decision,false),
+                transcript::Row::Planning{result,decision,..}=>{
+                    if let Some((title,description))=result.proposal_text(){(title,description,decision,matches!(result,protocol::planning::Result::Roadmap{..}))}
+                    else{match result{
+                        protocol::planning::Result::NoWork{summary}=>return Some(json!({"kind":"assistant","sig":format!("no-work:{idx}"),"html":escape_html(summary)})),
+                        _=>return None
+                    }}
+                },
+                _=>unreachable!()
+            };
             let accept_label = if roadmap { "Approve &amp; save" } else { "Accept task" };
             let footer = match decision {
+                None if matches!(row,transcript::Row::Proposal{..})=>" <div class=\"dc-resolved\">Historical proposal · run Build again to refresh</div>".to_string(),
                 None => format!(
                     "<div class=\"dc-actions\"><button class=\"btn-primary btn-sm\" data-action=\"accept\" data-row-index=\"{idx}\">{accept_label}</button><button class=\"btn-ghost btn-sm\" data-action=\"another\">Suggest another</button><button class=\"btn-ghost btn-sm\" data-action=\"decline\" data-row-index=\"{idx}\">Decline</button></div>"
                 ),
@@ -414,16 +425,16 @@ fn render_row(idx: usize, row: &transcript::Row, strip_decision: bool) -> Option
             };
             let kicker=if roadmap{"Project direction"}else{"Suggested task"};
             let detail=if roadmap{
-                let verify=protocol::task_scope::verify_command(description).map(|command|format!("<div class=\"dc-option-detail roadmap-verify\">Verify command: <code>{}</code></div>",escape_html(&command))).unwrap_or_else(||"<div class=\"dc-option-detail roadmap-verify\">Verify command missing or invalid.</div>".into());
-                format!("{verify}<pre class=\"roadmap-preview\">{}</pre>",escape_html(description))
+                let verify="<div class=\"dc-option-detail roadmap-verify\">Existing Verify stays unchanged.</div>";
+                format!("{verify}<pre class=\"roadmap-preview\">{}</pre>",escape_html(&description))
             }
-                else{format!("<div class=\"dc-option-detail\">{}</div>",render_inline_code(description))};
+                else{format!("<div class=\"dc-option-detail\">{}</div>",render_inline_code(&description))};
             json!({
                 "kind": "proposal",
                 "sig": format!("pr:{idx}:{decision:?}:{}", title.len()),
                 "html": format!(
                     "<div class=\"decision-card\"><div class=\"dc-kicker\">{kicker}</div><div class=\"dc-question\">{}</div>{detail}{footer}</div>",
-                    escape_html(title)
+                    escape_html(&title)
                 ),
             })
         }

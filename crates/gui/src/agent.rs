@@ -63,10 +63,11 @@ impl Agent {
 
     /// Run a read-only discovery turn (Build/Maintain/Auto/Decision follow-up).
     pub fn start_discovery(&self, prompt: &str, fresh_context: bool) -> bool {
-        self.requests.send(Request::StartDiscovery { prompt: prompt.to_string(), fresh_context }).is_ok()
+        self.requests.send(Request::StartDiscovery { prompt: prompt.to_string(), fresh_context,mode:protocol::planning::Mode::Work }).is_ok()
     }
 
     /// Run an operator-approved task autonomously in a fresh context.
+    pub fn start_planning(&self,prompt:&str,fresh_context:bool,mode:protocol::planning::Mode)->bool{self.requests.send(Request::StartDiscovery{prompt:prompt.into(),fresh_context,mode}).is_ok()}
     pub fn run_approved_task(&self, title: &str, description: &str) -> bool {
         self.requests.send(Request::RunApprovedTask { title: title.to_string(), description: description.to_string() }).is_ok()
     }
@@ -75,8 +76,9 @@ impl Agent {
         self.requests.send(Request::RunScopedTask{title:title.into(),description:description.into(),scope}).is_ok()
     }
     pub fn start_desk_discovery(&self,proposal_id:&str,action:protocol::desk::DispatchAction,prompt:&str)->bool{
-        self.requests.send(Request::StartDeskDiscovery{proposal_id:proposal_id.into(),action,prompt:prompt.into()}).is_ok()
+        self.requests.send(Request::StartDeskDiscovery{proposal_id:proposal_id.into(),action,prompt:prompt.into(),mode:protocol::planning::Mode::Work}).is_ok()
     }
+    pub fn start_linked_planning(&self,proposal_id:&str,action:protocol::desk::DispatchAction,prompt:&str,mode:protocol::planning::Mode)->bool{self.requests.send(Request::StartDeskDiscovery{proposal_id:proposal_id.into(),action,prompt:prompt.into(),mode}).is_ok()}
     pub fn run_desk_task(&self,proposal_id:&str,action:protocol::desk::DispatchAction,title:&str,description:&str,authority:protocol::desk::TaskAuthority)->bool{
         self.requests.send(Request::RunDeskTask{proposal_id:proposal_id.into(),action,title:title.into(),description:description.into(),authority}).is_ok()
     }

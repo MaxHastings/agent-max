@@ -83,6 +83,7 @@ pub fn write_if_unchanged(root: &Path, expected: Option<&str>, text: &str) -> st
     write_snapshot(root,&state,text)
 }
 pub fn write_snapshot(root:&Path,expected:&Snapshot,text:&str)->std::io::Result<()> {
+    if crate::milestones::state(text)==crate::milestones::State::Invalid{return Err(std::io::Error::other("Invalid canonical roadmap; review milestone numbering, status and structure."));}
     use std::{fs, io::{Error, Write}};
     let path = root.join(AUTHORITATIVE_FILE);
     let tmp = root.join(format!(".direction-write-{}-{}.tmp", std::process::id(),
@@ -101,33 +102,8 @@ pub fn write_snapshot(root:&Path,expected:&Snapshot,text:&str)->std::io::Result<
     result
 }
 
-/// A missing or one-line direction is not a roadmap.
-pub fn needs_bootstrap(text: &str) -> bool {
-    crate::milestones::parse(text).milestones.is_empty() &&
-        text.lines().filter(|line| {
-            let line = line.trim();
-            !line.is_empty() && !line.starts_with('#')
-        }).count() <= 1
-}
-
-/// Check the exact document the human will approve, not a model's assertion of completeness.
-pub fn validate_bootstrap(text: &str) -> bool {
-    let section = |name: &str| {
-        let header = format!("## {name}");
-        let count = text.lines().filter(|line| line.trim() == header).count();
-        count == 1 && text.lines().skip_while(|line| line.trim() != header).skip(1)
-            .take_while(|line| !line.starts_with("## ")).any(|line| !line.trim().is_empty())
-    };
-    let plan = crate::milestones::parse(text);
-    section("Goal") && section("Verify Command") && section("Milestones") &&
-        !plan.milestones.is_empty() && crate::milestones::advance(text).is_some() &&
-        plan.milestones.iter().enumerate().all(|(index, milestone)| {
-            milestone.number as usize == index + 1 &&
-                milestone.status == if index == 0 { crate::milestones::MilestoneStatus::Current }
-                    else { crate::milestones::MilestoneStatus::Upcoming } &&
-                milestone.exit_criteria.as_ref().is_some_and(|s| !s.trim().is_empty())
-        })
-}
+/// Unstructured Direction has no canonical roadmap, regardless of prose length.
+pub fn needs_bootstrap(text:&str)->bool{matches!(crate::milestones::state(text),crate::milestones::State::Unstructured)}
 
 #[cfg(test)]
 mod tests {
@@ -161,9 +137,8 @@ mod tests {
         let doc = "## Goal\nA small game\n## Verify Command\ncargo test\n## Milestones\n### Milestone 1 (CURRENT): Prototype\nExit criteria: playable\n### Milestone 2 (UPCOMING): Release\nExit criteria: test package";
         assert!(needs_bootstrap("A small game"));
         assert!(!needs_bootstrap(doc));
-        assert!(validate_bootstrap(doc));
-        assert!(!validate_bootstrap(&doc.replace("cargo test", "")));
-        assert!(!validate_bootstrap(&doc.replace("UPCOMING", "CURRENT")));
+        assert!(matches!(crate::milestones::state(doc),crate::milestones::State::Ready(_)));
+        assert_eq!(crate::milestones::state(&doc.replace("UPCOMING","CURRENT")),crate::milestones::State::Invalid);
     }
 
     #[test]

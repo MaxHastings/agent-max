@@ -23,6 +23,15 @@ pub struct Decision {
     #[serde(default)] pub continuation_of:Option<String>,
     #[serde(default)] pub editable_paths:Vec<String>,
 }
+/// Durable lifecycle state; serialized names preserve existing journal history.
+#[derive(Clone,Copy,Debug,PartialEq,Eq,Serialize,Deserialize)]
+#[serde(rename_all="snake_case")]
+pub enum RunPhase{Requested,Started,Finished,Failed,Cancelled}
+impl RunPhase{
+    pub fn as_str(self)->&'static str{match self{Self::Requested=>"requested",Self::Started=>"started",Self::Finished=>"finished",Self::Failed=>"failed",Self::Cancelled=>"cancelled"}}
+    pub fn terminal(self)->bool{matches!(self,Self::Finished|Self::Failed|Self::Cancelled)}
+}
+impl std::fmt::Display for RunPhase{fn fmt(&self,f:&mut std::fmt::Formatter<'_>)->std::fmt::Result{f.write_str(self.as_str())}}
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Run {
     pub proposal_id: String,
@@ -30,13 +39,17 @@ pub struct Run {
     pub session: String,
     pub turn: u64,
     pub action: DispatchAction,
-    pub phase: String,
+    pub phase: RunPhase,
     pub at: u64,
     pub check: Option<Check>,
     pub commit: Option<String>,
     #[serde(default)]
     pub workflow_end: Option<String>,
     #[serde(default)] pub discovery_basis:Option<DiscoveryBasis>,
+    #[serde(default)] pub discovery_mode:Option<crate::planning::Mode>,
+}
+impl Run{
+    pub fn verified_commit(&self)->bool{self.check.as_ref().is_some_and(|c|c.passed==Some(true)&&c.committed_revision.is_some())&&self.commit.is_some()}
 }
 /// Exact read-only discovery basis, retained for restart-safe continuation.
 #[derive(Clone,Debug,PartialEq,Eq,Serialize,Deserialize)]
@@ -253,8 +266,8 @@ fn history_pages_distinct_actions_and_retrieves_exact_originals_without_mutating
         let mut d=Decision{proposal_id:format!("p{i}"),workspace:workspace_name.clone(),session:"desk".into(),proposal:Proposal::Direction{workspace:workspace_name.clone(),content:full_direction.clone(),summary:format!("direction {i}"),expected:None,expected_legacy:None},outcome:"approved".into(),at:i,notify:false,continuation_of:None,editable_paths:vec![]};
         record_decision(&root,&d).unwrap();
         d.outcome="Stop requested; waiting for worker".into();record_decision(&root,&d).unwrap();
-        let mut r=Run{proposal_id:format!("p{i}"),workspace:workspace_name.clone(),session:"worker".into(),turn:i,action:DispatchAction::Task,phase:"started".into(),at:i,check:None,commit:None,workflow_end:None,discovery_basis:None};
-        record_run(&root,&r).unwrap();r.phase="cancelled".into();record_run(&root,&r).unwrap();
+        let mut r=Run{proposal_id:format!("p{i}"),workspace:workspace_name.clone(),session:"worker".into(),turn:i,action:DispatchAction::Task,phase:RunPhase::Started,at:i,check:None,commit:None,workflow_end:None,discovery_basis:None,discovery_mode:None};
+        record_run(&root,&r).unwrap();r.phase=RunPhase::Cancelled;record_run(&root,&r).unwrap();
     }
     let before=["evidence.ndjson","decisions.ndjson","runs.ndjson"].map(|name|fs::read(root.join(name)).unwrap());
     let first=workspace_history(&root,&workspace,None,None,0);

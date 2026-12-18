@@ -120,16 +120,17 @@ fn main() {
         let invocation_id=match &request { Request::StartDeskTurn{invocation_id,..}=>Some(invocation_id.clone()),_=>None };
         let interactive_desk=invocation_id.is_some();
         let desk_active_work=match &request{Request::StartDeskTurn{active_work,..}=>active_work.clone(),_=>vec![]};
+        let discovery_mode=match &request{Request::StartDiscovery{mode,..}|Request::StartDeskDiscovery{mode,..}=>Some(*mode),_=>None};
         let (request,link)=match request{
             Request::StartDeskTurn { prompt,images,.. } => (Request::StartTurnWithImages { prompt,images },None),
             Request::StartTurn { prompt } => (Request::StartTurnWithImages { prompt,images:vec![] },None),
-            Request::StartDeskDiscovery{proposal_id,action,prompt}=>(Request::StartDiscovery{prompt,fresh_context:true},Some((proposal_id,action))),
+            Request::StartDeskDiscovery{proposal_id,action,prompt,mode}=>(Request::StartDiscovery{prompt,fresh_context:true,mode},Some((proposal_id,action))),
             Request::RunDeskTask{proposal_id,action,title,description,authority}=>(if let protocol::desk::TaskAuthority::Standing{scope}=authority{Request::RunScopedTask{title,description,scope}}else{Request::RunApprovedTask{title,description}},Some((proposal_id,action))),
             other=>(other,None),
         };
         if let Some((proposal_id,action))=link{
             let session_id=event_log.session_id.clone();
-            if !write_event(&mut stdout,&mut event_log,&Event::DeskDispatchLinked{proposal_id,action,turn_id:next_turn_id,session_id}){std::process::exit(1);}
+            if !write_event(&mut stdout,&mut event_log,&Event::DeskDispatchLinked{proposal_id,action,turn_id:next_turn_id,session_id,mode:discovery_mode}){std::process::exit(1);}
         }
         let scope=match &request {Request::RunScopedTask{scope,..}=>Some(scope.clone()),_=>None};
         let autonomous = matches!(request, Request::RunApprovedTask { .. } | Request::RunScopedTask { .. });
@@ -222,7 +223,7 @@ fn main() {
                     turn::Turn {
                         turn_id, prompt: &prompt, images: &[], messages: &mut fresh_context,
                         byte_budget, limits:&mut limits, client: &client, tools: &tools, cancel: &cancel,
-                        read_only: false, task: Some(&mut task), scope: scope.as_ref(), direct_guard:direct_guard.as_ref(), caller_settings:Some(&settings), interactive_desk,invocation_id:invocation_id.as_deref(),desk_active_work:&desk_active_work,
+                        read_only: false, planning_mode:None, task: Some(&mut task), scope: scope.as_ref(), direct_guard:direct_guard.as_ref(), caller_settings:Some(&settings), interactive_desk,invocation_id:invocation_id.as_deref(),desk_active_work:&desk_active_work,
                     },
                     &mut |event| {
                         if let Event::VerificationObserved{passed,revision,..}=&event {verified_revision=if *passed{revision.clone()}else{None};}
@@ -532,7 +533,7 @@ fn main() {
 
             Request::TerminalInput { .. } => unreachable!("routed by the stdin reader"),
 
-            Request::StartDiscovery { prompt, fresh_context } => {
+            Request::StartDiscovery { prompt, fresh_context, mode } => {
                 let turn_id = next_turn_id;
                 next_turn_id += 1;
 
@@ -580,7 +581,7 @@ fn main() {
                     turn::Turn {
                         turn_id, prompt: &prompt, images: &[], messages: &mut history,
                         byte_budget, limits:active_limits, client: &client, tools: &tools, cancel: &cancel,
-                        read_only: true, task: None, scope: None, direct_guard:None, caller_settings:None, interactive_desk:false,invocation_id:invocation_id.as_deref(),desk_active_work:&[],
+                        read_only: true, planning_mode:Some(mode), task: None, scope: None, direct_guard:None, caller_settings:None, interactive_desk:false,invocation_id:invocation_id.as_deref(),desk_active_work:&[],
                     },
                     &mut |event| {
                         if !write_event(&mut stdout, &mut event_log, &event) {
@@ -648,7 +649,7 @@ fn main() {
                     turn::Turn {
                         turn_id, prompt: &prompt, images: &images, messages: &mut history,
                         byte_budget, limits:&mut limits, client: &client, tools: &tools, cancel: &cancel,
-                        read_only: false, task: None, scope: None, direct_guard:None, caller_settings:Some(&settings), interactive_desk,invocation_id:invocation_id.as_deref(),desk_active_work:&desk_active_work,
+                        read_only: false, planning_mode:None, task: None, scope: None, direct_guard:None, caller_settings:Some(&settings), interactive_desk,invocation_id:invocation_id.as_deref(),desk_active_work:&desk_active_work,
                     },
                     &mut |event| {
                         if !write_event(&mut stdout, &mut event_log, &event) {
@@ -1011,15 +1012,22 @@ impl SessionLog {
     }
 
     fn record_linked_run(&mut self,event:&Event){
-        use protocol::action_history::{Run,Check};
+        use protocol::action_history::{Run,Check,RunPhase};
         let mut write=false;
         match event{
-            Event::DeskDispatchLinked{proposal_id,action,turn_id,session_id}=>{
+            Event::DeskDispatchLinked{proposal_id,action,turn_id,session_id,mode}=>{
                 let Some(workspace)=std::env::current_dir().ok().map(|p|p.display().to_string())else{return};
-                self.linked=Some(Run{proposal_id:proposal_id.clone(),workspace:workspace.clone(),session:session_id.clone(),turn:*turn_id,action:*action,phase:"requested".into(),at:protocol::evidence::now(),check:None,commit:None,workflow_end:None,discovery_basis:matches!(action,protocol::desk::DispatchAction::Build|protocol::desk::DispatchAction::Maintain).then(||protocol::action_history::DiscoveryBasis::capture(std::path::Path::new(&workspace))).flatten()});
+                self.linked=Some(Run{proposal_id:proposal_id.clone(),workspace:workspace.clone(),session:session_id.clone(),turn:*turn_id,action:*action,phase:RunPhase::Requested,at:protocol::evidence::now(),check:None,commit:None,workflow_end:None,discovery_mode:*mode,discovery_basis:mode.and_then(|_|protocol::action_history::DiscoveryBasis::capture(std::path::Path::new(&workspace)))});
                 write=true;
             }
-            Event::TurnStarted{turn_id,..}=>if let Some(run)=self.linked.as_mut().filter(|r|r.turn==*turn_id){run.phase="started".into();write=true;},
+            Event::TurnStarted{turn_id,..}=>if let Some(run)=self.linked.as_mut().filter(|r|r.turn==*turn_id){run.phase=RunPhase::Started;write=true;},
+            Event::PlanningResult{turn_id,result:protocol::planning::Result::Work{..}} if self.linked.is_none()=>{
+                let Some(path)=std::env::current_dir().ok().filter(|p|!protocol::desk::is_desk(p))else{return;};
+                let Some(basis)=protocol::action_history::DiscoveryBasis::capture(&path)else{return;};
+                self.linked=Some(Run{proposal_id:format!("local-proposal-{}-{turn_id}",self.session_id),workspace:path.to_string_lossy().into_owned(),session:self.session_id.clone(),turn:*turn_id,action:protocol::desk::DispatchAction::Task,phase:RunPhase::Started,at:protocol::evidence::now(),check:None,commit:None,workflow_end:None,discovery_mode:Some(protocol::planning::Mode::Work),discovery_basis:Some(basis)});
+                write=true;
+            },
+
             Event::VerificationObserved{turn_id,command,passed,revision,..}=>if let Some(run)=self.linked.as_mut().filter(|r|r.turn==*turn_id){run.check=Some(Check{command:Some(command.clone()),passed:Some(*passed),revision:revision.clone(),committed_revision:None});write=true;},
             Event::VerificationSkipped{turn_id,..}=>if let Some(run)=self.linked.as_mut().filter(|r|r.turn==*turn_id){run.check=Some(Check{command:None,passed:None,revision:None,committed_revision:None});write=true;},
             Event::CommitResult{hash,..}=>if let Some(run)=self.linked.as_mut(){run.commit=hash.clone();write=true;},
@@ -1027,7 +1035,7 @@ impl SessionLog {
                 if let Some(check)=run.check.as_mut().filter(|c|c.revision.as_ref()==Some(tested)){check.committed_revision=Some(committed.clone());write=true;}
             },
             Event::TurnCompleted{turn_id}|Event::TurnCancelled{turn_id}|Event::TurnFailed{turn_id,..}=>if let Some(run)=self.linked.as_mut().filter(|r|r.turn==*turn_id){
-                run.phase=match event{Event::TurnCompleted{..}=>"finished",Event::TurnCancelled{..}=>"cancelled",_=>"failed"}.into();write=true;
+                run.phase=match event{Event::TurnCompleted{..}=>RunPhase::Finished,Event::TurnCancelled{..}=>RunPhase::Cancelled,_=>RunPhase::Failed};write=true;
             },
             _=>{},
         }
@@ -1278,7 +1286,7 @@ fn rebuild_history(lines: &[String]) -> Vec<Value> {
 
             // A proposal question, a changed-files report, and a per-file diff carry no
             // conversation either: they belong to the window's review, not the chat history.
-            Event::Proposal { .. } | Event::DeskProposal { .. } | Event::DeskDecision { .. } | Event::DeskEffectRequested{..} | Event::DeskActionRequested { .. } | Event::DeskStopRequested{..} | Event::DeskAnswerRequested{..} | Event::DeskForegroundUser{..} | Event::DeskJobOutcome { .. } | Event::FilesChanged { .. } | Event::FileDiff { .. } => {}
+            Event::PlanningResult{..} | Event::Proposal { .. } | Event::DeskProposal { .. } | Event::DeskDecision { .. } | Event::DeskEffectRequested{..} | Event::DeskActionRequested { .. } | Event::DeskStopRequested{..} | Event::DeskAnswerRequested{..} | Event::DeskForegroundUser{..} | Event::DeskJobOutcome { .. } | Event::FilesChanged { .. } | Event::FileDiff { .. } => {}
 
             // A session boundary carries no conversation: the log it opens is the one
             // being rebuilt, so replaying it adds nothing.

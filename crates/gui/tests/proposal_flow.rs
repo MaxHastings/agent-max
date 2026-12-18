@@ -60,11 +60,11 @@ fn a_proposed_task_runs_on_accept_and_reports_its_changed_files() {
 
     while !accepted_turn_done {
         match received.recv_timeout(TIMEOUT) {
-            Ok(agent::Update::Event(Event::Proposal { turn_id, title, description })) => {
+            Ok(agent::Update::Event(Event::PlanningResult {turn_id,result:protocol::planning::Result::Work{title,description}})) => {
                 assert_eq!(turn_id, 1, "the proposal belongs to the first turn");
                 assert_eq!(title, TITLE);
                 assert_eq!(description, DESCRIPTION);
-                transcript.apply(&Event::Proposal { turn_id, title: title.clone(), description: description.clone() });
+                transcript.apply(&Event::PlanningResult{turn_id,result:protocol::planning::Result::Work{title:title.clone(),description:description.clone()}});
                 saw_proposal = true;
             }
             // The accepted turn's write waits for the operator's answer.
@@ -94,7 +94,7 @@ fn a_proposed_task_runs_on_accept_and_reports_its_changed_files() {
     assert!(
         transcript.rows().iter().any(|row| matches!(
             row,
-            transcript::Row::Proposal { title, description, .. } if title == TITLE && description == DESCRIPTION
+            transcript::Row::Planning{result:protocol::planning::Result::Work{title,description},..} if title == TITLE && description == DESCRIPTION
         )),
         "unexpected transcript rows: {:?}", transcript.rows()
     );

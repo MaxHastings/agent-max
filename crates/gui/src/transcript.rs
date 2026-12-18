@@ -34,6 +34,7 @@ pub enum Row {
     Approval { turn_id: u64, call_id: String, name: String, input: String, decision: Option<Decision> },
     /// A task the model proposed, shown as an Accept/Decline Decision Card.
     Proposal { turn_id: u64, title: String, description: String, decision: Option<Decision> },
+    Planning {turn_id:u64,result:protocol::planning::Result,decision:Option<Decision>},
     DeskProposal { proposal_id: String, proposal: protocol::desk::Proposal, outcome: Option<String> },
     DeskReaction(String),
     DeskOutcome(String),
@@ -116,6 +117,7 @@ impl Transcript {
                 decision: None,
             }),
 
+            Event::PlanningResult{turn_id,result}=>self.rows.push(Row::Planning{turn_id:*turn_id,result:result.clone(),decision:None}),
             Event::DeskJobOutcome { message,.. } => self.rows.push(Row::DeskOutcome(message.clone())),
             Event::DeskEffectRequested{..} | Event::DeskActionRequested { .. } | Event::DeskStopRequested{..} | Event::DeskAnswerRequested{..} | Event::DeskForegroundUser{..} => {},
             Event::DeskProposal { proposal_id, proposal, .. } => self.rows.push(Row::DeskProposal {
@@ -217,12 +219,13 @@ impl Transcript {
             } => {
                 *proposed == turn_id && proposed_title == title && proposed_description == description
             }
+            Row::Planning{turn_id:proposed,result,decision:None}=>*proposed==turn_id&&result.proposal_text().is_some_and(|(t,d)|t==title&&d==description),
             _ => false,
         }) else {
             return false;
         };
 
-        let Row::Proposal { decision, .. } = &mut self.rows[index] else {
+        let (Row::Proposal { decision, .. }|Row::Planning{decision,..}) = &mut self.rows[index] else {
             return false;
         };
         *decision = Some(if accepted { Decision::Accept } else { Decision::Decline });

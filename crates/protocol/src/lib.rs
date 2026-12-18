@@ -13,6 +13,7 @@ pub mod task_scope;
 pub mod revision;
 pub mod lease;
 pub mod action_history;
+pub mod planning;
 pub mod milestones;
 pub mod recovery;
 
@@ -34,13 +35,14 @@ pub enum Request {
         prompt: String,
         #[serde(default)]
         fresh_context: bool,
+        #[serde(default)] mode:planning::Mode,
     },
     /// Run an operator-approved task in a fresh context with autonomous workspace tool
     /// execution (`write`/`edit`/`exec` run without per-call approval popups) and optional
     /// local auto-commit on completion.
     RunApprovedTask { title: String, description: String },
     RunScopedTask { title: String, description: String, scope: task_scope::Scope },
-    StartDeskDiscovery {proposal_id:String,action:desk::DispatchAction,prompt:String},
+    StartDeskDiscovery {proposal_id:String,action:desk::DispatchAction,prompt:String,#[serde(default)] mode:planning::Mode},
     RunDeskTask {proposal_id:String,action:desk::DispatchAction,title:String,description:String,authority:desk::TaskAuthority},
     /// Abandon the in-flight turn: the agent stops streaming and reports it as cancelled.
     Cancel { turn_id: u64 },
@@ -158,6 +160,7 @@ pub enum Event {
     /// The model proposed a task to the operator: the GUI asks Accept/Decline, and
     /// [`Request::AcceptProposal`] runs the task in a fresh context.
     Proposal { turn_id: u64, title: String, description: String },
+    PlanningResult{turn_id:u64,result:planning::Result},
     /// A typed, no-op Desk proposal. Only an explicit GUI approval can take effect.
     DeskProposal { turn_id: u64, proposal_id: String, proposal: desk::Proposal },
     /// Durable receipt: recorded before effects, and again with the observed outcome.
@@ -174,7 +177,7 @@ pub enum Event {
     DeskJobOutcome { proposal_id: String, message: String, #[serde(default)] model_receipt:String },
     /// One non-authorizing acknowledgement attached to this exact user turn.
     DeskReaction { turn_id: u64, emoji: String },
-    DeskDispatchLinked { proposal_id: String, action: desk::DispatchAction, turn_id: u64, session_id: String },
+    DeskDispatchLinked { proposal_id: String, action: desk::DispatchAction, turn_id: u64, session_id: String, #[serde(default)] mode:Option<planning::Mode> },
     /// Files one turn changed in the workspace (successful `write` calls), so the
     /// GUI can report them once the turn is over.
     FilesChanged { turn_id: u64, files: Vec<String> },
