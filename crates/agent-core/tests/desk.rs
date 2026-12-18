@@ -501,3 +501,27 @@ fn judged_scope_mismatch_allows_one_materially_narrower_same_target_effect(){
     assert!(requests[2]["messages"].to_string().contains("Scope mismatch"));
     assert!(requests[5]["messages"].to_string().contains("lacked clear conversational authorization"));
 }
+
+#[test]
+fn narrower_retry_cannot_remove_exact_path_scope_or_call_second_judge(){
+    let home=TempWorkspace::new("desk-scope-widen");let desk=home.path().join(".pi/desk");std::fs::create_dir_all(&desk).unwrap();
+    let workspace=home.path().join("Documents/Journal");std::fs::create_dir_all(&workspace).unwrap();
+    assert!(std::process::Command::new("git").args(["init","-q"]).current_dir(&workspace).status().unwrap().success());
+    let workspace=workspace.canonicalize().unwrap();
+    std::fs::write(home.path().join(".pi/workspaces.json"),serde_json::json!([workspace]).to_string()).unwrap();
+    let first=Box::leak(serde_json::json!({"workspace":workspace,"outcome":"Fix retry and redesign output","editable_paths":["source.txt"]}).to_string().into_boxed_str());
+    let widened=Box::leak(serde_json::json!({"workspace":workspace,"outcome":"Fix retry"}).to_string().into_boxed_str());
+    let mut server=MockServer::start(vec![
+        Reply{text:None,tool_call:Some(("work_on_project",first))},
+        Reply{text:Some(r#"{"decision":"narrow","reason":"Keep only the retry fix."}"#),tool_call:None},
+        Reply{text:None,tool_call:Some(("work_on_project",widened))},
+        Reply{text:Some("No work started."),tool_call:None},
+    ],false);
+    let request=[Request::StartDeskTurn{prompt:"Only fix the retry in source.txt; leave other files alone".into(),invocation_id:"one".into(),active_work:vec![],images:vec![]},Request::Shutdown].map(|r|serde_json::to_string(&r).unwrap());
+    let (events,code,_)=run_stdin_with_env(&desk,&server.base_url,&request,&[("HOME",home.path().display().to_string())]);assert_eq!(code,Some(0));
+    assert!(!events.iter().any(|e|matches!(e,Event::DeskEffectRequested{..})));
+    let wire:Vec<_>=(0..4).map(|_|request_from(&mut server)).collect();
+    assert!(wire[1].get("tools").is_none());
+    assert!(wire[3].get("tools").is_some());
+    assert!(wire[3]["messages"].to_string().contains("single scope correction must be materially narrower"));
+}
