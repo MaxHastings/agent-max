@@ -91,6 +91,22 @@ fn parse_visible_verdict(text:&str)->Option<Verdict>{
     }else{text};
     serde_json::from_str::<Verdict>(text).ok().filter(|v|v.decision!=Decision::Narrow||v.reason.as_ref().is_some_and(|r|!r.trim().is_empty()))
 }
+/// Reject mechanically demonstrable scope expansion before asking the model
+/// to judge textual intent. Direct guards treat named paths as exact files.
+pub fn structural_narrowing(old:&Value,new:&Value)->bool{
+    let paths=|value:&Value|->Option<Vec<String>>{
+        match value.get("editable_paths"){
+            None=>Some(vec![]),
+            Some(raw)=>serde_json::from_value(raw.clone()).ok(),
+        }
+    };
+    let (Some(old_paths),Some(new_paths))=(paths(old),paths(new))else{return false;};
+    if !old_paths.is_empty()&&(new_paths.is_empty()||new_paths.iter().any(|p|!old_paths.contains(p))){return false;}
+    if old["whole_roadmap"].as_bool()!=Some(true)&&new["whole_roadmap"].as_bool()==Some(true){return false;}
+    let has_objective=|v:&Value|v["objective"].as_str().is_some_and(|s|!s.trim().is_empty());
+    if !has_objective(old)&&has_objective(new){return false;}
+    true
+}
 pub struct Judgment {
     pub verdict:Option<Verdict>,
     pub completions:Vec<Completion>,
@@ -146,6 +162,14 @@ mod tests {
         assert!(text.contains("Don't change the garden.")&&text.contains("Want me to create a calendar instead?")&&text.contains("Calendar")&&text.contains("yes"));
         assert!(!text.contains("INJECTED SOURCE")&&!text.contains("BACKGROUND"));
         assert!(d.request("yes","create_workspace",&json!({}),None,16).is_none());
+    }
+    #[test]
+    fn narrower_effect_cannot_mechanically_widen_named_paths_or_execution(){
+        let old=json!({"editable_paths":["a.txt","b.txt"],"whole_roadmap":false});
+        assert!(structural_narrowing(&old,&json!({"editable_paths":["a.txt"]})));
+        for new in [json!({}),json!({"editable_paths":[]}),json!({"editable_paths":["a.txt","c.txt"]}),json!({"editable_paths":["a.txt"],"whole_roadmap":true})]{assert!(!structural_narrowing(&old,&new));}
+        assert!(!structural_narrowing(&json!({"name":"Calendar"}),&json!({"name":"Calendar","objective":"Build"})));
+        assert!(structural_narrowing(&json!({"name":"Calendar","objective":"Build"}),&json!({"name":"Calendar"})));
     }
     #[test]
     fn verdict_accepts_only_exact_visible_json(){

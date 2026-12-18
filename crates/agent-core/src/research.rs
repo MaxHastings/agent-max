@@ -335,10 +335,10 @@ impl Source {
         match op {
             "list" => {
                 let matched:Vec<_>=self.inventory.safe.iter().filter(|p|path.is_empty()||p.starts_with(path)).collect();
-                let result:Vec<_>=matched.iter().take(400).filter(|p|self.catalog.contains(**p)).copied().collect();
-                let other:Vec<_>=matched.iter().take(400).filter(|p|!self.catalog.contains(**p)).map(|p|json!({"path":p,"presence":metadata_presence(&self.root,p),"content_policy":"metadata_only"})).collect();
+                let result:Vec<_>=matched.iter().filter(|p|self.catalog.contains(**p)).take(400).copied().collect();
+                let other:Vec<_>=matched.iter().filter(|p|!self.catalog.contains(**p)).take(400).map(|p|json!({"path":p,"presence":metadata_presence(&self.root,p),"content_policy":"metadata_only"})).collect();
                 let nonregular:Vec<_>=result.iter().filter_map(|p|{let presence=metadata_presence(&self.root,p);(presence!="regular_file").then(||json!({"path":p,"presence":presence}))}).collect();
-                Ok(json!({"paths":result,"catalog_count":self.catalog.len(),"other_git_visible_paths":other,"source_paths_not_regular_or_missing":nonregular,"git_visible_count":self.inventory.safe.len()+self.inventory.hidden,"hidden_filename_count":self.inventory.hidden,"matching_safe_path_count":matched.len(),"limited":matched.len()>400,"coverage":"Git-visible filenames (tracked, nonignored untracked); paths is only the content-eligible source subset. Other filenames are metadata only. Private/excluded names are counted but withheld; ignored files are not inventoried."}))
+                Ok(json!({"paths":result,"catalog_count":self.catalog.len(),"other_git_visible_paths":other,"source_paths_not_regular_or_missing":nonregular,"git_visible_count":self.inventory.safe.len()+self.inventory.hidden,"hidden_filename_count":self.inventory.hidden,"matching_safe_path_count":matched.len(),"limited":result.len()+other.len()<matched.len(),"coverage":"Git-visible filenames (tracked, nonignored untracked); paths is only the content-eligible source subset. Other filenames are metadata only. Private/excluded names are counted but withheld; ignored files are not inventoried."}))
             }
             "search" => {
                 let pattern = args["pattern"]

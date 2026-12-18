@@ -396,7 +396,7 @@ pub fn run_turn(
                         let target_key=action[keys[0]].to_string();
                         let prior=semantic_revision.take();
                         let revised=prior.is_some();
-                        if prior.as_ref().is_some_and(|(name,target,old)|name!=&call.name||target!=&target_key||old==&action||old["retained_interrupted_work"]!=action["retained_interrupted_work"]){
+                        if prior.as_ref().is_some_and(|(name,target,old)|name!=&call.name||target!=&target_key||old==&action||old["retained_interrupted_work"]!=action["retained_interrupted_work"]||!crate::desk_intent::structural_narrowing(old,&action)){
                             semantic_denied=true;
                             refusal=Some("No action performed: the single scope correction must be materially narrower on the same exact target and retained work. No further mutation in this turn.".into());
                         }else{
