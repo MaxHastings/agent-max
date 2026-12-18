@@ -443,6 +443,38 @@ pub fn unresolved_identical(proposal: &Proposal) -> bool {
 /// Busy Direction approvals are durable, but the write must wait until the
 /// current task/check has settled. Never invalidate an in-flight verification.
 pub const QUEUED_DIRECTION:&str="Approved and queued: Direction will be saved after the current workspace task settles.";
+/// Authority snapshot for ordinary direct Desk tasks. No model shell execution.
+#[derive(Debug,Clone,PartialEq,Eq,Serialize,Deserialize)]
+pub struct DirectTaskGuard {
+    pub workspace: String,
+    pub direction: Option<String>,
+    pub revision: crate::revision::Revision,
+    pub named_paths: Vec<String>,
+}
+impl DirectTaskGuard {
+    pub fn from_proposal(proposal:&Proposal)->Option<Self>{
+        let Proposal::Dispatch{workspace,action:DispatchAction::Task,prompt:Some(prompt),expected_direction,expected_revision:Some(revision)}=proposal else{return None;};
+        let root=Path::new(workspace);
+        let mut named_paths=Vec::new();
+        for word in prompt.split_whitespace(){
+            let raw=word.trim_matches(['`','"', '\'', ',', '.', ';', ':', ')', '(']);
+            let path=Path::new(raw);
+            if raw.contains('/') && path.components().all(|c|matches!(c,std::path::Component::Normal(_))) && root.join(path).is_file() && !named_paths.contains(&raw.to_owned()){
+                named_paths.push(raw.to_owned());
+            }
+        }
+        Some(Self{workspace:workspace.clone(),direction:expected_direction.clone(),revision:revision.clone(),named_paths})
+    }
+    pub fn validate(&self,root:&Path)->Result<(),String>{
+        if root!=Path::new(&self.workspace)||crate::direction::read_authoritative(root).ok()!=Some(self.direction.clone())||crate::revision::capture(root).as_ref()!=Some(&self.revision){
+            return Err("Direct task state changed before the worker started; ask again against current state.".into());
+        }
+        Ok(())
+    }
+    pub fn allows_path(&self,path:&str)->bool{
+        path!=crate::direction::AUTHORITATIVE_FILE && (self.named_paths.is_empty() || self.named_paths.iter().any(|p|p==path))
+    }
+}
 /// Strict, human-authored task command with a unique registered target and exact
 /// prompt. Model-generated proposals never turn into implicit authorization.
 pub fn direct_task(prompt: &str, known: &[PathBuf]) -> Option<Proposal> {

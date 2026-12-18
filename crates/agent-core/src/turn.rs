@@ -46,6 +46,8 @@ pub struct Turn<'a> {
     pub read_only: bool,
     pub task: Option<&'a mut crate::git::task::Task>,
     pub scope: Option<&'a protocol::task_scope::Scope>,
+    pub direct_guard: Option<&'a protocol::desk::DirectTaskGuard>,
+    pub caller_settings: Option<&'a crate::settings::Settings>,
 }
 
 pub fn run_turn(
@@ -53,7 +55,7 @@ pub fn run_turn(
     emit: &mut dyn FnMut(Event),
     decide: &mut dyn FnMut(&str) -> bool,
 ) -> Result<(), HttpError> {
-    let Turn { turn_id, prompt, images, messages, byte_budget, limits, client, tools, cancel, read_only, mut task, scope } = turn;
+    let Turn { turn_id, prompt, images, messages, byte_budget, limits, client, tools, cancel, read_only, mut task, scope, direct_guard, caller_settings } = turn;
     if tools.is_desk(){crate::research::redact_prior_source_results(messages);}
     let approved = task.is_some();
     let mut direction_at_start=(!tools.is_desk()).then(||protocol::direction::snapshot(tools.root()).ok()).flatten();
@@ -111,7 +113,7 @@ pub fn run_turn(
     let mut budget = limits.budget(client.model(),byte_budget);
     loop {
         let mut specs = tools.specs_for(read_only);
-        if scope.is_some(){specs.retain(|spec|spec["function"]["name"]!="exec");}
+        if scope.is_some()||direct_guard.is_some(){specs.retain(|spec|spec["function"]["name"]!="exec");}
         if bootstrap_initial { specs.retain(|spec| spec["function"]["name"] != "propose_task"); }
         // The provider only reads a window of the history: whole oldest turns fall away
         // until the serialized messages fit the budget. The history itself stays whole.
@@ -290,12 +292,12 @@ pub fn run_turn(
                     // Repeating a no-op action cannot create progress or another card.
                     return Err(HttpError::Stalled);
                 }
-                let output = if call.name=="source_workspace"{crate::research::source_tool(&args,cancel).map(|v|v.to_string()).unwrap_or_else(|e|format!("error: {e}"))}else if call.name=="investigate_workspace"{
+                let output = if call.name=="source_workspace"{crate::research::source_tool(&args,cancel,caller_settings).map(|v|v.to_string()).unwrap_or_else(|e|format!("error: {e}"))}else if call.name=="investigate_workspace"{
                     crate::research::investigate(&args,cancel,|step|emit(Event::ToolStreaming{turn_id,name:"investigate_workspace".into(),bytes:0,preview:step.into()})).map(|v|v.to_string()).unwrap_or_else(|e|format!("error: {e}"))
                 }else if call.name == "react" {"error: React requires one valid emoji and no other action or prose; respond normally if needed.".into()} else if call.name == "workspace_history" {
                     let target=args["workspace"].as_str().map(std::path::PathBuf::from);
                     match (target.filter(|p|protocol::desk::known_workspaces().contains(p)),protocol::desk::root()) {
-                        (Some(path),Some(root))=>crate::research::workspace_history(&root,&path,args["evidence_id"].as_u64()).to_string(),
+                        (Some(path),Some(root))=>crate::research::workspace_history(&root,&path,args["evidence_id"].as_u64(),caller_settings).to_string(),
                         _=>"error: Unknown workspace".into(),
                     }
                 } else if call.name == "inspect_workspace" {
@@ -303,7 +305,7 @@ pub fn run_turn(
                     match target.filter(|p| protocol::desk::known_workspaces().contains(p)) {
                         Some(p) => {
                             let mut snapshot=serde_json::to_value(protocol::evidence::snapshot(&p)).unwrap_or_default();
-                            if let Some(root)=protocol::desk::root(){snapshot["latest_worker_report"]=crate::research::current_workspace_report(&root,&p);}
+                            if let Some(root)=protocol::desk::root(){snapshot["latest_worker_report"]=crate::research::current_workspace_report(&root,&p,caller_settings);}
                             snapshot.to_string()
                         },
                         None => "error: Unknown workspace".into(),
@@ -365,6 +367,8 @@ pub fn run_turn(
                 scope.validate_authorization(tools.root()).map_err(HttpError::Policy)?;
                 if call.name=="exec" {false}
                 else{call.arguments_value()["path"].as_str().is_some_and(|path|scope.allows_write(tools.root(),path).is_ok())}
+            } else if let Some(guard)=direct_guard.filter(|_|is_destructive(&call.name)){
+                call.name!="exec" && call.arguments_value()["path"].as_str().and_then(|p|tools.resolve(p).ok()).is_some_and(|p|guard.allows_path(&tools.display(&p)))
             } else if is_destructive(&call.name) {
                 emit(Event::ApprovalRequest {
                     turn_id,
@@ -401,7 +405,7 @@ pub fn run_turn(
                 run_tool(tools, call, cancel)
             } else {
                 eprintln!("agent-core: tool {} was denied", call.name);
-                ToolOutcome::new(if scope.is_some() {"Denied: standing permission only allows the approved paths and harness-owned Verify Command.".into()} else {DENIED_OUTPUT.to_string()})
+                ToolOutcome::new(if scope.is_some() {"Denied: standing permission only allows the approved paths and harness-owned Verify Command.".into()} else if direct_guard.is_some(){"Denied: direct Desk tasks can use root-confined typed edits within named files and the harness-owned Verify Command, not model shell jobs or Direction writes.".into()} else {DENIED_OUTPUT.to_string()})
             };
 
             check_cancelled(cancel, messages, round_start)?;
@@ -599,7 +603,7 @@ mod usage_tests {
             tools: &tools,
             cancel: &cancel,
             read_only: false,
-            task: None, scope: None,
+            task: None, scope: None, direct_guard:None, caller_settings:None,
         }, &mut |event| events.push(event), &mut |_| false);
         assert!(result.is_ok());
         let usage = events.iter().find_map(|event| match event {

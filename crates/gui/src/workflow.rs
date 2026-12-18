@@ -82,7 +82,7 @@ pub(super) fn advance_auto_loop(state: &mut WorkspaceRuntime) {
                 let scope=state.auto.standing_scope.clone().map(|mut scope|{
                     scope.expected_revision=state.workspace.as_deref().and_then(protocol::revision::capture);scope
                 });
-                handle.run_desk_task(id,protocol::desk::DispatchAction::Auto,&title,&description,scope)
+                handle.run_desk_task(id,protocol::desk::DispatchAction::Auto,&title,&description,scope,None)
             }else{handle.run_approved_task(&title,&description)};
             state.dispatch_pending=queued;
             if !queued{state.auto.active=false;state.status=Some("Auto paused: worker unavailable.".into());}

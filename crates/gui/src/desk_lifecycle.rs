@@ -248,6 +248,8 @@ pub(super) fn execute(
     {
         return "Not dispatched: workspace needs interrupted-task recovery review.".into();
     }
+    let direct_guard=if id.starts_with("direct-"){protocol::desk::DirectTaskGuard::from_proposal(&proposal)}else{None};
+    if id.starts_with("direct-")&&matches!(proposal,Proposal::Dispatch{action:DispatchAction::Task,..})&&direct_guard.is_none(){return "Direct task state unavailable; no edit started.".into();}
     match proposal {
         Proposal::CreateWorkspace {
             ref workspace,
@@ -340,7 +342,7 @@ pub(super) fn execute(
                     }
                     DispatchAction::Task => runtime.agent.as_ref().is_some_and(|h| {
                         prompt.as_deref().is_some_and(|p| {
-                            h.run_desk_task(id, action, "Desk task", p, scope.clone())
+                            h.run_desk_task(id, action, "Desk task", p, scope.clone(), direct_guard.clone())
                         })
                     }),
                     DispatchAction::Auto => begin_auto_linked(runtime, Some(id), scope),
@@ -499,6 +501,9 @@ fn apply_queued_directions(delegate: &AppDelegate, root: &Path) -> bool {
                 if target_busy(delegate, &target) || protocol::recovery::has_unresolved(&target) {
                     continue;
                 }
+                // A runtime without our own live worker may be owned by another app.
+                let own_worker=desk_runtime(delegate,&target,|r|r.agent.is_some()).unwrap_or(false);
+                let _lease=if own_worker {None}else{match protocol::lease::acquire(&target){Ok(lease)=>Some(lease),Err(_)=>continue}};
                 if protocol::direction::read_authoritative(&target)
                     .ok()
                     .flatten()

@@ -102,7 +102,11 @@ fn direct_source_answers_actual_code_without_approval_and_persists_only_evidence
     let req1 = request_from(&mut server);
     assert!(req1["tools"].to_string().contains("source_workspace"));
     let req2 = request_from(&mut server);
-    assert!(req2.to_string().contains("UNIQUE_RAW_FIXTURE"),"{}",req2["messages"].as_array().unwrap().last().unwrap());
+    assert!(
+        req2.to_string().contains("UNIQUE_RAW_FIXTURE"),
+        "{}",
+        req2["messages"].as_array().unwrap().last().unwrap()
+    );
     assert!(!req2.to_string().contains("PRIVATE_HIDDEN_FIXTURE"));
     let req3 = request_from(&mut server);
     assert!(req3.to_string().contains("eligible source catalog"));
@@ -233,4 +237,131 @@ fn busy_worker_cannot_overwrite_newly_approved_direction() {
     assert!(events.iter().any(|e|matches!(e,Event::ToolResult{name,output,..}if name=="write"&&output.contains("Direction changed"))));
     let _ = request_from(&mut server);
     let _ = request_from(&mut server);
+}
+
+#[test]
+fn direct_task_cannot_run_model_shell_or_edit_outside_named_paths() {
+    let (home, _workspace, _desk, root) = fixture("direct-guard");
+    fs::write(
+        root.join("PROJECT_DIRECTION.md"),
+        "## Goal\nFix\n## Verify Command\ntrue\n",
+    )
+    .unwrap();
+    git(&root, &["add", "PROJECT_DIRECTION.md"]);
+    git(&root, &["commit", "-qm", "Direction"]);
+    let proposal = protocol::desk::Proposal::Dispatch {
+        workspace: root.display().to_string(),
+        action: protocol::desk::DispatchAction::Task,
+        prompt: Some("Fix src/lib.rs only.".into()),
+        expected_direction: protocol::direction::read_authoritative(&root).unwrap(),
+        expected_revision: protocol::revision::capture(&root),
+    };
+    let guard = protocol::desk::DirectTaskGuard::from_proposal(&proposal).unwrap();
+    assert_eq!(guard.named_paths, vec!["src/lib.rs"]);
+    fs::write(root.join("independent-change.rs"), "separate change").unwrap();
+    assert!(guard.validate(&root).is_err());
+    fs::remove_file(root.join("independent-change.rs")).unwrap();
+    assert!(guard.validate(&root).is_ok());
+    let mut server = MockServer::start(
+        vec![
+            Reply {
+                text: None,
+                tool_call: Some(("exec", r#"{"command":"touch forbidden-shell-marker"}"#)),
+            },
+            Reply {
+                text: None,
+                tool_call: Some(("write", r#"{"path":"other.rs","content":"forbidden"}"#)),
+            },
+            Reply {
+                text: None,
+                tool_call: Some((
+                    "write",
+                    r#"{"path":"src/lib.rs","content":"pub fn retry_count(n:u32)->u32 {n}"}"#,
+                )),
+            },
+            Reply {
+                text: Some("Fixed."),
+                tool_call: None,
+            },
+        ],
+        false,
+    );
+    let request = Request::RunDeskTask {
+        proposal_id: "direct-fixture".into(),
+        action: protocol::desk::DispatchAction::Task,
+        title: "Desk task".into(),
+        description: "Fix src/lib.rs only.".into(),
+        scope: None,
+        direct_guard: Some(guard),
+    };
+    let (events, code, _) = run_stdin_with_env(
+        &root,
+        &server.base_url,
+        &[
+            serde_json::to_string(&request).unwrap(),
+            r#"{"type":"shutdown"}"#.into(),
+        ],
+        &[("HOME", home.path().display().to_string())],
+    );
+    assert_eq!(code, Some(0));
+    let initial = request_from(&mut server);
+    assert!(!initial["tools"].to_string().contains("\"name\":\"exec\""));
+    assert!(!root.join("forbidden-shell-marker").exists());
+    assert!(!root.join("other.rs").exists());
+    assert!(
+        fs::read_to_string(root.join("src/lib.rs"))
+            .unwrap()
+            .contains("{n}")
+    );
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, Event::VerificationObserved { passed: true, .. }))
+    );
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e, Event::ApprovalRequest { .. }))
+    );
+}
+
+#[test]
+fn source_uses_actual_caller_provider_not_fresh_changed_config() {
+    let (home, _workspace, desk, root) = fixture("provider-pin");
+    fs::create_dir_all(root.join(".pi")).unwrap();
+    let different = "http://127.0.0.1:1/v1";
+    let config =
+        json!({"base_url":different,"model":"other-model","api_key":"other-key"}).to_string();
+    fs::write(root.join(".pi/settings.json"), &config).unwrap();
+    let global = home.path().join(".pi/settings.json");
+    let args = leak(json!({"workspace":root,"operation":"read","path":"src/lib.rs"}));
+    let mut server = MockServer::start_with_hook(
+        vec![
+            Reply {
+                text: None,
+                tool_call: Some(("source_workspace", args)),
+            },
+            Reply {
+                text: Some("Source must stay on Builder."),
+                tool_call: None,
+            },
+        ],
+        false,
+        move |i| {
+            if i == 0 {
+                fs::write(&global, &config).unwrap();
+            }
+        },
+    );
+    let (events, code, _) = run_stdin_with_env(
+        &desk,
+        &server.base_url,
+        &[turn("Read source"), r#"{"type":"shutdown"}"#.into()],
+        &[("HOME", home.path().display().to_string())],
+    );
+    assert_eq!(code, Some(0));
+    let _ = request_from(&mut server);
+    let second = request_from(&mut server);
+    assert!(!second.to_string().contains("UNIQUE_RAW_FIXTURE"));
+    assert!(events.iter().any(|e|matches!(e,Event::ToolResult{name,output,..} if name=="source_workspace" && output.contains("scoped"))));
 }

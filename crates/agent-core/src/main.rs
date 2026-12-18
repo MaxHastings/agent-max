@@ -113,9 +113,11 @@ fn main() {
     spawn_request_reader(requests, tty, approvals, Arc::clone(&cancel));
 
     while let Ok(request) = received.recv() {
+        let direct_guard=match &request{Request::RunDeskTask{direct_guard,..}=>direct_guard.clone(),_=>None};
+        let direct_task=matches!(&request,Request::RunDeskTask{proposal_id,..} if proposal_id.starts_with("direct-"));
         let (request,link)=match request{
             Request::StartDeskDiscovery{proposal_id,action,prompt}=>(Request::StartDiscovery{prompt,fresh_context:true},Some((proposal_id,action))),
-            Request::RunDeskTask{proposal_id,action,title,description,scope}=>(if let Some(scope)=scope{Request::RunScopedTask{title,description,scope}}else{Request::RunApprovedTask{title,description}},Some((proposal_id,action))),
+            Request::RunDeskTask{proposal_id,action,title,description,scope,..}=>(if let Some(scope)=scope{Request::RunScopedTask{title,description,scope}}else{Request::RunApprovedTask{title,description}},Some((proposal_id,action))),
             other=>(other,None),
         };
         if let Some((proposal_id,action))=link{
@@ -200,6 +202,16 @@ fn main() {
                         continue;
                     }
                 }
+                if direct_task && direct_guard.is_none(){
+                    if !write_event(&mut stdout,&mut event_log,&Event::TurnFailed{turn_id,error:"Direct task authority missing; no edit started.".into()}){std::process::exit(1);}
+                    continue;
+                }
+                if let Some(guard)=&direct_guard{
+                    if protocol::recovery::has_unresolved(tools.root()) || guard.validate(tools.root()).is_err(){
+                        if !write_event(&mut stdout,&mut event_log,&Event::TurnFailed{turn_id,error:"Direct task state changed or needs recovery; no edit started.".into()}){std::process::exit(1);}
+                        continue;
+                    }
+                }
                 let mut verified_revision=None;
                 let mut task = git::task::Task::begin(tools.root());
                 let thread=event_log.session_id.clone();
@@ -212,7 +224,7 @@ fn main() {
                     turn::Turn {
                         turn_id, prompt: &prompt, images: &[], messages: &mut fresh_context,
                         byte_budget, limits:&mut limits, client: &client, tools: &tools, cancel: &cancel,
-                        read_only: false, task: Some(&mut task), scope: scope.as_ref(),
+                        read_only: false, task: Some(&mut task), scope: scope.as_ref(), direct_guard:direct_guard.as_ref(), caller_settings:Some(&settings),
                     },
                     &mut |event| {
                         if let Event::VerificationObserved{passed,revision,..}=&event {verified_revision=if *passed{revision.clone()}else{None};}
@@ -559,7 +571,7 @@ fn main() {
                     turn::Turn {
                         turn_id, prompt: &prompt, images: &[], messages: &mut history,
                         byte_budget, limits:active_limits, client: &client, tools: &tools, cancel: &cancel,
-                        read_only: true, task: None, scope: None,
+                        read_only: true, task: None, scope: None, direct_guard:None, caller_settings:None,
                     },
                     &mut |event| {
                         if !write_event(&mut stdout, &mut event_log, &event) {
@@ -609,7 +621,7 @@ fn main() {
                     turn::Turn {
                         turn_id, prompt: &prompt, images: &images, messages: &mut history,
                         byte_budget, limits:&mut limits, client: &client, tools: &tools, cancel: &cancel,
-                        read_only: false, task: None, scope: None,
+                        read_only: false, task: None, scope: None, direct_guard:None, caller_settings:Some(&settings),
                     },
                     &mut |event| {
                         if !write_event(&mut stdout, &mut event_log, &event) {
@@ -663,7 +675,7 @@ fn main() {
                     turn::Turn {
                         turn_id, prompt: &prompt, images: &[], messages: &mut history,
                         byte_budget, limits:&mut limits, client: &client, tools: &tools, cancel: &cancel,
-                        read_only: false, task: None, scope: None,
+                        read_only: false, task: None, scope: None, direct_guard:None, caller_settings:Some(&settings),
                     },
                     &mut |event| {
                         if !write_event(&mut stdout, &mut event_log, &event) {

@@ -528,6 +528,7 @@ impl ToolRegistry {
                 if matches!(name.as_ref(),".git"|".pi") || name.starts_with(".env") {return Err("Private workspace metadata is not a model tool target.".into());}
                 cursor.push(component);
                 if cursor.symlink_metadata().is_ok_and(|m|m.file_type().is_symlink()){return Err("Symbolic links are not model tool targets.".into());}
+                #[cfg(unix)] {use std::os::unix::fs::MetadataExt; if cursor.symlink_metadata().is_ok_and(|m|m.is_file()&&m.nlink()!=1){return Err("Hard links are not model tool targets.".into());}}
             }
         }
         Ok(candidate)

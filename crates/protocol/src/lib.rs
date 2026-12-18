@@ -40,7 +40,7 @@ pub enum Request {
     RunApprovedTask { title: String, description: String },
     RunScopedTask { title: String, description: String, scope: task_scope::Scope },
     StartDeskDiscovery {proposal_id:String,action:desk::DispatchAction,prompt:String},
-    RunDeskTask {proposal_id:String,action:desk::DispatchAction,title:String,description:String,scope:Option<task_scope::Scope>},
+    RunDeskTask {proposal_id:String,action:desk::DispatchAction,title:String,description:String,scope:Option<task_scope::Scope>,#[serde(default)]direct_guard:Option<desk::DirectTaskGuard>},
     /// Abandon the in-flight turn: the agent stops streaming and reports it as cancelled.
     Cancel { turn_id: u64 },
     /// Answer one pending tool approval. `call_id` names the tool call the agent

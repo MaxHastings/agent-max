@@ -215,8 +215,9 @@ fn open_source(root: &Path, raw: &str) -> Result<fs::File, String> {
         }
         dir = unsafe { fs::File::from_raw_fd(fd) };
     }
-    if !dir.metadata().is_ok_and(|m| m.is_file()) {
-        return Err("Source is not a regular file".into());
+    use std::os::unix::fs::MetadataExt;
+    if !dir.metadata().is_ok_and(|m| m.is_file() && m.nlink() == 1) {
+        return Err("Source is not a single-link regular file".into());
     }
     Ok(dir)
 }
@@ -480,10 +481,16 @@ impl Source {
         )
     }
 }
-pub fn source_tool(args: &Value, cancel: &CancelFlag) -> Result<Value, String> {
+pub fn source_tool(
+    args: &Value,
+    cancel: &CancelFlag,
+    caller: Option<&Settings>,
+) -> Result<Value, String> {
     let workspace = args["workspace"].as_str().ok_or("Missing workspace")?;
     let mut source = Source::open(workspace)?;
-    if !Settings::load().same_provider(&Settings::load_for(&source.root)?) {
+    if !caller.is_some_and(|caller| {
+        Settings::load_for(&source.root).is_ok_and(|builder| caller.same_provider(&builder))
+    }) {
         return Err("Source is scoped to the workspace's Builder provider. Use investigate_workspace for a fresh read-only investigator; raw source will not be forwarded to this different Desk provider.".into());
     }
     let data = source.run(args, cancel)?;
@@ -668,9 +675,10 @@ fn latest_report(desk: &Path, workspace: &Path) -> Option<Value> {
     }
     Some(report)
 }
-pub fn current_workspace_report(desk: &Path, workspace: &Path) -> Value {
-    if Settings::load_for(workspace).is_ok_and(|settings| Settings::load().same_provider(&settings))
-    {
+pub fn current_workspace_report(desk: &Path, workspace: &Path, caller: Option<&Settings>) -> Value {
+    if caller.is_some_and(|caller| {
+        Settings::load_for(workspace).is_ok_and(|settings| caller.same_provider(&settings))
+    }) {
         latest_report(desk, workspace).unwrap_or(Value::Null)
     } else {
         json!(
@@ -678,9 +686,14 @@ pub fn current_workspace_report(desk: &Path, workspace: &Path) -> Value {
         )
     }
 }
-pub fn workspace_history(desk: &Path, workspace: &Path, evidence_id: Option<u64>) -> Value {
+pub fn workspace_history(
+    desk: &Path,
+    workspace: &Path,
+    evidence_id: Option<u64>,
+    caller: Option<&Settings>,
+) -> Value {
     let mut history = protocol::action_history::workspace_history(desk, workspace, evidence_id);
-    history["latest_worker_report"] = current_workspace_report(desk, workspace);
+    history["latest_worker_report"] = current_workspace_report(desk, workspace, caller);
     history
 }
 
