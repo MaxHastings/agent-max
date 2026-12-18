@@ -195,7 +195,7 @@ fn plan_objective(state:&mut WorkspaceRuntime,previous:Option<&protocol::action_
     let (mode,prompt)=match protocol::milestones::state(direction){
         protocol::milestones::State::Unstructured=>(protocol::planning::Mode::Roadmap,build::roadmap_prompt(direction)),
         protocol::milestones::State::Ready(_)=>(protocol::planning::Mode::Work,build::work_prompt(protocol::desk::DispatchAction::Complete,active_milestone_summary(state).as_deref())),
-        protocol::milestones::State::Exhausted(_)=>{let initial=previous.is_none();stop_objective(state,if initial{ObjectiveStage::Paused}else{ObjectiveStage::Completed},if initial{"The existing roadmap is already completed; agree on a new objective or milestone before expanding scope."}else{"Completed all agreed milestones."});return true;},
+        protocol::milestones::State::Exhausted(_)=>{let initial=previous.is_none();stop_objective(state,if initial{ObjectiveStage::Paused}else{ObjectiveStage::Completed},if initial{"The existing roadmap is already completed; agree on a new objective or milestone before expanding scope."}else{"All agreed milestones are marked done after verified work and model-reviewed readiness."});return true;},
         protocol::milestones::State::Invalid=>{stop_objective(state,ObjectiveStage::Paused,"Direction is invalid. Repair it before continuing.");return true;},
     };
     let prompt=format!("User-started objective: {}\n{prompt}",o.goal);
