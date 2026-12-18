@@ -171,6 +171,7 @@ struct DelegateIvars {
     window: OnceCell<Retained<NSWindow>>,
     webview: OnceCell<Retained<WKWebView>>,
     drain_timer: OnceCell<Retained<NSTimer>>,
+    evidence: RefCell<EvidencePoll>,
 }
 
 define_class!(
@@ -1066,7 +1067,38 @@ fn handle_ui_message(delegate: &AppDelegate, msg: &Value) {
     paint(delegate);
 }
 
+type EvidenceResult = std::io::Result<Vec<protocol::evidence::Observation>>;
+#[derive(Default)]
+struct EvidencePoll {
+    last: Option<Instant>,
+    rx: Option<Receiver<EvidenceResult>>,
+    latest: Vec<protocol::evidence::Observation>,
+}
+fn poll_evidence(delegate: &AppDelegate) {
+    let mut poll = delegate.ivars().evidence.borrow_mut();
+    if let Some(rx) = poll.rx.as_ref() {
+        match rx.try_recv() {
+            Ok(result) => { poll.rx = None; if let Ok(items) = result { poll.latest = items; } },
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => { poll.rx = None; },
+            Err(std::sync::mpsc::TryRecvError::Empty) => {},
+        }
+        return;
+    }
+    if poll.last.is_some_and(|t| t.elapsed().as_secs() < 30) {return;}
+    let Some(root) = protocol::desk::root() else {return;};
+    if !root.is_dir() {return;}
+    poll.last = Some(Instant::now());
+    let paths = protocol::desk::known_workspaces();
+    let (tx, rx) = channel();
+    poll.rx = Some(rx);
+    std::thread::spawn(move || {
+        let result = protocol::evidence::observe(&root, &paths)
+            .map(|_| protocol::evidence::recent(&root, &paths));
+        let _ = tx.send(result);
+    });
+}
 fn drain_updates(delegate: &AppDelegate) {
+    poll_evidence(delegate);
     let ivars = delegate.ivars();
     let files = ivars.state.borrow().search.as_ref().and_then(|rx| rx.try_recv().ok());
     if let Some(files) = files {
@@ -1378,7 +1410,12 @@ fn desk_chat_prompt(delegate: &AppDelegate, prompt: &str) -> String {
         let path = path.display().to_string();
         format!("- {path} | {status} | {milestone}{}", outcomes.get(path.as_str()).map(|s| format!(" | Latest Desk receipt: {s}")).unwrap_or_default())
     }).collect();
-    format!("{prompt}{}{}", protocol::desk::CONTEXT_MARKER, if statuses.is_empty() { "No known workspaces.".into() } else { statuses.join("\n") })
+    let evidence = delegate.ivars().evidence.borrow();
+    let facts = evidence.latest.iter().filter(|r|protocol::desk::known_workspaces().iter().any(|p|p.as_os_str()==r.workspace.as_str())).map(|r| {
+        let s = &r.snapshot;
+        format!("Evidence #{} for {} observed at {}: branch={:?}, HEAD={:?}, dirty={:?}, recent commits={:?}, most recent actual verification={:?}. The check refers to its historical turn, not necessarily current HEAD.", r.id, r.workspace, r.at, s.branch, s.head, s.dirty, s.commits, s.verification)
+    }).collect::<Vec<_>>().join("\n");
+    format!("{prompt}{}{}\n{facts}", protocol::desk::CONTEXT_MARKER, if statuses.is_empty() { "No known workspaces.".into() } else { statuses.join("\n") })
 }
 
 fn decide_desk_proposal(delegate: &AppDelegate, id: &str, approved: bool) {

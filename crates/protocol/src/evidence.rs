@@ -1,0 +1,139 @@
+//! Desk's durable evidence. All facts derive from Git and harness events, never model prose.
+use crate::Event;
+use serde::{Deserialize, Serialize};
+use std::{collections::BTreeMap, fs, io::{BufRead, BufReader, Write}, path::{Path, PathBuf}, process::Command, time::{SystemTime, UNIX_EPOCH}};
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Snapshot {
+    pub head: Option<String>,
+    pub branch: Option<String>,
+    pub dirty: Option<bool>,
+    pub commits: Vec<String>,
+    pub diff_stat: Option<String>,
+    pub changed_paths: Option<String>,
+    pub direction: Option<String>,
+    pub verification: Option<Verification>,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Verification {
+    pub session: String, pub turn: u64, pub command: String, pub passed: bool, pub terminal: String,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Observation {
+    pub id: u64, pub at: u64, pub workspace: String, pub snapshot: Snapshot,
+}
+fn git(path: &Path, args: &[&str]) -> Option<String> {
+    let out = Command::new("git").env("GIT_OPTIONAL_LOCKS", "0").args(["-c","core.fsmonitor=false"]).args(args).current_dir(path).output().ok()?;
+    out.status.success().then(|| String::from_utf8_lossy(&out.stdout).trim().to_owned())
+}
+pub fn now() -> u64 { SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs() }
+
+/// Only explicit harness verification events qualify. A finished chat or model assurance is not a check.
+fn verification(path: &Path) -> Option<Verification> {
+    let dirs = crate::desk::sessions(path);
+    let mut logs: Vec<_> = fs::read_dir(dirs).ok()?.flatten()
+        .filter(|e| e.file_type().is_ok_and(|kind| kind.is_dir())).map(|e| e.path()).collect();
+    logs.sort();
+    for dir in logs.into_iter().rev() {
+        let log = dir.join("events.ndjson");
+        if !log.symlink_metadata().is_ok_and(|m| m.is_file()) { continue; }
+        let Ok(file) = fs::File::open(log) else {continue};
+        let mut last = None; let mut terminal = BTreeMap::new();
+        for event in BufReader::new(file).lines().map_while(Result::ok).filter_map(|line| serde_json::from_str::<Event>(&line).ok()) {
+            match event {
+                Event::VerificationObserved {turn_id, command, passed} => last = Some((turn_id, command, passed)),
+                Event::TurnCompleted {turn_id} => {terminal.insert(turn_id, "finished");}
+                Event::TurnFailed {turn_id,..} => {terminal.insert(turn_id, "failed");}
+                Event::TurnCancelled {turn_id} => {terminal.insert(turn_id, "cancelled");}
+                _ => {}
+            }
+        }
+        if let Some((turn, command, passed)) = last {
+            return Some(Verification {session:dir.file_name()?.to_string_lossy().into_owned(),turn,command,passed,terminal:terminal.get(&turn).copied().unwrap_or("in progress or interrupted").into()});
+        }
+    }
+    None
+}
+pub fn snapshot(path: &Path) -> Snapshot {
+    Snapshot {
+        head: git(path,&["rev-parse","HEAD"]),
+        branch: git(path,&["branch","--show-current"]),
+        dirty: git(path,&["status","--porcelain=v1","--untracked-files=normal","--",".",":(exclude).pi"]).map(|s|!s.is_empty()),
+        commits: git(path,&["log","-5","--format=%h %s"]).map(|s|s.lines().map(str::to_owned).collect()).unwrap_or_default(),
+        diff_stat: git(path,&["diff","--no-ext-diff","--no-textconv","--stat","HEAD","--",".",":(exclude).pi"]),
+        changed_paths: git(path,&["status","--porcelain=v1","--untracked-files=normal","--",".",":(exclude).pi"]),
+        direction: crate::direction::read(path).map(|d|d.text),
+        verification: verification(path),
+    }
+}
+pub fn read(root: &Path) -> Vec<Observation> {
+    let path = root.join("evidence.ndjson");
+    if !path.symlink_metadata().is_ok_and(|m|m.is_file()) {return vec![];}
+    fs::File::open(path).ok().map(|f|BufReader::new(f).lines().map_while(Result::ok).filter_map(|line|serde_json::from_str(&line).ok()).collect()).unwrap_or_default()
+}
+pub fn observe(root: &Path, workspaces: &[PathBuf]) -> std::io::Result<Vec<Observation>> {
+    let history = read(root);
+    let mut previous = BTreeMap::new();
+    for record in &history { previous.insert(record.workspace.as_str(), &record.snapshot); }
+    let mut id = history.last().map_or(0, |e|e.id);
+    let mut new = Vec::new();
+    for path in workspaces {
+        let workspace = path.to_string_lossy().into_owned();
+        let snapshot = snapshot(path);
+        if previous.get(workspace.as_str()).is_some_and(|s|**s==snapshot) {continue;}
+        id+=1;
+        new.push(Observation{id,at:now(),workspace,snapshot});
+    }
+    if new.is_empty() {return Ok(new);}
+    fs::create_dir_all(root)?;
+    let path = root.join("evidence.ndjson");
+    if path.symlink_metadata().is_ok_and(|m|!m.is_file()) {return Err(std::io::Error::other("Invalid Desk evidence file"));}
+    let mut file=fs::OpenOptions::new().create(true).append(true).open(path)?;
+    for item in &new { writeln!(file,"{}",serde_json::to_string(item)?)?; }
+    file.sync_data()?;
+    Ok(new)
+}
+pub fn recent(root: &Path, paths: &[PathBuf]) -> Vec<Observation> {
+    let mut latest = BTreeMap::new();
+    for item in read(root) {
+        if paths.iter().any(|p|p.as_os_str()==item.workspace.as_str()) {
+            latest.insert(item.workspace.clone(), item);
+        }
+    }
+    latest.into_values().collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn only_real_changes_and_explicit_verification_create_observations() {
+        let root=std::env::temp_dir().join(format!("desk-evidence-{}-{}",std::process::id(),now()));
+        let ws=root.join("workspace"); let journal=root.join("journal"); fs::create_dir_all(&ws).unwrap();
+        assert!(git(&ws,&["init","-q"]).is_some());
+        fs::write(ws.join("PROJECT_DIRECTION.md"),"Goal A").unwrap();
+        let paths=vec![ws.clone()];
+        assert_eq!(observe(&journal,&paths).unwrap().len(),1);
+        assert!(observe(&journal,&paths).unwrap().is_empty());
+        fs::write(ws.join("PROJECT_DIRECTION.md"),"Goal B").unwrap();
+        assert_eq!(observe(&journal,&paths).unwrap()[0].id,2);
+        let session=ws.join(".pi/sessions/test");
+        fs::create_dir_all(&session).unwrap();
+        let log=session.join("events.ndjson");
+        fs::write(&log,format!("{}\n",Event::TurnCompleted{turn_id:1}.to_line().unwrap())).unwrap();
+        // An ordinary finished chat isn't evidence of verification. Remove the
+        // untracked harness directory from the git status (as real projects do).
+        fs::write(ws.join(".git/info/exclude"),".pi/\n").unwrap();
+        assert!(snapshot(&ws).verification.is_none());
+        let mut f=fs::OpenOptions::new().append(true).open(log).unwrap();
+        writeln!(f,"{}",Event::VerificationObserved{turn_id:2,command:"cargo test".into(),passed:false}.to_line().unwrap()).unwrap();
+        writeln!(f,"{}",Event::TurnFailed{turn_id:2,error:"verify failed".into()}.to_line().unwrap()).unwrap();
+        let next=observe(&journal,&paths).unwrap();
+        assert_eq!(next.len(),1);
+        assert_eq!(next[0].snapshot.verification.as_ref().unwrap().terminal,"failed");
+        assert!(!next[0].snapshot.verification.as_ref().unwrap().passed);
+        assert!(observe(&journal,&paths).unwrap().is_empty());
+        assert_eq!(recent(&journal,&paths)[0].id,next[0].id);
+        fs::remove_dir_all(root).unwrap();
+    }
+}

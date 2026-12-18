@@ -65,6 +65,13 @@ Rule: Prefer early playable feedback."""
         if prompt.startswith("Recommend beta direction"):
             assert "Observed Desk workspace status" in prompt and str(home / "beta") in prompt
             assert "Legacy polished" in (home / "beta/PROJECT_DIRECTION.md").read_text()
+            call = {"index":0,"id":"desk-inspect","type":"function","function":{
+                "name":"inspect_workspace","arguments":json.dumps({"workspace":str(home / "beta")})
+            }}
+            send_event({"choices":[{"delta":{"tool_calls":[call]},"finish_reason":"tool_calls"}]})
+        elif body["messages"][-1].get("tool_call_id") == "desk-inspect":
+            evidence = json.loads(prompt)
+            assert "Legacy polished" in evidence["direction"] and evidence["verification"] is None
             direction = ("## Goal\nClean up beta safely.\n## Verify Command\ncargo test\n## Milestones\n"
                          "### Milestone 1 (CURRENT): Stabilize\nExit criteria: checks pass.\n")
             call = {"index":0,"id":"desk-direction","type":"function","function":{
@@ -210,7 +217,7 @@ with tempfile.TemporaryDirectory() as tmp, http.server.ThreadingHTTPServer(("127
     # These are the actual titles rendered by the WKWebView sidebar, reported over
     # the same bridge as the smoke result. The host checks every generated flow.
     assert set(expected_internal_titles).issubset(sidebar_titles), sidebar_titles
-    assert len(requests) == 15, f"Unexpected provider request count: {len(requests)}"
+    assert len(requests) == 16, f"Unexpected provider request count: {len(requests)}"
     director_requests = [r for r in requests if r["model"] == "smoke-director"]
     assert director_requests and all(r["_server_port"] == director_server.server_port and r["_authorization"] == "Bearer director-test-key" for r in director_requests)
     assert all(r["_server_port"] == server.server_port and r["_authorization"] == "Bearer test" for r in requests if r["model"] == "smoke-builder")
@@ -220,6 +227,9 @@ with tempfile.TemporaryDirectory() as tmp, http.server.ThreadingHTTPServer(("127
     assert len(discoveries) == 3 and all("Repository snapshot" in p and "Worktree: dirty" in p and "Recent commits:" in p for p in discoveries), discoveries
     assert sum("Initial game scaffold" in p for p in discoveries) == 2, discoveries
     assert "Clean up beta safely." in (other / "PROJECT_DIRECTION.md").read_text()
+    journal = home / ".pi/desk/evidence.ndjson"
+    observed = [json.loads(line) for line in journal.read_text().splitlines()]
+    assert any(e["workspace"] == str(other) and "Legacy polished" in e["snapshot"]["direction"] for e in observed), observed
     desk_logs = list((home / ".pi/desk/sessions").glob("*/events.ndjson"))
     assert len(desk_logs) == 1
     desk_events = [json.loads(line) for line in desk_logs[0].read_text().splitlines()]

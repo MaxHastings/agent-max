@@ -24,11 +24,11 @@ cargo build -p agent-core && cargo test --workspace && cargo clippy --workspace 
 - Direction and dispatch proposals must be explicitly approved; Rust writes the exact approved Direction or routes a Build, Maintain, or task request to the selected background worker. No agent-to-agent loop.
 - Exit criteria: Real WKWebView smoke verifies the calm Desk UI, provider routing, exact approved write and dispatch, and persistence without unapproved changes.
 
-### Milestone 10 (CURRENT): Desk Evidence & Independent Review
+### Milestone 10 (DONE): Desk Evidence & Independent Review
 - Record durable observations of known workspace Git state, actual direction and harness verification outcomes; offer read-only inspection without source or secret access.
 - Exit criteria: an ordinary chat is not treated as a verified result, evidence changes are de-duplicated and persistent across relaunch, and independent inspection cannot mutate any workspace.
 
-### Milestone 11 (UPCOMING): Proactive Desk & Scoped Standing Permissions
+### Milestone 11 (CURRENT): Proactive Desk & Scoped Standing Permissions
 - Opt-in local proactive review triggered by measured workspace changes and a configurable interval. Resume overdue checks on reopen, without a daemon or automatic external service.
 - Standing permissions explicitly bound to a workspace and action, with task/Auto grants tied to exact direction and granted scope.
 - Exit criteria: no unapproved dispatch, no repeated feedback loops, no focus theft, persisted audit receipts, and stale permissions rejected.

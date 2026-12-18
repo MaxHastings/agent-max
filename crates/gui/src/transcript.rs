@@ -152,6 +152,7 @@ impl Transcript {
             | Event::TerminalOutput { .. }
             | Event::TerminalExited { .. }
             | Event::WorktreeChanges { .. }
+            | Event::VerificationObserved { .. }
             | Event::CommitResult { .. }
             | Event::ContextUsage { .. }
             | Event::Preferences { .. }

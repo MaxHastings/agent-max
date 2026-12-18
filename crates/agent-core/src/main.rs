@@ -1153,6 +1153,7 @@ fn rebuild_history(lines: &[String]) -> Vec<Value> {
             | Event::ReasoningDelta { .. }
             | Event::ToolStreaming { .. }
             | Event::WorktreeChanges { .. }
+            | Event::VerificationObserved { .. }
             | Event::CommitResult { .. }
             | Event::ContextUsage { .. }
             | Event::Preferences { .. }
