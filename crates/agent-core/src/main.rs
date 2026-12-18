@@ -73,6 +73,7 @@ fn main() {
     // log stay whole whatever it is.
     let byte_budget = context::byte_budget();
     let mut limits=limits::Limits::default();
+    let mut director_limits: Option<(settings::Settings, limits::Limits)> = None;
 
     // Resolve this workspace's provider settings and report what they settled on before
     // any turn, so the window shows the endpoint and model the turns will use. The API key
@@ -282,10 +283,10 @@ fn main() {
 
             Request::GetPreferences | Request::UpdatePreferences { .. } => {
                 let discover=limits.enabled || matches!(request,Request::GetPreferences);
-                if let Request::UpdatePreferences { api_key, auto_commit, verify_command, director_model } = request {
+                if let Request::UpdatePreferences { api_key, auto_commit, verify_command, director_preset } = request {
                     let base_url = settings.base_url().unwrap_or_default().to_string();
                     let model = settings.model().unwrap_or_default().to_string();
-                    if let Err(err) = settings::save_all(&base_url, &model, api_key.as_deref(), auto_commit, verify_command.as_deref(), director_model.as_deref()) {
+                    if let Err(err) = settings::save_all(&base_url, &model, api_key.as_deref(), auto_commit, verify_command.as_deref(), director_preset.as_deref()) {
                         eprintln!("agent-core: failed to save preferences: {err}");
                         continue;
                     }
@@ -295,7 +296,7 @@ fn main() {
                 if !write_live_event(
                     &mut stdout,
                     &Event::Preferences {
-                        director_model: settings::workspace_field("director_model").unwrap_or_default(),
+                        director_preset: settings::workspace_field("director_preset").unwrap_or_default(),
                         verify_command: settings::workspace_field("verify_command").unwrap_or_default(),
                         has_api_key: settings.api_key().is_some(),
                         auto_commit: settings.auto_commit(),
@@ -461,7 +462,16 @@ fn main() {
                 let turn_id = next_turn_id;
                 next_turn_id += 1;
 
-                let client = match ChatClient::from_settings(&settings.for_discovery()) {
+                let director = match settings.for_discovery() {
+                    Ok(settings) => settings,
+                    Err(error) => {
+                        if !write_event(&mut stdout, &mut event_log, &Event::TurnFailed { turn_id, error }) {
+                            std::process::exit(1);
+                        }
+                        continue;
+                    }
+                };
+                let client = match ChatClient::from_settings(&director) {
                     Ok(client) => client,
                     Err(err) => {
                         eprintln!("agent-core: turn {turn_id} not started: {err}");
@@ -481,11 +491,21 @@ fn main() {
                 if fresh_context {
                     history.clear();
                 }
+                let active_limits = if director == settings {
+                    &mut limits
+                } else {
+                    if director_limits.as_ref().is_none_or(|(saved, l)| saved != &director || l.enabled != limits.enabled) {
+                        let mut catalog = limits::Limits::default();
+                        if limits.enabled { catalog.discover_director(&director); }
+                        director_limits = Some((director, catalog));
+                    }
+                    &mut director_limits.as_mut().unwrap().1
+                };
 
                 let outcome = turn::run_turn(
                     turn::Turn {
                         turn_id, prompt: &prompt, images: &[], messages: &mut history,
-                        byte_budget, limits:&mut limits, client: &client, tools: &tools, cancel: &cancel,
+                        byte_budget, limits:active_limits, client: &client, tools: &tools, cancel: &cancel,
                         read_only: true, task: None,
                     },
                     &mut |event| {

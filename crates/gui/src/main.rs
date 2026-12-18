@@ -63,6 +63,11 @@ use workflow::{AutoState, advance_auto_loop, advance_card};
 mod workflow;
 
 #[derive(Debug)]
+struct Bootstrap {
+    expected: Option<String>,
+    answered: bool,
+}
+#[derive(Debug)]
 struct WorkspaceRuntime {
     workspace: Option<PathBuf>,
     active_session: Option<String>,
@@ -79,11 +84,12 @@ struct WorkspaceRuntime {
     model: String,
     has_api_key: bool,
     roadmap_at_start: Option<String>,
+    bootstrap: Option<Bootstrap>,
     pending: Option<protocol::recovery::Pending>,
     usage: Option<Value>,
     auto_commit: bool,
     verify_command: String,
-    director_model: String,
+    director_preset: String,
     direction: String,
     status: Option<String>,
     terminal_status: String,
@@ -125,11 +131,12 @@ impl Default for WorkspaceRuntime {
             model: String::new(),
             has_api_key: false,
             roadmap_at_start: None,
+            bootstrap: None,
             pending: None,
             usage: None,
             auto_commit: true,
             verify_command: String::new(),
-            director_model: String::new(),
+            director_preset: String::new(),
             direction: String::new(),
             status: None,
             terminal_status: "idle".to_string(),
@@ -653,30 +660,8 @@ fn handle_ui_message(delegate: &AppDelegate, msg: &Value) {
                 handle.cancel(turn_id);
             }
         }
-        "build" => {
-            let mut state = ivars.state.borrow_mut();
-            state.auto.active = false;
-            state.dismissed_decision_row = Some(state.transcript.rows().len());
-            if let Some(handle) = state.agent.clone() {
-                let plan = read_milestone_plan(&state);
-                let milestone = milestone_summary(plan.as_ref().and_then(MilestonePlan::active));
-                let prompt = if milestone.is_none() && plan.is_some_and(|p| !p.milestones.is_empty()) {
-                    "Read PROJECT_DIRECTION.md. The roadmap has no CURRENT milestone. Preserve all prior milestones. Ask the operator via a Decision block how to resume or extend it before proposing implementation.".to_string()
-                } else {
-                    build::prompt(milestone.as_deref())
-                };
-                handle.start_discovery(&prompt, true);
-            }
-        }
-        "maintain" => {
-            let mut state = ivars.state.borrow_mut();
-            state.auto.active = false;
-            state.dismissed_decision_row = Some(state.transcript.rows().len());
-            if let Some(handle) = state.agent.clone() {
-                let milestone = active_milestone_summary(&state);
-                handle.start_discovery(&maintain::prompt(milestone.as_deref()), true);
-            }
-        }
+        "build" => begin_discovery(&mut ivars.state.borrow_mut(), true),
+        "maintain" => begin_discovery(&mut ivars.state.borrow_mut(), false),
         "auto" => {
             let mut state = ivars.state.borrow_mut();
             if state.streaming_turn.is_some() || state.auto.active {return;}
@@ -747,7 +732,7 @@ fn handle_ui_message(delegate: &AppDelegate, msg: &Value) {
             if let Some(handle) = state.agent.clone() {
                 handle.set_settings(&base_url, &model);
                 handle.update_preferences(api_key, auto_commit, msg["verify_command"].as_str().map(String::from),
-                    msg["director_model"].as_str().map(String::from));
+                    msg["director_preset"].as_str().map(String::from));
                 state.status = Some("Settings saved.".to_string());
             }
         }
@@ -807,6 +792,31 @@ fn handle_ui_message(delegate: &AppDelegate, msg: &Value) {
                 _ => None,
             };
             if let Some((turn_id, title, description)) = proposal {
+                if state.bootstrap.is_some() || title == build::BOOTSTRAP_TITLE {
+                    if !accepted {
+                        state.bootstrap = None;
+                        state.transcript.decide_proposal(turn_id, &title, &description, false);
+                    } else if let Some(bootstrap) = &state.bootstrap {
+                        if state.streaming_turn.is_some() {
+                            state.status = Some("Wait for the roadmap proposal to finish.".into());
+                        } else if !bootstrap.answered || title != build::BOOTSTRAP_TITLE ||
+                            !protocol::direction::validate_bootstrap(&description) {
+                            state.status = Some("Answer the project decisions and review a complete roadmap first.".into());
+                        } else if let Some(root) = &state.workspace {
+                            if let Err(err) = protocol::direction::write_if_unchanged(root, bootstrap.expected.as_deref(), &description) {
+                                state.status = Some(format!("Could not save approved roadmap: {err}"));
+                            } else {
+                                state.bootstrap = None;
+                                state.transcript.decide_proposal(turn_id, &title, &description, true);
+                                state.status = Some("Approved roadmap saved to PROJECT_DIRECTION.md".into());
+                                if let Some(handle) = &state.agent { handle.list_changes(); }
+                            }
+                        }
+                    } else { state.status = Some("This roadmap proposal expired. Run Build again.".into()); }
+                    drop(state);
+                    paint(delegate);
+                    return;
+                }
                 if state.transcript.decide_proposal(turn_id, &title, &description, accepted) {
                     if accepted {
                         if let Some(handle) = state.agent.clone() {
@@ -850,6 +860,24 @@ fn handle_ui_message(delegate: &AppDelegate, msg: &Value) {
                 .unwrap_or_default();
             let add_to_dir = msg["add_to_direction"].as_bool().unwrap_or(false);
             let mut state = ivars.state.borrow_mut();
+            if state.bootstrap.is_some() {
+                let valid = active_decision(&state).is_some_and(|(_, forks)| {
+                    (1..=2).contains(&forks.len()) && forks.len() == answers.len() &&
+                        forks.iter().zip(&answers).all(|(fork, (question, _))| fork.question == *question)
+                });
+                if !valid {
+                    state.status = Some("Choose the displayed consequential project decisions.".into());
+                    drop(state);
+                    paint(delegate);
+                    return;
+                }
+                if let Some(handle) = state.agent.clone() {
+                    state.bootstrap.as_mut().unwrap().answered = true;
+                    state.dismissed_decision_row = Some(state.transcript.rows().len());
+                    handle.start_discovery(&build::bootstrap_followup(&answers), false);
+                }
+                return;
+            }
             state.dismissed_decision_row = Some(state.transcript.rows().len());
             if let Some(handle) = state.agent.clone() {
                 if add_to_dir && !answers.is_empty() {
@@ -876,6 +904,11 @@ fn handle_ui_message(delegate: &AppDelegate, msg: &Value) {
             }
         }
         "decision_let_pi_decide" => {
+            if ivars.state.borrow().bootstrap.is_some() {
+                ivars.state.borrow_mut().status = Some("Choose the project direction yourself before approving a roadmap.".into());
+                paint(delegate);
+                return;
+            }
             let questions: Vec<String> = msg["questions"]
                 .as_array()
                 .map(|arr| arr.iter().filter_map(|v| v.as_str().map(str::to_string)).collect())
@@ -1112,8 +1145,8 @@ fn apply_update(state: &mut WorkspaceRuntime, update: agent::Update) {
                         "model": model,
                     }));
                 }
-                Event::Preferences { has_api_key, auto_commit, verify_command, director_model } => {
-                    state.director_model = director_model;
+                Event::Preferences { has_api_key, auto_commit, verify_command, director_preset } => {
+                    state.director_preset = director_preset;
                     state.verify_command = verify_command;
                     state.has_api_key = has_api_key;
                     state.auto_commit = auto_commit;
@@ -1125,6 +1158,7 @@ fn apply_update(state: &mut WorkspaceRuntime, update: agent::Update) {
                     state.new_thread_pending = false;
                     state.status = None;
                     state.roadmap_at_start=None;
+                    state.bootstrap = None;
                     state.usage=None;
                     state.active_session = Some(session_id.clone());
                     state.transcript = transcript::Transcript::default();
@@ -1263,6 +1297,31 @@ fn direction_source(state: &WorkspaceRuntime) -> Value {
     }
 }
 
+/// Both discovery buttons and approved Desk dispatch use the same observed repo snapshot.
+fn begin_discovery(state: &mut WorkspaceRuntime, is_build: bool) {
+    if state.streaming_turn.is_some() || state.new_thread_pending { return; }
+    state.auto.active = false;
+    state.dismissed_decision_row = Some(state.transcript.rows().len());
+    let (Some(handle), Some(root)) = (state.agent.clone(), state.workspace.as_deref()) else { return; };
+    let plan = read_milestone_plan(state);
+    let milestone = milestone_summary(plan.as_ref().and_then(MilestonePlan::active));
+    let expected = match protocol::direction::read_authoritative(root) {
+        Ok(value) => value,
+        Err(err) => { state.status = Some(format!("Cannot read Project Direction: {err}")); return; }
+    };
+    let direction = protocol::direction::read(root).map(|d| d.text).unwrap_or_default();
+    let prompt = if is_build && protocol::direction::needs_bootstrap(&direction) {
+        state.bootstrap = Some(Bootstrap { expected, answered: false });
+        build::bootstrap_prompt(&direction)
+    } else {
+        state.bootstrap = None;
+        if !is_build { maintain::prompt(milestone.as_deref()) }
+        else if milestone.is_none() && plan.is_some_and(|p| !p.milestones.is_empty()) {
+            "Read PROJECT_DIRECTION.md. The roadmap has no CURRENT milestone. Preserve all prior milestones. Ask the operator via a Decision block how to resume or extend it before proposing implementation.".into()
+        } else { build::prompt(milestone.as_deref()) }
+    };
+    handle.start_discovery(&format!("{prompt}\n\n{}", persistence::repo_snapshot(root, milestone.as_deref())), true);
+}
 fn active_milestone_summary(state: &WorkspaceRuntime) -> Option<String> {
     read_milestone_plan(state).and_then(|plan| milestone_summary(plan.active()))
 }
@@ -1459,7 +1518,7 @@ fn paint(delegate: &AppDelegate) {
             "usage": state.usage,
             "auto_commit": state.auto_commit,
             "verify_command": state.verify_command,
-            "director_model": state.director_model,
+            "director_preset": state.director_preset,
             "presets": presets,
             "direction": direction,
             "direction_source": direction_source,

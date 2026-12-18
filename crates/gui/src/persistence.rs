@@ -202,6 +202,27 @@ pub fn quick_files(root: &Path) -> Vec<String> {
     files
 }
 
+/// Compact observed repository facts for discovery, with no model/tool calls.
+pub fn repo_snapshot(root: &Path, milestone: Option<&str>) -> String {
+    let git = |args: &[&str]| {
+        let out = std::process::Command::new("git").args(args).current_dir(root).output().ok()?;
+        out.status.success().then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+    };
+    let mut facts = vec!["Repository snapshot (observed by Rust):".to_string()];
+    facts.push(format!("Branch: {}", branch(root).unwrap_or_else(|| "not a git worktree".into())));
+    facts.push(match git(&["status", "--porcelain=v1", "--untracked-files=normal"]) {
+        Some(text) if text.is_empty() => "Worktree: clean".into(),
+        Some(text) => format!("Worktree: dirty ({} status entries)", text.lines().count()),
+        None => "Worktree: unavailable".into(),
+    });
+    facts.push("Recent commits:".into());
+    if let Some(log) = git(&["log", "-5", "--format=%s"]) {
+        facts.extend(log.lines().map(|s| format!("- {s}")));
+    } else { facts.push("- none available".into()); }
+    facts.push(format!("Active milestone and exit criteria: {}", milestone.unwrap_or("none declared")));
+    facts.join("\n")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

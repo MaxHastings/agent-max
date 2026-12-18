@@ -76,12 +76,20 @@ impl Settings {
         self.base_url.as_deref()
     }
 
-    pub fn for_discovery(&self) -> Self {
-        let mut discovery = self.clone();
-        if let Some(model) = workspace_field("director_model") {
-            discovery.model = Some(model);
-        }
-        discovery
+    /// Resolve the Director as one complete provider. Never reuse the Builder's
+    /// credential, endpoint or model when a different preset has been selected.
+    pub fn for_discovery(&self) -> Result<Self, String> {
+        let Some(name) = workspace_field("director_preset") else { return Ok(self.clone()); };
+        let home = std::env::var_os("HOME").ok_or("No home directory for Director presets")?;
+        let path = PathBuf::from(home).join(".pi/presets.json");
+        let text = std::fs::read_to_string(path).map_err(|_| format!("Director preset {name:?} is unavailable"))?;
+        let presets: Value = serde_json::from_str(&text).map_err(|_| "Director presets are malformed")?;
+        let preset = presets.as_array().and_then(|list| list.iter().find(|v| v["name"].as_str() == Some(&name)))
+            .ok_or_else(|| format!("Director preset {name:?} no longer exists"))?;
+        let base_url = string_field(preset, "base_url").ok_or("Director preset has no endpoint")?;
+        let model = string_field(preset, "model").ok_or("Director preset has no model")?;
+        Ok(Self { base_url: Some(base_url), model: Some(model),
+            api_key: string_field(preset, "api_key"), auto_commit: self.auto_commit })
     }
 
     /// The model name the turns ask for, `None` when nothing resolved.
@@ -126,7 +134,7 @@ pub fn save_all(
     api_key: Option<&str>,
     auto_commit: Option<bool>,
     verify_command: Option<&str>,
-    director_model: Option<&str>,
+    director_preset: Option<&str>,
 ) -> std::io::Result<()> {
     let path = path().ok_or_else(|| std::io::Error::other("no working directory"))?;
 
@@ -136,7 +144,10 @@ pub fn save_all(
     if let Some(key) = api_key.map(str::trim).filter(|k| !k.is_empty()) {
         settings.insert("api_key".to_string(), Value::String(key.to_string()));
     }
-    if director_model.is_some() { set_field(&mut settings, "director_model", director_model); }
+    if director_preset.is_some() {
+        set_field(&mut settings, "director_preset", director_preset);
+        settings.remove("director_model");
+    }
     if verify_command.is_some() { set_field(&mut settings, "verify_command", verify_command); }
     if let Some(enabled) = auto_commit {
         settings.insert("auto_commit".to_string(), Value::Bool(enabled));

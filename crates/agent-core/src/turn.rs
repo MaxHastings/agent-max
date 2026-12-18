@@ -95,10 +95,13 @@ pub fn run_turn(
     // The composer's prompt count is still measured when the provider supplies it,
     // even if a provider omits the completion count needed for exact cost.
     let mut usage_rounds = Some(Vec::new());
+    let bootstrap_initial = read_only && prompt.contains("The project goal is not yet a roadmap.");
+    let bootstrap_followup = read_only && prompt.contains("The operator answered the project forks.");
 
     let mut budget = limits.budget(client.model(),byte_budget);
     loop {
-        let specs = tools.specs_for(read_only);
+        let mut specs = tools.specs_for(read_only);
+        if bootstrap_initial { specs.retain(|spec| spec["function"]["name"] != "propose_task"); }
         // The provider only reads a window of the history: whole oldest turns fall away
         // until the serialized messages fit the budget. The history itself stays whole.
         let window = crate::context::window_for(messages, budget);
@@ -246,7 +249,9 @@ pub fn run_turn(
             // the model only hears that it was delivered (the tool's result).
             if call.name == "propose_task" {
                 if let Some((title, description)) = proposal_of(&call.arguments_value()) {
-                    emit(Event::Proposal { turn_id, title, description });
+                    if !bootstrap_initial && (!bootstrap_followup || title == "Approve project direction") {
+                        emit(Event::Proposal { turn_id, title, description });
+                    }
                 }
             }
             if call.name == "update_plan" {

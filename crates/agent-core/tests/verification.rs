@@ -116,7 +116,7 @@ fn failing_override_blocks_commit_when_repair_provider_disconnects() {
                 api_key: None,
                 auto_commit: Some(true),
                 verify_command: Some("echo failed >&2; exit 1".into()),
-                director_model: None,
+                director_preset: None,
             },
             Request::AcceptProposal {
                 title: "Never commit".into(),

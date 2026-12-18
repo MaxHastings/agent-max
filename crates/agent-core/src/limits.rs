@@ -11,6 +11,7 @@ pub struct Limits {
     catalog: Arc<OnceLock<Value>>,
     measured: HashMap<String, (usize, usize)>,
     pub enabled: bool,
+    ignore_workspace_override: bool,
 }
 
 fn capacity(data: &Value, model: &str) -> Option<usize> {
@@ -51,8 +52,13 @@ impl Limits {
         }
     }
 
+    pub fn discover_director(&mut self, settings: &Settings) {
+        self.discover(settings);
+        self.ignore_workspace_override = true;
+    }
+
     pub fn tokens(&self, model: &str) -> Option<usize> {
-        crate::settings::context_tokens()
+        (!self.ignore_workspace_override).then(crate::settings::context_tokens).flatten()
             .or_else(|| self.catalog.get().and_then(|data| capacity(data, model)))
     }
 

@@ -134,12 +134,12 @@ impl Agent {
     }
 
     /// Update optional workspace preferences (API key and auto-commit toggle).
-    pub fn update_preferences(&self, api_key: Option<&str>, auto_commit: Option<bool>, verify_command: Option<String>, director_model: Option<String>) {
+    pub fn update_preferences(&self, api_key: Option<&str>, auto_commit: Option<bool>, verify_command: Option<String>, director_preset: Option<String>) {
         let _ = self.requests.send(Request::UpdatePreferences {
             api_key: api_key.map(str::to_string),
             auto_commit,
             verify_command,
-            director_model,
+            director_preset,
         });
     }
 

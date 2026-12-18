@@ -24,6 +24,8 @@ class Provider(http.server.BaseHTTPRequestHandler):
 
     def do_POST(self):
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        body["_server_port"] = self.server.server_port
+        body["_authorization"] = self.headers.get("Authorization")
         requests.append(body)
         prompt = body["messages"][-1]["content"]
         if isinstance(prompt, list):
@@ -44,6 +46,12 @@ Evidence: The sample is ready.
 - Advance (Recommended) — Start the next milestone
 - Stay — Keep reviewing
 Rule: Confirm before editing."""
+        if "The project goal is not yet a roadmap" in prompt:
+            text = """Decision: Which platform should the game target?
+Evidence: The existing repository is a fresh game prototype.
+- macOS (Recommended) — Native local iteration first
+- Cross-platform — Broader distribution, more setup
+Rule: Prefer early playable feedback."""
         if prompt == "Estimate this turn":
             text = "Open sample.rs for [details](sample.rs#L1). Provider usage is unavailable."
         self.send_response(200)
@@ -54,7 +62,25 @@ Rule: Confirm before editing."""
             self.wfile.write(f"data: {json.dumps(event)}\n\n".encode())
             self.wfile.flush()
 
-        if is_long_stream:
+        if "The operator answered the project forks" in prompt:
+            roadmap = """# Project Direction
+## Goal
+A playable macOS game.
+## Verify Command
+cargo test
+## Milestones
+### Milestone 1 (CURRENT): Prototype
+Exit criteria: A playable prototype.
+### Milestone 2 (UPCOMING): Release
+Exit criteria: Package and test the game.
+"""
+            call = {"index":0,"id":"roadmap-proposal","type":"function","function":{
+                "name":"propose_task","arguments":json.dumps({"title":"Approve project direction","description":roadmap})
+            }}
+            send_event({"choices":[{"delta":{"tool_calls":[call]},"finish_reason":"tool_calls"}]})
+        elif body["messages"][-1]["role"] == "tool":
+            send_event({"choices":[{"delta":{"content":"Roadmap ready for approval."},"finish_reason":"stop"}]})
+        elif is_long_stream:
             # Keep this turn open long enough for WKWebView scrolling checks. No
             # usage event means the composer must stay quiet.
             for index in range(1, 61):
@@ -68,14 +94,23 @@ Rule: Confirm before editing."""
         self.wfile.write(b"data: [DONE]\n\n")
 
 
-with tempfile.TemporaryDirectory() as tmp, http.server.ThreadingHTTPServer(("127.0.0.1", 0), Provider) as server:
+with tempfile.TemporaryDirectory() as tmp, http.server.ThreadingHTTPServer(("127.0.0.1", 0), Provider) as server, http.server.ThreadingHTTPServer(("127.0.0.1", 0), Provider) as director_server:
     threading.Thread(target=server.serve_forever, daemon=True).start()
+    threading.Thread(target=director_server.serve_forever, daemon=True).start()
     home = Path(tmp).resolve()
     work = home / "alpha"
     other = home / "beta"
+    gamma = home / "gamma"
+    subprocess.run(["git","init","-q",gamma], check=True)
+    subprocess.run(["git","-C",str(gamma),"-c","user.name=Smoke","-c","user.email=smoke@example.invalid","commit","--allow-empty","-m","Initial game scaffold"],check=True,stdout=subprocess.DEVNULL)
+    (gamma / "PROJECT_DIRECTION.md").write_text("Build a small game.\n")
     subprocess.run(["git", "init", "-q", other], check=True)
     (home / ".pi").mkdir()
-    (home / ".pi/workspaces.json").write_text(json.dumps([str(other)]))
+    (home / ".pi/workspaces.json").write_text(json.dumps([str(other),str(gamma)]))
+    (home / ".pi/presets.json").write_text(json.dumps([{
+        "name": "Director", "base_url": f"http://127.0.0.1:{director_server.server_port}/v1",
+        "model": "smoke-director", "api_key": "director-test-key",
+    }]))
     subprocess.run(["git", "init", "-q", work], check=True)
     (work / "sample.rs").write_text("fn sample() {}\n")
     subprocess.run(["sips", "-Z", "32", ROOT / "assets/icon.png", "--out", work / "sample.png"], check=True)
@@ -160,7 +195,15 @@ with tempfile.TemporaryDirectory() as tmp, http.server.ThreadingHTTPServer(("127
     # These are the actual titles rendered by the WKWebView sidebar, reported over
     # the same bridge as the smoke result. The host checks every generated flow.
     assert set(expected_internal_titles).issubset(sidebar_titles), sidebar_titles
-    assert len(requests) == 6, f"Unexpected provider request count: {len(requests)}"
+    assert len(requests) == 10, f"Unexpected provider request count: {len(requests)}"
+    director_requests = [r for r in requests if r["model"] == "smoke-director"]
+    assert director_requests and all(r["_server_port"] == director_server.server_port and r["_authorization"] == "Bearer director-test-key" for r in director_requests)
+    assert all(r["_server_port"] == server.server_port and r["_authorization"] == "Bearer test" for r in requests if r["model"] == "smoke-builder")
+    actual = (gamma / "PROJECT_DIRECTION.md").read_text()
+    assert "## Goal\nA playable macOS game." in actual and "## Verify Command\ncargo test" in actual and "Milestone 1 (CURRENT)" in actual, actual
+    discoveries = [r["messages"][-1]["content"] for r in requests if isinstance(r["messages"][-1]["content"], str) and ("The project goal is not yet a roadmap" in r["messages"][-1]["content"] or r["messages"][-1]["content"].startswith("Maintain this workspace."))]
+    assert len(discoveries) == 2 and all("Repository snapshot" in p and "Worktree: dirty" in p and "Recent commits:" in p and "Initial game scaffold" in p for p in discoveries), discoveries
+
     assert any(request["messages"][-1]["content"] == "Long streaming scroll check" for request in requests)
     # Give exiting PTY shells time to flush their final history before cleanup.
     time.sleep(0.5)

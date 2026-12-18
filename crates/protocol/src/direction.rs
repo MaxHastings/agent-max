@@ -43,7 +43,66 @@ fn read_at(path: PathBuf, authoritative: bool) -> Option<DirectionDocument> {
 
 /// Persist the complete direction document to the authoritative path only.
 pub fn write(root: &Path, text: &str) -> std::io::Result<()> {
-    std::fs::write(root.join(AUTHORITATIVE_FILE), text)
+    let expected = read_authoritative(root)?;
+    write_if_unchanged(root, expected.as_deref(), text)
+}
+
+/// Read actual authoritative bytes, distinguishing missing from unreadable or symlink.
+pub fn read_authoritative(root: &Path) -> std::io::Result<Option<String>> {
+    let path = root.join(AUTHORITATIVE_FILE);
+    match path.symlink_metadata() {
+        Ok(meta) if meta.is_file() => std::fs::read_to_string(path).map(Some),
+        Ok(_) => Err(std::io::Error::other("Direction must be a regular file")),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(err),
+    }
+}
+
+/// Write the exact approved document atomically, rejecting an intervening edit.
+pub fn write_if_unchanged(root: &Path, expected: Option<&str>, text: &str) -> std::io::Result<()> {
+    use std::{fs, io::{Error, Write}};
+    let path = root.join(AUTHORITATIVE_FILE);
+    let tmp = root.join(format!(".direction-write-{}-{}.tmp", std::process::id(),
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos()));
+    let mut file = fs::File::create_new(&tmp)?;
+    let result = (|| {
+        if read_authoritative(root)?.as_deref() != expected { return Err(Error::other("Direction changed. Review again.")); }
+        if let Ok(meta) = path.symlink_metadata() { file.set_permissions(meta.permissions())?; }
+        file.write_all(text.as_bytes())?;
+        file.sync_all()?;
+        if read_authoritative(root)?.as_deref() != expected { return Err(Error::other("Direction changed. Review again.")); }
+        fs::rename(&tmp, path)
+    })();
+    if result.is_err() { let _ = fs::remove_file(tmp); }
+    result
+}
+
+/// A missing or one-line direction is not a roadmap.
+pub fn needs_bootstrap(text: &str) -> bool {
+    crate::milestones::parse(text).milestones.is_empty() &&
+        text.lines().filter(|line| {
+            let line = line.trim();
+            !line.is_empty() && !line.starts_with('#')
+        }).count() <= 1
+}
+
+/// Check the exact document the human will approve, not a model's assertion of completeness.
+pub fn validate_bootstrap(text: &str) -> bool {
+    let section = |name: &str| {
+        let header = format!("## {name}");
+        let count = text.lines().filter(|line| line.trim() == header).count();
+        count == 1 && text.lines().skip_while(|line| line.trim() != header).skip(1)
+            .take_while(|line| !line.starts_with("## ")).any(|line| !line.trim().is_empty())
+    };
+    let plan = crate::milestones::parse(text);
+    section("Goal") && section("Verify Command") && section("Milestones") &&
+        !plan.milestones.is_empty() && crate::milestones::advance(text).is_some() &&
+        plan.milestones.iter().enumerate().all(|(index, milestone)| {
+            milestone.number as usize == index + 1 &&
+                milestone.status == if index == 0 { crate::milestones::MilestoneStatus::Current }
+                    else { crate::milestones::MilestoneStatus::Upcoming } &&
+                milestone.exit_criteria.as_ref().is_some_and(|s| !s.trim().is_empty())
+        })
 }
 
 #[cfg(test)]
@@ -71,6 +130,16 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn bootstrapping_accepts_only_a_complete_ordered_roadmap() {
+        let doc = "## Goal\nA small game\n## Verify Command\ncargo test\n## Milestones\n### Milestone 1 (CURRENT): Prototype\nExit criteria: playable\n### Milestone 2 (UPCOMING): Release\nExit criteria: test package";
+        assert!(needs_bootstrap("A small game"));
+        assert!(!needs_bootstrap(doc));
+        assert!(validate_bootstrap(doc));
+        assert!(!validate_bootstrap(&doc.replace("cargo test", "")));
+        assert!(!validate_bootstrap(&doc.replace("UPCOMING", "CURRENT")));
     }
 
     #[test]

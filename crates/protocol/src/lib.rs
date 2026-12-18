@@ -63,7 +63,7 @@ pub enum Request {
         #[serde(default)]
         verify_command: Option<String>,
         #[serde(default)]
-        director_model: Option<String>,
+        director_preset: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         api_key: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -171,7 +171,7 @@ pub enum Event {
     /// means that value could not be resolved from `.pi/settings.json` or the environment.
     Config { base_url: String, model: String },
     /// Live workspace preferences (never carries a raw API key).
-    Preferences { has_api_key: bool, auto_commit: bool, #[serde(default)] verify_command: String, #[serde(default)] director_model: String },
+    Preferences { has_api_key: bool, auto_commit: bool, #[serde(default)] verify_command: String, #[serde(default)] director_preset: String },
     /// The workspace terminal's shell is running: reported once when the shell spawns
     /// (on the first `TerminalInput`), so the window knows the terminal is live.
     TerminalStarted,

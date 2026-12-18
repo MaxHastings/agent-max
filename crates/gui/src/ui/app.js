@@ -129,7 +129,7 @@
       base_url: $("settings-base-url").value.trim(),
       model: $("settings-model").value.trim(),
       api_key: $("settings-api-key").value.trim(),
-      director_model: $("settings-director").value.trim(),
+      director_preset: $("settings-director").value.trim(),
       verify_command: $("settings-verify").value.trim(),
       auto_commit: $("settings-auto-commit").checked,
     });
@@ -1132,7 +1132,7 @@
       $("config-pill").textContent = p.config_label || "Not configured";
       if ($("settings-modal").classList.contains("hidden")) {
         $("settings-base-url").value = p.base_url || "";
-        $("settings-director").value = p.director_model || "";
+        $("settings-director").value = p.director_preset || "";
         $("settings-verify").value = p.verify_command || "";
         $("settings-model").value = p.model || "";
         $("settings-auto-commit").checked = p.auto_commit !== false;
@@ -1142,6 +1142,17 @@
       const presetsKey = JSON.stringify(presets);
       if (presetsKey !== state.lastPresetsKey) {
         state.lastPresetsKey = presetsKey;
+        const director = $("settings-director");
+        const chosen = $("settings-modal").classList.contains("hidden") ? (p.director_preset || "") : director.value;
+        director.innerHTML = '<option value="">Use Builder provider</option>' +
+          presets.map(pr => `<option value="${escapeHtml(pr.name)}">${escapeHtml(pr.name)}</option>`).join("");
+        if (chosen && !presets.some(pr => pr.name === chosen)) {
+          const missing = document.createElement("option");
+          missing.value = chosen;
+          missing.textContent = chosen + " (missing preset)";
+          director.appendChild(missing);
+        }
+        director.value = chosen;
         $("presets-section").classList.toggle("hidden", presets.length === 0);
         $("presets-list").innerHTML = presets
           .map((pr) => `<button class="btn-chip" data-apply-preset="${escapeHtml(pr.name)}">${escapeHtml(pr.name)}</button>`)

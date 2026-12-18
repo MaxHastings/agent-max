@@ -15,7 +15,7 @@
     await wait("provider", () => find("#config-pill").textContent === "smoke-builder");
     click("#btn-settings");
     if (find("#settings-model").value !== "smoke-builder") throw new Error("settings");
-    find("#settings-director").value = "smoke-director";
+    find("#settings-director").value = "Director";
     click("#btn-settings-save");
     click("#btn-attach");
     await wait("native attachment", () => find(".att-chip img"));
@@ -158,7 +158,7 @@
       if (!internalTitles.includes(label)) throw new Error("missing sanitized thread title: " + label);
     }
     click("#btn-settings");
-    if (find("#settings-director").value !== "smoke-director") throw new Error("director setting");
+    if (find("#settings-director").value !== "Director") throw new Error("director setting");
     click("#btn-settings-close");
     await wait("restored checkpoint", () => find("#recovery:not(.hidden)")?.innerText.includes("Recover sample"));
     click("#inspect-task");
@@ -251,6 +251,24 @@
     await wait("queued new thread completes", () => document.querySelectorAll(".thread-row").length === oldThreads + 1 && find("#transcript").innerText === "");
     click("#btn-new-session");
     await wait("new thread after completion", () => document.querySelectorAll(".thread-row").length === oldThreads + 2);
+    click('[data-ws-path$="/gamma"]');
+    await wait("gamma workspace", () => find("#workspace-name").textContent === "gamma" && find("#config-pill").textContent === "smoke-builder");
+    click("#btn-settings");
+    find("#settings-director").value = "Director";
+    click("#btn-settings-save");
+    click("#btn-build");
+    await wait("bootstrap decision", () => find("#decision-host .decision-card")?.innerText.includes("Which platform"));
+    click("#dc-continue");
+    await wait("complete roadmap proposal", () => find(".proposal .decision-card")?.innerText.includes("Approve project direction"));
+    await wait("roadmap proposal completes", () => find("#btn-cancel").classList.contains("hidden"));
+    click('.proposal [data-action="accept"]');
+    await wait("approved bootstrap written", () => find("#status-text").textContent.includes("Approved roadmap saved"));
+    click("#btn-direction");
+    await wait("bootstrap visible", () => find("#direction-input").value.includes("## Goal") && find("#direction-input").value.includes("## Verify Command") && find("#direction-input").value.includes("## Milestones"));
+    click("#btn-direction-close");
+    click("#btn-maintain");
+    await wait("maintain after bootstrap", () => !find("#btn-cancel").classList.contains("hidden"));
+    await wait("maintain completes", () => find("#btn-cancel").classList.contains("hidden"));
     report("");
   } catch (error) {
     report(String(error) + " " + error.stack);

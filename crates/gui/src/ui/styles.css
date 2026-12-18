@@ -1396,3 +1396,5 @@ html, body {
 .syntax-string { color: #a3dba9; }
 .syntax-number { color: #f0be89; }
 .syntax-comment { color: #92a0af; font-style: italic; }
+
+#settings-director { width: 100%; background: var(--bg-elevated); color: inherit; border: 1px solid var(--border); border-radius: 6px; padding: 8px; font: inherit; }

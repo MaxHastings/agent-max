@@ -18,6 +18,19 @@
 //! stage milestone roadmap, and accepting that task writes it into
 //! `PROJECT_DIRECTION.md` so later Build turns lock onto the CURRENT milestone.
 
+pub const BOOTSTRAP_TITLE: &str = "Approve project direction";
+
+/// First Build with no roadmap asks consequential choices, not a task yet.
+pub fn bootstrap_prompt(direction: &str) -> String {
+    format!("Build the next step for this workspace. The project goal is not yet a roadmap. Existing direction: {direction}\nInspect repo evidence read-only. Ask 1–2 concise Decision blocks for consequential one-way-door forks (product scope, stack or architecture). Each uses Decision:, Evidence:, two short options with tradeoffs, and Rule:. Do not call propose_task or write files until choices are answered.")
+}
+
+/// The model drafts a complete document; the human approves the exact bytes.
+pub fn bootstrap_followup(answers: &[(String, String)]) -> String {
+    let choices = crate::decision::format_decision_reply(answers);
+    format!("{choices}\nThe operator answered the project forks. Do not write files. Call propose_task exactly once, title exactly {BOOTSTRAP_TITLE:?}, description exactly the full proposed PROJECT_DIRECTION.md markdown (no code fences): ## Goal, ## Verify Command grounded in repository evidence, ## Milestones; ordered ### Milestone N (STATUS): Title, first CURRENT, later UPCOMING, each with Exit criteria:. On explicit approval Rust writes this document. Do not propose other tasks.")
+}
+
 /// The prompt the Build button sends as one turn.
 ///
 /// It names the direction file the plan must be built against, the tool the step

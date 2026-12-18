@@ -381,10 +381,13 @@ fn render_row(idx: usize, row: &transcript::Row, strip_decision: bool) -> Option
             })
         }
         transcript::Row::Proposal { title, description, decision, .. } => {
+            let roadmap = title == crate::build::BOOTSTRAP_TITLE;
+            let accept_label = if roadmap { "Approve &amp; save" } else { "Accept task" };
             let footer = match decision {
                 None => format!(
-                    "<div class=\"dc-actions\"><button class=\"btn-primary btn-sm\" data-action=\"accept\" data-row-index=\"{idx}\">Accept task</button><button class=\"btn-ghost btn-sm\" data-action=\"another\">Suggest another</button><button class=\"btn-ghost btn-sm\" data-action=\"decline\" data-row-index=\"{idx}\">Decline</button></div>"
+                    "<div class=\"dc-actions\"><button class=\"btn-primary btn-sm\" data-action=\"accept\" data-row-index=\"{idx}\">{accept_label}</button><button class=\"btn-ghost btn-sm\" data-action=\"another\">Suggest another</button><button class=\"btn-ghost btn-sm\" data-action=\"decline\" data-row-index=\"{idx}\">Decline</button></div>"
                 ),
+                Some(transcript::Decision::Accept) if roadmap => "<div class=\"dc-resolved\">Approved roadmap saved</div>".to_string(),
                 Some(transcript::Decision::Accept) => "<div class=\"dc-resolved\">Accepted — running in fresh context</div>".to_string(),
                 Some(_) => "<div class=\"dc-resolved\">Declined</div>".to_string(),
             };
