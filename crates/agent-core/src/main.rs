@@ -307,10 +307,11 @@ fn main() {
                 let result=(||->Result<(),HttpError>{
                     if tools.is_desk()||protocol::recovery::has_unresolved(tools.root())||!basis.current(tools.root()){return Err(HttpError::Policy("Verification basis changed or recovery is required.".into()));}
                     let old=basis.direction.authoritative.as_deref().ok_or_else(||HttpError::Policy("No saved authoritative Direction.".into()))?;
-                    let command=protocol::task_scope::verify_command(old).ok_or_else(||HttpError::Policy("No trusted saved Verify Command.".into()))?;
+                    let spec=protocol::task_scope::verify_spec(old).ok_or_else(||HttpError::Policy("No valid saved verification check.".into()))?;
+                    let command=spec.command.clone();let scratch=turn::scratch_for(Some(&spec));
                     let next=if advance_after_pass{Some(protocol::milestones::advance(old).ok_or_else(||HttpError::Policy("No valid current milestone.".into()))?)}else{None};
                     let mut emit=|event|{if !write_event(&mut stdout,&mut event_log,&event){std::process::exit(1);}};
-                    let (passed,_,revision)=turn::run_saved_check(turn_id,1,turn::SavedCheck{command:&command,sandboxed:basis.direction.authoritative.as_deref().and_then(protocol::task_scope::verify_spec).is_some_and(|spec|spec.mode==protocol::task_scope::VerifyMode::Sandboxed)},&tools,&cancel,&mut emit,||basis.current(tools.root()))?;
+                    let (passed,_,revision)=turn::run_saved_check(turn_id,1,turn::SavedCheck{command:&command,sandboxed:spec.mode==protocol::task_scope::VerifyMode::Sandboxed,scratch_outputs:&scratch},&tools,&cancel,&mut emit,||basis.current(tools.root()))?;
                     if revision.as_ref()!=Some(&basis.revision){return Err(HttpError::Policy("Verification revision unavailable or changed.".into()));}
                     if !cancellation.begin_finalize(turn_id){return Err(HttpError::Cancelled);}
                     if let Some(content)=next.filter(|_|passed){
@@ -334,7 +335,8 @@ fn main() {
                     let pending=protocol::recovery::Pending::load(tools.root(),&pending_session).filter(|p|p.task_id.as_deref()==Some(task_id.as_str())).ok_or_else(||HttpError::Policy("Exact interrupted task not found.".into()))?;
                     if pending.direction.as_ref()!=Some(&basis.direction){return Err(HttpError::Policy("Saved Direction or verification authority changed since interrupted task.".into()));}
                     let authority=pending.authority.as_ref().ok_or_else(||HttpError::Policy("Original task authority unavailable.".into()))?;
-                    let command=basis.direction.authoritative.as_deref().and_then(protocol::task_scope::verify_command).ok_or_else(||HttpError::Policy("No saved verification command.".into()))?;
+                    let spec=basis.direction.authoritative.as_deref().and_then(protocol::task_scope::verify_spec).ok_or_else(||HttpError::Policy("No valid saved verification check.".into()))?;
+                    let command=spec.command.clone();let scratch=turn::scratch_for(Some(&spec));
                     let valid=||match authority{
                         protocol::desk::TaskAuthority::Reviewed=>true,
                         protocol::desk::TaskAuthority::Standing{scope}=>scope.validate_authorization(tools.root()).as_ref()==Ok(&command)&&pending.ownership.as_ref().is_some_and(|m|m.owned.keys().all(|p|scope.allows_write(tools.root(),p).is_ok())),
@@ -345,7 +347,7 @@ fn main() {
                     task.attach_checkpoint(pending_session.clone(),pending.clone()).map_err(HttpError::Policy)?;
                     task.checkpoint_stage("Reverifying exact retained task outputs").map_err(HttpError::Policy)?;
                     let mut emit=|event|{if !write_event(&mut stdout,&mut event_log,&event){std::process::exit(1);}};
-                    let (passed,_,revision)=turn::run_saved_check(turn_id,1,turn::SavedCheck{command:&command,sandboxed:basis.direction.authoritative.as_deref().and_then(protocol::task_scope::verify_spec).is_some_and(|spec|spec.mode==protocol::task_scope::VerifyMode::Sandboxed)},&tools,&cancel,&mut emit,||valid()&&basis.current(tools.root()))?;
+                    let (passed,_,revision)=turn::run_saved_check(turn_id,1,turn::SavedCheck{command:&command,sandboxed:spec.mode==protocol::task_scope::VerifyMode::Sandboxed,scratch_outputs:&scratch},&tools,&cancel,&mut emit,||valid()&&basis.current(tools.root()))?;
                     if !passed||revision.as_ref()!=Some(&basis.revision){return Err(HttpError::Policy("Saved check failed or revision changed; retained task still needs review.".into()));}
                     if !cancellation.begin_finalize(turn_id){return Err(HttpError::Cancelled);}
                     if !valid()||!basis.current(tools.root()){return Err(HttpError::Policy("Task authority or revision changed before commit.".into()));}

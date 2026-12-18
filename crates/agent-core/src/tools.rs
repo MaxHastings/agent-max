@@ -491,6 +491,16 @@ impl ToolRegistry {
     /// kernel restricts external writes and network; no original HOME/env.
     #[cfg(target_os="macos")]
     pub(crate) fn isolated_command(original:&Path,stage:&Path,scratch:&Path,command:&str,cancel:&CancelFlag)->Result<(bool,String),String>{
+        Self::confined_command(original,stage,scratch,command,cancel,None)
+    }
+    /// Model-proposed checks have an immutable source copy. Only explicitly
+    /// declared scratch roots and the private home can receive writes.
+    #[cfg(target_os="macos")]
+    pub(crate) fn sandboxed_verify(original:&Path,stage:&Path,scratch:&Path,command:&str,cancel:&CancelFlag,outputs:&[(PathBuf,bool)])->Result<(bool,String),String>{
+        Self::confined_command(original,stage,scratch,command,cancel,Some(outputs))
+    }
+    #[cfg(target_os="macos")]
+    fn confined_command(original:&Path,stage:&Path,scratch:&Path,command:&str,cancel:&CancelFlag,outputs:Option<&[(PathBuf,bool)]>)->Result<(bool,String),String>{
         let home=std::env::var_os("HOME").map(PathBuf::from).ok_or("HOME unavailable")?;
         let tool_home=if home.join(".cargo/bin/cargo").is_file(){home.clone()}else{
             std::env::var_os("PATH").and_then(|v|std::env::split_paths(&v).find_map(|p|if p.ends_with(".cargo/bin")&&p.join("cargo").is_file(){p.parent()?.parent().map(Path::to_path_buf)}else{None})).unwrap_or_else(||home.clone())
@@ -500,7 +510,11 @@ impl ToolRegistry {
         let private_home=scratch.join("home");
         std::fs::create_dir_all(&private_home).map_err(|e|e.to_string())?;
         let quote=|p:&Path|serde_json::to_string(&p.to_string_lossy()).unwrap_or_default();
-        let profile=format!("(version 1)(allow default)(deny network*)(deny appleevent-send)(deny mach-lookup)(deny signal)(deny file-write*)(deny file-read-data (subpath \"/Users\") (subpath \"/Volumes\") (subpath \"/private/tmp\") (subpath \"/private/var/folders\") (subpath {}) (subpath {}))(allow file-read-data (literal \"/private/tmp\") (literal \"/Users\") (literal {}) (literal {}) (literal {}) (subpath {}) (subpath {}) (subpath {}))(allow file-write* (subpath {}) (literal \"/dev/null\"))",quote(original),quote(&home),quote(&home),quote(&tool_home),quote(&tool_home.join(".cargo")),quote(&scratch),quote(&tool_home.join(".rustup")),quote(&tool_home.join(".cargo/bin")),quote(&scratch));
+        let writable=match outputs{
+            None=>format!("(subpath {})",quote(&scratch)),
+            Some(paths)=>std::iter::once(format!("(subpath {})",quote(&private_home))).chain(paths.iter().map(|(p,directory)|format!("({} {})",if *directory{"subpath"}else{"literal"},quote(p)))).collect::<Vec<_>>().join(" "),
+        };
+        let profile=format!("(version 1)(allow default)(deny network*)(deny appleevent-send)(deny mach-lookup)(deny signal)(deny file-write*)(deny file-read-data (subpath \"/Users\") (subpath \"/Volumes\") (subpath \"/private/tmp\") (subpath \"/private/var/folders\") (subpath {}) (subpath {}))(allow file-read-data (literal \"/private/tmp\") (literal \"/Users\") (literal {}) (literal {}) (literal {}) (subpath {}) (subpath {}) (subpath {}))(allow file-write* {} (literal \"/dev/null\"))",quote(original),quote(&home),quote(&home),quote(&tool_home),quote(&tool_home.join(".cargo")),quote(&scratch),quote(&tool_home.join(".rustup")),quote(&tool_home.join(".cargo/bin")),writable);
         let mut cmd=Command::new("/usr/bin/sandbox-exec");
         cmd.arg("-p").arg(profile).arg("/bin/sh").arg("-c").arg(command).current_dir(&stage)
             .env_clear().env("HOME",&private_home).env("TMPDIR",&private_home).env("CARGO_HOME",&private_home)
@@ -510,6 +524,9 @@ impl ToolRegistry {
     }
     #[cfg(not(target_os="macos"))]
     pub(crate) fn isolated_command(_original:&Path,_stage:&Path,_scratch:&Path,_command:&str,_cancel:&CancelFlag)->Result<(bool,String),String>{Err("Isolated task shell is not supported on this platform; use typed file edits.".into())}
+
+    #[cfg(not(target_os="macos"))]
+    pub(crate) fn sandboxed_verify(_original:&Path,_stage:&Path,_scratch:&Path,_command:&str,_cancel:&CancelFlag,_outputs:&[(PathBuf,bool)])->Result<(bool,String),String>{Err("Sandboxed source verification is not supported on this platform".into())}
 
     /// The already user-trusted saved check keeps its normal account and
     /// installed dependencies, but cannot access the real project bytes. It

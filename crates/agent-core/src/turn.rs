@@ -56,15 +56,16 @@ pub struct Turn<'a> {
 
 /// The single executor for saved verification, shared by task close-out and
 /// a host-only verification turn. No model can choose or substitute its command.
-pub struct SavedCheck<'a>{pub command:&'a str,pub sandboxed:bool}
+pub fn scratch_for(spec:Option<&protocol::task_scope::VerifySpec>)->Vec<crate::git::task::ScratchOutput>{spec.map(|spec|spec.scratch_outputs.iter().map(|out|crate::git::task::ScratchOutput{path:out.path.clone(),directory:out.kind==protocol::task_scope::ScratchKind::Directory}).collect()).unwrap_or_default()}
+pub struct SavedCheck<'a>{pub command:&'a str,pub sandboxed:bool,pub scratch_outputs:&'a [crate::git::task::ScratchOutput]}
 pub fn run_saved_check(turn_id:u64,attempt:usize,check:SavedCheck<'_>,tools:&ToolRegistry,cancel:&CancelFlag,emit:&mut dyn FnMut(Event),valid:impl Fn()->bool)->Result<(bool,String,Option<protocol::revision::Revision>),HttpError>{
-    let SavedCheck{command,sandboxed}=check;
+    let SavedCheck{command,sandboxed,scratch_outputs}=check;
     if cancel.load(Ordering::SeqCst){return Err(HttpError::Cancelled);}
     if !valid(){return Err(HttpError::Policy("Saved verification authority changed.".into()));}
     let call_id=format!("verify-{turn_id}-{attempt}");
     emit(Event::ToolCall{turn_id,call_id:call_id.clone(),name:"verify".into(),input:command.into()});
     let before=protocol::revision::capture(tools.root());
-    let (passed,output,snapshot_stable)=crate::git::task::verify_snapshot(tools.root(),command,cancel,sandboxed).unwrap_or_else(|err|(false,format!("Cannot verify exact source snapshot: {err}"),false));
+    let (passed,output,snapshot_stable)=crate::git::task::verify_snapshot(tools.root(),command,cancel,sandboxed,scratch_outputs).unwrap_or_else(|err|(false,format!("Cannot verify exact source snapshot: {err}"),false));
     emit(Event::ToolResult{turn_id,call_id,name:"verify".into(),output:output.clone()});
     if cancel.load(Ordering::SeqCst){return Err(HttpError::Cancelled);}
     let stable=snapshot_stable&&before.is_some()&&before==protocol::revision::capture(tools.root())&&valid();
@@ -84,7 +85,9 @@ pub fn run_turn(
     if tools.is_desk(){crate::research::redact_prior_source_results(messages);}
     let approved = task.is_some();
     let mut direction_at_start=(!tools.is_desk()).then(||protocol::direction::snapshot(tools.root()).ok()).flatten();
-    let verify_sandboxed=direction_at_start.as_ref().and_then(|snapshot|snapshot.authoritative.as_deref().or(snapshot.legacy.as_deref())).and_then(protocol::task_scope::verify_spec).is_some_and(|spec|spec.mode==protocol::task_scope::VerifyMode::Sandboxed);
+    let verify_spec=direction_at_start.as_ref().and_then(|snapshot|snapshot.authoritative.as_deref().or(snapshot.legacy.as_deref())).and_then(protocol::task_scope::verify_spec);
+    let verify_sandboxed=verify_spec.as_ref().is_some_and(|spec|spec.mode==protocol::task_scope::VerifyMode::Sandboxed);
+    let verify_scratch=scratch_for(verify_spec.as_ref());
     // Snapshot the gate before any model edits to the direction file.
     let verify = if let Some(scope)=scope {
         Some(scope.validate_authorization(tools.root()).map_err(HttpError::Policy)?)
@@ -229,7 +232,7 @@ pub fn run_turn(
             if let Some(command) = &verify {
                 attempt += 1;
                 if let Some(task)=task.as_deref_mut(){task.checkpoint_stage("Started verify. Check its result.").map_err(HttpError::Policy)?;}
-                let (passed,output,_)=run_saved_check(turn_id,attempt,SavedCheck{command,sandboxed:verify_sandboxed},tools,cancel,emit,||scope.is_none_or(|scope|scope.validate_authorization(tools.root()).is_ok())&&direct_guard.is_none_or(|guard|guard.validate_authority(tools.root()).is_ok()))?;
+                let (passed,output,_)=run_saved_check(turn_id,attempt,SavedCheck{command,sandboxed:verify_sandboxed,scratch_outputs:&verify_scratch},tools,cancel,emit,||scope.is_none_or(|scope|scope.validate_authorization(tools.root()).is_ok())&&direct_guard.is_none_or(|guard|guard.validate_authority(tools.root()).is_ok()))?;
                 if !passed {
                     let snapshot:Vec<_>=originals.keys().map(|p:&String| (p.clone(),digest(p))).collect();
                     if !failed_at.insert((output.clone(),snapshot)) {

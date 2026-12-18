@@ -164,9 +164,32 @@ impl Isolated{
 /// A Verify is a check on exact source inputs, never a file-import operation.
 /// New artifacts are discarded; if the command rewrites any source input its
 /// exit status is not evidence that the original snapshot passed.
-pub fn verify_snapshot(root:&Path,command:&str,cancel:&crate::http::CancelFlag,sandboxed:bool)->Result<(bool,String,bool)>{
+#[derive(Clone,Debug,PartialEq,Eq)]
+pub struct ScratchOutput{pub path:String,pub directory:bool}
+pub fn verify_snapshot(root:&Path,command:&str,cancel:&crate::http::CancelFlag,sandboxed:bool,scratch_outputs:&[ScratchOutput])->Result<(bool,String,bool)>{
     let isolated=Isolated::new(root)?;
-    let (passed,mut output)=if sandboxed{isolated.run(root,command,cancel)?}else{crate::tools::ToolRegistry::isolated_verify(root,&isolated.stage,command,cancel)?};
+    let (passed,mut output)=if sandboxed{
+        let mut writable=BTreeMap::new();
+        for output in scratch_outputs{
+            let relative=output_path(&output.path).ok_or_else(||format!("Invalid verification scratch path: {}",output.path))?;
+            let path=Path::new(&relative);
+            // A formerly transient file may now be a committed/copied input.
+            // It stays immutable: the old scratch declaration grants no write.
+            if !output.directory&&isolated.inputs.contains_key(&relative){continue;}
+            if isolated.inputs.keys().any(|input|{let input=Path::new(input);path.starts_with(input)||input.starts_with(path)}){return Err(format!("Verification scratch path overlaps copied source: {relative}"));}
+            let full=isolated.stage.join(path);
+            if writable.insert(full,output.directory).is_some_and(|old|old!=output.directory){return Err(format!("Conflicting verification scratch kinds: {relative}"));}
+        }
+        for (full,directory) in &writable{
+            if !directory&&writable.keys().any(|other|other!=full&&other.starts_with(full)){return Err(format!("File scratch cannot own child paths: {}",full.display()));}
+            // Parents contain no changed input. A declared directory is
+            // explicitly prepared so tools need not create random temporary
+            // siblings outside its allowed subtree. File outputs stay absent.
+            if let Some(parent)=full.parent(){fs::create_dir_all(parent).map_err(|e|e.to_string())?;}
+            if *directory{fs::create_dir_all(full).map_err(|e|e.to_string())?;}
+        }
+        crate::tools::ToolRegistry::sandboxed_verify(root,&isolated.stage,&isolated.scratch.0,command,cancel,&writable.into_iter().collect::<Vec<_>>())?
+    }else{crate::tools::ToolRegistry::isolated_verify(root,&isolated.stage,command,cancel)?};
     if cancel.load(std::sync::atomic::Ordering::SeqCst){return Err("Verification cancelled".into());}
     isolated.reset_git()?;
     let changed=isolated.inputs.iter().find(|(path,digest)|regular_hash(&isolated.stage,path).as_ref()!=Ok(*digest)).map(|(path,_)|path.clone());
@@ -429,6 +452,7 @@ pub(super) fn undo(root: &Path) -> Result<(String, String)> {
 #[cfg(all(test,target_os="macos"))]
 mod isolation_tests{
     use super::*;
+    fn scratch_path(path:&str,directory:bool)->ScratchOutput{ScratchOutput{path:path.into(),directory}}
     fn fixture()->Scratch{
         let root=Scratch::new().unwrap();
         for args in [&["init","-q"][..],&["config","user.name","Test"],&["config","user.email","test@example.invalid"]]{run_git(&root.0,args).unwrap();}
@@ -482,9 +506,9 @@ mod isolation_tests{
         for(path,content)in [("Cargo.toml","[package]\nname = \"snapshot_fixture\"\nversion = \"0.1.0\"\nedition = \"2021\"\n"),("src/lib.rs","#[test] fn checks() { assert_eq!(2+2,4); }\n")]{task.before_write(path);let target=root.0.join(path);fs::create_dir_all(target.parent().unwrap()).unwrap();fs::write(target,content).unwrap();task.wrote(path);}
         let (_output,paths)=task.isolated_exec("cargo generate-lockfile --offline; mkdir -p target/debug; touch target/debug/arbitrary",&["Cargo.lock".into()],&cancel,|_|true).unwrap();
         assert_eq!(paths,vec!["Cargo.lock"]);assert!(!root.0.join("target").exists());assert!(!root.0.join(".gitignore").exists());
-        let (passed,output,stable)=verify_snapshot(&root.0,"cargo test --offline",&cancel,false).unwrap();assert!(passed&&stable,"{output}");assert!(!root.0.join("target").exists());
-        let (passed,_,stable)=verify_snapshot(&root.0,"printf never > src/lib.rs",&cancel,false).unwrap();assert!(!passed&&!stable);assert!(fs::read_to_string(root.0.join("src/lib.rs")).unwrap().contains("assert_eq"));
-        let (passed,_,stable)=verify_snapshot(&root.0,"exit 3",&cancel,false).unwrap();assert!(!passed&&stable);
+        let (passed,output,stable)=verify_snapshot(&root.0,"cargo test --offline",&cancel,false,&[]).unwrap();assert!(passed&&stable,"{output}");assert!(!root.0.join("target").exists());
+        let (passed,_,stable)=verify_snapshot(&root.0,"printf never > src/lib.rs",&cancel,false,&[]).unwrap();assert!(!passed&&!stable);assert!(fs::read_to_string(root.0.join("src/lib.rs")).unwrap().contains("assert_eq"));
+        let (passed,_,stable)=verify_snapshot(&root.0,"exit 3",&cancel,false,&[]).unwrap();assert!(!passed&&stable);
         assert!(task.commit("Scaffold").unwrap().is_some());assert_eq!(git_text(&root.0,&["show","--format=","--name-only","HEAD"]).unwrap(),"Cargo.lock\nCargo.toml\nsrc/lib.rs");assert_eq!(fs::read_to_string(root.0.join("human.txt")).unwrap(),"untouched");
     }
     #[test]
@@ -497,8 +521,29 @@ mod isolation_tests{
     fn proposed_sandboxed_verify_cannot_touch_external_or_live_source(){
         let _guard=super::super::tests::lock_git_tests();let root=fixture();let outside=Scratch::new().unwrap();fs::write(outside.0.join("private"),"unchanged").unwrap();let cancel=crate::http::CancelFlag::new(std::sync::atomic::AtomicBool::new(false));
         let command=format!("printf denied > '{}'; printf denied > '{}'; touch generated",outside.0.join("private").display(),root.0.join("tracked.txt").display());
-        let (passed,_,stable)=verify_snapshot(&root.0,&command,&cancel,true).unwrap();assert!(passed&&stable);assert_eq!(fs::read_to_string(outside.0.join("private")).unwrap(),"unchanged");assert_eq!(fs::read_to_string(root.0.join("tracked.txt")).unwrap(),"original");assert!(!root.0.join("generated").exists());
-        let (passed,_,stable)=verify_snapshot(&root.0,"printf wrong > tracked.txt",&cancel,true).unwrap();assert!(!passed&&!stable);assert_eq!(fs::read_to_string(root.0.join("tracked.txt")).unwrap(),"original");
+        let (passed,_,stable)=verify_snapshot(&root.0,&command,&cancel,true,&[scratch_path("generated",false)]).unwrap();assert!(passed&&stable);assert_eq!(fs::read_to_string(outside.0.join("private")).unwrap(),"unchanged");assert_eq!(fs::read_to_string(root.0.join("tracked.txt")).unwrap(),"original");assert!(!root.0.join("generated").exists());
+        let (passed,_,stable)=verify_snapshot(&root.0,"printf wrong > tracked.txt",&cancel,true,&[]).unwrap();assert!(!passed&&stable);assert_eq!(fs::read_to_string(root.0.join("tracked.txt")).unwrap(),"original");
+    }
+    #[test]
+    fn sandboxed_verify_allows_only_declared_scratch_and_never_rewrites_inputs(){
+        let _guard=super::super::tests::lock_git_tests();let root=fixture();let cancel=crate::http::CancelFlag::new(std::sync::atomic::AtomicBool::new(false));
+        let (passed,_,stable)=verify_snapshot(&root.0,"touch undeclared",&cancel,true,&[]).unwrap();assert!(!passed&&stable);assert!(!root.0.join("undeclared").exists());
+        let (passed,_,stable)=verify_snapshot(&root.0,"printf bad > tracked.txt && printf original > tracked.txt",&cancel,true,&[]).unwrap();assert!(!passed&&stable);assert_eq!(fs::read_to_string(root.0.join("tracked.txt")).unwrap(),"original");
+        let (passed,_,stable)=verify_snapshot(&root.0,"printf changed > tracked.txt",&cancel,true,&[scratch_path("tracked.txt",false)]).unwrap();assert!(!passed&&stable);
+        assert!(verify_snapshot(&root.0,"true",&cancel,true,&[scratch_path("tracked.txt",true)]).is_err());
+        assert!(verify_snapshot(&root.0,"true",&cancel,true,&[scratch_path("tracked.txt/child",false)]).is_err());
+        assert!(verify_snapshot(&root.0,"true",&cancel,true,&[scratch_path("../escape",false)]).is_err());
+        let (passed,_,stable)=verify_snapshot(&root.0,"mkdir -p generated/cache; touch generated/cache/result",&cancel,true,&[scratch_path("generated/cache",true)]).unwrap();assert!(passed&&stable);assert!(!root.0.join("generated").exists());
+    }
+    #[test]
+    fn sandboxed_fresh_cargo_verify_works_with_declared_transients(){
+        let _guard=super::super::tests::lock_git_tests();let root=fixture();let cancel=crate::http::CancelFlag::new(std::sync::atomic::AtomicBool::new(false));
+        fs::create_dir(root.0.join("src")).unwrap();fs::write(root.0.join("Cargo.toml"),"[package]\nname = \"scratch_fixture\"\nversion = \"0.1.0\"\nedition = \"2021\"\n").unwrap();fs::write(root.0.join("src/lib.rs"),"#[test] fn check() { assert_eq!(2+2,4); }\n").unwrap();
+        assert!(verify_snapshot(&root.0,"cargo test --offline",&cancel,true,&[scratch_path("src",true)]).is_err());
+        let (passed,output,stable)=verify_snapshot(&root.0,"cargo test --offline",&cancel,true,&[scratch_path("Cargo.lock",false),scratch_path("target",true)]).unwrap();assert!(passed&&stable,"{output}");
+        assert!(!root.0.join("target").exists());assert!(!root.0.join("Cargo.lock").exists());assert!(!root.0.join(".gitignore").exists());
+        let mut task=Task::begin(&root.0);let (_,files)=task.isolated_exec("cargo generate-lockfile --offline",&["Cargo.lock".into()],&cancel,|_|true).unwrap();assert_eq!(files,vec!["Cargo.lock"]);
+        let lock=fs::read(root.0.join("Cargo.lock")).unwrap();let(passed,output_text,stable)=verify_snapshot(&root.0,"cargo test --offline",&cancel,true,&[scratch_path("Cargo.lock",false),scratch_path("target",true)]).unwrap();assert!(passed&&stable,"{output_text}");assert_eq!(fs::read(root.0.join("Cargo.lock")).unwrap(),lock);assert!(!root.0.join("target").exists());
     }
     #[test]
     fn exact_manifest_resume_refuses_user_rewrite_and_unknown_dirty(){
