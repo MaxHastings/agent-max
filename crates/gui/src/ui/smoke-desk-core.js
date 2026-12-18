@@ -34,6 +34,15 @@
       }
       post({kind:'smoke_result',error:''});return;
     }
+    if(window.coreLegacy==='workspace'){
+      q('[data-ws-path$="/LegacyJournal"]').click();
+      await wait('legacy workspace',()=>q('#workspace-name').textContent==='LegacyJournal'&&!q('#btn-build').disabled);
+      q('#btn-build').click();
+      await wait('typed roadmap card',()=>q('[data-action="accept"]')&&text().includes('Project roadmap')&&idle());
+      q('[data-action="accept"]').click();
+      await wait('native roadmap saved',()=>q('#milestone-pill').innerText.includes('Working core'));
+      post({kind:'smoke_result',error:''});return;
+    }
     if(window.coreLegacy==='first'){
       await send('Finish LegacyJournal');
       await wait('legacy typed roadmap result',()=>text().includes('LegacyJournal: Build. Roadmap ready for review')&&!running('LegacyJournal'));

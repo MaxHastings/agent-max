@@ -2,7 +2,7 @@
 """Use the actual packaged Desk with mock responses including wrong-target/adversarial tool calls."""
 import os, json, tempfile, pathlib, subprocess, threading, http.server, time, argparse, importlib.util, urllib.request
 ROOT=pathlib.Path(__file__).resolve().parents[1]
-p=argparse.ArgumentParser();p.add_argument('--bundle',required=True,type=pathlib.Path);p.add_argument('--evidence-dir',required=True,type=pathlib.Path);p.add_argument('--live',action='store_true');p.add_argument('--novice',action='store_true');p.add_argument('--legacy',action='store_true');p.add_argument('--sequence-file',type=pathlib.Path);p.add_argument('--interactive-feed',type=pathlib.Path);p.add_argument('--base-url');p.add_argument('--model');a=p.parse_args()
+p=argparse.ArgumentParser();p.add_argument('--bundle',required=True,type=pathlib.Path);p.add_argument('--evidence-dir',required=True,type=pathlib.Path);p.add_argument('--live',action='store_true');p.add_argument('--novice',action='store_true');p.add_argument('--legacy',action='store_true');p.add_argument('--legacy-workspace',action='store_true');p.add_argument('--sequence-file',type=pathlib.Path);p.add_argument('--interactive-feed',type=pathlib.Path);p.add_argument('--base-url');p.add_argument('--model');a=p.parse_args()
 key=None
 if a.live:
  spec=importlib.util.spec_from_file_location('dogfood',ROOT/'scripts/dogfood-qwen.py');d=importlib.util.module_from_spec(spec);spec.loader.exec_module(d);key=d.saved_key(a.base_url)
@@ -95,7 +95,7 @@ class Provider(http.server.BaseHTTPRequestHandler):
   self.wfile.write(f'data: {json.dumps({"choices":[{"delta":delta,"finish_reason":"tool_calls" if call else "stop"}]})}\n\ndata: [DONE]\n\n'.encode());self.wfile.flush()
 with tempfile.TemporaryDirectory(prefix='desk-core-smoke-') as tmp,http.server.ThreadingHTTPServer(('127.0.0.1',0),Provider) as server:
  home=pathlib.Path(tmp).resolve();docs=home/'Documents';docs.mkdir();(home/'.pi').mkdir()
- names=['LegacyJournal','BetaKit'] if a.legacy else ['StickerTimer','PixelGarden'] if a.novice or a.sequence_file or a.interactive_feed else ['AlphaKit','BetaKit']
+ names=['LegacyJournal','BetaKit'] if a.legacy or a.legacy_workspace else ['StickerTimer','PixelGarden'] if a.novice or a.sequence_file or a.interactive_feed else ['AlphaKit','BetaKit']
  for name in names:
   root=docs/name; (root/'src').mkdir(parents=True)
   (root/'src/lib.rs').write_text('pub fn retry_count(n:u32)->u32 {n+1}\n')
@@ -104,7 +104,7 @@ with tempfile.TemporaryDirectory(prefix='desk-core-smoke-') as tmp,http.server.T
   (root/'verify.sh').write_text('#!/bin/sh\nsleep '+('15' if a.novice or a.sequence_file or a.interactive_feed else '1')+'\ngrep -Fq "{n}" src/lib.rs\n');(root/'verify.sh').chmod(0o755)
   (root/'.gitignore').write_text('/.pi/\n')
   git(root,'init','-q');git(root,'-c','user.name=Fixture','-c','user.email=fixture@example.invalid','add','.');git(root,'-c','user.name=Fixture','-c','user.email=fixture@example.invalid','commit','-qm','initial')
- if a.legacy:(docs/'LegacyJournal/pre-existing.txt').write_text('user-owned untracked data, do not adopt\n')
+ if a.legacy or a.legacy_workspace:(docs/'LegacyJournal/pre-existing.txt').write_text('user-owned untracked data, do not adopt\n')
  (home/'.pi/workspaces.json').write_text(json.dumps([str(docs/name) for name in names]))
  threading.Thread(target=server.serve_forever,daemon=True).start()
  env={**os.environ,'HOME':str(home),'AGENT_MODEL':a.model if a.live else 'core-fixture','AGENT_API_KEY':'test','AGENT_BASE_URL':f'http://127.0.0.1:{server.server_port}/v1','AGENT_MAX_SMOKE':'desk-core','GIT_AUTHOR_NAME':'Fixture','GIT_AUTHOR_EMAIL':'fixture@example.invalid','GIT_COMMITTER_NAME':'Fixture','GIT_COMMITTER_EMAIL':'fixture@example.invalid'}
@@ -112,10 +112,15 @@ with tempfile.TemporaryDirectory(prefix='desk-core-smoke-') as tmp,http.server.T
  if a.live:env['AGENT_MAX_CORE_LIVE']='1'
  if a.novice:env['AGENT_MAX_CORE_NOVICE']='1'
  if a.legacy:env['AGENT_MAX_CORE_LEGACY_PHASE']='first'
+ if a.legacy_workspace:env['AGENT_MAX_CORE_LEGACY_PHASE']='workspace'
  if a.sequence_file:env['AGENT_MAX_QA_SEQUENCE']=json.dumps(json.loads(a.sequence_file.read_text()))
  if a.interactive_feed:env['AGENT_MAX_QA_FEED']=str(a.interactive_feed.resolve())
  first=subprocess.run([a.bundle/'Contents/MacOS/Agent Max'],cwd=home,env=env,capture_output=True,text=True,timeout=600 if a.interactive_feed else 120)
  print(first.stdout,first.stderr)
+ if a.legacy_workspace:
+  journal=docs/'LegacyJournal';actual=(journal/'PROJECT_DIRECTION.md').read_text()
+  gates={'workspace_native_exit':first.returncode==0,'legacy_prefix_preserved':actual.startswith(legacy_direction),'one_canonical_roadmap':actual.count('## Milestones')==1 and '### Milestone 1 (CURRENT): Working core' in actual,'verify_preserved':actual.count('## Verify Command')==1 and '`./verify.sh`' in actual,'no_implementation_or_commit':git(journal,'rev-list','--count','HEAD')=='1' and (journal/'src/lib.rs').read_text()=='pub fn retry_count(n:u32)->u32 {n+1}\n','untracked_preserved':'?? pre-existing.txt' in git(journal,'status','--porcelain'),'unrelated_untouched':not git(docs/'BetaKit','status','--porcelain')}
+  a.evidence_dir.mkdir(parents=True,exist_ok=True);(a.evidence_dir/'report.json').write_text(json.dumps({'gates':gates,'requests':requests,'stdout':first.stdout,'stderr':first.stderr},indent=2));print(gates);raise SystemExit(0 if all(gates.values()) else 1)
  if a.legacy:
   env['AGENT_MAX_CORE_LEGACY_PHASE']='second'
   second=subprocess.run([a.bundle/'Contents/MacOS/Agent Max'],cwd=home,env=env,capture_output=True,text=True,timeout=120) if first.returncode==0 else first
