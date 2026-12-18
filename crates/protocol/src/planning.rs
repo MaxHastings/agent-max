@@ -102,7 +102,10 @@ mod tests {
                 }],
             },
         };
-        assert!(work.allowed(Mode::Work));
+        assert!(work.allowed(Mode::Work) && work.allowed(Mode::Outcome));
+        let ready=Result::OutcomeReady{evidence:"Observed actual implementation".into()};
+        assert!(ready.allowed(Mode::Outcome)&&!ready.allowed(Mode::Work)&&!ready.allowed(Mode::Roadmap));
+        assert!(!Result::Advance{evidence:"ready".into()}.allowed(Mode::Outcome));
         assert!(!work.allowed(Mode::Roadmap) && !work.allowed(Mode::DecisionOnly));
         assert!(
             draft.allowed(Mode::Roadmap)

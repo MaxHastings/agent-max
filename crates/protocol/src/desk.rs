@@ -640,3 +640,18 @@ fn direct_direction_followup_preserves_goal_verify_and_existing_milestones() {
     assert!(append_milestone(&root,"Fix sidebar_width","Fix sidebar_width — pass the saved verification.").is_none());
     std::fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn desk_foreground_exposes_one_work_capability_not_workflow_modes() {
+    let specs=foreground_specs(tool_specs());
+    let named=|name:&str|specs.iter().find(|spec|spec["function"]["name"]==name);
+    let work=named("work_on_project").unwrap();
+    assert_eq!(work["function"]["parameters"]["required"],json!(["workspace","outcome"]));
+    assert!(work["function"]["parameters"]["properties"].get("action").is_none());
+    assert!(named("dispatch_workspace").is_none());
+    assert!(named("propose_workspace_dispatch").is_none());
+    assert!(named("plan_project").is_some()&&named("verify_workspace").is_some());
+    assert!(named("create_workspace").unwrap()["function"]["parameters"]["properties"].get("start_build").is_none());
+    // A passive review never inherits the foreground capability.
+    assert!(!tool_specs().iter().any(|spec|spec["function"]["name"]=="work_on_project"));
+}
