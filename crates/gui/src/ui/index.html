@@ -53,7 +53,7 @@
         </span>
       </div>
       <div class="topbar-right">
-        <button class="pill-btn" id="btn-direction" title="View or edit .pi/direction.md">Direction</button>
+        <button class="pill-btn" id="btn-direction" title="View or edit PROJECT_DIRECTION.md">Direction</button>
         <button class="pill-btn" id="btn-terminal" title="Toggle workspace terminal (⌘J)">Terminal</button>
         <button class="pill-btn config-pill" id="config-pill" title="Provider settings">Not configured</button>
       </div>
@@ -62,12 +62,13 @@
     <section id="direction-bar" class="direction-bar hidden">
       <div class="direction-bar-inner">
         <div class="direction-header">
-          <span class="direction-title">Project Direction <span class="muted">(.pi/direction.md)</span></span>
+          <span class="direction-title">Project Direction <span class="muted" id="direction-file-label">(PROJECT_DIRECTION.md)</span></span>
           <div class="direction-actions">
             <button class="btn-ghost btn-sm" id="btn-direction-close">Close</button>
-            <button class="btn-primary btn-sm" id="btn-direction-save">Save direction</button>
+            <button class="btn-primary btn-sm" id="btn-direction-save">Save to PROJECT_DIRECTION.md</button>
           </div>
         </div>
+        <div id="direction-source-status" class="direction-source-status muted"></div>
         <textarea id="direction-input" rows="5" placeholder="Describe what you're building, architecture bets, and standing engineering rules…"></textarea>
         <div id="milestones-section" class="milestones-section hidden">
           <div class="milestones-header">Milestones</div>

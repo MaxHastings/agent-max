@@ -101,7 +101,7 @@ impl Agent {
         });
     }
 
-    /// Persist the workspace direction: the agent writes `text` to `.pi/direction.md`
+    /// Persist the workspace direction: the agent writes `text` to `PROJECT_DIRECTION.md`
     /// under the workspace root and reports it back as `direction`, so every later turn's
     /// system prompt carries it and relaunches in the same workspace resume it.
     pub fn set_direction(&self, text: &str) {

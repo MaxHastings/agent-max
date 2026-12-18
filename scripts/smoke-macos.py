@@ -64,8 +64,12 @@ with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp, http.server
     pending = thread / "pending.json"
     pending.write_text(json.dumps({"title":"Recover sample", "description":"Check sample", "stage":"Started exec"}))
     roadmap = work / "PROJECT_DIRECTION.md"
-    original = "## Milestones\n### Milestone 1 (CURRENT): Sample\n### Milestone 2 (UPCOMING): Release\n"
+    original = "## Milestones\n### Milestone 1 (CURRENT): Sample\n### Milestone 2 (UPCOMING): Release\n### Milestone 3 (UPCOMING): Obsolete\n"
     roadmap.write_text(original)
+    legacy = other / ".pi/direction.md"
+    legacy.parent.mkdir(parents=True, exist_ok=True)
+    legacy_original = "## Milestones\n### Milestone 1 (CURRENT): Legacy roadmap\n### Milestone 2 (UPCOMING): Legacy follow-up\n"
+    legacy.write_text(legacy_original)
     env = dict(os.environ, HOME=str(home), HISTFILE="/dev/null", AGENT_MODEL="smoke-builder", AGENT_API_KEY="test",
                AGENT_BASE_URL=f"http://127.0.0.1:{server.server_port}/v1",
                AGENT_MAX_SMOKE="manual" if "--manual" in sys.argv else ("picker" if "--picker" in sys.argv else "auto"))
@@ -90,7 +94,14 @@ with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp, http.server
     assert requests[-1]["model"] == "smoke-director"
     assert "Inspect this interrupted task" in requests[-1]["messages"][-1]["content"]
     assert not pending.exists()
-    assert roadmap.read_text() == original.replace("CURRENT","DONE").replace("UPCOMING","CURRENT")
+    advanced = original.replace("CURRENT","DONE", 1).replace("UPCOMING","CURRENT", 1)
+    edited = advanced.replace("Sample", "Sample polished").replace(
+        "### Milestone 3 (UPCOMING): Obsolete\n", ""
+    )
+    assert roadmap.read_text() == edited, roadmap.read_text()
+    assert legacy.read_text() == legacy_original, "legacy fallback was modified"
+    assert (other / "PROJECT_DIRECTION.md").read_text() == legacy_original.replace("Legacy roadmap", "Legacy polished"), "legacy fallback was not promoted by Save"
+    assert not (work / ".pi/direction.md").exists(), "drawer wrote the legacy path"
     parts = requests[0]["messages"][-1]["content"]
     assert parts[0]["text"] == "Review sample.rs"
     assert len(parts) == 4 and all(p["image_url"]["url"].startswith("data:image/png;base64,") for p in parts[1:])

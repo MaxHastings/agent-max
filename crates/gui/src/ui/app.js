@@ -28,6 +28,9 @@
     lastPresetsKey: "",
     lastPlanKey: "",
     lastMilestonesKey: "",
+    lastDirectionKey: "",
+    lastDirectionWorkspace: "",
+    directionRefresh: false,
     decisionStep: 0,
     decisionSelections: {},
     decisionCustomOpen: {},
@@ -158,10 +161,19 @@
   });
 
   // Direction & Terminal
-  $("btn-direction").addEventListener("click", () => toggleDirection());
+  $("btn-direction").addEventListener("click", () => {
+    const opening = !state.directionOpen;
+    if (opening) {
+      state.directionRefresh = true;
+      post({ kind: "open_direction" });
+    }
+    toggleDirection();
+  });
   $("btn-direction-close").addEventListener("click", () => toggleDirection(false));
   $("btn-direction-save").addEventListener("click", () => {
     post({ kind: "save_direction", text: $("direction-input").value });
+    state.lastDirectionKey = "";
+    state.directionRefresh = true;
     toggleDirection(false);
   });
   $("btn-terminal").addEventListener("click", () => toggleTerminal());
@@ -1022,6 +1034,7 @@
         $("files-filter").value = "";
         $("thread-filter").value = "";
         state.lastThreadsKey = "";
+        state.directionRefresh = true;
         toggleDirection(false);
         closeSettings();
       }
@@ -1118,9 +1131,21 @@
         );
       }
 
-      if (!state.directionOpen && typeof p.direction === "string") {
-        $("direction-input").value = p.direction;
+      const directionKey = JSON.stringify([p.workspace_path, p.direction, p.direction_source]);
+      if (directionKey !== state.lastDirectionKey) {
+        state.lastDirectionKey = directionKey;
+        $("direction-file-label").textContent = p.direction_source?.authoritative
+          ? "(PROJECT_DIRECTION.md)"
+          : "(read-only legacy fallback)";
+        $("direction-source-status").textContent = p.direction_source?.authoritative
+          ? "Edits are saved to PROJECT_DIRECTION.md."
+          : ".pi/direction.md is read-only. Saving creates PROJECT_DIRECTION.md and leaves the legacy file unchanged.";
       }
+      if ((!state.directionOpen && typeof p.direction === "string") || state.directionRefresh || state.lastDirectionWorkspace !== p.workspace_path) {
+        $("direction-input").value = p.direction || "";
+        state.directionRefresh = false;
+      }
+      state.lastDirectionWorkspace = p.workspace_path;
 
       // Milestone roadmap (memoized so streaming repaints never re-render it)
       const milestones = p.milestones || [];

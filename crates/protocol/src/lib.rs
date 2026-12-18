@@ -5,6 +5,7 @@
 
 use serde::{Deserialize, Serialize};
 
+pub mod direction;
 pub mod milestones;
 pub mod recovery;
 
@@ -47,9 +48,8 @@ pub enum Request {
     /// recorded lines, and answers with `SessionStarted { session_id }` so the window can
     /// repaint that session's transcript instead of the latest one.
     OpenSession { session_id: String },
-    /// Persist the workspace direction: the agent writes `text` to `.pi/direction.md`
-    /// under the workspace root and answers with `Direction`. Every later turn's system
-    /// prompt carries it, and relaunches in the same workspace resume it.
+    /// Persist the workspace direction to `PROJECT_DIRECTION.md` under the workspace
+    /// root and answer with `Direction`. The legacy `.pi/direction.md` is read-only.
     SetDirection { text: String },
     /// Persist the workspace provider settings: the agent writes `base_url` and `model`
     /// into `.pi/settings.json` under the workspace root, resolves them again, and answers
@@ -144,9 +144,9 @@ pub enum Event {
     TurnFailed { turn_id: u64, error: String },
     /// The turn was abandoned on request (`Request::Cancel`) instead of failing.
     TurnCancelled { turn_id: u64 },
-    /// The workspace's saved direction from `.pi/direction.md`: reported at launch when
-    /// one is saved (fresh or resumed) and after `Request::SetDirection` persists a new
-    /// one, so the window can show the direction every turn works under.
+    /// The workspace's saved direction from `PROJECT_DIRECTION.md` (or the read-only
+    /// legacy fallback): reported at launch and after `Request::SetDirection` persists
+    /// a new authoritative document, so the window shows the direction every turn uses.
     Direction { text: String },
     /// A new session directory is being appended to, in answer to `Request::NewSession`:
     /// the window drops what it was showing and `session_id` names the fresh log.

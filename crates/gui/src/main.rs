@@ -4,6 +4,8 @@
 //! row rendering lives in `gui::render`, and workspace/preset persistence + instant lazy
 //! file browsing live in `gui::persistence`.
 
+#![recursion_limit = "256"]
+
 use std::cell::{OnceCell, RefCell};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -26,8 +28,9 @@ use objc2_foundation::{
 };
 mod notifications;
 use objc2_web_kit::{
-    WKNavigation, WKNavigationDelegate, WKScriptMessage, WKScriptMessageHandler,
-    WKUserContentController, WKWebView, WKWebViewConfiguration,
+    WKNavigation, WKNavigationAction, WKNavigationActionPolicy, WKNavigationDelegate,
+    WKScriptMessage, WKScriptMessageHandler, WKUserContentController, WKWebView,
+    WKWebViewConfiguration,
 };
 use serde_json::{json, Value};
 
@@ -217,6 +220,24 @@ define_class!(
     }
 
     unsafe impl WKNavigationDelegate for AppDelegate {
+        #[unsafe(method(webView:decidePolicyForNavigationAction:decisionHandler:))]
+        fn decide_navigation_policy(
+            &self,
+            _view: &WKWebView,
+            _action: &WKNavigationAction,
+            decision_handler: &block2::DynBlock<dyn Fn(WKNavigationActionPolicy)>,
+        ) {
+            // The embedded document is the only navigation the workbench owns.
+            // Once it has loaded, a reload or link navigation must not replace
+            // the live WKWebView with a blank or external document.
+            let policy = if self.ivars().state.borrow().web_loaded {
+                WKNavigationActionPolicy::Cancel
+            } else {
+                WKNavigationActionPolicy::Allow
+            };
+            decision_handler.call((policy,));
+        }
+
         #[unsafe(method(webView:didFinishNavigation:))]
         fn did_finish_navigation(&self, _view: &WKWebView, _nav: Option<&WKNavigation>) {
             self.ivars().state.borrow_mut().web_loaded = true;
@@ -687,14 +708,14 @@ fn handle_ui_message(delegate: &AppDelegate, msg: &Value) {
                 }
             }
         }
+        "open_direction" => {
+            // Re-read on every drawer opening, including after a milestone advance
+            // or an external edit that did not produce an agent event.
+            paint(delegate);
+        }
         "save_direction" => {
             let text = msg["text"].as_str().unwrap_or("").to_string();
-            let mut state = ivars.state.borrow_mut();
-            state.direction = text.clone();
-            if let Some(handle) = state.agent.clone() {
-                handle.set_direction(&text);
-                state.status = Some("Direction saved to .pi/direction.md".to_string());
-            }
+            save_direction(&mut ivars.state.borrow_mut(), text);
         }
         "save_settings" => {
             let base_url = msg["base_url"].as_str().unwrap_or("").to_string();
@@ -818,8 +839,7 @@ fn handle_ui_message(delegate: &AppDelegate, msg: &Value) {
                     for (q, a) in &answers {
                         updated.push_str(&format!("\n- {q}: {a}"));
                     }
-                    state.direction = updated.clone();
-                    handle.set_direction(&updated);
+                    save_direction(&mut state, updated);
                 }
                 let followup = if let Some((q, a)) = answers.iter().find(|(q, _)| decision::is_roadmap_question(q)) {
                     decision::roadmap_followup(q, a)
@@ -1015,8 +1035,9 @@ fn apply_update(state: &mut WorkspaceRuntime, update: agent::Update) {
             let reload=matches!(event,Event::Config{..}|Event::SessionStarted{..}|Event::TurnCompleted{..}|Event::TurnFailed{..}|Event::TurnCancelled{..});
             match event {
                 Event::TurnStarted { turn_id, .. } => {
-                    state.roadmap_at_start=state.workspace.as_ref().map(|root|
-                        std::fs::read_to_string(root.join("PROJECT_DIRECTION.md")).unwrap_or_default());
+                    state.roadmap_at_start = state.workspace.as_ref().and_then(|root| {
+                        std::fs::read_to_string(root.join(protocol::direction::AUTHORITATIVE_FILE)).ok()
+                    });
                     state.notice = None;
                     state.streaming_turn = Some(turn_id);
                     state.turn_started_at = Some(Instant::now());
@@ -1176,10 +1197,41 @@ fn apply_update(state: &mut WorkspaceRuntime, update: agent::Update) {
     }
 }
 
-/// The workspace's CURRENT milestone as a short summary (title, number, and exit
-/// criteria) for scoping the discovery prompts, read from `PROJECT_DIRECTION.md`
-/// at the workspace root. `None` when no workspace is open or the file declares
-/// no `CURRENT` milestone, so the prompts keep their current behavior.
+/// Save the complete direction document to `PROJECT_DIRECTION.md` only. The
+/// legacy `.pi/direction.md` is never a write target, including when it supplied
+/// the text being edited in the drawer.
+fn save_direction(state: &mut WorkspaceRuntime, text: String) {
+    let Some(root) = state.workspace.clone() else {
+        state.status = Some("Open a workspace before saving Direction.".into());
+        return;
+    };
+    match protocol::direction::write(&root, &text) {
+        Ok(()) => {
+            state.direction = text;
+            state.status = Some("Direction saved to PROJECT_DIRECTION.md".into());
+            if let Some(handle) = &state.agent {
+                handle.list_changes();
+            }
+        }
+        Err(err) => {
+            state.status = Some(format!("Could not save PROJECT_DIRECTION.md: {err}"));
+        }
+    }
+}
+
+fn direction_source(state: &WorkspaceRuntime) -> Value {
+    let Some(root) = state.workspace.as_deref() else {
+        return Value::Null;
+    };
+    match protocol::direction::read(root) {
+        Some(document) => json!({
+            "authoritative": document.authoritative,
+            "path": document.path.file_name().map(|name| name.to_string_lossy().into_owned()),
+        }),
+        None => json!({"authoritative": true, "path": protocol::direction::AUTHORITATIVE_FILE}),
+    }
+}
+
 fn active_milestone_summary(state: &WorkspaceRuntime) -> Option<String> {
     read_milestone_plan(state).and_then(|plan| milestone_summary(plan.active()))
 }
@@ -1349,6 +1401,17 @@ fn paint(delegate: &AppDelegate) {
         let milestone_plan = read_milestone_plan(&state);
         let milestone_json = milestone_payload(milestone_plan.as_ref());
         let milestone_label = active_milestone_label(milestone_plan.as_ref());
+        let direction_source = direction_source(&state);
+        // Direction is a document, not a transcript event. Re-read it for every
+        // paint so milestone advances and external edits cannot leave a stale
+        // drawer. JavaScript keeps an open draft; this only refreshes native state.
+        let direction = state
+            .workspace
+            .as_deref()
+            .and_then(protocol::direction::read)
+            .map(|document| document.text)
+            .unwrap_or_default();
+        state.direction = direction.clone();
 
         let payload = json!({
             "workspace_name": workspace_name,
@@ -1367,7 +1430,8 @@ fn paint(delegate: &AppDelegate) {
             "verify_command": state.verify_command,
             "director_model": state.director_model,
             "presets": presets,
-            "direction": state.direction,
+            "direction": direction,
+            "direction_source": direction_source,
             "milestone_label": milestone_label,
             "active_milestone": milestone_json["active_milestone"],
             "milestones": milestone_json["milestones"],
@@ -1534,6 +1598,33 @@ Exit criteria: Build stays focused on the active milestone.
         assert_eq!(plan.active().map(|m| m.number), Some(2));
 
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn gui_direction_persistence_is_authoritative_with_a_read_only_fallback() {
+        let root = std::env::temp_dir().join(format!("gui-direction-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join(".pi")).expect("create workspace");
+        let legacy = root.join(protocol::direction::LEGACY_FILE);
+        std::fs::create_dir_all(legacy.parent().unwrap()).unwrap();
+        std::fs::write(&legacy, "legacy roadmap").unwrap();
+
+        let mut state = WorkspaceRuntime {
+            workspace: Some(root.clone()),
+            ..Default::default()
+        };
+        assert_eq!(protocol::direction::read(&root).unwrap().text, "legacy roadmap");
+        assert!(!direction_source(&state)["authoritative"].as_bool().unwrap());
+
+        save_direction(&mut state, "authoritative roadmap".into());
+        assert_eq!(std::fs::read_to_string(root.join(protocol::direction::AUTHORITATIVE_FILE)).unwrap(), "authoritative roadmap");
+        assert_eq!(std::fs::read_to_string(&legacy).unwrap(), "legacy roadmap");
+        assert!(state.status.as_deref().unwrap().contains("PROJECT_DIRECTION.md"));
+        assert!(direction_source(&state)["authoritative"].as_bool().unwrap());
+
+        std::fs::write(root.join(protocol::direction::AUTHORITATIVE_FILE), " \n").unwrap();
+        assert!(protocol::direction::read(&root).is_none(), "a blank authoritative file must not resurrect the legacy document");
+        std::fs::remove_dir_all(root).ok();
     }
 
     #[test]

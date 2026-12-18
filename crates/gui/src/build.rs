@@ -2,7 +2,7 @@
 //! operator presses **Build**.
 //!
 //! A build turn is framed like any other turn — the agent is asked to *plan* the
-//! next step against the workspace direction saved in `.pi/direction.md` and to
+//! next step against the workspace direction saved in `PROJECT_DIRECTION.md` and to
 //! surface that step through the existing `propose_task` tool, never to edit files
 //! on its own. The proposal raises the same Accept/Decline dialog every other
 //! proposal does, and Accept runs the step in a fresh context, so work reaches the
@@ -32,7 +32,7 @@
 /// the workspace root with that roadmap, so later Build turns lock onto the CURRENT
 /// milestone.
 pub fn prompt(active_milestone: Option<&str>) -> String {
-    let base = "Build the next step for this workspace. Read .pi/direction.md and inspect the files you need \
+    let base = "Build the next step for this workspace. Read PROJECT_DIRECTION.md; if it is absent, read .pi/direction.md only as a read-only fallback. Inspect the files you need \
      to see what already works. Do not write to the workspace and do not run commands during this \
      planning turn; the operator decides what runs.\n\n\
      If the next step would silently lock in an unsettled one-way-door choice (product scope, \
@@ -63,7 +63,7 @@ pub fn prompt(active_milestone: Option<&str>) -> String {
         ),
         None => format!(
             "{base}\n\n\
-             Inspect the repo and the goal in .pi/direction.md to see what this workspace is building. \
+             Inspect the repo and the goal in PROJECT_DIRECTION.md to see what this workspace is building. \
              The workspace has no \"## Milestones\" roadmap yet, so your single job is to propose the \
              roadmap itself: call propose_task exactly ONCE with a short title naming the workspace and \
              \"milestone roadmap\", and a description containing one concrete, ordered 3–5 stage milestone \
@@ -90,7 +90,7 @@ mod tests {
     fn the_build_prompt_plans_against_the_saved_direction_and_surfaces_steps_as_proposals() {
         let prompt = prompt(None);
 
-        assert!(prompt.contains(".pi/direction.md"), "the plan must be framed by the direction file: {prompt}");
+        assert!(prompt.contains("PROJECT_DIRECTION.md"), "the plan must be framed by the direction file: {prompt}");
         assert!(prompt.contains("propose_task"), "the step must come through the proposal tool: {prompt}");
     }
 
@@ -175,7 +175,7 @@ mod tests {
         // The no-roadmap branch still plans against the direction and must not
         // carry the scope-enforcement or advance framing reserved for an active
         // milestone, nor any roadmap-planning-as-decision language.
-        assert!(prompt.contains(".pi/direction.md"), "the bootstrap still plans against the direction: {prompt}");
+        assert!(prompt.contains("PROJECT_DIRECTION.md"), "the bootstrap still plans against the direction: {prompt}");
         assert!(
             !prompt.contains("ONLY task you propose must directly advance this CURRENT milestone"),
             "scope enforcement only applies with an active milestone: {prompt}"

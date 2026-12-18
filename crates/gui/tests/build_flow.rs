@@ -1,5 +1,5 @@
 //! End-to-end check of the Build flow without opening a window: the build-framed turn
-//! plans against the direction saved in `.pi/direction.md` and surfaces its step as a
+//! plans against the direction saved in `PROJECT_DIRECTION.md` and surfaces its step as a
 //! task proposal, the GUI side accepts it (what the window's Accept button does), and
 //! the accepted turn runs in a fresh context and reports the file it changed — while
 //! the planning turn itself leaves the workspace exactly as the direction left it.
@@ -19,7 +19,7 @@ const TIMEOUT: Duration = Duration::from_secs(1);
 const DIRECTION: &str = "Keep the harness minimal: build only what a test needs.";
 
 /// The direction file, relative to the workspace root.
-const DIRECTION_FILE: &str = ".pi/direction.md";
+const DIRECTION_FILE: &str = "PROJECT_DIRECTION.md";
 
 /// The file the accepted step builds.
 const STEP_PATH: &str = "PROJECT_DIRECTION.md";
@@ -100,7 +100,7 @@ fn a_build_turn_proposes_against_the_saved_direction_and_writes_no_files() {
                 // The plan is over: nothing was written, so accept the step, the way the
                 // window's Accept button does.
                 assert!(saw_proposal, "the proposal should arrive before the planning turn completes");
-                assert_eq!(workspace_files(&workspace), Vec::<String>::new(), "the planning turn wrote a workspace file");
+                assert_eq!(workspace_files(&workspace), [STEP_PATH], "the planning turn left the existing direction file unchanged");
                 assert_eq!(saved_direction(&workspace).as_deref(), Some(DIRECTION), "the planning turn changed the direction");
                 planning_done = true;
                 agent.start_task(TITLE, DESCRIPTION);
@@ -135,7 +135,7 @@ fn a_build_turn_proposes_against_the_saved_direction_and_writes_no_files() {
         assert!(scoped.contains(current));
         assert!(!scoped.contains("Ship"));
     }
-    assert_eq!(saved_direction(&workspace).as_deref(), Some(DIRECTION));
+    assert_eq!(saved_direction(&workspace).as_deref(), Some(STEP_CONTENT));
 
     // Closing the window means shutdown, and the child must exit cleanly.
     agent.shutdown();

@@ -406,7 +406,8 @@ pub fn system_prompt_for(tools: &ToolRegistry, direction: Option<&str>, read_onl
     match direction {
         Some(text) => format!(
             "{base}\n\
-             The operator saved a direction for this workspace in .pi/direction.md. \
+             The operator saved a direction for this workspace in PROJECT_DIRECTION.md \
+             (or .pi/direction.md only as a read-only fallback when PROJECT_DIRECTION.md is absent). \
              Follow it on this and every later turn:\n{text}",
         ),
         None => base,

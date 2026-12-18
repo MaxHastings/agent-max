@@ -1,4 +1,4 @@
-//! The direction flow end to end: `set_direction` persists `.pi/direction.md` under
+//! The direction flow end to end: `set_direction` persists `PROJECT_DIRECTION.md` under
 //! the workspace and reports the text back as a `direction` event, a relaunch in the
 //! same workspace reports that saved direction at launch, and the next turn's
 //! chat-completions request carries it in its system prompt.
@@ -21,7 +21,7 @@ use support::{request_from, run_requests, ENV_MODEL, MockServer, Reply, TempWork
 const DIRECTION: &str = "keep the rewrite minimal";
 
 /// The direction file, relative to the workspace root.
-const DIRECTION_FILE: &str = ".pi/direction.md";
+const DIRECTION_FILE: &str = "PROJECT_DIRECTION.md";
 
 /// The prompt the relaunched launch turns on.
 const PROMPT: &str = "what should I work on?";
@@ -29,7 +29,7 @@ const PROMPT: &str = "what should I work on?";
 /// The reply the mock server streams for each turn.
 const REPLY: &str = "done";
 
-/// Saving a direction reports it back and writes `.pi/direction.md` under the
+/// Saving a direction reports it back and writes `PROJECT_DIRECTION.md` under the
 /// workspace, so the row the window shows matches what was persisted.
 #[test]
 fn saving_a_direction_reports_the_event_and_writes_the_workspace_file() {

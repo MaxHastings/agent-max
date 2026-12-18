@@ -2,7 +2,7 @@
 //! operator presses **Auto**.
 //!
 //! An auto turn is framed like the build turn — the agent is asked to *plan* the
-//! next step against the workspace direction saved in `.pi/direction.md` and to
+//! next step against the workspace direction saved in `PROJECT_DIRECTION.md` and to
 //! surface that step through the existing `propose_task` tool, never to edit files
 //! on its own. What follows the proposal is the difference: while auto mode is on
 //! the window answers the proposal itself, so the accepted step runs in a fresh
@@ -25,7 +25,7 @@
 /// and exit criteria) when `PROJECT_DIRECTION.md` declares one; `None` keeps the
 /// prompt exactly as it is for a workspace without a roadmap.
 pub fn prompt(active_milestone: Option<&str>) -> String {
-    let base = "Run the auto direction loop for this workspace. Read .pi/direction.md and inspect the files \
+    let base = "Run the auto direction loop for this workspace. Read PROJECT_DIRECTION.md; if it is absent, read .pi/direction.md only as a read-only fallback. Inspect the files \
      you need to see what already works. Do not write to the workspace and do not run commands \
      during this planning turn; accepted steps do the work.\n\n\
      If the next step would silently lock in an unsettled one-way-door choice (product scope, \
@@ -64,7 +64,7 @@ mod tests {
     fn the_auto_prompt_plans_against_the_saved_direction_and_surfaces_steps_as_proposals() {
         let prompt = prompt(None);
 
-        assert!(prompt.contains(".pi/direction.md"), "the plan must be framed by the direction file: {prompt}");
+        assert!(prompt.contains("PROJECT_DIRECTION.md"), "the plan must be framed by the direction file: {prompt}");
         assert!(prompt.contains("propose_task"), "the step must come through the proposal tool: {prompt}");
     }
 

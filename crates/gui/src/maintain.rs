@@ -21,7 +21,7 @@
 /// and exit criteria) when `PROJECT_DIRECTION.md` declares one; `None` keeps the
 /// prompt exactly as it is for a workspace without a roadmap.
 pub fn prompt(active_milestone: Option<&str>) -> String {
-    let base = "Maintain this workspace. Inspect existing code for one concrete defect, broken check, \
+    let base = "Maintain this workspace. Read PROJECT_DIRECTION.md; if it is absent, read .pi/direction.md only as a read-only fallback. Inspect existing code for one concrete defect, broken check, \
      dead post-pivot code, bottleneck, or structural friction (missing features belong to Build). \
      Do not write to the workspace and do not run commands during this review; the operator decides \
      what runs.\n\n\
@@ -60,6 +60,7 @@ mod tests {
         let prompt = prompt(None);
 
         assert!(prompt.contains("Maintain this workspace"), "missing the maintain framing: {prompt}");
+        assert!(prompt.contains("PROJECT_DIRECTION.md"), "the review must name the authoritative direction file: {prompt}");
         assert!(prompt.contains("propose_task"), "fixes must come through the proposal tool: {prompt}");
     }
 

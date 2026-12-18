@@ -1,5 +1,5 @@
 //! End-to-end check of the Auto flow without opening a window: the auto-framed turn plans
-//! against the direction saved in `.pi/direction.md` and surfaces its step as a task
+//! against the direction saved in `PROJECT_DIRECTION.md` and surfaces its step as a task
 //! proposal, the window answers that card itself — what `drain_updates` does while the auto
 //! flag is set, standing in for the Accept button — and the accepted turn runs in a fresh
 //! context with no operator press in between. The planning turn leaves the workspace exactly
@@ -20,7 +20,7 @@ const TIMEOUT: Duration = Duration::from_secs(1);
 const DIRECTION: &str = "Keep the harness minimal: build only what a test needs.";
 
 /// The direction file, relative to the workspace root.
-const DIRECTION_FILE: &str = ".pi/direction.md";
+const DIRECTION_FILE: &str = "PROJECT_DIRECTION.md";
 
 /// The file the accepted step builds.
 const STEP_PATH: &str = "auto_step.txt";
@@ -114,7 +114,7 @@ fn an_auto_turn_is_accepted_and_run_without_an_operator_press() {
                 // The plan is over with the proposal still unpressed by the operator, and
                 // nothing written: the auto path is what accepted the step above.
                 assert_eq!(auto_accepted, [TITLE.to_string()], "the auto path should have accepted exactly the proposed step");
-                assert_eq!(workspace_files(&workspace), Vec::<String>::new(), "the planning turn wrote a workspace file");
+                assert_eq!(workspace_files(&workspace), ["PROJECT_DIRECTION.md"], "the planning turn left the existing direction file unchanged");
                 assert_eq!(saved_direction(&workspace).as_deref(), Some(DIRECTION), "the planning turn changed the direction");
             }
             Ok(agent::Update::Event(Event::FilesChanged { turn_id, files })) => {

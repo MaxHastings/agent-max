@@ -205,15 +205,12 @@ pub fn parse(document: &str) -> MilestonePlan {
     plan
 }
 
-/// Read and parse `PROJECT_DIRECTION.md` under `root`, tolerating a missing,
-/// unreadable, or blank file as "no milestones".
+/// Read and parse the resolved direction document under `root`, tolerating a
+/// missing, unreadable, or blank file as "no milestones". The legacy document
+/// is a read-only fallback when the authoritative file is absent.
 pub fn read_from(root: &Path) -> Option<MilestonePlan> {
-    let contents = std::fs::read_to_string(root.join("PROJECT_DIRECTION.md")).ok()?;
-    let trimmed = contents.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    Some(parse(trimmed))
+    let document = crate::direction::read(root)?;
+    Some(parse(&document.text))
 }
 
 /// Append one assembled milestone to the plan when it carries a parseable shape.

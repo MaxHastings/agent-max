@@ -120,6 +120,42 @@
     await wait("approved transition", () => !find("#advance-confirm"));
     click("#dismiss-task");
     await wait("dismissed checkpoint", () => find("#recovery.hidden"));
+
+    // Exercise Direction through the actual drawer and Save button, not a bridge
+    // shortcut. The host asserts the exact authoritative bytes after this script.
+    click("#btn-direction");
+    await wait("direction drawer", () => !find("#direction-bar").classList.contains("hidden"));
+    if (!find("#direction-file-label").textContent.includes("PROJECT_DIRECTION.md")) throw new Error("direction label");
+    let direction = find("#direction-input").value;
+    direction = direction.replace("Sample", "Sample polished").replace("### Milestone 3 (UPCOMING): Obsolete\n", "");
+    find("#direction-input").value = direction;
+    click("#btn-direction-save");
+    await wait("direction saved", () => find("#direction-bar").classList.contains("hidden") && find("#status-text").textContent.includes("Direction saved to PROJECT_DIRECTION.md"));
+    click("#btn-direction");
+    await wait("saved roadmap", () => find("#direction-input").value.includes("Sample polished") && !find("#direction-input").value.includes("Obsolete") && find("#milestones-list").textContent.includes("Sample polished"));
+    click("#btn-direction-close");
+
+    // A reload must be cancelled by the native navigation policy, leaving this
+    // same live document and its state intact rather than a white WKWebView.
+    const liveMarker = "direction-smoke-live";
+    window[liveMarker] = true;
+    location.reload();
+    await new Promise(resolve => setTimeout(resolve, 300));
+    if (!window[liveMarker] || !find("#app") || !find("#direction-input")) throw new Error("white screen or navigation");
+    click("#tab-files");
+    await wait("files after reload", () => find("#files-list").textContent.includes("sample.rs"));
+    click("#tab-review");
+    await wait("review after reload", () => find("#review-feed").textContent.includes("sample.rs"));
+    click("#tab-chat");
+
+    click('[data-ws-path$="/beta"]');
+    await wait("legacy workspace", () => find("#workspace-name").textContent === "beta");
+    click("#btn-direction");
+    await wait("legacy fallback", () => find("#direction-input").value.includes("Legacy roadmap") && find("#direction-source-status").textContent.includes("read-only"));
+    find("#direction-input").value = find("#direction-input").value.replace("Legacy roadmap", "Legacy polished");
+    click("#btn-direction-save");
+    await wait("legacy promoted", () => find("#status-text").textContent.includes("PROJECT_DIRECTION.md") && find("#direction-file-label").textContent.includes("PROJECT_DIRECTION.md"));
+    click("#btn-direction-close");
     report("");
   } catch (error) {
     report(String(error) + " " + error.stack);

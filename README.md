@@ -12,7 +12,7 @@ Works out of the box with **local OpenAI-compatible servers** (Strata, llama.cpp
 
 Most coding-agent UIs either bury you in raw terminal logs or run off silently making 3,000 lines of assumptions you regret later. Agent Max is built around a **Director-driven workflow**:
 
-- **Project Direction (`.pi/direction.md`)** — Standing goals, architecture bets, and engineering philosophy shared across every turn.
+- **Project Direction (`PROJECT_DIRECTION.md`)** — Standing goals, architecture bets, and engineering philosophy shared across every turn. The historical `.pi/direction.md` is read-only when the authoritative file is absent.
 - **Decision Cards** — When a next step involves an unsettled one-way-door choice (stack, architecture, data model, product scope), **Build** pauses and surfaces an executive-brief Decision Card (`1 of N` stepper, collapsed evidence, `Rule:` callout, `Dig deeper`, `Let Pi decide`, and optional `Add choices to Project Direction`) instead of silently guessing.
 - **Build / Maintain / Auto Loop** — Read-only, fresh-context discovery proposes **one** concrete next step at a time. **Auto** runs while tasks make observable progress. It checks Maintain after three steps and pauses for a decision, no proposal, a repeated task description, no observed file changes, a milestone change, a failure or `Stop`.
 - **Live Observability Without Log Exhaust** — Consecutive tool/thinking steps collapse into compact **Activity Groups**, a single-line **Thinking** & **live code-streaming ticker** shows what the model is writing right now, and an optional **`update_plan` checklist** tracks plain-English progress above the composer.
