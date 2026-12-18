@@ -209,7 +209,7 @@ fn plan_objective(state:&mut WorkspaceRuntime,previous:Option<&protocol::action_
 }
 pub(super) fn begin_objective(state:&mut WorkspaceRuntime,id:&str,goal:&str,editable_paths:Vec<String>)->bool{
     let Some(root)=state.workspace.as_ref()else{return false};
-    if protocol::desk::root().is_some_and(|desk|protocol::action_history::objectives(&desk).iter().any(|o|o.stage.active()&&Path::new(&o.workspace)==root))||protocol::recovery::has_unresolved(root)||(!editable_paths.is_empty()&&protocol::task_scope::validate_paths(root,&editable_paths).is_err()){return false;}
+    if protocol::desk::root().is_none_or(|desk|protocol::action_history::read_objectives(&desk).map_or(true,|items|items.iter().any(|o|o.stage.active()&&Path::new(&o.workspace)==root)))||protocol::recovery::has_unresolved(root)||(!editable_paths.is_empty()&&protocol::task_scope::validate_paths(root,&editable_paths).is_err()){return false;}
     let Some(basis)=DiscoveryBasis::capture(root)else{return false};
     state.auto=AutoState{active:true,step:1,foreground:true,desk_id:Some(id.into()),objective:Some(Objective{id:id.into(),workspace:root.to_string_lossy().into_owned(),goal:goal.into(),editable_paths,basis,stage:ObjectiveStage::Planning,step:1,detail:"Starting project objective".into(),previous_turn:None,previous_session:None,verified_milestone:None,seen_work:vec![]}),..Default::default()};
     if !plan_objective(state,None){stop_objective(state,ObjectiveStage::Paused,"Worker or journal unavailable.");return false;}

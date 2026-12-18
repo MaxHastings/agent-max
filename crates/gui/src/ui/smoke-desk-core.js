@@ -16,7 +16,7 @@
           await new Promise(r=>setTimeout(r,150));step=window.coreNext;
         }
         if(step.done){post({kind:'smoke_result',error:''});return;}
-        await send(typeof step==='string'?step:step.prompt);
+        if(typeof step==='string'||step.prompt)await send(typeof step==='string'?step:step.prompt);
         if(step.waitText)await wait('observation '+step.waitText,()=>text().includes(step.waitText));
         if(step.waitRunning)await wait('running '+step.waitRunning,()=>running(step.waitRunning));
         if(step.waitStopped)await wait('stopped '+step.waitStopped,()=>!running(step.waitStopped));
@@ -26,7 +26,7 @@
     }
     if(Array.isArray(window.coreSequence)){
       for(const step of window.coreSequence){
-        await send(typeof step==='string'?step:step.prompt);
+        if(typeof step==='string'||step.prompt)await send(typeof step==='string'?step:step.prompt);
         if(step.waitText)await wait('observation '+step.waitText,()=>text().includes(step.waitText));
         if(step.waitRunning)await wait('running '+step.waitRunning,()=>running(step.waitRunning));
         if(step.waitStopped)await wait('stopped '+step.waitStopped,()=>!running(step.waitStopped));

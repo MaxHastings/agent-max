@@ -316,9 +316,30 @@ pub enum ObjectiveStage { Planning, Implementing, Advancing, Paused, Completed, 
 impl ObjectiveStage {
     pub fn active(self)->bool{matches!(self,Self::Planning|Self::Implementing|Self::Advancing)}
 }
-pub fn record_objective(root:&Path,item:&Objective)->std::io::Result<()>{append(root,"objectives.ndjson",item)}
-pub fn objectives(root:&Path)->Vec<Objective>{
+pub fn record_objective(root:&Path,item:&Objective)->std::io::Result<()>{read_objectives(root)?;append(root,"objectives.ndjson",item)}
+/// An unreadable or partial objective record is not permission to resume.
+pub fn read_objectives(root:&Path)->std::io::Result<Vec<Objective>>{
+    let path=root.join("objectives.ndjson");
+    match path.symlink_metadata(){
+        Err(error) if error.kind()==std::io::ErrorKind::NotFound=>return Ok(vec![]),
+        Ok(meta) if meta.is_file()=>{},
+        _=>return Err(std::io::Error::other("Objective journal unavailable")),
+    }
     let mut latest=std::collections::BTreeMap::new();
-    for item in read::<Objective>(root,"objectives.ndjson"){latest.insert(item.id.clone(),item);}
-    latest.into_values().collect()
+    for line in BufReader::new(fs::File::open(path)?).lines(){
+        let item:Objective=serde_json::from_str(&line?).map_err(std::io::Error::other)?;
+        latest.insert(item.id.clone(),item);
+    }
+    Ok(latest.into_values().collect())
+}
+pub fn objectives(root:&Path)->Vec<Objective>{read_objectives(root).unwrap_or_default()}
+
+#[test]
+fn malformed_objective_journal_never_looks_like_empty_authority(){
+    let root=std::env::temp_dir().join(format!("objective-journal-{}",std::process::id()));
+    fs::create_dir_all(&root).unwrap();
+    assert!(read_objectives(&root).unwrap().is_empty());
+    fs::write(root.join("objectives.ndjson"),b"{incomplete").unwrap();
+    assert!(read_objectives(&root).is_err());
+    fs::remove_dir_all(root).unwrap();
 }

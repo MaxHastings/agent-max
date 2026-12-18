@@ -1409,6 +1409,7 @@ fn apply_update(state: &mut WorkspaceRuntime, update: agent::Update) {
                             state.turn_durations.insert(end_idx - 1, secs);
                         }
                     }
+                    if state.auto.objective.is_some()&&std::env::var_os("AGENT_MAX_QA_BACKGROUND").is_some()&&std::env::var("AGENT_MAX_SMOKE").as_deref()==Ok("desk-core")&&std::env::var_os("AGENT_MAX_QA_INTERRUPT_OBJECTIVE").is_some(){std::process::exit(86);}
                     advance_auto_loop(state);
                 }
                 Event::TurnFailed { error, .. } => {

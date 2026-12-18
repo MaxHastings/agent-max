@@ -1152,7 +1152,8 @@ fn resume_objectives(delegate:&AppDelegate,root:&Path)->bool{
     use protocol::action_history::{ObjectiveStage,RunPhase};
     {let mut c=delegate.ivars().desk_control.borrow_mut();if c.last_objective_check.is_some_and(|t|t.elapsed()<std::time::Duration::from_secs(2)){return false;}c.last_objective_check=Some(std::time::Instant::now());}
     let mut changed=false;
-    for mut o in protocol::action_history::objectives(root).into_iter().filter(|o|o.stage.active()){
+    let Ok(objectives)=protocol::action_history::read_objectives(root)else{return false;};
+    for mut o in objectives.into_iter().filter(|o|o.stage.active()){
         let workspace=PathBuf::from(&o.workspace);
         if target_busy(delegate,&workspace){continue;}
         // A live worker owned by another process may still be writing its terminal result.

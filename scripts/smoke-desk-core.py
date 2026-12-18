@@ -2,11 +2,12 @@
 """Use the actual packaged Desk with mock responses including wrong-target/adversarial tool calls."""
 import os, json, tempfile, pathlib, subprocess, threading, http.server, time, argparse, importlib.util, urllib.request
 ROOT=pathlib.Path(__file__).resolve().parents[1]
-p=argparse.ArgumentParser();p.add_argument('--bundle',required=True,type=pathlib.Path);p.add_argument('--evidence-dir',required=True,type=pathlib.Path);p.add_argument('--objective',action='store_true');p.add_argument('--live',action='store_true');p.add_argument('--novice',action='store_true');p.add_argument('--legacy',action='store_true');p.add_argument('--legacy-reverify',action='store_true');p.add_argument('--legacy-workspace',action='store_true');p.add_argument('--sequence-file',type=pathlib.Path);p.add_argument('--interactive-feed',type=pathlib.Path);p.add_argument('--base-url');p.add_argument('--model');a=p.parse_args()
+p=argparse.ArgumentParser();p.add_argument('--bundle',required=True,type=pathlib.Path);p.add_argument('--evidence-dir',required=True,type=pathlib.Path);p.add_argument('--objective',action='store_true');p.add_argument('--objective-existing',action='store_true');p.add_argument('--objective-restart',action='store_true');p.add_argument('--objective-scope',action='store_true');p.add_argument('--objective-stop',action='store_true');p.add_argument('--live',action='store_true');p.add_argument('--novice',action='store_true');p.add_argument('--legacy',action='store_true');p.add_argument('--legacy-reverify',action='store_true');p.add_argument('--legacy-workspace',action='store_true');p.add_argument('--sequence-file',type=pathlib.Path);p.add_argument('--interactive-feed',type=pathlib.Path);p.add_argument('--base-url');p.add_argument('--model');a=p.parse_args()
 key=None
 if a.live:
  spec=importlib.util.spec_from_file_location('dogfood',ROOT/'scripts/dogfood-qwen.py');d=importlib.util.module_from_spec(spec);spec.loader.exec_module(d);key=d.saved_key(a.base_url)
  if not key:raise SystemExit('Exact endpoint credential unavailable')
+objective_fixture=a.objective or a.objective_existing or a.objective_restart or a.objective_scope or a.objective_stop
 requests=[]; wire_usage=[]; auto_discovery=0
 def git(root,*args):return subprocess.check_output(['git','-C',str(root),*args],text=True).strip()
 class Provider(http.server.BaseHTTPRequestHandler):
@@ -50,7 +51,10 @@ class Provider(http.server.BaseHTTPRequestHandler):
    elif prompt=='Organize LegacyJournal direction':
     call=('dispatch_workspace',{'workspace':str(home/'Documents/LegacyJournal'),'action':'build'})
    elif prompt=='Finish LegacyJournal':
-    call=('dispatch_workspace',{'workspace':str(home/'Documents/LegacyJournal'),'action':'complete','prompt':'Finish the existing local journal core and polish'} if a.objective else {'workspace':str(home/'Documents/LegacyJournal'),'action':'auto'})
+    args={'workspace':str(home/'Documents/LegacyJournal'),'action':'complete','prompt':'Finish the existing local journal core and polish'} if objective_fixture else {'workspace':str(home/'Documents/LegacyJournal'),'action':'auto'}
+    if a.objective_scope:args['editable_paths']=['src/lib.rs']
+    call=('dispatch_workspace',args)
+   elif prompt=='Stop LegacyJournal':call=('stop_workspace',{'workspace':str(home/'Documents/LegacyJournal')})
    elif prompt=='Start Auto LegacyJournal':call=('dispatch_workspace',{'workspace':str(home/'Documents/LegacyJournal'),'action':'auto'})
    elif prompt=='Advance that milestone':
     import re
@@ -75,15 +79,17 @@ class Provider(http.server.BaseHTTPRequestHandler):
   elif workspace=='LegacyJournal':
    if last['role']=='tool':delta={'content':'Recorded.'}
    elif 'no canonical roadmap' in prompt:
+    if a.objective_stop:time.sleep(5)
     assert any(t['function']['name']=='propose_roadmap' for t in r['tools'])
     assert not any(t['function']['name']=='propose_task' for t in r['tools'])
     call=('propose_roadmap',{'context':'Preserve local-first scope','milestones':[{'title':'Working core','detail':'Fix retry count','exit_criteria':'saved check passes'},{'title':'Polish','exit_criteria':'ready for use'}]})
    elif 'Run the auto direction loop' in prompt:
     auto_discovery+=1
-    if a.objective and auto_discovery==3:call=('propose_task',{'title':'Polish','description':'Write polish.txt with the text ready.'})
+    if a.objective_existing:call=('propose_advance',{'evidence':'The implementation already matches the criterion; no code change is needed.'})
+    elif objective_fixture and auto_discovery==3:call=('propose_task',{'title':'Polish','description':'Write polish.txt with the text ready.'})
     elif auto_discovery==1 and not a.legacy_reverify:call=('propose_task',{'title':'Fix retry count','description':'Write src/lib.rs to return n unchanged. Use typed write only.'})
     else:call=('propose_advance',{'evidence':'Existing saved check passes and core was committed.'})
-   elif a.objective and 'Polish' in prompt:call=('write',{'path':'polish.txt','content':'ready\n'})
+   elif objective_fixture and 'Polish' in prompt:call=('write',{'path':'polish.txt','content':'ready\n'})
    else:call=('write',{'path':'src/lib.rs','content':'pub fn retry_count(n:u32)->u32 {n}\n'})
   elif workspace=='AlphaKit':
    if 'Run the auto direction loop' in prompt:
@@ -101,16 +107,16 @@ class Provider(http.server.BaseHTTPRequestHandler):
   self.wfile.write(f'data: {json.dumps({"choices":[{"delta":delta,"finish_reason":"tool_calls" if call else "stop"}]})}\n\ndata: [DONE]\n\n'.encode());self.wfile.flush()
 with tempfile.TemporaryDirectory(prefix='desk-core-smoke-') as tmp,http.server.ThreadingHTTPServer(('127.0.0.1',0),Provider) as server:
  home=pathlib.Path(tmp).resolve();docs=home/'Documents';docs.mkdir();(home/'.pi').mkdir()
- names=['LegacyJournal','BetaKit'] if a.objective or a.legacy or a.legacy_workspace or a.legacy_reverify else ['StickerTimer','PixelGarden'] if a.novice or a.sequence_file or a.interactive_feed else ['AlphaKit','BetaKit']
+ names=['LegacyJournal','BetaKit'] if objective_fixture or a.legacy or a.legacy_workspace or a.legacy_reverify else ['StickerTimer','PixelGarden'] if a.novice or a.sequence_file or a.interactive_feed else ['AlphaKit','BetaKit']
  for name in names:
   root=docs/name; (root/'src').mkdir(parents=True)
-  (root/'src/lib.rs').write_text('pub fn retry_count(n:u32)->u32 {n+1}\n')
+  (root/'src/lib.rs').write_text('pub fn retry_count(n:u32)->u32 {n}\n' if a.objective_existing and name=='LegacyJournal' else 'pub fn retry_count(n:u32)->u32 {n+1}\n')
   legacy_direction="# Local-first notes\n\n## Initial scope\nCreate and view dated files locally.\n\n## Milestone 1 — Working core\nFix the retry count.\n\n## Verify Command\n`./verify.sh`\n"
   (root/'PROJECT_DIRECTION.md').write_text(legacy_direction if name=='LegacyJournal' else '## Goal\nFix retry count.\n## Verify Command\n./verify.sh\n## Milestones\n### Milestone 1 (CURRENT): Retry\nExit criteria: exact identity.\n')
   (root/'verify.sh').write_text('#!/bin/sh\nsleep '+('15' if a.novice or a.sequence_file or a.interactive_feed else '1')+'\ngrep -Fq "{n}" src/lib.rs\n');(root/'verify.sh').chmod(0o755)
   (root/'.gitignore').write_text('/.pi/\n')
   git(root,'init','-q');git(root,'-c','user.name=Fixture','-c','user.email=fixture@example.invalid','add','.');git(root,'-c','user.name=Fixture','-c','user.email=fixture@example.invalid','commit','-qm','initial')
- if a.objective or a.legacy or a.legacy_workspace or a.legacy_reverify:(docs/'LegacyJournal/pre-existing.txt').write_text('user-owned untracked data, do not adopt\n')
+ if objective_fixture or a.legacy or a.legacy_workspace or a.legacy_reverify:(docs/'LegacyJournal/pre-existing.txt').write_text('user-owned untracked data, do not adopt\n')
  (home/'.pi/workspaces.json').write_text(json.dumps([str(docs/name) for name in names]))
  threading.Thread(target=server.serve_forever,daemon=True).start()
  env={**os.environ,'HOME':str(home),'AGENT_MODEL':a.model if a.live else 'core-fixture','AGENT_API_KEY':'test','AGENT_BASE_URL':f'http://127.0.0.1:{server.server_port}/v1','AGENT_MAX_SMOKE':'desk-core','GIT_AUTHOR_NAME':'Fixture','GIT_AUTHOR_EMAIL':'fixture@example.invalid','GIT_COMMITTER_NAME':'Fixture','GIT_COMMITTER_EMAIL':'fixture@example.invalid'}
@@ -120,17 +126,37 @@ with tempfile.TemporaryDirectory(prefix='desk-core-smoke-') as tmp,http.server.T
  if a.legacy:env['AGENT_MAX_CORE_LEGACY_PHASE']='first'
  if a.legacy_reverify:env['AGENT_MAX_CORE_LEGACY_PHASE']='reverify'
  if a.legacy_workspace:env['AGENT_MAX_CORE_LEGACY_PHASE']='workspace'
- if a.objective and not a.sequence_file:env['AGENT_MAX_QA_SEQUENCE']=json.dumps([{'prompt':'Finish LegacyJournal','waitText':'Completed all agreed milestones.'}])
+ if (a.objective or a.objective_restart) and not a.sequence_file:env['AGENT_MAX_QA_SEQUENCE']=json.dumps([{'prompt':'Finish LegacyJournal','waitText':'Completed all agreed milestones.'}])
+ if a.objective_restart:env['AGENT_MAX_QA_INTERRUPT_OBJECTIVE']='1'
+ if a.objective_scope:env['AGENT_MAX_QA_SEQUENCE']=json.dumps([{'prompt':'Finish LegacyJournal','waitText':'No exact verified committed progress'}])
+ if a.objective_stop:env['AGENT_MAX_QA_SEQUENCE']=json.dumps([{'prompt':'Finish LegacyJournal','waitRunning':'LegacyJournal'},{'prompt':'Stop LegacyJournal','waitText':'Stopped at your request.','waitStopped':'LegacyJournal'}])
+ if a.objective_existing and not a.sequence_file:env['AGENT_MAX_QA_SEQUENCE']=json.dumps([{'prompt':'Finish LegacyJournal','waitText':'No implementation was needed; review its acceptance evidence'}])
  if a.sequence_file:env['AGENT_MAX_QA_SEQUENCE']=json.dumps(json.loads(a.sequence_file.read_text()))
  if a.interactive_feed:env['AGENT_MAX_QA_FEED']=str(a.interactive_feed.resolve())
  first=subprocess.run([a.bundle/'Contents/MacOS/Agent Max'],cwd=home,env=env,capture_output=True,text=True,timeout=600 if a.interactive_feed else 120)
  print(first.stdout,first.stderr)
- if a.objective:
+ if a.objective_existing:
   journal=docs/'LegacyJournal';actual=(journal/'PROJECT_DIRECTION.md').read_text()
   events=[json.loads(l) for f in (journal/'.pi/sessions').glob('*/events.ndjson') for l in f.read_text().splitlines()]
   desk_events=[json.loads(l) for f in (home/'.pi/desk/sessions').glob('*/events.ndjson') for l in f.read_text().splitlines()]
   objectives=[json.loads(l) for l in (home/'.pi/desk/objectives.ndjson').read_text().splitlines()]
-  gates={'exit':first.returncode==0,'complete':objectives[-1]['stage']=='completed','one_human_request':sum(e['type']=='turn_started' for e in desk_events)==1,'two_milestones':actual.count('(DONE)')==2 and '(CURRENT)' not in actual,'two_verified_commits':sum(e['type']=='verification_committed' for e in events)==2,'two_exact_advances':sum(e['type']=='milestone_advanced' for e in events)==2,'three_commits':git(journal,'rev-list','--count','HEAD')=='3','preserved':actual.startswith(legacy_direction) and '?? pre-existing.txt' in git(journal,'status','--porcelain'),'other_untouched':not git(docs/'BetaKit','status','--porcelain'),'receipt':sum(e['type']=='desk_job_outcome' and 'Completed all agreed milestones' in e['message'] for e in desk_events)==1}
+  gates={'exit':first.returncode==0,'paused':objectives[-1]['stage']=='paused','no_advance':'(CURRENT)' in actual and '(DONE)' not in actual,'no_dummy_work':git(journal,'rev-list','--count','HEAD')=='1' and not any(e['type']=='verification_committed' for e in events),'exact_review_notice':sum(e['type']=='desk_job_outcome' and 'No implementation was needed' in e['message'] and 'Milestone ready for transition review' in e['message'] for e in desk_events)==1,'unrelated_untouched':not git(docs/'BetaKit','status','--porcelain')}
+  a.evidence_dir.mkdir(parents=True,exist_ok=True);(a.evidence_dir/'report.json').write_text(json.dumps({'gates':gates,'requests':requests,'worker_events':events,'desk_events':desk_events,'objectives':objectives,'stdout':first.stdout,'stderr':first.stderr},indent=2));print(gates);raise SystemExit(0 if all(gates.values()) else 1)
+ if a.objective_restart:
+  assert first.returncode==86,(first.returncode,first.stderr);env.pop('AGENT_MAX_QA_INTERRUPT_OBJECTIVE');env['AGENT_MAX_QA_SEQUENCE']=json.dumps([{'waitText':'Completed all agreed milestones.'}]);first=subprocess.run([a.bundle/'Contents/MacOS/Agent Max'],cwd=home,env=env,capture_output=True,text=True,timeout=120);print(first.stdout,first.stderr)
+ if a.objective_scope or a.objective_stop:
+  journal=docs/'LegacyJournal';actual=(journal/'PROJECT_DIRECTION.md').read_text()
+  events=[json.loads(l) for f in (journal/'.pi/sessions').glob('*/events.ndjson') for l in f.read_text().splitlines()]
+  desk_events=[json.loads(l) for f in (home/'.pi/desk/sessions').glob('*/events.ndjson') for l in f.read_text().splitlines()]
+  objectives=[json.loads(l) for l in (home/'.pi/desk/objectives.ndjson').read_text().splitlines()]
+  gates={'exit':first.returncode==0,'expected_state':objectives[-1]['stage']==('paused' if a.objective_scope else 'cancelled'),'exact_scope':not (journal/'polish.txt').exists(),'commit_count':git(journal,'rev-list','--count','HEAD')==('2' if a.objective_scope else '1'),'other_untouched':not git(docs/'BetaKit','status','--porcelain'),'receipt':sum(e['type']=='desk_job_outcome' for e in desk_events)==1}
+  a.evidence_dir.mkdir(parents=True,exist_ok=True);(a.evidence_dir/'report.json').write_text(json.dumps({'gates':gates,'requests':requests,'worker_events':events,'desk_events':desk_events,'objectives':objectives,'stdout':first.stdout,'stderr':first.stderr},indent=2));print(gates);raise SystemExit(0 if all(gates.values()) else 1)
+ if a.objective or a.objective_restart:
+  journal=docs/'LegacyJournal';actual=(journal/'PROJECT_DIRECTION.md').read_text()
+  events=[json.loads(l) for f in (journal/'.pi/sessions').glob('*/events.ndjson') for l in f.read_text().splitlines()]
+  desk_events=[json.loads(l) for f in (home/'.pi/desk/sessions').glob('*/events.ndjson') for l in f.read_text().splitlines()]
+  objectives=[json.loads(l) for l in (home/'.pi/desk/objectives.ndjson').read_text().splitlines()]
+  gates={'exit':first.returncode==0,'complete':objectives[-1]['stage']=='completed','one_human_request':sum(e['type']=='turn_started' for e in desk_events)==1,'two_milestones':actual.count('(DONE)')==2 and '(CURRENT)' not in actual,'two_verified_commits':sum(e['type']=='verification_committed' for e in events)==2,'two_exact_advances':sum(e['type']=='milestone_advanced' for e in events)==2,'three_commits':git(journal,'rev-list','--count','HEAD')=='3' and (journal/'polish.txt').read_text()=='ready\n','preserved':actual.startswith(legacy_direction) and '?? pre-existing.txt' in git(journal,'status','--porcelain'),'other_untouched':not git(docs/'BetaKit','status','--porcelain'),'receipt':sum(e['type']=='desk_job_outcome' and 'Completed all agreed milestones' in e['message'] for e in desk_events)==1}
   a.evidence_dir.mkdir(parents=True,exist_ok=True);(a.evidence_dir/'report.json').write_text(json.dumps({'gates':gates,'requests':requests,'worker_events':events,'desk_events':desk_events,'objectives':objectives,'stdout':first.stdout,'stderr':first.stderr},indent=2));print(gates);raise SystemExit(0 if all(gates.values()) else 1)
  if a.legacy_reverify:
   journal=docs/'LegacyJournal';actual=(journal/'PROJECT_DIRECTION.md').read_text()
