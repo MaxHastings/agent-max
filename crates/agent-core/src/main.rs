@@ -1284,6 +1284,7 @@ fn desk_receipts(lines:&[String])->Vec<String>{
             Ok(Event::DeskDecision{proposal_id,outcome}) if direct.contains(&proposal_id)=>{
                 receipts.push(format!("[Harness action receipt {proposal_id}] {outcome}"));
             },
+            Ok(Event::DeskTrustedCheckDecision{job_id,outcome,..})=>{receipts.push(format!("[Harness action receipt trusted check {job_id}] {outcome}"));},
             Ok(Event::DeskJobOutcome{proposal_id,model_receipt,..}) if !model_receipt.is_empty()=>{
                 receipts.push(format!("[Harness job outcome {proposal_id}] {model_receipt}"));
             },
@@ -1388,6 +1389,7 @@ fn rebuild_history(lines: &[String]) -> Vec<Value> {
             | Event::Preferences { .. }
             | Event::FileTree { .. }
             | Event::FileContent { .. }
+            | Event::DeskTrustedCheckDecision { .. }
             | Event::PlanUpdated { .. } => {}
         }
     }

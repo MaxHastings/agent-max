@@ -179,6 +179,8 @@ pub enum Event {
     DeskForegroundUser {turn_id:u64,prompt:String},
     /// Durable background result delivered to the originating Desk conversation.
     DeskJobOutcome { proposal_id: String, message: String, #[serde(default)] model_receipt:String },
+    /// Actual native user decision, never a model tool or synthetic user text.
+    DeskTrustedCheckDecision { job_id:String, approved:bool, outcome:String },
     /// One non-authorizing acknowledgement attached to this exact user turn.
     DeskReaction { turn_id: u64, emoji: String },
     DeskDispatchLinked { proposal_id: String, action: desk::DispatchAction, turn_id: u64, session_id: String, #[serde(default)] mode:Option<planning::Mode> },

@@ -641,6 +641,8 @@
       post({ kind: "approval", call_id: btn.dataset.callId, approved: action === "allow" });
     } else if (action === "accept" || action === "decline") {
       post({ kind: "proposal", row_index: Number(btn.dataset.rowIndex), accepted: action === "accept" });
+    } else if (action === "trusted-check-allow" || action === "trusted-check-decline") {
+      if (!state.streaming) post({kind:"trusted_check_decision",job_id:btn.dataset.jobId,approved:action === "trusted-check-allow"});
     } else if (action === "desk-approve" || action === "desk-decline") {
       if (!state.streaming) post({kind:"desk_decision", proposal_id:btn.dataset.proposalId, approved:action === "desk-approve"});
     } else if (action === "another") {

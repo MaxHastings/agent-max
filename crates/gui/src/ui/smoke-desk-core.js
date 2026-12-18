@@ -25,7 +25,20 @@
       }
     }
     if(Array.isArray(window.coreSequence)){
+      let trustedJob=null;
       for(const step of window.coreSequence){
+        if(typeof step==='object'&&step.trustedDecision){
+          const selector='[data-action="trusted-check-'+step.trustedDecision+'"]';
+          await wait('exact inline trusted-check control',()=>q(selector));
+          trustedJob=q(selector).dataset.jobId;
+          q(selector).click();
+          await wait('trusted-check control consumed',()=>!q(selector));
+        }
+        if(typeof step==='object'&&step.repeatTrustedDecision){
+          if(!trustedJob)throw Error('no prior trusted check id');
+          post({kind:'trusted_check_decision',job_id:trustedJob,approved:true});
+          await wait('stale trusted-check click refused',()=>q('#status-text').textContent.includes('no longer pending'));
+        }
         if(typeof step==='string'||step.prompt)await send(typeof step==='string'?step:step.prompt);
         if(step.waitText)await wait('observation '+step.waitText,()=>text().includes(step.waitText));
         if(step.waitRunning)await wait('running '+step.waitRunning,()=>running(step.waitRunning));

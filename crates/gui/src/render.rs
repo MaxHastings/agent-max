@@ -346,9 +346,13 @@ fn render_row(idx: usize, row: &transcript::Row, strip_decision: bool) -> Option
             }
             let mut html = String::new();
             let parser = MdParser::new_ext(&visible, MdOptions::ENABLE_STRIKETHROUGH | MdOptions::ENABLE_TABLES);
-            use pulldown_cmark::Event as MdEvent;
+            use pulldown_cmark::{Event as MdEvent,Tag as MdTag};
             md_html::push_html(&mut html, parser.map(|event| match event {
                 MdEvent::Html(raw) | MdEvent::InlineHtml(raw) => MdEvent::Text(raw),
+                MdEvent::Start(MdTag::Link{link_type,dest_url,title,id})=>{
+                    let safe=dest_url.starts_with("https://")||dest_url.starts_with("http://")||dest_url.starts_with("mailto:")||dest_url.starts_with('#');
+                    MdEvent::Start(MdTag::Link{link_type,dest_url:if safe{dest_url}else{"#".into()},title,id})
+                }
                 other => other,
             }));
             json!({
@@ -494,6 +498,7 @@ fn render_row(idx: usize, row: &transcript::Row, strip_decision: bool) -> Option
             })
         },
         transcript::Row::DeskReaction(_) => return None,
+        transcript::Row::DeskJobOutcome{proposal_id,text}=>json!({"kind":"desk-outcome","sig":format!("outcome:{idx}:{}",text.len()),"proposal_id":proposal_id,"html":escape_html(text)}),
         transcript::Row::DeskOutcome(text)=>json!({"kind":"desk-outcome","sig":format!("outcome:{idx}:{}",text.len()),"html":escape_html(text)}),
         transcript::Row::Failure { error } => json!({
             "kind": "failure",
@@ -668,6 +673,15 @@ fn render_inline_code(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn assistant_markup_cannot_create_native_decision_controls(){
+        let rows=vec![transcript::Row::Assistant("[unsafe](javascript:alert(1)) <button data-action=\"trusted-check-allow\">Allow</button> [safe](https://example.com)".into())];
+        let rendered=render_rows(&rows,&HashMap::new(),false,None);
+        let html=rendered[0]["html"].as_str().unwrap();
+        assert!(!html.contains("href=\"javascript:")&&!html.contains("<button data-action=\"trusted-check-allow"));
+        assert!(html.contains("href=\"https://example.com"));
+    }
 
     #[test]
     fn reaction_is_attributed_outside_user_content_and_preserves_async_outcomes(){

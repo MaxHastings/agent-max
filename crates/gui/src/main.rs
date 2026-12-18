@@ -695,6 +695,11 @@ fn handle_ui_message(delegate: &AppDelegate, msg: &Value) {
             }
             return;
         }
+        "trusted_check_decision" => {
+            let job=msg["job_id"].as_str().unwrap_or("");
+            let outcome=desk_lifecycle::decide_trusted_check(delegate,job,msg["approved"]==true);
+            ivars.state.borrow_mut().status=Some(outcome);paint(delegate);return;
+        }
         "desk_decision" => {
             let id = msg["proposal_id"].as_str().unwrap_or("");
             let approved=msg["approved"] == true;
@@ -1940,13 +1945,23 @@ fn paint(delegate: &AppDelegate) {
             "decision_forks": decision::forks_to_json(&forks),
         });
 
-        let rows = render::render_rows(
+        let mut rows = render::render_rows(
             state.transcript.rows(),
             &state.turn_durations,
             state.streaming_turn.is_some(),
             active_dec_row,
         );
 
+        if let Some((root,session))=state.workspace.as_ref().filter(|p|protocol::desk::is_desk(p)&&state.streaming_turn.is_none()&&!state.dispatch_pending).zip(state.active_session.as_ref()){
+            let pending=desk_lifecycle::pending_trusted_checks(root,session);
+            for row in &mut rows{
+                if let Some(job)=row["proposal_id"].as_str().filter(|job|pending.contains(*job)).map(str::to_owned){
+                    let escaped=render::escape_html(&job);
+                    let html=format!("{}<div class=\"trusted-check-actions\"><button class=\"btn-primary btn-sm\" data-action=\"trusted-check-allow\" data-job-id=\"{escaped}\">Allow this check</button><button class=\"btn-ghost btn-sm\" data-action=\"trusted-check-decline\" data-job-id=\"{escaped}\">Not now</button></div>",row["html"].as_str().unwrap_or(""));
+                    row["html"]=json!(html);row["sig"]=json!(format!("{}:trusted-check-pending",row["sig"].as_str().unwrap_or("")));
+                }
+            }
+        }
         (payload.to_string(), Value::Array(rows).to_string())
     };
 

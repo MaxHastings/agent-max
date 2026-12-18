@@ -187,7 +187,7 @@ fn row_kind(row: &Row) -> &'static str {
         Row::Proposal { .. } => "proposal",
         Row::DeskProposal { .. } => "desk-proposal",
         Row::DeskReaction(_) => "desk-reaction",
-        Row::DeskOutcome(_) => "desk-outcome",
+        Row::DeskOutcome(_)|Row::DeskJobOutcome{..} => "desk-outcome",
         Row::Direction(_) => "direction",
         Row::Planning{..}=>"planning",
     }
@@ -233,7 +233,7 @@ pub fn row_html(row: &Row) -> String {
             decision.map(answer_label)
         ),
         Row::Planning{turn_id,result,decision}=>if let Some((title,description))=result.proposal_text(){row_html(&Row::Proposal{turn_id:*turn_id,title,description,decision:*decision})}else{format!("<p class=\"proposal\">{}</p>",escaped(&format!("{result:?}")))},
-        Row::DeskOutcome(text)=>format!("<p class=\"desk-outcome\">{}</p>",escaped(text)),
+        Row::DeskOutcome(text)|Row::DeskJobOutcome{text,..}=>format!("<p class=\"desk-outcome\">{}</p>",escaped(text)),
         Row::DeskReaction(emoji) => format!("<span class=\"desk-reaction\">{}</span>",escaped(emoji)),
         Row::DeskProposal { proposal, outcome, .. } => format!("<p class=\"proposal\">Desk proposal for {}: {}</p>", escaped(proposal.workspace()), escaped(outcome.as_deref().unwrap_or("Pending approval"))),
         Row::Direction(text) => format!("<p class=\"direction\">direction {}</p>", escaped(text)),
@@ -389,7 +389,7 @@ pub fn row_text(row: &Row) -> String {
         },
         Row::Planning{result,..}=>format!("{result:?}"),
         Row::DeskReaction(emoji) => emoji.clone(),
-        Row::DeskOutcome(text)=>text.clone(),
+        Row::DeskOutcome(text)|Row::DeskJobOutcome{text,..}=>text.clone(),
         Row::DeskProposal { proposal, outcome, .. } => format!("Desk proposal for {}: {}", proposal.workspace(), outcome.as_deref().unwrap_or("Pending approval")),
         Row::Direction(text) => format!("direction {text}"),
     }

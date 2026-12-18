@@ -304,6 +304,41 @@ fn accept_advance(delegate:&AppDelegate,root:&Path,desk_session:&str,id:&str,job
     let outcome=match save_advance(&target,basis){Ok(content)=>{desk_runtime(delegate,&target,|r|{r.direction=content;if let Some(handle)=&r.agent{handle.list_changes();}});"Milestone advanced; previous Direction and Verify preserved.".into()},Err(error)=>format!("No milestone advanced: {error}")};
     let _=protocol::action_history::record_decision(root,&record(outcome.clone()));outcome
 }
+/// Display eligibility is derived from typed durable records, never model text.
+/// The click still revalidates exact source/session/basis before granting.
+pub(super) fn pending_trusted_checks(root:&Path,desk_session:&str)->std::collections::HashSet<String>{
+    let objectives=protocol::action_history::objectives(root);
+    if !objectives.iter().any(|o|o.stage==protocol::action_history::ObjectiveStage::Paused){return Default::default();}
+    let decisions=protocol::action_history::decisions(root);
+    let runs=protocol::action_history::runs(root);
+    objectives.into_iter().filter(|o|o.stage==protocol::action_history::ObjectiveStage::Paused
+        &&decisions.iter().any(|d|d.proposal_id==o.id&&d.session==desk_session&&d.notify)
+        &&!decisions.iter().any(|d|d.continuation_of.as_deref()==Some(&o.id)))
+        .filter(|o|{
+            let Some(run)=runs.iter().rev().find(|r|r.proposal_id==o.id&&r.workspace==o.workspace&&r.phase==protocol::action_history::RunPhase::Finished&&r.discovery_mode==Some(protocol::planning::Mode::Verification))else{return false;};
+            let target=Path::new(&o.workspace);
+            if session::latest_session(target).as_deref()!=Some(run.session.as_str()){return false;}
+            session::session_events(target,&run.session).filter(|events|events.iter().rev().find_map(|e|if let Event::TurnStarted{turn_id,..}=e{Some(*turn_id)}else{None})==Some(run.turn)).and_then(|events|linked_plan(run,&events)).is_some_and(|plan|matches!(plan,LinkedPlan::Typed(protocol::planning::Result::Verification{requires_trusted:true,..})))
+        }).map(|o|o.id).collect()
+}
+pub(super) fn decide_trusted_check(delegate:&AppDelegate,job_id:&str,approved:bool)->String{
+    let Some((root,desk_session))=({
+        let state=delegate.ivars().state.borrow();
+        if state.streaming_turn.is_some()||state.dispatch_pending||state.new_thread_pending||self_update::blocked(delegate){None}
+        else{state.workspace.as_ref().filter(|p|protocol::desk::is_desk(p)).zip(state.active_session.as_ref()).map(|(p,s)|(p.clone(),s.clone()))}
+    })else{return "No access granted: the originating Desk conversation is not ready.".into();};
+    if !pending_trusted_checks(&root,&desk_session).contains(job_id){return "This verification request is no longer pending; no access granted.".into();}
+    let id=format!("trusted-check-{}-{}",std::process::id(),protocol::evidence::timestamp());
+    let outcome=if approved{accept_linked_verification(delegate,&root,&desk_session,&id,job_id)}else{
+        let Some(original)=protocol::action_history::decisions(&root).into_iter().rev().find(|d|d.proposal_id==job_id&&d.session==desk_session&&d.notify)else{return "No access granted.".into();};
+        let outcome="No broader access granted. The project remains paused.".to_string();
+        let declined=protocol::action_history::Decision{proposal_id:id,workspace:original.workspace,session:desk_session.clone(),proposal:original.proposal,outcome:outcome.clone(),at:protocol::evidence::now(),notify:false,continuation_of:Some(job_id.into()),editable_paths:original.editable_paths};
+        if protocol::action_history::record_decision(&root,&declined).is_ok(){outcome}else{"No access granted; could not record the decline.".into()}
+    };
+    let event=Event::DeskTrustedCheckDecision{job_id:job_id.into(),approved,outcome:outcome.clone()};
+    if session::append_desk_event(&root,&desk_session,&event).is_ok(){delegate.ivars().state.borrow_mut().transcript.apply(&event);}
+    outcome
+}
 fn accept_linked_verification(delegate:&AppDelegate,root:&Path,desk_session:&str,id:&str,job_id:&str)->String{
     let Some((run,plan))=owned_discovery(root,desk_session,job_id)else{return "No check saved: the exact proposed check is stale, resolved or unavailable.".into();};
     let LinkedPlan::Typed(protocol::planning::Result::Verification{command,requires_trusted:true,..})=plan else{return "No broader check granted: this is not an exact pending trusted-check decision.".into();};
@@ -858,7 +893,7 @@ fn deliver_job_outcomes(delegate:&AppDelegate,root:&Path)->bool{
             else if matches!(run.action,DispatchAction::Build|DispatchAction::Maintain){format!("discovery {}",run.phase)}else{run.phase.to_string()};
         let choices=forks.map_or(String::new(),|forks|format!(" Pending choice job {id}: {}",forks.iter().enumerate().map(|(i,f)|format!("Question {}: {}. Options: {}.",i+1,short_text(&f.question,160),f.options.iter().enumerate().map(|(j,o)|format!("{}: {} — {}",j+1,short_text(&o.label,100),short_text(&o.detail,140))).collect::<Vec<_>>().join("; "))).collect::<Vec<_>>().join(" ")));
         let roadmap=if objective.is_some()&&!choice&&!matches!(plan,Some(LinkedPlan::Typed(protocol::planning::Result::Advance{..}))){String::new()}else{plan.as_ref().map_or(String::new(),|p|if p.section().is_some(){format!(" Exact pending roadmap job {id}.")}else if let Some((title,description))=p.work(){format!(" Exact pending task job {id}: {} — {}.",short_text(&title,100),short_text(&description,260))}else if matches!(p,LinkedPlan::Typed(protocol::planning::Result::Advance{..})){format!(" Exact pending milestone transition job {id}.")}else{String::new()})};
-        let check_decision=if let Some(LinkedPlan::Typed(protocol::planning::Result::Verification{command,purpose,requires_trusted:true,..}))=&plan{format!(" Pending exact trusted verification job {id}. Purpose: {purpose}. Exact command: {command}. Broader account access requires explicit human agreement.")}else{String::new()};
+        let check_decision=if let Some(LinkedPlan::Typed(protocol::planning::Result::Verification{command,purpose,requires_trusted:true,..}))=&plan{format!(" Pending exact trusted verification job {id}. Purpose: {purpose}. Exact command: {command}. Only the native Allow this check control can grant broader account access; no model action can grant it.")}else{String::new()};
         let model_receipt=format!("{}: {} {}. Last turn check {:?}; verified commit {:?}. {}{choices}{roadmap}{check_decision}",
             workspace.file_name().unwrap_or_default().to_string_lossy(),run.action.label(),stage,
             run.check.as_ref().and_then(|c|c.passed),run.check.as_ref().and_then(|c|c.committed_revision.as_ref()).map(|v|v.head.as_str()),
@@ -927,7 +962,6 @@ pub(super) fn apply_foreground_action(delegate:&AppDelegate)->bool{
     let result=if !valid||self_update::blocked(delegate){"No action started: foreground request no longer active or update in progress.".into()}
     else{match request.effect{
         ForegroundEffect::Advance{job_id}=>accept_advance(delegate,&root,&session,&id,&job_id),
-        ForegroundEffect::Verification{job_id}=>accept_linked_verification(delegate,&root,&session,&id,&job_id),
         ForegroundEffect::Task{job_id}=>accept_linked_task(delegate,&root,&session,&id,&job_id),
         ForegroundEffect::Roadmap{job_id}=>accept_roadmap(delegate,&root,&session,&id,&job_id),
         ForegroundEffect::Answer{job_id,answers}=>route_build_choice(delegate,&root,&session,&id,&job_id,&answers),
@@ -1178,7 +1212,7 @@ fn interrupted_verified_transition_reconciles_only_exact_persisted_direction(){
 
 fn objective_decision_detail(run:&protocol::action_history::Run,events:&[Event])->Option<String>{
     match linked_plan(run,events)?{
-        LinkedPlan::Typed(protocol::planning::Result::Verification{command,purpose,requires_trusted:true,..})=>Some(format!("Purpose: {}. Exact command: `{command}`. It would have normal-account access, including possible external resources. Is that okay?",short_text(&purpose,240))),
+        LinkedPlan::Typed(protocol::planning::Result::Verification{command,purpose,requires_trusted:true,..})=>Some(format!("Purpose: {}. Exact command: `{command}`. It would have normal-account access, including possible external resources. Choose Allow this check if you want to grant that access.",short_text(&purpose,240))),
         LinkedPlan::Typed(protocol::planning::Result::Advance{evidence})=>Some(format!("Milestone ready for transition review: {}.",short_text(&evidence,300))),
         LinkedPlan::Typed(protocol::planning::Result::Choice{questions})=>Some(format!("{} You can answer naturally with your choices.",questions.iter().map(|q|format!("{} Options: {}.",q.question,q.options.iter().map(|o|format!("{} — {}",o.label,short_text(&o.detail,160))).collect::<Vec<_>>().join(" / "))).collect::<Vec<_>>().join(" "))),
         _=>None

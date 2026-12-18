@@ -38,6 +38,7 @@ pub enum Row {
     DeskProposal { proposal_id: String, proposal: protocol::desk::Proposal, outcome: Option<String> },
     DeskReaction(String),
     DeskOutcome(String),
+    DeskJobOutcome{proposal_id:String,text:String},
     /// The workspace's saved direction, reported by the agent at launch and after
     /// the operator sets a new one.
     Direction(String),
@@ -119,7 +120,8 @@ impl Transcript {
 
             Event::PlanningResult{turn_id,result}=>self.rows.push(Row::Planning{turn_id:*turn_id,result:result.clone(),decision:None}),
             Event::MilestoneAdvanced{..}=>self.rows.push(Row::DeskOutcome("Saved verification passed; milestone advanced.".into())),
-            Event::DeskJobOutcome { message,.. } => self.rows.push(Row::DeskOutcome(message.clone())),
+            Event::DeskJobOutcome { proposal_id,message,.. } => self.rows.push(Row::DeskJobOutcome{proposal_id:proposal_id.clone(),text:message.clone()}),
+            Event::DeskTrustedCheckDecision{outcome,..}=>self.rows.push(Row::DeskOutcome(outcome.clone())),
             Event::DeskEffectRequested{..} | Event::DeskActionRequested { .. } | Event::DeskStopRequested{..} | Event::DeskAnswerRequested{..} | Event::DeskForegroundUser{..} => {},
             Event::DeskProposal { proposal_id, proposal, .. } => self.rows.push(Row::DeskProposal {
                 proposal_id: proposal_id.clone(), proposal: proposal.clone(), outcome: None,

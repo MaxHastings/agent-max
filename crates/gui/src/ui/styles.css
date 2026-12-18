@@ -1583,3 +1583,4 @@ html, body {
 }
 
 .row.desk-outcome {color:var(--text-muted);font-size:13px;padding:5px 0;}
+.trusted-check-actions {display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-top:8px;}
