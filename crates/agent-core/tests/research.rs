@@ -470,6 +470,40 @@ fn retained_foreground_task_can_amend_after_restart_but_cannot_replace_check_or_
     let events=run(&amend(vec!["README.md".into()]),&empty);
     assert!(events.iter().any(|e|matches!(e,Event::TurnFailed{error,..} if error.contains("outside"))));
     assert_eq!(protocol::recovery::sole_pending(&root).unwrap().unwrap().1,pending);
+    // A rejected narrower scope must not modify even staged retained bytes.
+    git(&root,&["add","src/lib.rs"]);
+    let index=||Command::new("git").args(["diff","--cached","--binary"]).current_dir(&root).output().unwrap().stdout;
+    let before_index=index();
+    assert!(!before_index.is_empty());
+    let events=run(&amend(vec!["README.md".into()]),&empty);
+    assert!(events.iter().any(|e|matches!(e,Event::TurnFailed{error,..} if error.contains("outside"))));
+    assert_eq!(index(),before_index);
+    assert_eq!(fs::read_to_string(root.join("src/lib.rs")).unwrap(),"draft");
+    assert_eq!(protocol::recovery::sole_pending(&root).unwrap().unwrap().1,pending);
+    let events=run(&amend(vec!["src/lib.rs".into()]),&empty);
+    assert!(events.iter().any(|e|matches!(e,Event::TurnFailed{error,..}if error.contains("Recorded task bytes changed"))));
+    assert_eq!(index(),before_index);
+    git(&root,&["reset","-q","HEAD","--","src/lib.rs"]);
+    // Reusing the historical job ID or having a second pending identity fails closed.
+    let mut duplicate=amend(vec![]);
+    if let Request::ResumeDeskTask{proposal_id,..}=&mut duplicate{*proposal_id="original".into();}
+    let events=run(&duplicate,&empty);
+    assert!(events.iter().any(|e|matches!(e,Event::TurnFailed{error,..}if error.contains("identity"))));
+    let second=root.join(".pi/sessions/occupied");
+    fs::create_dir_all(&second).unwrap();
+    fs::write(second.join("events.ndjson"),"").unwrap();
+    pending.save(&root,"occupied").unwrap();
+    let events=run(&amend(vec![]),&empty);
+    assert!(events.iter().any(|e|matches!(e,Event::TurnFailed{error,..}if error.contains("Multiple"))));
+    fs::remove_file(second.join("pending.json")).unwrap();
+    #[cfg(unix)]{
+        std::os::unix::fs::symlink(root.join(".pi/sessions").join(&session).join("pending.json"),second.join("pending.json")).unwrap();
+        let events=run(&amend(vec![]),&empty);
+        assert!(events.iter().any(|e|matches!(e,Event::TurnFailed{error,..}if error.contains("Unsafe"))));
+        fs::remove_file(second.join("pending.json")).unwrap();
+    }
+    fs::remove_dir_all(&second).unwrap();
+    assert_eq!(protocol::recovery::sole_pending(&root).unwrap().unwrap().1,pending);
     fs::write(root.join("unknown.txt"),"human").unwrap();
     let events=run(&amend(vec![]),&empty);
     assert!(events.iter().any(|e|matches!(e,Event::TurnFailed{error,..} if error.contains("Unattributed"))));
