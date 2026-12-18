@@ -1485,11 +1485,34 @@ fn temporary_equal_command_does_not_authorize_saved_milestone_transition(){
     std::fs::write(root.join("PROJECT_DIRECTION.md"),direction).unwrap();
     std::fs::write(root.join(".git/info/exclude"),"/.pi/\n").unwrap();
     let basis=DiscoveryBasis::capture(&root).unwrap();
-    let event=|temporary|Event::VerificationObserved{turn_id:1,command:"true".into(),passed:true,revision:Some(basis.revision.clone()),observed_at:Some(evidence::timestamp()),temporary};
-    let write=|temporary|std::fs::write(root.join(".pi/sessions/worker/events.ndjson"),[event(temporary),Event::TurnCompleted{turn_id:1}].iter().map(|e|e.to_line().unwrap()+"\n").collect::<String>()).unwrap();
-    write(true);assert_eq!(evidence::snapshot(&root).verification_current,Some(true));
+    let event=|turn_id,command:&str,passed,temporary|Event::VerificationObserved{turn_id,command:command.into(),passed,revision:Some(basis.revision.clone()),observed_at:Some(evidence::timestamp()),temporary};
+    let completed=|turn_id|Event::TurnCompleted{turn_id};
+    let write=|events:&[Event]|std::fs::write(root.join(".pi/sessions/worker/events.ndjson"),events.iter().map(|e|e.to_line().unwrap()+"\n").collect::<String>()).unwrap();
+    write(&[event(1,"true",true,true),completed(1)]);
+    let snapshot=evidence::snapshot(&root);
+    assert_eq!(snapshot.temporary_verification_current,Some(true));
+    assert_eq!(snapshot.verification_current,None);
     assert!(!verified_transition(&root,&basis));assert!(save_advance(&root,&basis).is_err());
     assert_eq!(std::fs::read_to_string(root.join("PROJECT_DIRECTION.md")).unwrap(),direction);
-    write(false);assert!(verified_transition(&root,&basis));
+    write(&[event(1,"true",true,false),completed(1),event(2,"false",false,true),completed(2)]);
+    let snapshot=evidence::snapshot(&root);
+    assert_eq!(snapshot.verification_current,Some(true));
+    assert_eq!(snapshot.temporary_verification_current,Some(false));
+    assert_eq!(snapshot.temporary_verification.unwrap().passed,Some(false));
+    assert!(verified_transition(&root,&basis));
+    // Another separate session can observe a check without shadowing the gate.
+    std::fs::create_dir_all(root.join(".pi/sessions/another")).unwrap();
+    std::fs::write(root.join(".pi/sessions/another/events.ndjson"),[event(3,"true",true,true),completed(3)].iter().map(|e|e.to_line().unwrap()+"\n").collect::<String>()).unwrap();
+    let snapshot=evidence::snapshot(&root);
+    assert_eq!(snapshot.verification_current,Some(true));
+    assert_eq!(snapshot.temporary_verification_current,Some(true));
+    assert!(verified_transition(&root,&basis));
+    // A newer actual ordinary failure invalidates the saved gate, even with a
+    // successful temporary check available.
+    write(&[event(4,"true",false,false),completed(4)]);
+    let snapshot=evidence::snapshot(&root);
+    assert_eq!(snapshot.verification_current,Some(false));
+    assert_eq!(snapshot.temporary_verification_current,Some(true));
+    assert!(!verified_transition(&root,&basis));
     std::fs::remove_dir_all(root).unwrap();
 }

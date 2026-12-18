@@ -658,9 +658,8 @@ pub fn source_receipt(output: &str) -> String {
     // Retain only native structural state/provenance across turns, not raw
     // direction, commit prose, path lists, branch names or shell commands.
     if result.get("coherent").is_some() && result.get("commits").is_some(){
-        let v=&result["verification"];
-        let verification=if v.is_object(){json!({"session":v["session"],"turn":v["turn"],"passed":v["passed"],"terminal":v["terminal"],"observed_at":v["observed_at"],"temporary":v["temporary"]})}else{Value::Null};
-        return json!({"head":result["head"],"dirty":result["dirty"],"verification":verification,"verification_current":result["verification_current"],"pending_recovery":result["pending_recovery"],"coherent":result["coherent"],"direction_state_at_observation":result["project_plan"]["state"],"current_milestone_number_at_observation":result["project_plan"]["current"]["number"],"linked_outcome_at_observation":result["linked_outcome"],"last_verified_commit_at_observation":result["last_verified_commit"],"note":"Workspace inspected in an earlier turn. Re-read for current Git facts and source."}).to_string();
+        let compact_verification=|v:&Value|if v.is_object(){json!({"session":v["session"],"turn":v["turn"],"passed":v["passed"],"terminal":v["terminal"],"observed_at":v["observed_at"],"temporary":v["temporary"]})}else{Value::Null};
+        return json!({"head":result["head"],"dirty":result["dirty"],"verification":compact_verification(&result["verification"]),"temporary_verification":compact_verification(&result["temporary_verification"]),"temporary_verification_current":result["temporary_verification_current"],"verification_current":result["verification_current"],"pending_recovery":result["pending_recovery"],"coherent":result["coherent"],"direction_state_at_observation":result["project_plan"]["state"],"current_milestone_number_at_observation":result["project_plan"]["current"]["number"],"linked_outcome_at_observation":result["linked_outcome"],"last_verified_commit_at_observation":result["last_verified_commit"],"note":"Workspace inspected in an earlier turn. Re-read for current Git facts and source."}).to_string();
     }
     if result["latest_worker_report"].is_object() {
         let report = &result["latest_worker_report"];

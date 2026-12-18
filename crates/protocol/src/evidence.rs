@@ -28,6 +28,11 @@ pub struct Snapshot {
     pub revision: Option<crate::revision::Revision>,
     #[serde(default)]
     pub verification_current: Option<bool>,
+    /// Latest one-off check, separate from ordinary saved/task check evidence.
+    #[serde(default)]
+    pub temporary_verification: Option<Verification>,
+    #[serde(default)]
+    pub temporary_verification_current: Option<bool>,
     #[serde(default)]
     pub pending_recovery: bool,
     #[serde(default)]
@@ -87,16 +92,16 @@ pub fn timestamp() -> u64 {
 }
 
 /// Only explicit harness verification events qualify. A finished chat or model assurance is not a check.
-fn verification(path: &Path) -> Option<Verification> {
+fn verification(path: &Path) -> (Option<Verification>,Option<Verification>) {
     let dirs = crate::desk::sessions(path);
-    let mut logs: Vec<_> = fs::read_dir(dirs)
-        .ok()?
+    let Ok(entries)=fs::read_dir(dirs) else {return (None,None);};
+    let mut logs: Vec<_> = entries
         .flatten()
         .filter(|e| e.file_type().is_ok_and(|kind| kind.is_dir()))
         .map(|e| e.path())
         .collect();
     logs.sort();
-    let mut newest: Option<Verification> = None;
+    let mut newest: [Option<Verification>;2] = [None,None];
     for dir in logs.into_iter().rev() {
         let log = dir.join("events.ndjson");
         if !log.symlink_metadata().is_ok_and(|m| m.is_file()) {
@@ -105,8 +110,9 @@ fn verification(path: &Path) -> Option<Verification> {
         let Ok(file) = fs::File::open(log) else {
             continue;
         };
-        let session = dir.file_name()?.to_string_lossy().into_owned();
-        let mut last: Option<Verification> = None;
+        let Some(name)=dir.file_name() else {continue;};
+        let session = name.to_string_lossy().into_owned();
+        let mut last: [Option<Verification>;2] = [None,None];
         let mut terminal = BTreeMap::new();
         let mut temporary_turns=std::collections::BTreeSet::new();
         for event in BufReader::new(file)
@@ -124,7 +130,8 @@ fn verification(path: &Path) -> Option<Verification> {
                     observed_at,
                     temporary,
                 } => {
-                    last = Some(Verification {
+                    let temporary=temporary||temporary_turns.contains(&turn_id);
+                    last[usize::from(temporary)] = Some(Verification {
                         session: session.clone(),
                         turn: turn_id,
                         command: Some(command),
@@ -134,7 +141,7 @@ fn verification(path: &Path) -> Option<Verification> {
                         observed_at,
                         reason: None,
                         committed_revision: None,
-                        temporary:temporary||temporary_turns.contains(&turn_id),
+                        temporary,
                     })
                 }
                 Event::VerificationSkipped {
@@ -143,7 +150,8 @@ fn verification(path: &Path) -> Option<Verification> {
                     observed_at,
                     temporary,
                 } => {
-                    last = Some(Verification {
+                    let temporary=temporary||temporary_turns.contains(&turn_id);
+                    last[usize::from(temporary)] = Some(Verification {
                         session: session.clone(),
                         turn: turn_id,
                         command: None,
@@ -153,7 +161,7 @@ fn verification(path: &Path) -> Option<Verification> {
                         observed_at,
                         reason: Some(reason),
                         committed_revision: None,
-                        temporary:temporary||temporary_turns.contains(&turn_id),
+                        temporary,
                     })
                 }
                 Event::VerificationCommitted {
@@ -161,7 +169,7 @@ fn verification(path: &Path) -> Option<Verification> {
                     tested,
                     committed,
                 } => {
-                    if let Some(check) = last
+                    if let Some(check) = last[0]
                         .as_mut()
                         .filter(|r| r.turn == turn_id && r.revision.as_ref() == Some(&tested))
                     {
@@ -180,27 +188,28 @@ fn verification(path: &Path) -> Option<Verification> {
                 _ => {}
             }
         }
-        if let Some(mut record) = last {
+        for (latest, mut record) in newest.iter_mut().zip(last).filter_map(|(latest,record)|record.map(|record|(latest,record))) {
             record.terminal = terminal
                 .get(&record.turn)
                 .copied()
                 .unwrap_or("in progress or interrupted")
                 .into();
-            if newest
+            if latest
                 .as_ref()
                 .is_none_or(|old| record.observed_at.unwrap_or(0) > old.observed_at.unwrap_or(0))
             {
-                newest = Some(record);
+                *latest = Some(record);
             }
         }
     }
-    newest
+    let [ordinary,temporary]=newest;
+    (ordinary,temporary)
 }
 
 pub fn snapshot(path: &Path) -> Snapshot {
     let revision = crate::revision::capture(path);
-    let verification = verification(path);
-    let verification_current = verification.as_ref().map(|check| {
+    let (verification,temporary_verification) = verification(path);
+    let current=|check:&Verification| {
         check.passed == Some(true)
             && check.revision.is_some()
             && (check.revision == revision
@@ -209,7 +218,9 @@ pub fn snapshot(path: &Path) -> Snapshot {
                     .as_ref()
                     .is_some_and(|committed| Some(committed) == revision.as_ref()))
             && check.terminal == "finished"
-    });
+    };
+    let verification_current=verification.as_ref().map(current);
+    let temporary_verification_current=temporary_verification.as_ref().map(current);
     let mut snapshot = Snapshot {
         head: git(path, &["rev-parse", "HEAD"]),
         branch: git(path, &["branch", "--show-current"]),
@@ -258,6 +269,8 @@ pub fn snapshot(path: &Path) -> Snapshot {
         verification,
         revision,
         verification_current,
+        temporary_verification,
+        temporary_verification_current,
         pending_recovery: crate::recovery::has_unresolved(path),
         coherent: true,
     };
@@ -266,6 +279,7 @@ pub fn snapshot(path: &Path) -> Snapshot {
         snapshot.coherent = false;
         snapshot.revision = None;
         snapshot.verification_current = None;
+        snapshot.temporary_verification_current = None;
     }
     snapshot
 }

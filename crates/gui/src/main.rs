@@ -1588,11 +1588,12 @@ fn compact_linked_run(r:&protocol::action_history::Run, historical:bool)->String
 fn compact_observation(r:&protocol::evidence::Observation)->String {
     let s=&r.snapshot;
     let check=s.verification.as_ref().map_or_else(||"no recorded check".into(),|v|
-        format!("last check {} ({}, turn {}, {})",check_word(v.passed),v.session,v.turn,v.terminal));
+        format!("last ordinary check {} ({}, turn {}, {})",check_word(v.passed),v.session,v.turn,v.terminal));
     let current=match s.verification_current {Some(true)=>"verified at observation",Some(false)=>"not verified at observation",None=>"verification current unknown"};
-    format!("Evidence #{} at {} [{}; {}; HEAD {}; {}; {}; {}]",r.id,r.at,
+    let temporary=s.temporary_verification.as_ref().map_or_else(String::new,|v|format!("; temporary check {} ({}, turn {}, {}; current passing: {:?})",check_word(v.passed),v.session,v.turn,v.terminal,s.temporary_verification_current));
+    format!("Evidence #{} at {} [{}; {}; HEAD {}; {}; {}; {}{}]",r.id,r.at,
         if s.coherent {"coherent"}else{"incoherent"},s.branch.as_deref().unwrap_or("branch unknown"),
-        s.head.as_deref().map(short_head).unwrap_or("unknown"),match s.dirty {Some(true)=>"dirty",Some(false)=>"clean",None=>"dirty unknown"},check,current)
+        s.head.as_deref().map(short_head).unwrap_or("unknown"),match s.dirty {Some(true)=>"dirty",Some(false)=>"clean",None=>"dirty unknown"},check,current,temporary)
 }
 fn desk_active_work(delegate:&AppDelegate)->Vec<protocol::desk::ActiveWork>{
     let active=delegate.ivars().state.borrow();
@@ -2159,9 +2160,9 @@ Exit criteria: Checks run.
         run.phase=protocol::action_history::RunPhase::Cancelled;run.check=None;run.commit=None;
         let stopped=compact_linked_run(&run,false);
         assert!(stopped.contains("Latest linked Task cancelled")&&stopped.contains("no recorded check")&&stopped.contains("commit none"));
-        let evidence=Observation{id:73,at:16,workspace:"fixture".into(),snapshot:Snapshot{head:Some(revision.head.clone()),branch:Some("main".into()),dirty:Some(true),commits:vec!["FULL_COMMIT_LIST".into()],tags_at_head:vec!["FULL_TAGS".into()],recent_tags:vec![],diff_stat:None,changed_paths:None,direction:None,verification:Some(Verification{session:"older".into(),turn:1,command:Some("cargo test".into()),passed:Some(true),terminal:"finished".into(),revision:Some(revision.clone()),observed_at:Some(16),reason:None,committed_revision:None,temporary:false}),revision:Some(revision),verification_current:Some(false),pending_recovery:true,coherent:true}};
+        let evidence=Observation{id:73,at:16,workspace:"fixture".into(),snapshot:Snapshot{head:Some(revision.head.clone()),branch:Some("main".into()),dirty:Some(true),commits:vec!["FULL_COMMIT_LIST".into()],tags_at_head:vec!["FULL_TAGS".into()],recent_tags:vec![],diff_stat:None,changed_paths:None,direction:None,verification:Some(Verification{session:"older".into(),turn:1,command:Some("cargo test".into()),passed:Some(true),terminal:"finished".into(),revision:Some(revision.clone()),observed_at:Some(16),reason:None,committed_revision:None,temporary:false}),revision:Some(revision),verification_current:Some(false),temporary_verification:None,temporary_verification_current:None,pending_recovery:true,coherent:true}};
         let observed=compact_observation(&evidence);
-        assert!(observed.contains("Evidence #73 at 16")&&observed.contains("dirty")&&observed.contains("last check passed (older, turn 1, finished)")&&observed.contains("not verified at observation"));
+        assert!(observed.contains("Evidence #73 at 16")&&observed.contains("dirty")&&observed.contains("last ordinary check passed (older, turn 1, finished)")&&observed.contains("not verified at observation"));
         assert!(!observed.contains("FULL_")&&!observed.contains("EXACT_"));
     }
 

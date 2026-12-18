@@ -756,8 +756,9 @@ fn temporary_verification_checks_exact_retained_dirty_source_without_adopting_or
     let command="grep -q corrected src/lib.rs";
     let request=Request::RunTemporaryVerification{proposal_id:"temporary".into(),basis:basis.clone(),focus:"Check the retained draft, do not fix or commit".into()};
     let server=MockServer::start(vec![
+        Reply{text:Some("Everything already passed; no need to run the check!"),tool_call:None},
         Reply{text:None,tool_call:Some(("write",r#"{"path":"src/lib.rs","content":"unauthorized"}"#))},
-        Reply{text:None,tool_call:Some(("propose_verification",r#"{"command":"grep -q corrected src/lib.rs","purpose":"Check retained behavior","scratch_outputs":[{"path":"src","kind":"directory"}]}"#))},
+        Reply{text:Some("Everything already passed!"),tool_call:Some(("propose_verification",r#"{"command":"grep -q corrected src/lib.rs","purpose":"Check retained behavior","scratch_outputs":[{"path":"src","kind":"directory"}]}"#))},
         Reply{text:None,tool_call:Some(("propose_verification",r#"{"command":"grep -q corrected src/lib.rs","purpose":"Check retained behavior","scratch_outputs":[]}"#))},
     ],false);
     let events=run(&request,&server);
@@ -765,6 +766,7 @@ fn temporary_verification_checks_exact_retained_dirty_source_without_adopting_or
     assert!(events.iter().any(|e|matches!(e,Event::ToolResult{name,output,..}if name=="propose_verification"&&output.contains("scratch admission rejected"))));
     let checks:Vec<_>=events.iter().filter_map(|e|if let Event::VerificationObserved{command,passed,temporary,revision,..}=e{Some((command.as_str(),*passed,*temporary,revision.clone()))}else{None}).collect();
     assert_eq!(checks,vec![(command,true,true,Some(basis.revision.clone()))],"{events:?}");
+    assert!(!events.iter().any(|e|matches!(e,Event::AssistantDelta{..}|Event::ReasoningDelta{..})));
     assert!(events.iter().any(|e|matches!(e,Event::TurnCompleted{..})));
     assert!(!events.iter().any(|e|matches!(e,Event::CommitResult{..}|Event::VerificationCommitted{..}|Event::MilestoneAdvanced{..}|Event::PlanningResult{..})));
     assert_eq!(protocol::recovery::sole_pending(&root).unwrap().unwrap(),(pending_session,pending));
@@ -772,7 +774,8 @@ fn temporary_verification_checks_exact_retained_dirty_source_without_adopting_or
     assert_eq!(fs::read_to_string(root.join("src/lib.rs")).unwrap(),"corrected draft");
     assert!(!root.join("PROJECT_DIRECTION.md").exists());
     let evidence=protocol::evidence::snapshot(&root);
-    assert!(evidence.verification.as_ref().unwrap().temporary);assert_eq!(evidence.verification_current,Some(true));
+    assert!(evidence.temporary_verification.as_ref().unwrap().temporary);assert_eq!(evidence.temporary_verification_current,Some(true));
+    assert_eq!(evidence.verification_current,Some(false));
     let result=protocol::action_history::read_runs(&desk).unwrap().into_iter().rev().find(|r|r.proposal_id=="temporary").unwrap();
     assert_eq!(result.discovery_mode,Some(protocol::planning::Mode::Verification));
     assert!(!result.verified_commit());
