@@ -179,6 +179,9 @@ pub enum Event {
     DeskAnswerRequested {turn_id:u64,proposal_id:String,job_id:String,answers:Vec<desk::ChoiceAnswer>,invocation_id:String,deadline_ms:u64},
     /// Actual human foreground input, distinct from synthetic review prompts.
     DeskForegroundUser {turn_id:u64,prompt:String},
+    /// Durable independently inferred conversational restrictions. A lift
+    /// applies only to the exact current human turn's workspace(s).
+    DeskConversationAssessed {turn_id:u64,assessment:desk::ConversationAssessment},
     /// Durable background result delivered to the originating Desk conversation.
     DeskJobOutcome { proposal_id: String, message: String, #[serde(default)] model_receipt:String },
     /// Actual native user decision, never a model tool or synthetic user text.

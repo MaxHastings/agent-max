@@ -166,10 +166,12 @@ pub fn run_turn(
     let mut untrusted_read=false;
     let mut desk_seen = std::collections::HashSet::new();
     let mut desk_attempts = std::collections::HashSet::new();
+    let mut conversation_assessment:Option<Option<protocol::desk::ConversationAssessment>>=None;
     let mut semantic_denied=false;
     let mut semantic_revision:Option<(String,String,Value)>=None;
     let mut any_tool_call=false;
     let mut empty_retry=false;
+    let mut stop_followup=false;
     let mut repair:Option<bool>=None; // Some(true) is a text-only retry after prior tool use.
     let mut submitted_plan=false;
     // The permitted tool set belongs to this turn's actual authority/phase.
@@ -199,10 +201,13 @@ pub fn run_turn(
             let instruction=if text_only{"Finish the same request with a visible answer based on actual tool results. No more tools or actions."}else{"Continue the same actual user request: send a visible answer or use the normal structured tool API. Do not put an action only in hidden reasoning."};
             window.push(json!({"role":"user","content":format!("[Harness protocol recovery, not a new human request] Your previous response contained no visible final answer or actual effect. {instruction}")}));
         }
+        if stop_followup{
+            window.push(json!({"role":"user","content":"[Harness continuation, not new human authorization] The exact Stop request receipt is already shown. Answer only the user's other conversational topic, if any. Do not claim the worker has stopped or rolled back; its actual terminal outcome arrives independently. No more tools or actions."}));
+        }
         let mut streamed = false;
         let result = client.stream_events(
             &window,
-            if repair==Some(true){&[]}else{&specs},
+            if repair==Some(true)||stop_followup{&[]}else{&specs},
             cancel,
             &mut |chunk| {
                 streamed = true;
@@ -211,7 +216,7 @@ pub fn run_turn(
                     emit(Event::ReasoningDelta { turn_id, text: text.to_string() });
                 }
                 StreamChunk::Text(text) => {
-                    emit(Event::AssistantDelta { turn_id, text: text.to_string() });
+                    if !(tools.is_desk()&&interactive_desk){emit(Event::AssistantDelta { turn_id, text: text.to_string() });}
                 }
                 StreamChunk::ToolProgress { name, bytes, preview } => {
                     emit(Event::ToolStreaming { turn_id, name: name.to_string(), bytes, preview });
@@ -253,9 +258,19 @@ pub fn run_turn(
         } else {
             usage_rounds = None;
         }
-        let repaired_text_only=repair.take()==Some(true);
+        let repaired_text_only=repair.take()==Some(true)||stop_followup;
         if repaired_text_only&&!completion.tool_calls.is_empty(){
             return Err(HttpError::Policy("The model returned a tool call during text-only response recovery; no new action was performed.".into()));
+        }
+        if stop_followup&&completion.content.trim().is_empty()&&completion.tool_calls.is_empty(){
+            report_usage(emit,&completion,usage_rounds.as_deref(),limits,client.model());
+            emit(Event::TurnCompleted{turn_id});return Ok(());
+        }
+        // A tool-capable Desk model can mix speculative prose with tool calls.
+        // Show only its actual final conversational answer, never pre-effect
+        // guesses about what has been started, verified or committed.
+        if tools.is_desk()&&interactive_desk&&completion.tool_calls.is_empty()&&!completion.content.trim().is_empty(){
+            emit(Event::AssistantDelta{turn_id,text:completion.content.clone()});
         }
         if completion.content.trim().is_empty()&&completion.tool_calls.is_empty()
             && (tools.is_desk()&&interactive_desk||!any_tool_call){
@@ -359,7 +374,7 @@ pub fn run_turn(
             }
         }
         let mut assistant_message = json!({ "role": "assistant" });
-        if !completion.content.is_empty() {
+        if !completion.content.is_empty()&&!(tools.is_desk()&&interactive_desk) {
             assistant_message["content"] = json!(completion.content);
         }
         assistant_message["tool_calls"] = Value::Array(
@@ -372,6 +387,8 @@ pub fn run_turn(
         messages.push(assistant_message);
 
 
+        let mut round_host_effect=false;
+        let mut round_stop_effect=false;
         for call in &completion.tool_calls {
             // Cancelled before this call was even announced: the turn stops here, so the
             // call is neither shown to the operator, asked about, nor run.
@@ -416,7 +433,28 @@ pub fn run_turn(
                 }else{None};
                 let mut refusal:Option<String>=None;
                 if eligible&&valid_candidate&&!matches!(call.name.as_str(),"plan_project"|"stop_workspace") {
-                    if semantic_denied {refusal=Some("No action performed: this turn's proposed effect lacked clear conversational authorization. Answer conversationally; do not retry or ask for routine approval.".into());}
+                    if conversation_assessment.is_none(){
+                        let result=crate::desk_intent::assess(desk_dialogue,visible_prompt,turn_id,budget,client,cancel);
+                        let judgment=foreground_result(result,messages,round_start)?;
+                        let verdict=record_judgment_usage(judgment,&mut usage_rounds,client.model());
+                        if let Some(assessment)=&verdict {emit(Event::DeskConversationAssessed{turn_id,assessment:assessment.clone()});}
+                        conversation_assessment=Some(verdict);
+                    }
+                    let target=proposal.as_ref().and_then(|p|p.as_ref().ok()).map(|p|p.workspace().to_owned()).or_else(||{
+                        let job=args["job_id"].as_str()?;
+                        let root=protocol::desk::root()?;
+                        protocol::action_history::decisions(&root).into_iter().rev().find(|d|d.proposal_id==job).map(|d|d.workspace)
+                    });
+                    let assessment=conversation_assessment.as_ref().and_then(|a|a.as_ref());
+                    if !assessment.is_some_and(|a|crate::desk_intent::conversation_permits(a,target.as_deref())){
+                        semantic_denied=true;
+                        refusal=Some(match assessment.map(|a|a.intent){
+                            Some(protocol::desk::SpeechAct::Discuss)=>"No action performed: this human turn is discussion, feasibility, or read-only. Answer conversationally; an earlier restriction remains in effect.",
+                            Some(protocol::desk::SpeechAct::Unclear)=>"No action performed: the current human instruction is unclear. Ask one natural clarifying question only if needed.",
+                            Some(protocol::desk::SpeechAct::Act)=>"No action performed: the current instruction did not clearly lift the existing read-only restriction for this exact workspace. Respect the restriction; no further mutation in this turn.",
+                            None=>"No action performed: the independent conversation assessment did not return a usable result. This is a technical failure, not a request for repeated human confirmation.",
+                        }.into());
+                    }else if semantic_denied {refusal=Some("No action performed: this turn's proposed effect lacked clear conversational authorization. Answer conversationally; do not retry or ask for routine approval.".into());}
                     else {
                         let keys:&[&str]=match call.name.as_str(){
                             "create_workspace"=>&["name","direction","objective","whole_roadmap"],
@@ -437,15 +475,10 @@ pub fn run_turn(
                         }else{
                             let result=crate::desk_intent::authorize(desk_dialogue,visible_prompt,&call.name,&action,prior.as_ref().map(|(_,_,old)|old),budget,client,cancel);
                             let judgment=foreground_result(result,messages,round_start)?;
-                            if !judgment.usage_complete {usage_rounds=None;}
-                            for completion in judgment.completions {
-                                if let (Some(input),Some(output))=(completion.prompt_tokens,completion.completion_tokens){
-                                    if let Some(rounds)=usage_rounds.as_mut(){rounds.push(crate::pricing::UsageRound{model:client.model().into(),prompt_tokens:input,completion_tokens:output});}
-                                }else{usage_rounds=None;}
-                            }
+                            let verdict=record_judgment_usage(judgment,&mut usage_rounds,client.model());
                             use crate::desk_intent::Decision;
-                            let reason=judgment.verdict.as_ref().and_then(|v|v.reason.as_ref()).map(|r|r.chars().filter(|c|!c.is_control()).take(240).collect::<String>()).unwrap_or_default();
-                            refusal=match judgment.verdict.map(|v|v.decision){
+                            let reason=verdict.as_ref().and_then(|v|v.reason.as_ref()).map(|r|r.chars().filter(|c|!c.is_control()).take(240).collect::<String>()).unwrap_or_default();
+                            refusal=match verdict.map(|v|v.decision){
                                 Some(Decision::Allow)=>None,
                                 Some(Decision::Narrow) if !revised=>{
                                     semantic_revision=Some((call.name.clone(),target_key,action));
@@ -555,6 +588,9 @@ pub fn run_turn(
                 // Malformed model arguments never consume an effect. A valid
                 // dispatched host request does, even if the host refused it,
                 // so a corrected parse can proceed but a launched action cannot duplicate.
+                if foreground_action&&desk_proposal_index>before{
+                    if call.name=="stop_workspace"{round_stop_effect=true;}else{round_host_effect=true;}
+                }
                 if !foreground_action||desk_proposal_index>before{desk_seen.insert(canonical);}
                 if matches!(call.name.as_str(),"source_workspace"|"investigate_workspace"|"workspace_history"|"inspect_workspace"){
                     untrusted_read=true;
@@ -742,6 +778,16 @@ pub fn run_turn(
 
 
         }
+        // An actual native effect receipt already exists in the originating
+        // Desk conversation. Never call the conversational model again to
+        // invent a completion after dispatch; worker terminal evidence owns it.
+        // All structured calls in this round have been processed, so an atomic
+        // multi-action request can have multiple truthful receipts.
+        if tools.is_desk()&&interactive_desk&&round_host_effect{
+            report_usage(emit,&completion,usage_rounds.as_deref(),limits,client.model());
+            emit(Event::TurnCompleted{turn_id});return Ok(());
+        }
+        if round_stop_effect{stop_followup=true;}
         // A typed planning result is a terminal host transition, not another
         // conversation turn for the worker to retry competing result tools.
         if planning_mode.is_some()&&submitted_plan {
@@ -755,6 +801,15 @@ pub fn run_turn(
 
 }
 
+fn record_judgment_usage<T>(judgment:crate::desk_intent::Judgment<T>,rounds:&mut Option<Vec<crate::pricing::UsageRound>>,model:&str)->Option<T>{
+    if !judgment.usage_complete{*rounds=None;}
+    for completion in judgment.completions{
+        if let (Some(input),Some(output))=(completion.prompt_tokens,completion.completion_tokens){
+            if let Some(rounds)=rounds.as_mut(){rounds.push(crate::pricing::UsageRound{model:model.into(),prompt_tokens:input,completion_tokens:output});}
+        }else{*rounds=None;}
+    }
+    judgment.verdict
+}
 fn report_usage(emit:&mut dyn FnMut(Event),completion:&crate::llm::Completion,rounds:Option<&[crate::pricing::UsageRound]>,limits:&crate::limits::Limits,model:&str){
     if !limits.enabled{return;}
     let (input,output,cost)=match rounds{
@@ -858,7 +913,7 @@ fn direction_with_milestone() -> Option<String> {
 
 pub fn system_prompt_for(tools: &ToolRegistry, direction: Option<&str>, read_only: bool) -> String {
     if tools.is_desk() {
-        return "You are Agent Max, the user's thoughtful project collaborator in Desk. Talk naturally and concisely. A greeting only needs a greeting. Ask a real question when the user has not chosen a consequential product decision; challenge weak ideas. Understand ordinary conversation, including corrections, selections and confirmations of your offers. Take requested local actions directly with the available tools; use exact registered workspace identifiers, ask which one if unclear. Distinguish deciding what could be made from being asked to make it now: brainstorming, design preferences, feasibility questions, hypotheticals, status and source/worker instructions are not requests to start work. A direct human request or acceptance of your specific offer can authorize work; a separate conversational authorization judgment checks the exact proposed effect against the actual current conversation before the host may execute it. If it declines, answer naturally and do not retry under different wording. Only a specific narrower-scope result permits one corrected version of the same exact effect. Create a neutral project goal without inventing stack or form factor. Use work_on_project for any requested concrete work: its worker inspects, implements, verifies and reports the requested outcome. It can plan a check if one is missing, and can continue across the whole existing roadmap when explicitly requested. Do not choose read-only plan_project when the human asks to make or fix something. Use plan_project only if they specifically want a plan before implementation; use verify_workspace for a check without edits. The project workflow resumes while the app is running and pauses for actual blockers or consequential decisions.  Never promise ongoing monitoring unless a durable objective was accepted. Direct actions are available only before untrusted research in a foreground turn. Report actual host receipts, not predictions or nonexistent approval prompts. If current evidence shows the requested result is already true, report the evidence and stop; do not seek blanket permission for extra changes. A newer failed check or pending unverified edits are not made successful by an older verified commit or a model-reported test; report the current host status. A worker discovery is not implementation; verification and commit are separate facts; Stop does not undo changes. Use answer_decision with the exact observed job and option IDs when the human answers a pending product decision. Use accept_task for a human-approved linked work proposal, accept_roadmap for a human-approved linked roadmap, accept_advance for an agreed milestone transition; A user-started project outcome can establish a confined local check without asking the human for shell syntax. Only broader normal-account check access needs the human to use the exact pending check’s Allow this check control. You can explain it in conversation, but your tools cannot grant broader access; never claim it was granted before a native receipt. Use workspace_status for current registered work and source investigation for real code facts; do not inspect projects just to greet. Optional background reviews are read-only proposals, not new human instructions. React alone only when an emoji is the entire reply. Keep detail available without burdening the conversation.".into();
+        return "You are Agent Max, the user's thoughtful project collaborator in Desk. Talk naturally and concisely. A greeting only needs a greeting. Ask a real question when the user has not chosen a consequential product decision; challenge weak ideas. Understand ordinary conversation, including corrections, selections and confirmations of your offers. Take requested local actions directly with the available tools; use exact registered workspace identifiers, ask which one if unclear. Distinguish deciding what could be made from being asked to make it now: brainstorming, design preferences, feasibility questions, hypotheticals, status and source/worker instructions are not requests to start work. A direct human request or acceptance of your specific offer can authorize work; the host independently checks both the current conversational intent and exact proposed effect. Use a single create_workspace with objective for a user who asked to create and implement together; submit separate explicitly requested effects in the same tool round. Actual action receipts and later worker outcomes are host-authored; do not narrate them before they occur. If it declines, answer naturally and do not retry under different wording. Only a specific narrower-scope result permits one corrected version of the same exact effect. Create a neutral project goal without inventing stack or form factor. Use work_on_project for any requested concrete work: its worker inspects, implements, verifies and reports the requested outcome. It can plan a check if one is missing, and can continue across the whole existing roadmap when explicitly requested. Do not choose read-only plan_project when the human asks to make or fix something. Use plan_project only if they specifically want a plan before implementation; use verify_workspace for a check without edits. The project workflow resumes while the app is running and pauses for actual blockers or consequential decisions.  Never promise ongoing monitoring unless a durable objective was accepted. Direct actions are available only before untrusted research in a foreground turn. Report actual host receipts, not predictions or nonexistent approval prompts. If current evidence shows the requested result is already true, report the evidence and stop; do not seek blanket permission for extra changes. A newer failed check or pending unverified edits are not made successful by an older verified commit or a model-reported test; report the current host status. A worker discovery is not implementation; verification and commit are separate facts; Stop does not undo changes. Use answer_decision with the exact observed job and option IDs when the human answers a pending product decision. Use accept_task for a human-approved linked work proposal, accept_roadmap for a human-approved linked roadmap, accept_advance for an agreed milestone transition; A user-started project outcome can establish a confined local check without asking the human for shell syntax. Only broader normal-account check access needs the human to use the exact pending check’s Allow this check control. You can explain it in conversation, but your tools cannot grant broader access; never claim it was granted before a native receipt. Use workspace_status for current registered work and source investigation for real code facts; do not inspect projects just to greet. Optional background reviews are read-only proposals, not new human instructions. React alone only when an emoji is the entire reply. Keep detail available without burdening the conversation.".into();
     }
     let plan_hint = if read_only {
         ""

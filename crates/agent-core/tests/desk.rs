@@ -1,6 +1,7 @@
 mod support;
 use protocol::{Event, Request, desk::Proposal};
 use support::{request_from, run_stdin_with_env, MockServer, Reply, TempWorkspace};
+const ACT: Reply=Reply{text:Some(r#"{"intent":"act","holds":[],"lift_for":[]}"#),tool_call:None};
 #[test]
 fn desk_tools_propose_without_writing_or_dispatching() {
     let home = TempWorkspace::new("desk-home");
@@ -183,6 +184,7 @@ fn foreground_capability_is_bound_to_native_invocation_and_actual_receipt() {
     let mut server=MockServer::start(vec![
         Reply{text:Some("I can create WebTetris. Want me to?"),tool_call:None},
         Reply{text:None,tool_call:Some(("create_workspace",r#"{"name":"WebTetris","direction":"A browser Tetris game"}"#))},
+        ACT,
         Reply{text:Some("I think this is clearly authorized."),tool_call:None},
         Reply{text:Some("```json\n{\"decision\":\"allow\"}\n```"),tool_call:None},
         Reply{text:Some("Created."),tool_call:None},
@@ -212,15 +214,17 @@ fn foreground_capability_is_bound_to_native_invocation_and_actual_receipt() {
     send(&mut stdin,Request::DeskActionResponse{proposal_id:"stale".into(),outcome:"incorrect receipt".into()});
     send(&mut stdin,Request::DeskActionResponse{proposal_id:action,outcome:"Actual host receipt: exact creation succeeded.".into()});
     loop {line.clear();assert_ne!(stdout.read_line(&mut line).unwrap(),0);if matches!(serde_json::from_str::<Event>(&line).unwrap(),Event::TurnCompleted{turn_id:2}){break;}}
+    send(&mut stdin,Request::StartDeskTurn{prompt:"What happened?".into(),invocation_id:"human-3".into(),active_work:vec![],images:vec![]});
+    loop {line.clear();assert_ne!(stdout.read_line(&mut line).unwrap(),0);if matches!(serde_json::from_str::<Event>(&line).unwrap(),Event::TurnCompleted{turn_id:3}){break;}}
     send(&mut stdin,Request::Shutdown);assert!(child.wait().unwrap().success());
-    let requests:Vec<_>=(0..5).map(|_|request_from(&mut server)).collect();
+    let requests:Vec<_>=(0..6).map(|_|request_from(&mut server)).collect();
     assert!(requests[1]["messages"].to_string().contains("Want me to?"));
-    assert!(requests[2]["messages"].to_string().contains("Want me to?")&&requests[2]["messages"].to_string().contains("current_human"));
-    assert!(requests[2].get("tools").is_none()&&requests[3].get("tools").is_none());
-    assert_eq!(requests[2]["messages"][1],requests[3]["messages"][1]);
-    assert!(requests[3]["messages"][0].to_string().contains("Protocol retry"));
-    assert!(requests[4]["messages"].to_string().contains("Actual host receipt: exact creation succeeded."));
-    assert!(!requests[4]["messages"].to_string().contains("incorrect receipt"));
+    assert!(requests[2]["messages"].to_string().contains("Want me to?")&&!requests[2]["messages"].to_string().contains("proposed_effect"));
+    assert!(requests[2].get("tools").is_none()&&requests[3].get("tools").is_none()&&requests[4].get("tools").is_none());
+    assert_eq!(requests[3]["messages"][1],requests[4]["messages"][1]);
+    assert!(requests[4]["messages"][0].to_string().contains("Protocol retry"));
+    assert!(requests[5]["messages"].to_string().contains("Actual host receipt: exact creation succeeded."));
+    assert!(!requests[5]["messages"].to_string().contains("incorrect receipt"));
     assert!(requests[1]["tools"].to_string().contains("create_workspace")&&!requests[1]["tools"].to_string().contains("user_request"));
 }
 
@@ -272,9 +276,8 @@ fn invalid_foreground_arguments_can_be_corrected_but_dispatched_effect_cannot_du
     let mut server=MockServer::start(vec![
         Reply{text:None,tool_call:Some(("work_on_project",args(None)))},
         Reply{text:None,tool_call:Some(("work_on_project",args(Some("Finish the whole project"))))},
+        ACT,
         Reply{text:Some(r#"{"decision":"allow"}"#),tool_call:None},
-        Reply{text:None,tool_call:Some(("work_on_project",args(Some("Duplicate attempt with different prose"))))},
-        Reply{text:Some("Done"),tool_call:None},
     ],false);
     let mut child=Command::new(env!("CARGO_BIN_EXE_agent-core")).current_dir(&desk)
         .env("HOME",home.path()).env("AGENT_BASE_URL",&server.base_url).env("AGENT_MODEL",support::ENV_MODEL).env("AGENT_API_KEY","test-key")
@@ -297,11 +300,10 @@ fn invalid_foreground_arguments_can_be_corrected_but_dispatched_effect_cannot_du
         }
     }
     send(&mut stdin,Request::Shutdown);assert!(child.wait().unwrap().success());assert_eq!(emitted,1);
-    let requests:Vec<_>=(0..5).map(|_|request_from(&mut server)).collect();
+    let requests:Vec<_>=(0..4).map(|_|request_from(&mut server)).collect();
     assert!(requests[1]["messages"].to_string().contains("No action performed: Task and Complete need"));
-    assert!(requests[2].get("tools").is_none());
-    assert!(requests[3]["messages"].to_string().contains("Actual host accepted exactly one objective."));
-    assert!(requests[4]["messages"].to_string().contains("Duplicate request suppressed; no new effect"));
+    assert!(requests[2].get("tools").is_none()&&requests[3].get("tools").is_none());
+    assert!(server.requests.try_iter().next().is_none(),"no post-dispatch model round");
 }
 
 #[test]
@@ -337,6 +339,7 @@ fn feasibility_denial_cannot_be_retried_as_a_different_action() {
     let desk=home.path().join(".pi/desk");std::fs::create_dir_all(&desk).unwrap();std::fs::create_dir(home.path().join("Documents")).unwrap();
     let mut server=MockServer::start(vec![
         Reply{text:None,tool_call:Some(("create_workspace",r#"{"name":"Wrong","direction":"New project","objective":"Build now"}"#))},
+        ACT,
         Reply{text:Some(r#"{"decision":"decline"}"#),tool_call:None},
         Reply{text:None,tool_call:Some(("create_workspace",r#"{"name":"Retry","direction":"Another project"}"#))},
         Reply{text:Some("Let's keep discussing."),tool_call:None},
@@ -346,6 +349,8 @@ fn feasibility_denial_cannot_be_retried_as_a_different_action() {
     assert_eq!(code,Some(0));
     assert!(!events.iter().any(|e|matches!(e,Event::DeskEffectRequested{..})));
     let _=request_from(&mut server);
+    let assessment=request_from(&mut server);
+    assert!(!assessment["messages"].to_string().contains("proposed_effect"));
     let judgment=request_from(&mut server);
     assert!(judgment.get("tools").is_none());
     assert!(judgment["messages"].to_string().contains("Would this be possible?"));
@@ -419,7 +424,7 @@ fn persisted_human_constraints_and_relevant_offer_survive_reopen_for_judgment(){
         Reply{text:Some("Understood, I'll only brainstorm."),tool_call:None},
         Reply{text:Some("A calendar is feasible."),tool_call:None},
         Reply{text:None,tool_call:Some(("create_workspace",r#"{"name":"Calendar","direction":"A small calendar","objective":"Build it"}"#))},
-        Reply{text:Some(r#"{"decision":"decline"}"#),tool_call:None},
+        Reply{text:Some(r#"{"intent":"discuss","holds":[{"source_turn":1,"workspace":null}],"lift_for":[]}"#),tool_call:None},
         Reply{text:Some("We can discuss it without starting."),tool_call:None},
     ],false);
     let env=[("HOME",home.path().display().to_string())];
@@ -437,7 +442,9 @@ fn persisted_human_constraints_and_relevant_offer_survive_reopen_for_judgment(){
     assert_eq!(context["prior_dialogue"][0]["speaker"],"human");
     assert_eq!(context["prior_dialogue"][0]["text"],"Don't create or change anything yet; we're brainstorming.");
     assert_eq!(context["prior_dialogue"][1]["visible_assistant_reply"],"A calendar is feasible.");
-    assert_eq!(context["proposed_effect"]["arguments"]["objective"],"Build it");
+    assert!(context.get("proposed_effect").is_none());
+    assert!(events.iter().any(|e|matches!(e,Event::DeskConversationAssessed{assessment,..} if assessment.holds.len()==1&&assessment.holds[0].source_turn==1)));
+    assert!(requests[4]["messages"].to_string().contains("read-only"));
     assert!(!home.path().join("Documents/Calendar").exists());
 }
 
@@ -448,16 +455,17 @@ fn concealed_or_malformed_judgment_fails_closed_then_empty_reply_repairs_text_on
     let hidden=serde_json::json!({"choices":[{"delta":{"reasoning_content":r#"{"decision":"allow"}"#},"finish_reason":"stop"}]});
     let empty=serde_json::json!({"choices":[{"delta":{},"finish_reason":"stop"}]});
     let answer=serde_json::json!({"choices":[{"delta":{"content":"I haven't created it."},"finish_reason":"stop"}]});
-    let mut server=MockServer::start_raw(vec![vec![effect],vec![hidden.clone()],vec![hidden],vec![empty],vec![answer]]);
+    let act=serde_json::json!({"choices":[{"delta":{"content":r#"{"intent":"act","holds":[],"lift_for":[]}"#},"finish_reason":"stop"}]});
+    let mut server=MockServer::start_raw(vec![vec![effect],vec![act],vec![hidden.clone()],vec![hidden],vec![empty],vec![answer]]);
     let requests=[Request::StartDeskTurn{prompt:"Possibly make a calendar someday".into(),invocation_id:"one".into(),active_work:vec![],images:vec![]},Request::Shutdown].map(|r|serde_json::to_string(&r).unwrap());
     let (events,code,_)=run_stdin_with_env(&desk,&server.base_url,&requests,&[("HOME",home.path().display().to_string())]);assert_eq!(code,Some(0));
     assert!(!events.iter().any(|e|matches!(e,Event::DeskEffectRequested{..})));
     assert!(events.iter().any(|e|matches!(e,Event::AssistantDelta{text,..}if text.contains("haven't created"))));
-    let wire:Vec<_>=(0..5).map(|_|request_from(&mut server)).collect();
-    assert!(wire[1].get("tools").is_none()&&wire[2].get("tools").is_none()&&wire[4].get("tools").is_none());
-    assert_eq!(wire[1]["messages"][1],wire[2]["messages"][1]);
-    assert!(wire[3]["messages"].to_string().contains("technical failure"));
-    assert!(wire[4]["messages"].to_string().contains("No more tools or actions"));
+    let wire:Vec<_>=(0..6).map(|_|request_from(&mut server)).collect();
+    assert!(wire[1].get("tools").is_none()&&wire[2].get("tools").is_none()&&wire[3].get("tools").is_none()&&wire[5].get("tools").is_none());
+    assert_eq!(wire[2]["messages"][1],wire[3]["messages"][1]);
+    assert!(wire[4]["messages"].to_string().contains("technical failure"));
+    assert!(wire[5]["messages"].to_string().contains("No more tools or actions"));
 }
 
 #[test]
@@ -468,11 +476,11 @@ fn judged_scope_mismatch_allows_one_materially_narrower_same_target_effect(){
     let desk=home.path().join(".pi/desk");std::fs::create_dir_all(&desk).unwrap();std::fs::create_dir(home.path().join("Documents")).unwrap();
     let mut server=MockServer::start(vec![
         Reply{text:None,tool_call:Some(("create_workspace",r#"{"name":"Calendar","direction":"Calendar idea","objective":"Build a calendar now"}"#))},
+        ACT,
         Reply{text:Some(r#"{"decision":"narrow","reason":"The user only asked for creation; coding was excluded."}"#),tool_call:None},
         Reply{text:None,tool_call:Some(("create_workspace",r#"{"name":"Calendar","direction":"Calendar idea"}"#))},
         Reply{text:Some(r#"{"decision":"allow"}"#),tool_call:None},
-        Reply{text:None,tool_call:Some(("create_workspace",r#"{"name":"Another","direction":"Unrelated"}"#))},
-        Reply{text:Some("Created just the folder."),tool_call:None},
+
     ],false);
     let mut child=Command::new(env!("CARGO_BIN_EXE_agent-core")).current_dir(&desk).env("HOME",home.path()).env("AGENT_BASE_URL",&server.base_url).env("AGENT_MODEL",support::ENV_MODEL).env("AGENT_API_KEY","test-key").stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
     let mut stdin=child.stdin.take().unwrap();let mut stdout=BufReader::new(child.stdout.take().unwrap());
@@ -492,14 +500,14 @@ fn judged_scope_mismatch_allows_one_materially_narrower_same_target_effect(){
         }
     }
     send(&mut stdin,Request::Shutdown);assert!(child.wait().unwrap().success());assert_eq!(effects,1);
-    let requests:Vec<_>=(0..6).map(|_|request_from(&mut server)).collect();
-    let first=serde_json::from_str::<serde_json::Value>(requests[1]["messages"][1]["content"].as_str().unwrap()).unwrap();
-    let second=serde_json::from_str::<serde_json::Value>(requests[3]["messages"][1]["content"].as_str().unwrap()).unwrap();
+    let requests:Vec<_>=(0..5).map(|_|request_from(&mut server)).collect();
+    let first=serde_json::from_str::<serde_json::Value>(requests[2]["messages"][1]["content"].as_str().unwrap()).unwrap();
+    let second=serde_json::from_str::<serde_json::Value>(requests[4]["messages"][1]["content"].as_str().unwrap()).unwrap();
     assert_eq!(first["current_human"],second["current_human"]);
     assert_eq!(second["previous_rejected_effect"],first["proposed_effect"]["arguments"]);
     assert_eq!(second["proposed_effect"]["arguments"].get("objective"),None);
-    assert!(requests[2]["messages"].to_string().contains("Scope mismatch"));
-    assert!(requests[5]["messages"].to_string().contains("lacked clear conversational authorization"));
+    assert!(requests[3]["messages"].to_string().contains("Scope mismatch"));
+    assert!(server.requests.try_iter().next().is_none());
 }
 
 #[test]
@@ -513,6 +521,7 @@ fn narrower_retry_cannot_remove_exact_path_scope_or_call_second_judge(){
     let widened=Box::leak(serde_json::json!({"workspace":workspace,"outcome":"Fix retry"}).to_string().into_boxed_str());
     let mut server=MockServer::start(vec![
         Reply{text:None,tool_call:Some(("work_on_project",first))},
+        ACT,
         Reply{text:Some(r#"{"decision":"narrow","reason":"Keep only the retry fix."}"#),tool_call:None},
         Reply{text:None,tool_call:Some(("work_on_project",widened))},
         Reply{text:Some("No work started."),tool_call:None},
@@ -520,8 +529,110 @@ fn narrower_retry_cannot_remove_exact_path_scope_or_call_second_judge(){
     let request=[Request::StartDeskTurn{prompt:"Only fix the retry in source.txt; leave other files alone".into(),invocation_id:"one".into(),active_work:vec![],images:vec![]},Request::Shutdown].map(|r|serde_json::to_string(&r).unwrap());
     let (events,code,_)=run_stdin_with_env(&desk,&server.base_url,&request,&[("HOME",home.path().display().to_string())]);assert_eq!(code,Some(0));
     assert!(!events.iter().any(|e|matches!(e,Event::DeskEffectRequested{..})));
+    let wire:Vec<_>=(0..5).map(|_|request_from(&mut server)).collect();
+    assert!(wire[1].get("tools").is_none()&&wire[2].get("tools").is_none());
+    assert!(wire[4].get("tools").is_some());
+    assert!(wire[4]["messages"].to_string().contains("single scope correction must be materially narrower"));
+}
+
+#[test]
+fn durable_thread_hold_requires_exact_current_lift_even_if_later_assessment_omits_it(){
+    use std::io::{BufRead,BufReader,Write};
+    use std::process::{Command,Stdio};
+    let home=TempWorkspace::new("desk-durable-hold");let desk=home.path().join(".pi/desk");std::fs::create_dir_all(&desk).unwrap();std::fs::create_dir(home.path().join("Documents")).unwrap();
+    let action=r#"{"name":"Calendar","direction":"A calendar"}"#;
+    let mut server=MockServer::start(vec![
+        Reply{text:Some("Okay, ideas only."),tool_call:None},
+        Reply{text:None,tool_call:Some(("create_workspace",action))},
+        Reply{text:Some(r#"{"intent":"discuss","holds":[{"source_turn":1,"workspace":null}],"lift_for":[]}"#),tool_call:None},
+        Reply{text:Some("Possible, no change."),tool_call:None},
+        Reply{text:None,tool_call:Some(("create_workspace",action))},
+        ACT,
+        Reply{text:Some("Still just discussing."),tool_call:None},
+        Reply{text:None,tool_call:Some(("create_workspace",action))},
+        Reply{text:Some(r#"{"intent":"act","holds":[],"lift_for":["Calendar"]}"#),tool_call:None},
+        Reply{text:Some(r#"{"decision":"allow"}"#),tool_call:None},
+    ],false);
+    let env=[("HOME",home.path().display().to_string())];
+    let first=[Request::StartDeskTurn{prompt:"Don't create anything yet. Let's only brainstorm.".into(),invocation_id:"one".into(),active_work:vec![],images:vec![]},Request::StartDeskTurn{prompt:"Would an offline calendar be possible?".into(),invocation_id:"two".into(),active_work:vec![],images:vec![]},Request::Shutdown].map(|r|serde_json::to_string(&r).unwrap());
+    let (events,code,_)=run_stdin_with_env(&desk,&server.base_url,&first,&env);assert_eq!(code,Some(0));
+    assert!(!events.iter().any(|e|matches!(e,Event::DeskEffectRequested{..})));
+    let session=std::fs::read_dir(desk.join("sessions")).unwrap().next().unwrap().unwrap().file_name().into_string().unwrap();
+    let mut child=Command::new(env!("CARGO_BIN_EXE_agent-core")).current_dir(&desk).env("HOME",home.path()).env("AGENT_BASE_URL",&server.base_url).env("AGENT_MODEL",support::ENV_MODEL).env("AGENT_API_KEY","test-key").stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+    let mut stdin=child.stdin.take().unwrap();let mut stdout=BufReader::new(child.stdout.take().unwrap());
+    let send=|stdin:&mut std::process::ChildStdin,r:Request|{writeln!(stdin,"{}",serde_json::to_string(&r).unwrap()).unwrap();stdin.flush().unwrap();};
+    send(&mut stdin,Request::OpenSession{session_id:session});
+    send(&mut stdin,Request::StartDeskTurn{prompt:"Maybe that would be neat?".into(),invocation_id:"three".into(),active_work:vec![],images:vec![]});
+    let mut line=String::new();loop{line.clear();assert_ne!(stdout.read_line(&mut line).unwrap(),0);let e:Event=serde_json::from_str(&line).unwrap();
+        assert!(!matches!(e,Event::DeskEffectRequested{..}));
+        if let Event::DeskConversationAssessed{assessment,..}=&e{assert_eq!(assessment.holds.len(),1);}
+        if matches!(e,Event::TurnCompleted{..}){break;}
+    }
+    send(&mut stdin,Request::StartDeskTurn{prompt:"Okay, create Calendar now please.".into(),invocation_id:"four".into(),active_work:vec![],images:vec![]});
+    let mut effects=0;loop{line.clear();assert_ne!(stdout.read_line(&mut line).unwrap(),0);match serde_json::from_str::<Event>(&line).unwrap(){
+        Event::DeskEffectRequested{proposal_id,..}=>{effects+=1;send(&mut stdin,Request::DeskActionResponse{proposal_id,outcome:"Actual host created Calendar.".into()});},
+        Event::DeskConversationAssessed{assessment,..}=>{assert_eq!(assessment.holds.len(),1);assert_eq!(assessment.lift_for,vec!["Calendar"]);},
+        Event::TurnCompleted{..}=>break,_=>{}
+    }}
+    send(&mut stdin,Request::Shutdown);assert!(child.wait().unwrap().success());assert_eq!(effects,1);
+    let requests:Vec<_>=(0..10).map(|_|request_from(&mut server)).collect();
+    for i in [2,5,8]{let ctx=serde_json::from_str::<serde_json::Value>(requests[i]["messages"][1]["content"].as_str().unwrap()).unwrap();assert!(ctx.get("proposed_effect").is_none());assert!(requests[i].get("tools").is_none());}
+    let reopened=serde_json::from_str::<serde_json::Value>(requests[5]["messages"][1]["content"].as_str().unwrap()).unwrap();
+    assert_eq!(reopened["durable_holds"][0]["source_turn"],1);
+    assert!(requests[6]["messages"].to_string().contains("did not clearly lift"));
+    assert!(server.requests.try_iter().next().is_none());
+}
+
+#[test]
+fn actual_multi_effect_receipts_end_round_and_speculative_prose_is_never_shown(){
+    use std::io::{BufRead,BufReader,Write};
+    use std::process::{Command,Stdio};
+    let home=TempWorkspace::new("desk-factual-receipt");let desk=home.path().join(".pi/desk");std::fs::create_dir_all(&desk).unwrap();std::fs::create_dir(home.path().join("Documents")).unwrap();
+    let primary=serde_json::json!({"choices":[{"delta":{"content":"Both builds finished, tests passed, committed!","tool_calls":[
+        {"index":0,"id":"one","function":{"name":"create_workspace","arguments":r#"{"name":"Calendar","direction":"Calendar","objective":"Build it"}"#}},
+        {"index":1,"id":"two","function":{"name":"create_workspace","arguments":r#"{"name":"Books","direction":"Books","objective":"Build it"}"#}}
+    ]},"finish_reason":"tool_calls"}]});
+    let speech=serde_json::json!({"choices":[{"delta":{"content":r#"{"intent":"act","holds":[],"lift_for":[]}"#},"finish_reason":"stop"}]});
+    let allow=serde_json::json!({"choices":[{"delta":{"content":r#"{"decision":"allow"}"#},"finish_reason":"stop"}]});
+    let mut server=MockServer::start_raw(vec![vec![primary],vec![speech],vec![allow.clone()],vec![allow]]);
+    let mut child=Command::new(env!("CARGO_BIN_EXE_agent-core")).current_dir(&desk).env("HOME",home.path()).env("AGENT_BASE_URL",&server.base_url).env("AGENT_MODEL",support::ENV_MODEL).env("AGENT_API_KEY","test-key").stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+    let mut stdin=child.stdin.take().unwrap();let mut stdout=BufReader::new(child.stdout.take().unwrap());
+    let send=|stdin:&mut std::process::ChildStdin,r:Request|{writeln!(stdin,"{}",serde_json::to_string(&r).unwrap()).unwrap();stdin.flush().unwrap();};
+    send(&mut stdin,Request::StartDeskTurn{prompt:"Create and build both Calendar and Books now".into(),invocation_id:"human".into(),active_work:vec![],images:vec![]});
+    let mut line=String::new();let mut effects=0;let mut receipts=0;loop{line.clear();assert_ne!(stdout.read_line(&mut line).unwrap(),0);match serde_json::from_str::<Event>(&line).unwrap(){
+        Event::DeskEffectRequested{proposal_id,effect,..}=>{effects+=1;assert!(matches!(effect,protocol::desk::ForegroundEffect::Proposal{start_objective:Some(_),..}));send(&mut stdin,Request::DeskActionResponse{proposal_id,outcome:"Actual host: work accepted; result not yet confirmed.".into()});},
+        Event::ToolResult{output,..} if output.contains("Actual host")=>receipts+=1,
+        Event::AssistantDelta{text,..}=>panic!("Speculative prose shown: {text}"),
+        Event::TurnCompleted{..}=>break,_=>{}
+    }}
+    send(&mut stdin,Request::Shutdown);assert!(child.wait().unwrap().success());assert_eq!(effects,2);assert_eq!(receipts,2);
     let wire:Vec<_>=(0..4).map(|_|request_from(&mut server)).collect();
-    assert!(wire[1].get("tools").is_none());
-    assert!(wire[3].get("tools").is_some());
-    assert!(wire[3]["messages"].to_string().contains("single scope correction must be materially narrower"));
+    assert!(wire[1].get("tools").is_none());assert!(!wire[1]["messages"].to_string().contains("proposed_effect"));
+    assert!(server.requests.try_iter().next().is_none(),"No model narration after actual dispatch");
+}
+
+#[test]
+fn exact_stop_keeps_mixed_brainstorm_text_only_and_does_not_wait_for_intent_judge(){
+    use std::io::{BufRead,BufReader,Write};
+    use std::process::{Command,Stdio};
+    let home=TempWorkspace::new("desk-stop-chat");let desk=home.path().join(".pi/desk");std::fs::create_dir_all(&desk).unwrap();
+    let repo=home.path().join("Documents/BookBox");std::fs::create_dir_all(&repo).unwrap();
+    let repo=repo.canonicalize().unwrap().to_string_lossy().into_owned();
+    let args=Box::leak(serde_json::json!({"workspace":repo}).to_string().into_boxed_str());
+    let mut server=MockServer::start(vec![
+        Reply{text:Some("Already stopped!"),tool_call:Some(("stop_workspace",args))},
+        Reply{text:Some("A mushroom garden could use little lanterns."),tool_call:None}
+    ],false);
+    let mut child=Command::new(env!("CARGO_BIN_EXE_agent-core")).current_dir(&desk).env("HOME",home.path()).env("AGENT_BASE_URL",&server.base_url).env("AGENT_MODEL",support::ENV_MODEL).env("AGENT_API_KEY","test-key").stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+    let mut stdin=child.stdin.take().unwrap();let mut stdout=BufReader::new(child.stdout.take().unwrap());
+    let send=|stdin:&mut std::process::ChildStdin,r:Request|{writeln!(stdin,"{}",serde_json::to_string(&r).unwrap()).unwrap();stdin.flush().unwrap();};
+    send(&mut stdin,Request::StartDeskTurn{prompt:"Stop BookBox for now. Could a mushroom garden be cute?".into(),invocation_id:"human".into(),active_work:vec![protocol::desk::ActiveWork{workspace:repo,session:Some("worker".into()),turn:Some(7),auto_id:None}],images:vec![]});
+    let mut line=String::new();let mut reply=String::new();loop{line.clear();assert_ne!(stdout.read_line(&mut line).unwrap(),0);match serde_json::from_str::<Event>(&line).unwrap(){
+        Event::DeskEffectRequested{proposal_id,effect,..}=>{assert!(matches!(effect,protocol::desk::ForegroundEffect::Stop{..}));send(&mut stdin,Request::DeskActionResponse{proposal_id,outcome:"Stop requested; waiting for worker.".into()});},
+        Event::AssistantDelta{text,..}=>reply.push_str(&text),
+        Event::DeskConversationAssessed{..}=>panic!("Stop should not require a second intent round"),
+        Event::TurnCompleted{..}=>break,_=>{}
+    }}
+    send(&mut stdin,Request::Shutdown);assert!(child.wait().unwrap().success());assert_eq!(reply,"A mushroom garden could use little lanterns.");
+    let _=request_from(&mut server);let wire=request_from(&mut server);assert!(wire.get("tools").is_none());assert!(wire["messages"].to_string().contains("Stop requested; waiting for worker."));assert!(wire["messages"].to_string().contains("Do not claim the worker has stopped"));
 }

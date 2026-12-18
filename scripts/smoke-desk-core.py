@@ -40,7 +40,9 @@ class Provider(http.server.BaseHTTPRequestHandler):
   messages=r['messages'];last=messages[-1];prompt=last.get('content','');system=messages[0].get('content','');workspace='Desk' if 'You are Agent Max' in system else 'LegacyJournal' if '/LegacyJournal' in system else 'LocalJournal' if '/LocalJournal' in system else 'AlphaKit' if '/AlphaKit' in system else 'BetaKit'
   delta={'content':'Okay.'}
   call=None
-  if 'Independently decide whether the actual current human message' in system:
+  if 'Independently assess the actual human conversation BEFORE' in system:
+   delta={'content':'{"intent":"act","holds":[],"lift_for":[]}'}
+  elif 'Independently decide whether the actual current human message' in system:
    decision='allow'
    if a.bounded_resume:
     judged=json.loads(prompt)

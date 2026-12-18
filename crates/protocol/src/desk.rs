@@ -331,6 +331,18 @@ pub struct ActiveWork{
 #[derive(Clone,Debug,serde::Serialize,serde::Deserialize,PartialEq,Eq)]
 #[serde(deny_unknown_fields)]
 pub struct ChoiceAnswer {pub question:usize,pub option:usize}
+/// A conversation-only semantic assessment is evidence about the actual
+/// human turn, never a standing grant or the exact effect authorization.
+#[derive(Clone,Copy,Debug,Serialize,Deserialize,PartialEq,Eq)]
+#[serde(rename_all="snake_case")]
+pub enum SpeechAct { Act, Discuss, Unclear }
+#[derive(Clone,Debug,Serialize,Deserialize,PartialEq,Eq,PartialOrd,Ord)]
+#[serde(deny_unknown_fields)]
+pub struct ConversationHold {pub source_turn:u64,pub workspace:Option<String>}
+#[derive(Clone,Debug,Serialize,Deserialize,PartialEq,Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ConversationAssessment {pub intent:SpeechAct,pub holds:Vec<ConversationHold>,pub lift_for:Vec<String>}
+
 /// One native effect protocol for every foreground action. The model never
 /// receives or supplies invocation identity; only the native caller does.
 #[derive(Clone,Debug,Serialize,Deserialize,PartialEq,Eq)]
