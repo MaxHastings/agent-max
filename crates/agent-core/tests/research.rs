@@ -680,3 +680,27 @@ fn already_satisfied_bounded_outcome_must_verify_without_forcing_a_commit(){
     let req:Vec<_>=(0..4).map(|_|request_from(&mut server)).collect();
     assert!(req[2]["messages"].to_string().contains("even if no edits were needed"));
 }
+
+#[test]
+fn explicit_directory_scope_allows_children_but_not_prefix_sibling_or_private_paths(){
+    let (home,_workspace,_desk,root)=fixture("direct-directory-scope");
+    let guard=protocol::desk::DirectTaskGuard{workspace:root.display().to_string(),direction:None,revision:protocol::revision::capture(&root).unwrap(),named_paths:vec!["src/".into()]};
+    assert!(guard.validate(&root).is_ok());
+    assert!(guard.allows_path("src/nested/file.rs"));
+    assert!(!guard.allows_path("src-other/file.rs"));
+    assert!(!guard.allows_path("src/.private"));
+    assert!(!guard.allows_path("src/PROJECT_DIRECTION.md"));
+    let server=MockServer::start(vec![
+        Reply{text:None,tool_call:Some(("write",r#"{"path":"src/nested.rs","content":"legitimate scoped source"}"#))},
+        Reply{text:None,tool_call:Some(("write",r#"{"path":"src-other/forbidden.rs","content":"forbidden"}"#))},
+        Reply{text:None,tool_call:Some(("exec",r#"{"command":"mkdir -p src-other; echo forbidden > src-other/generated.rs","outputs":["src-other/generated.rs"]}"#))},
+        Reply{text:None,tool_call:Some(("local_check",r#"{"command":"grep -Fq 'legitimate scoped source' src/nested.rs","purpose":"Verify scoped file"}"#))},
+        Reply{text:Some("Scoped work done."),tool_call:None},
+    ],false);
+    let request=Request::RunDeskTask{proposal_id:"directory-scope".into(),action:protocol::desk::DispatchAction::Complete,title:"Scoped work".into(),description:"Only add the scoped source file in src.".into(),authority:protocol::desk::TaskAuthority::Foreground{guard}};
+    let (events,code,_)=run_stdin_with_env(&root,&server.base_url,&[serde_json::to_string(&request).unwrap(),r#"{"type":"shutdown"}"#.into()],&[("HOME",home.path().display().to_string())]);
+    assert_eq!(code,Some(0));
+    assert_eq!(fs::read_to_string(root.join("src/nested.rs")).unwrap(),"legitimate scoped source");
+    assert!(!root.join("src-other").exists());
+    assert!(events.iter().any(|e|matches!(e,Event::VerificationCommitted{..})));
+}

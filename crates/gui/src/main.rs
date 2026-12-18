@@ -757,18 +757,20 @@ fn handle_ui_message(delegate: &AppDelegate, msg: &Value) {
         "delete_session" => {
             if let Some(sid) = msg["session_id"].as_str() {
                 if !sid.is_empty() && !sid.contains('/') && !sid.contains("..") {
-                    let state = ivars.state.borrow();
+                    let mut state = ivars.state.borrow_mut();
                     if let Some(ref root) = state.workspace {
                         if state.streaming_turn.is_some() || state.dispatch_pending || state.new_thread_pending || state.deferred_navigation.is_some() || state.auto.active || !session::list_sessions(root).iter().any(|id|id==sid) { return; }
                         let session_path=protocol::desk::sessions(root).join(sid);
                         // A conversation can contain the only exact retained
                         // ownership checkpoint. Do not delete it as chat history.
                         if !matches!(session_path.join("pending.json").symlink_metadata(),Err(e) if e.kind()==std::io::ErrorKind::NotFound){return;}
-                        let _ = std::fs::remove_dir_all(session_path);
+                        if protocol::desk::is_desk(root)&&desk_lifecycle::desk_session_deletion_blocked(root,sid){
+                            state.status=Some("This thread still owns linked work or a pending decision. Keep it until the work is resolved.".into());
+                            return;
+                        }
+                        if let Err(error)=std::fs::remove_dir_all(session_path){state.status=Some(format!("Couldn't delete thread: {error}"));return;}
                         if state.active_session.as_deref() == Some(sid) {
-                            if let Some(handle) = state.agent.clone() {
-                                handle.new_session();
-                            }
+                            request_session_navigation(&mut state,SessionNavigation::New);
                         }
                     }
                 }

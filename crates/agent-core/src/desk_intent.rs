@@ -143,7 +143,7 @@ fn parse_visible_verdict(text:&str)->Option<Verdict>{
     parse_visible_json::<Verdict>(text).filter(|v|v.decision!=Decision::Narrow||v.reason.as_ref().is_some_and(|r|!r.trim().is_empty()))
 }
 /// Reject mechanically demonstrable scope expansion before asking the model
-/// to judge textual intent. Direct guards treat named paths as exact files.
+/// to judge textual intent. Named scopes distinguish exact files and explicitly marked directory subtrees.
 pub fn structural_narrowing(old:&Value,new:&Value)->bool{
     let paths=|value:&Value|->Option<Vec<String>>{
         match value.get("editable_paths"){
@@ -152,7 +152,7 @@ pub fn structural_narrowing(old:&Value,new:&Value)->bool{
         }
     };
     let (Some(old_paths),Some(new_paths))=(paths(old),paths(new))else{return false;};
-    if !old_paths.is_empty()&&(new_paths.is_empty()||new_paths.iter().any(|p|!old_paths.contains(p))){return false;}
+    if !old_paths.is_empty()&&(new_paths.is_empty()||new_paths.iter().any(|p|!old_paths.iter().any(|old|protocol::task_scope::path_in_scope(old,p)))){return false;}
     if old["whole_roadmap"].as_bool()!=Some(true)&&new["whole_roadmap"].as_bool()==Some(true){return false;}
     let has_objective=|v:&Value|v["objective"].as_str().is_some_and(|s|!s.trim().is_empty());
     if !has_objective(old)&&has_objective(new){return false;}
@@ -224,6 +224,9 @@ mod tests {
     fn narrower_effect_cannot_mechanically_widen_named_paths_or_execution(){
         let old=json!({"editable_paths":["a.txt","b.txt"],"whole_roadmap":false});
         assert!(structural_narrowing(&old,&json!({"editable_paths":["a.txt"]})));
+        assert!(structural_narrowing(&json!({"editable_paths":["src/"]}),&json!({"editable_paths":["src/file.rs"]})));
+        assert!(!structural_narrowing(&json!({"editable_paths":["src/file.rs"]}),&json!({"editable_paths":["src/"]})));
+        assert!(!structural_narrowing(&json!({"editable_paths":["src/"]}),&json!({"editable_paths":["src-other/file.rs"]})));
         for new in [json!({}),json!({"editable_paths":[]}),json!({"editable_paths":["a.txt","c.txt"]}),json!({"editable_paths":["a.txt"],"whole_roadmap":true})]{assert!(!structural_narrowing(&old,&new));}
         assert!(!structural_narrowing(&json!({"name":"Calendar"}),&json!({"name":"Calendar","objective":"Build"})));
         assert!(structural_narrowing(&json!({"name":"Calendar","objective":"Build"}),&json!({"name":"Calendar"})));

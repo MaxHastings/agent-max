@@ -98,6 +98,8 @@ fn safe_relative(raw: &str) -> Result<PathBuf, String> {
     {
         return Err("Use explicit, workspace-relative files or folders.".into());
     }
+    let normalized:PathBuf=path.components().collect();
+    if normalized.to_str()!=Some(raw.strip_suffix('/').unwrap_or(raw)){return Err("Use an exact workspace-relative path.".into());}
     if path.components().any(|c|matches!(c,Component::Normal(n) if n.to_string_lossy().starts_with('.') || n.to_string_lossy().eq_ignore_ascii_case("PROJECT_DIRECTION.md"))){
         return Err("Standing grants cannot edit project direction or hidden/private files.".into());
     }
@@ -127,6 +129,38 @@ fn safe_path(root: &Path, relative: &Path) -> Result<(), String> {
     }
     Ok(())
 }
+/// A trailing slash declares a directory subtree; all other entries
+/// designate one exact file. Compare components, never lexical prefixes.
+pub fn path_in_scope(allowed:&str,candidate:&str)->bool{
+    let (Ok(allow),Ok(path))=(safe_relative(allowed),safe_relative(candidate))else{return false;};
+    if allowed.ends_with('/') {
+        path.starts_with(&allow)&&(path!=allow||candidate.ends_with('/'))
+    }else{
+        !candidate.ends_with('/')&&path==allow
+    }
+}
+/// Normalize a currently existing directory to explicit subtree scope
+/// before any authorization judgment. A nonexistent directory must be
+/// deliberately declared with a trailing slash; existing file scopes
+/// never widen merely because a later filesystem change creates a directory.
+pub fn normalize_foreground_paths(root:&Path,paths:&[String])->Result<Vec<String>,String>{
+    let mut result=Vec::new();
+    for raw in paths {
+        let path=safe_relative(raw)?;
+        safe_path(root,&path)?;
+        let mut canonical=raw.strip_suffix('/').unwrap_or(raw).to_owned();
+        let directory=match root.join(&path).symlink_metadata(){
+            Ok(meta) if meta.is_dir()=>true,
+            Ok(_) if raw.ends_with('/')=>return Err("Editable directory scope names an existing non-directory.".into()),
+            Ok(_)=>false,
+            Err(e) if e.kind()==std::io::ErrorKind::NotFound=>raw.ends_with('/'),
+            Err(e)=>return Err(e.to_string()),
+        };
+        if directory{canonical.push('/');}
+        if !result.contains(&canonical){result.push(canonical);}
+    }
+    Ok(result)
+}
 pub fn validate_paths(root: &Path, paths: &[String]) -> Result<(), String> {
     if paths.is_empty() {
         return Err("Choose at least one editable file or folder.".into());
@@ -134,6 +168,13 @@ pub fn validate_paths(root: &Path, paths: &[String]) -> Result<(), String> {
     for p in paths {
         let path = safe_relative(p)?;
         safe_path(root, &path)?;
+        match root.join(&path).symlink_metadata(){
+            Ok(meta) if p.ends_with('/')&&!meta.is_dir()=>return Err("Editable directory scope names an existing non-directory.".into()),
+            Ok(meta) if !p.ends_with('/')&&meta.is_dir()=>return Err("Declare editable directory subtrees with a trailing slash.".into()),
+            Ok(_)=>{},
+            Err(e) if e.kind()==std::io::ErrorKind::NotFound=>{},
+            Err(e)=>return Err(e.to_string()),
+        }
     }
     Ok(())
 }
@@ -209,17 +250,9 @@ impl Scope {
     }
     pub fn allows_write(&self, root: &Path, path: &str) -> Result<(), String> {
         self.validate(root)?;
-        let path = safe_relative(path)?;
-        safe_path(root, &path)?;
-        if self.editable_paths.iter().any(|p| {
-            safe_relative(p).is_ok_and(|allowed| {
-                if p.ends_with('/') {
-                    path.starts_with(allowed) && path != Path::new(p)
-                } else {
-                    path == allowed
-                }
-            })
-        }) {
+        let candidate = safe_relative(path)?;
+        safe_path(root, &candidate)?;
+        if self.editable_paths.iter().any(|p| path_in_scope(p,path)) {
             Ok(())
         } else {
             Err("Path is outside the allowed standing edit scope.".into())
@@ -255,12 +288,28 @@ mod tests {
         assert_eq!(verify_command("## Verify Command\n`cargo test"), None);
     }
     #[test]
+    fn folder_scope_is_component_bounded_and_file_scope_never_expands(){
+        assert!(path_in_scope("src/","src/child.rs"));
+        assert!(path_in_scope("src/","src/subdir/"));
+        assert!(path_in_scope("src/","src/"));
+        for path in ["src","src-other/child.rs","src/../child.rs","src/.hidden","src/PROJECT_DIRECTION.md"]{assert!(!path_in_scope("src/",path));}
+        assert!(path_in_scope("src/file","src/file"));
+        assert!(!path_in_scope("src/file","src/file/"));
+        assert!(!path_in_scope("src/file","src/file/child"));
+    }
+    #[test]
     fn scoped_paths_cannot_escape_or_edit_direction() {
         let root = std::env::temp_dir().join(format!("desk-scope-{}", std::process::id()));
         std::fs::create_dir_all(root.join("src")).unwrap();
         let direction = "## Verify Command\ntrue\n";
         std::fs::write(root.join("PROJECT_DIRECTION.md"), direction).unwrap();
         let root = root.canonicalize().unwrap();
+        assert_eq!(normalize_foreground_paths(&root,&["src".into()]).unwrap(),vec!["src/"]);
+        assert_eq!(normalize_foreground_paths(&root,&["src/".into()]).unwrap(),vec!["src/"]);
+        assert_eq!(normalize_foreground_paths(&root,&["new/".into()]).unwrap(),vec!["new/"]);
+        assert_eq!(normalize_foreground_paths(&root,&["new".into()]).unwrap(),vec!["new"]);
+        assert!(normalize_foreground_paths(&root,&["src/./a".into()]).is_err());
+        assert!(validate_paths(&root,&["src".into()]).is_err(),"pinned file scope never becomes a new subtree");
         let scope = Scope {
             authorization_id: "approval".into(),
             grant_id: "grant".into(),

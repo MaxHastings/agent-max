@@ -404,7 +404,17 @@ pub fn run_turn(
             if tools.is_desk() {
                 // The request and result are still logged for provider replay, but
                 // the only effect is a typed proposal card. Unknown calls cannot run.
-                let args = call.arguments_value();
+                let mut args = call.arguments_value();
+                if call.name=="work_on_project" {
+                    if let (Some(raw),Some(paths))=(args["workspace"].as_str(),args.get("editable_paths").and_then(|v|serde_json::from_value::<Vec<String>>(v.clone()).ok())){
+                        let path=std::path::Path::new(raw);
+                        // Bind directory meaning now, before either judgment.
+                        // Do not normalize an unavailable/unregistered target.
+                        if protocol::desk::known_workspaces().iter().any(|p|p==path){
+                            if let Ok(normalized)=protocol::task_scope::normalize_foreground_paths(path,&paths){args["editable_paths"]=json!(normalized);}
+                        }
+                    }
+                }
                 let foreground_action=matches!(call.name.as_str(),"create_workspace"|"work_on_project"|"plan_project"|"verify_workspace"|"stop_workspace"|"answer_decision"|"append_milestone"|"accept_roadmap"|"accept_task"|"accept_advance");
                 let seen_key=if foreground_action {
                     match call.name.as_str() {

@@ -377,7 +377,7 @@ pub fn foreground_specs(mut specs:Vec<Value>)->Vec<Value>{
                 function["parameters"]["required"]=json!(["name","direction"]);
             },
             Some("propose_workspace_dispatch")=>{
-                *function=json!({"name":"work_on_project","description":"Carry out the human’s requested concrete project outcome, from inspecting the workspace through implementation, verification and a durable result. All ordinary fixes, features and builds use this one operation. It owns the work; no need to ask for approval of routine plans. A new concrete request can continue an exact interrupted task with its retained owned edits; the host rejects conflicts or unknown ownership. Do not use for brainstorming, status, or a request to explore without changes. Use the exact registered workspace and agreed outcome, including constraints. Only set whole_roadmap when the human explicitly asks to complete the whole existing project roadmap; otherwise work stops at the requested outcome.","parameters":{"type":"object","properties":{"workspace":{"type":"string","description":"Exact registered workspace path"},"outcome":{"type":"string","description":"Requested user-visible result and agreed constraints"},"editable_paths":{"type":"array","items":{"type":"string"},"description":"Optional exact workspace-relative editable files; omit for workspace-local work."},"whole_roadmap":{"type":"boolean","description":"Only true when asked to complete the whole existing project roadmap."}},"required":["workspace","outcome"],"additionalProperties":false}});
+                *function=json!({"name":"work_on_project","description":"Carry out the human’s requested concrete project outcome, from inspecting the workspace through implementation, verification and a durable result. All ordinary fixes, features and builds use this one operation. It owns the work; no need to ask for approval of routine plans. A new concrete request can continue an exact interrupted task with its retained owned edits; the host rejects conflicts or unknown ownership. Do not use for brainstorming, status, or a request to explore without changes. Use the exact registered workspace and agreed outcome, including constraints. Only set whole_roadmap when the human explicitly asks to complete the whole existing project roadmap; otherwise work stops at the requested outcome.","parameters":{"type":"object","properties":{"workspace":{"type":"string","description":"Exact registered workspace path"},"outcome":{"type":"string","description":"Requested user-visible result and agreed constraints"},"editable_paths":{"type":"array","items":{"type":"string"},"description":"Optional exact workspace-relative files or directory subtrees. An existing directory is a subtree; use trailing / to name a new directory subtree. Omit for workspace-local work."},"whole_roadmap":{"type":"boolean","description":"Only true when asked to complete the whole existing project roadmap."}},"required":["workspace","outcome"],"additionalProperties":false}});
             },
             _=>{}
         }
@@ -551,11 +551,7 @@ pub struct DirectTaskGuard {
 impl DirectTaskGuard {
     pub fn from_proposal(proposal:&Proposal, named_paths:Vec<String>)->Option<Self>{
         let Proposal::Dispatch{workspace,action:DispatchAction::Task,prompt:Some(_),expected_direction,expected_revision:Some(revision)}=proposal else{return None;};
-        if named_paths.iter().any(|raw|{
-            let path=Path::new(raw);
-            raw.is_empty()||!path.components().all(|c|matches!(c,std::path::Component::Normal(_)))
-                || path.starts_with(".pi")||path.starts_with(".git")||raw.eq_ignore_ascii_case(crate::direction::AUTHORITATIVE_FILE)
-        }){return None;}
+        let named_paths=crate::task_scope::normalize_foreground_paths(Path::new(workspace),&named_paths).ok()?;
         Some(Self{workspace:workspace.clone(),direction:expected_direction.clone(),revision:revision.clone(),named_paths})
     }
     fn direction_matches(&self,root:&Path)->bool{
@@ -563,16 +559,18 @@ impl DirectTaskGuard {
     }
     pub fn validate_authority(&self,root:&Path)->Result<(),String>{
         if root!=Path::new(&self.workspace)||!registered_workspace(root)||!self.direction_matches(root){return Err("Workspace or Direction authority changed; no further task action is allowed.".into());}
+        if !self.named_paths.is_empty(){crate::task_scope::validate_paths(root,&self.named_paths)?;}
         Ok(())
     }
     pub fn validate(&self,root:&Path)->Result<(),String>{
         if root!=Path::new(&self.workspace)||!self.direction_matches(root)||crate::revision::capture(root).as_ref()!=Some(&self.revision){
             return Err("Direct task state changed before the worker started; ask again against current state.".into());
         }
+        if !self.named_paths.is_empty(){crate::task_scope::validate_paths(root,&self.named_paths)?;}
         Ok(())
     }
     pub fn allows_path(&self,path:&str)->bool{
-        !path.eq_ignore_ascii_case(crate::direction::AUTHORITATIVE_FILE) && (self.named_paths.is_empty() || self.named_paths.iter().any(|p|p==path))
+        !path.eq_ignore_ascii_case(crate::direction::AUTHORITATIVE_FILE) && (self.named_paths.is_empty() || self.named_paths.iter().any(|p|crate::task_scope::path_in_scope(p,path)))
     }
 }
 pub fn append_milestone(target:&Path,title:&str,criteria:&str) -> Option<Proposal> {

@@ -210,6 +210,18 @@ fn owned_discovery(root:&Path,desk_session:&str,job_id:&str)->Option<(protocol::
     let plan=linked_plan(&run,&events)?;
     Some((run,plan))
 }
+/// The initiating Desk conversation owns pending results and follow-up
+/// choices. Deleting it during linked work would orphan that authority.
+pub(super) fn desk_session_deletion_blocked(root:&Path,session_id:&str)->bool{
+    let ids:std::collections::HashSet<_>=protocol::action_history::decisions(root).into_iter()
+        .filter(|d|d.session==session_id&&d.notify).map(|d|d.proposal_id).collect();
+    let Ok(objectives)=protocol::action_history::read_objectives(root)else{return true;};
+    if objectives.iter().any(|o|ids.contains(&o.id)&&(o.stage.active()||o.stage==protocol::action_history::ObjectiveStage::Queued)){return true;}
+    let mut latest=std::collections::HashMap::new();
+    for run in protocol::action_history::runs(root){if ids.contains(&run.proposal_id){latest.insert(run.proposal_id.clone(),run);}}
+    if latest.values().any(|run|!run.phase.terminal()){return true;}
+    ids.iter().any(|id|owned_discovery(root,session_id,id).is_some())
+}
 fn restore_discovery_runtime(delegate:&AppDelegate,run:&protocol::action_history::Run)->bool{
     let target=PathBuf::from(&run.workspace);
     if desk_runtime(delegate,&target,|_|()).is_none(){
@@ -517,6 +529,12 @@ pub(super) fn execute(
             expected_legacy,
             ..
         } => {
+            // Do not invalidate the basis of an active or retained task.
+            // The existing durable queued Direction path handles deferred
+            // updates; this direct CAS must never bypass that boundary.
+            if target_busy(delegate,target)||protocol::recovery::has_unresolved(target){
+                return "Direction not saved: active or retained project work must settle first. Its original authority remains unchanged.".into();
+            }
             match protocol::direction::write_snapshot(
                 target,
                 &protocol::direction::Snapshot {
