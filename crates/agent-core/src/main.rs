@@ -741,6 +741,7 @@ fn main() {
                     if let Some(dir)=sessions_dir(){
                         let lines=read_lines(&dir.join(&event_log.session_id).join("events.ndjson"));
                         desk_dialogue=desk_intent::Dialogue::from_events(&lines);
+                        if let Some(root)=protocol::desk::root(){desk_dialogue.bind_pending_displays(&root,&event_log.session_id);}
                         history=desk_dialogue.primary_history();
                     }
                 }

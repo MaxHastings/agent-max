@@ -881,3 +881,68 @@ fn scoped_status_returns_only_requested_workspace_summary(){
     assert!(req.iter().all(|r|!r["messages"].to_string().contains("UNREQUESTED_STATUS")));
     assert!(events.iter().any(|e|matches!(e,Event::TurnCompleted{..})));
 }
+
+#[test]
+fn speech_assessment_sees_actual_pending_worker_choice_after_known_no_effect_retry(){
+    use std::io::{BufRead,BufReader,Write};
+    use std::process::{Command,Stdio};
+    use protocol::action_history::{Decision,Run,RunPhase};
+    let home=TempWorkspace::new("desk-contextual-worker-choice");
+    let desk=home.path().join(".pi/desk");
+    let session_id="20260101-120000-001-1111";
+    let session=desk.join("sessions").join(session_id);std::fs::create_dir_all(&session).unwrap();
+    let repo=home.path().join("Documents/Repo");std::fs::create_dir_all(&repo).unwrap();
+    assert!(Command::new("git").args(["init","-q"]).current_dir(&repo).status().unwrap().success());
+    let repo=repo.canonicalize().unwrap();
+    std::fs::write(home.path().join(".pi/workspaces.json"),serde_json::json!([repo]).to_string()).unwrap();
+    let proposal=Proposal::Dispatch{workspace:repo.to_string_lossy().into_owned(),action:protocol::desk::DispatchAction::Build,prompt:None,expected_direction:None,expected_revision:None};
+    let old_events=[
+        Event::DeskForegroundUser{turn_id:1,prompt:"Plan the app first.".into()},
+        Event::DeskEffectRequested{turn_id:1,proposal_id:"pending".into(),invocation_id:"old".into(),deadline_ms:0,effect:protocol::desk::ForegroundEffect::Proposal{proposal:Box::new(proposal.clone()),editable_paths:vec![],start_objective:None,bounded_outcome:false,continuation:None,observed_active_job:None}},
+        Event::DeskDecision{proposal_id:"pending".into(),outcome:"Dispatched read-only planning.".into()},
+        Event::TurnCompleted{turn_id:1},
+        Event::DeskJobOutcome{proposal_id:"pending".into(),message:"Raw worker prose".into(),model_receipt:"Pending choice job pending: Question 1: Platform? Options: 1: Desktop — native; 2: Web — browser.".into()},
+    ];
+    std::fs::write(session.join("events.ndjson"),old_events.iter().map(|e|serde_json::to_string(e).unwrap()+"\n").collect::<String>()).unwrap();
+    let initial=Decision{proposal_id:"pending".into(),workspace:repo.to_string_lossy().into_owned(),session:session_id.into(),proposal:proposal.clone(),outcome:"Read-only discovery dispatched.".into(),at:1,notify:true,continuation_of:None,editable_paths:vec![],known_no_effect:false};
+    protocol::action_history::record_decision(&desk,&initial).unwrap();
+    let mut attempt=Decision{proposal_id:"failed-dispatch".into(),continuation_of:Some("pending".into()),known_no_effect:false,..initial.clone()};
+    protocol::action_history::record_decision(&desk,&attempt).unwrap();
+    attempt.known_no_effect=true;attempt.outcome="Known no worker dispatch.".into();
+    protocol::action_history::record_decision(&desk,&attempt).unwrap();
+    let run=Run{proposal_id:"pending".into(),workspace:repo.to_string_lossy().into_owned(),session:"worker".into(),turn:1,action:protocol::desk::DispatchAction::Build,phase:RunPhase::Finished,at:1,check:None,commit:None,commit_error:None,workflow_end:None,discovery_basis:protocol::action_history::DiscoveryBasis::capture(&repo),discovery_mode:Some(protocol::planning::Mode::Roadmap)};
+    protocol::action_history::record_run(&desk,&run).unwrap();
+    let mut server=MockServer::start(vec![
+        Reply{text:None,tool_call:Some(("answer_decision",r#"{"job_id":"pending","answers":[{"question":1,"option":2}]}"#))},
+        Reply{text:Some(r#"{"intent":"act","holds":[],"lift_for":[],"evidence_for":["Repo"],"portfolio_status":false}"#),tool_call:None},
+        Reply{text:Some(r#"{"decision":"allow"}"#),tool_call:None},
+    ],false);
+    let mut child=Command::new(env!("CARGO_BIN_EXE_agent-core")).current_dir(&desk)
+        .env("HOME",home.path()).env("AGENT_BASE_URL",&server.base_url).env("AGENT_MODEL",support::ENV_MODEL).env("AGENT_API_KEY","test-key")
+        .stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+    let mut stdin=child.stdin.take().unwrap();let mut stdout=BufReader::new(child.stdout.take().unwrap());
+    let send=|stdin:&mut std::process::ChildStdin,r:Request|{writeln!(stdin,"{}",serde_json::to_string(&r).unwrap()).unwrap();stdin.flush().unwrap();};
+    send(&mut stdin,Request::OpenSession{session_id:session_id.into()});
+    send(&mut stdin,Request::StartDeskTurn{prompt:"web".into(),invocation_id:"answer".into(),active_work:vec![],images:vec![]});
+    let mut line=String::new();let mut emitted=0;
+    loop{
+        line.clear();assert_ne!(stdout.read_line(&mut line).unwrap(),0);
+        match serde_json::from_str::<Event>(&line).unwrap(){
+            Event::DeskEffectRequested{proposal_id,effect,..}=>{
+                emitted+=1;assert!(matches!(effect,protocol::desk::ForegroundEffect::Answer{job_id,answers} if job_id=="pending"&&answers[0].option==2));
+                send(&mut stdin,Request::DeskActionResponse{proposal_id,outcome:"Host accepted exact choice.".into()});
+            },
+            Event::TurnCompleted{..}=>break,
+            _=>{}
+        }
+    }
+    send(&mut stdin,Request::Shutdown);assert!(child.wait().unwrap().success());assert_eq!(emitted,1);
+    let req:Vec<_>=(0..3).map(|_|request_from(&mut server)).collect();
+    let assessment:serde_json::Value=serde_json::from_str(req[1]["messages"][1]["content"].as_str().unwrap()).unwrap();
+    assert_eq!(assessment["current_human"],"web");
+    assert_eq!(assessment["pending_linked_displays"][0]["job_id"],"pending");
+    assert!(assessment["pending_linked_displays"][0]["display"].as_str().unwrap().contains("2: Web"));
+    assert!(req[1].get("tools").is_none()&&assessment.get("proposed_effect").is_none());
+    assert!(req[2]["messages"].to_string().contains("Pending choice job pending"));
+    assert!(req.iter().all(|r|!r["messages"].to_string().contains("Raw worker prose")));
+}
