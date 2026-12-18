@@ -489,6 +489,14 @@ pub fn run_turn(
                 input: call.arguments.clone(),
             });
 
+            if selecting&&conversation_assessment.as_ref().is_some_and(|route|!crate::desk_intent::selection_capability(route,&call.name,&specs)){
+                let output="This action is not a foreground capability for the current disposition. No action was performed.".to_owned();
+                last_blocker=Some("No new action was started; the selected operation was not available.".into());
+                round_blocked_effects.push("An unavailable selected operation: No action was performed.".into());
+                emit(Event::ToolResult{turn_id,call_id:call.id.clone(),name:call.name.clone(),output:output.clone()});
+                messages.push(json!({"role":"tool","tool_call_id":call.id,"content":output}));
+                continue;
+            }
             if tools.is_desk() {
                 // The request and result are still logged for provider replay, but
                 // the only effect is a typed proposal card. Unknown calls cannot run.

@@ -49,6 +49,7 @@ class Provider(http.server.BaseHTTPRequestHandler):
     messages.append({'role':'user','content':turn['text']})
     if turn.get('visible_assistant_reply'):messages.append({'role':'assistant','content':turn['visible_assistant_reply']})
    messages.extend({'role':'assistant','content':job['display']} for job in data['pending_linked_displays'])
+   messages.extend({'role':'assistant','content':str(receipt)} for receipt in data['historical_host_receipts'])
    messages.append({'role':'user','content':data['current_human']})
    messages.extend(data['current_operation_results'])
    system=messages[0]['content']
