@@ -325,7 +325,7 @@ fn accept_advance(delegate:&AppDelegate,root:&Path,desk_session:&str,id:&str,job
     if needs_check{
         let queued=desk_runtime(delegate,&target,|r|{let queued=if let Some(objective)=objective {workflow::continue_advance_objective(r,objective,id,basis.clone())}else{r.agent.as_ref().is_some_and(|h|h.run_verification(id,basis.clone(),true))};if queued{r.dispatch_pending=true;}queued}).unwrap_or(false);
         let outcome=if queued{format!("Dispatched Verify to {}. The accepted milestone advances only if the saved check passes at the exact revision.",target.file_name().unwrap_or_default().to_string_lossy())}else{"No milestone advanced: worker unavailable.".into()};
-        let mut receipt=record(outcome.clone());receipt.known_no_effect=!queued;
+        let mut receipt=record(outcome.clone());receipt.known_no_effect= !queued;
         let _=protocol::action_history::record_decision(root,&receipt);return outcome;
     }
     let outcome=match save_advance(&target,basis){Ok(content)=>{desk_runtime(delegate,&target,|r|{r.direction=content;if let Some(handle)=&r.agent{handle.list_changes();}});"Milestone advanced; previous Direction and Verify preserved.".into()},Err(error)=>format!("No milestone advanced: {error}")};
