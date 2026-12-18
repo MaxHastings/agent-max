@@ -1262,7 +1262,9 @@
       $("recovery").classList.toggle("hidden", !p.pending || state.streaming || p.auto_active);
       if (p.pending) {
         $("pending-title").textContent = "Interrupted · " + p.pending.title + " · " + p.pending.stage;
-        const recover = inspect => post({kind:"recover", inspect, session:p.active_session, workspace:p.workspace_path});
+        const recover = (inspect,resume_exact=false) => post({kind:"recover", inspect,resume_exact, session:p.active_session, workspace:p.workspace_path});
+        $("reverify-task").classList.toggle("hidden", !p.pending.can_reverify);
+        $("reverify-task").onclick = () => recover(false,true);
         $("inspect-task").onclick = () => recover(true);
         $("dismiss-task").onclick = () => recover(false);
       }

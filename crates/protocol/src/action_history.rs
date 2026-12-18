@@ -312,9 +312,9 @@ pub struct Objective {
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all="snake_case")]
-pub enum ObjectiveStage { Planning, Implementing, Advancing, Paused, Completed, Cancelled }
+pub enum ObjectiveStage { Planning, Implementing, Recovering, Advancing, Paused, Completed, Cancelled }
 impl ObjectiveStage {
-    pub fn active(self)->bool{matches!(self,Self::Planning|Self::Implementing|Self::Advancing)}
+    pub fn active(self)->bool{matches!(self,Self::Planning|Self::Implementing|Self::Recovering|Self::Advancing)}
 }
 pub fn record_objective(root:&Path,item:&Objective)->std::io::Result<()>{read_objectives(root)?;append(root,"objectives.ndjson",item)}
 /// An unreadable or partial objective record is not permission to resume.

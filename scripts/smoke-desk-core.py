@@ -129,6 +129,8 @@ with tempfile.TemporaryDirectory(prefix='desk-core-smoke-') as tmp,http.server.T
  threading.Thread(target=server.serve_forever,daemon=True).start()
  env={**os.environ,'HOME':str(home),'AGENT_MODEL':a.model if a.live else 'core-fixture','AGENT_API_KEY':'test','AGENT_BASE_URL':f'http://127.0.0.1:{server.server_port}/v1','AGENT_MAX_SMOKE':'desk-core','GIT_AUTHOR_NAME':'Fixture','GIT_AUTHOR_EMAIL':'fixture@example.invalid','GIT_COMMITTER_NAME':'Fixture','GIT_COMMITTER_EMAIL':'fixture@example.invalid'}
  env.pop('AGENT_CORE_BIN',None)
+ if a.objective_scaffold:
+  env['RUSTUP_HOME']=str(pathlib.Path.home()/'.rustup');env['CARGO_HOME']=str(home/'private-cargo')
  if a.live:env['AGENT_MAX_CORE_LIVE']='1'
  if a.novice:env['AGENT_MAX_CORE_NOVICE']='1'
  if a.legacy:env['AGENT_MAX_CORE_LEGACY_PHASE']='first'

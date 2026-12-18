@@ -724,7 +724,11 @@ fn handle_ui_message(delegate: &AppDelegate, msg: &Value) {
             let (Some(root),Some(id),Some(task))=(&state.workspace,&state.active_session,&state.pending) else{return};
             if msg["session"]!=*id || msg["workspace"]!=root.to_string_lossy().as_ref() ||
                 protocol::recovery::Pending::load(root,id).as_ref()!=Some(task){return;}
-            if msg["inspect"]==true {
+            if msg["resume_exact"]==true {
+                if let (Some(task_id),Some(basis),Some(handle))=(task.task_id.as_deref(),protocol::action_history::DiscoveryBasis::capture(root),state.agent.as_ref()){
+                    if task.authority.is_some()&&task.direction.as_ref()==Some(&basis.direction)&&task.ownership.as_ref().is_some_and(|m|m.conflict.is_none()&&!m.owned.is_empty()){let job=format!("local-recovery-{}-{}",std::process::id(),protocol::evidence::timestamp());state.dispatch_pending=handle.resume_verified_task(&job,id,task_id,basis);}
+                }
+            }else if msg["inspect"]==true {
                 if let Some(handle)=&state.agent {
                     handle.start_discovery(&task.inspection(),true);
                     state.dismissed_decision_row=Some(state.transcript.rows().len());
@@ -1358,7 +1362,7 @@ fn apply_update(state: &mut WorkspaceRuntime, update: agent::Update) {
                 }
                 Event::CommitResult { hash, subject, error } => {
                     if let Some(err) = error {
-                        state.auto.active = false;
+                        if state.auto.objective.is_none(){state.auto.active = false;}
                         state.status = Some(format!("Commit skipped: {err}"));
                     } else if let (Some(h), Some(s)) = (hash, subject) {
                         state.status = Some(format!("Committed {h} · {s}"));
@@ -1898,7 +1902,7 @@ fn paint(delegate: &AppDelegate) {
             "base_url": state.base_url,
             "model": state.model,
             "has_api_key": state.has_api_key,
-            "pending": state.pending.as_ref().map(|task|json!({"title":task.title,"stage":task.stage})),
+            "pending": state.pending.as_ref().map(|task|json!({"title":task.title,"stage":task.stage,"can_reverify":task.task_id.is_some()&&task.authority.is_some()&&task.ownership.as_ref().is_some_and(|m|m.conflict.is_none()&&!m.owned.is_empty())})),
             "usage": state.usage,
             "auto_commit": state.auto_commit,
             "verify_command": state.verify_command,

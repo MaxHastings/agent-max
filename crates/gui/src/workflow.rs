@@ -184,7 +184,7 @@ pub(super) fn stop_objective(state:&mut WorkspaceRuntime,stage:ObjectiveStage,de
     state.auto.active=false;
 }
 pub(super) fn latest_objective_run(o:&Objective)->Option<protocol::action_history::Run>{
-    protocol::action_history::runs(&protocol::desk::root()?).into_iter().rev().find(|r|r.proposal_id==o.id&&r.workspace==o.workspace).filter(|r| !(o.previous_session.as_deref()==Some(&r.session)&&o.previous_turn==Some(r.turn)) && match o.stage {ObjectiveStage::Advancing=>r.action==protocol::desk::DispatchAction::Verify,ObjectiveStage::Planning=>r.action==protocol::desk::DispatchAction::Complete&&r.discovery_mode.is_some(),ObjectiveStage::Implementing=>r.action==protocol::desk::DispatchAction::Complete&&r.discovery_mode.is_none(),_=>false})
+    protocol::action_history::runs(&protocol::desk::root()?).into_iter().rev().find(|r|r.proposal_id==o.id&&r.workspace==o.workspace).filter(|r| !(o.previous_session.as_deref()==Some(&r.session)&&o.previous_turn==Some(r.turn)) && match o.stage {ObjectiveStage::Advancing=>r.action==protocol::desk::DispatchAction::Verify,ObjectiveStage::Planning=>r.action==protocol::desk::DispatchAction::Complete&&r.discovery_mode.is_some(),ObjectiveStage::Implementing=>r.action==protocol::desk::DispatchAction::Complete&&r.discovery_mode.is_none(),ObjectiveStage::Recovering=>r.action==protocol::desk::DispatchAction::Task&&r.discovery_mode.is_none(),_=>false})
 }
 fn plan_objective(state:&mut WorkspaceRuntime,previous:Option<&protocol::action_history::Run>)->bool{
     let Some(o)=state.auto.objective.as_ref() else{return false};
@@ -219,9 +219,24 @@ pub(super) fn advance_objective(state:&mut WorkspaceRuntime){
     let Some(o)=state.auto.objective.clone()else{return;};
     let Some(run)=latest_objective_run(&o).filter(|r|r.phase==RunPhase::Finished)else{stop_objective(state,ObjectiveStage::Paused,"Previous step has no confirmed successful terminal result.");return;};
     let root=Path::new(&o.workspace);
-    if protocol::recovery::has_unresolved(root){stop_objective(state,ObjectiveStage::Paused,"Existing edits need recovery review before continuing.");return;}
     let Some(handle)=state.agent.clone()else{stop_objective(state,ObjectiveStage::Paused,"Worker unavailable.");return;};
-    if o.stage==ObjectiveStage::Implementing {
+    if protocol::recovery::has_unresolved(root){
+        // Retry only this same objective's retained, verified outputs. Never
+        // reinterpret unrelated or legacy dirty bytes as agent-owned.
+        if o.stage==ObjectiveStage::Implementing&&run.commit_error.is_some()&&run.check.as_ref().is_some_and(|c|c.passed==Some(true)) {
+            let pending=protocol::recovery::Pending::load(root,&run.session);
+            let exact=pending.as_ref().is_some_and(|p|p.task_id.as_deref()==Some(&o.id)&&p.direction.as_ref()==Some(&o.basis.direction)&&p.ownership.as_ref().is_some_and(|m|m.conflict.is_none()&&!m.owned.is_empty())&&matches!(&p.authority,Some(protocol::desk::TaskAuthority::Foreground{guard}) if guard.workspace==o.workspace&&guard.named_paths==o.editable_paths&&guard.revision==o.basis.revision));
+            if exact {
+                if let Some(basis)=DiscoveryBasis::capture(root).filter(|b|run.check.as_ref().and_then(|c|c.revision.as_ref())==Some(&b.revision)&&b.direction==o.basis.direction){
+                    let obj=state.auto.objective.as_mut().unwrap();obj.stage=ObjectiveStage::Recovering;obj.previous_session=Some(run.session.clone());obj.previous_turn=Some(run.turn);obj.basis=basis.clone();obj.detail="Reverifying and finalizing the retained task once".into();
+                    if objective_checkpoint(obj)&&handle.resume_verified_task(&o.id,&run.session,&o.id,basis){state.dispatch_pending=true;return;}
+                }
+            }
+        }
+        let reason=if run.commit_error.is_some(){"Verification may have passed, but commit was blocked by changes without safely recoverable ownership. Existing edits are preserved for review."}else{"Existing edits need recovery review before continuing."};
+        stop_objective(state,ObjectiveStage::Paused,reason);return;
+    }
+    if matches!(o.stage,ObjectiveStage::Implementing|ObjectiveStage::Recovering) {
         if !run.verified_commit()||run.check.as_ref().and_then(|c|c.committed_revision.as_ref())!=protocol::revision::capture(root).as_ref()||protocol::direction::snapshot(root).ok().as_ref()!=Some(&o.basis.direction){stop_objective(state,ObjectiveStage::Paused,"No exact verified committed progress; existing work is preserved.");return;}
         if let Some(obj)=state.auto.objective.as_mut(){obj.step+=1;obj.verified_milestone=o.basis.direction.authoritative.as_deref().and_then(|d|protocol::milestones::state(d).active().map(|m|m.number));}
         if !plan_objective(state,Some(&run)){stop_objective(state,ObjectiveStage::Paused,"Could not queue next step.");}
