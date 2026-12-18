@@ -69,7 +69,7 @@ The application does not bundle a model or require its own cloud account. Save r
 - **Verifiable work.** Results are grounded in actual tool events and a saved check, not the model's claim of success.
 - **Recoverable execution.** Stop a task and review interrupted edits; verified tasks can produce local Git commits from typed edits and isolated shell outputs without sweeping up unrelated files.
 
-Agent Max is MIT licensed and actively developed. Model replies are not infallible, and task shell commands run in a disposable confined snapshot, while explicitly trusted verification commands still run with your normal account permissions. This is not a general-purpose OS sandbox. Review changes and only use trusted projects and providers.
+Agent Max is MIT licensed and actively developed. Model replies are not infallible, and task shell commands and model-planned checks run in disposable confined snapshots. Explicitly trusted saved checks retain normal account access outside the live project, which is not a general-purpose OS sandbox. Review changes and only use trusted projects and providers.
 
 ## Developers
 
