@@ -198,7 +198,12 @@ fn plan_objective(state:&mut WorkspaceRuntime,previous:Option<&protocol::action_
         protocol::milestones::State::Exhausted(_)=>{let initial=previous.is_none();stop_objective(state,if initial{ObjectiveStage::Paused}else{ObjectiveStage::Completed},if initial{"The existing roadmap is already completed; agree on a new objective or milestone before expanding scope."}else{"All agreed milestones are marked done after verified work and model-reviewed readiness."});return true;},
         protocol::milestones::State::Invalid=>{stop_objective(state,ObjectiveStage::Paused,"Direction is invalid. Repair it before continuing.");return true;},
     };
-    let prompt=format!("User-started objective: {}\n{prompt}",o.goal);
+    let prior=previous.map_or(String::new(),|run|{
+        if run.verified_commit(){format!("\nHost evidence from the immediately preceding task: {}. Saved verification passed and exact committed revision {} was confirmed. Assess remaining milestone criteria against actual source; don't repeat completed work.",o.detail,run.commit.as_deref().unwrap_or_default())}
+        else if run.action==protocol::desk::DispatchAction::Verify&&run.check.as_ref().is_some_and(|c|c.passed==Some(true)){String::from("\nHost evidence: the preceding saved verification passed and the prior milestone advancement was confirmed. Work toward the currently active milestone.")}
+        else{String::new()}
+    });
+    let prompt=format!("User-started objective: {}{prior}\n{prompt}",o.goal);
     let o=state.auto.objective.as_mut().unwrap();
     o.basis=basis;o.stage=ObjectiveStage::Planning;o.detail="Discovering the next verified step".into();
     o.previous_session=previous.map(|r|r.session.clone());o.previous_turn=previous.map(|r|r.turn);
