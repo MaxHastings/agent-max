@@ -463,10 +463,9 @@ pub(super) fn execute(
             ..
         } | Proposal::SelfUpdate { .. }
     ) && protocol::recovery::has_unresolved(target)
+      && !matches!((&proposal,&authority),(Proposal::Dispatch{action:DispatchAction::Complete,..},Authority::Foreground{resume:Some(_),..}))
     {
-        if !matches!((&proposal,&authority),(Proposal::Dispatch{action:DispatchAction::Complete,..},Authority::Foreground{resume:Some(_),..})){
-            return "Not dispatched: existing interrupted edits could not be safely attributed to one exact previous task. They remain preserved; review the conflicting work before changing them.".into();
-        }
+        return "Not dispatched: existing interrupted edits could not be safely attributed to one exact previous task. They remain preserved; review the conflicting work before changing them.".into();
     }
     if matches!(proposal,Proposal::Dispatch{action:DispatchAction::Verify|DispatchAction::Complete,..})&&!foreground{return "Verify requires a foreground request.".into();}
     let direct_guard=if let Authority::Foreground{paths,..}=&authority{protocol::desk::DirectTaskGuard::from_proposal(&proposal,paths.clone())}else{None};
