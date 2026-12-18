@@ -8,6 +8,9 @@ A direct request to make or fix a project is now an execution goal, not a reques
 - A new request while an objective is active can be durably queued to follow its exact completed predecessor. The host will not start a second writer or silently rebase after source changes; Stop also cancels queued requests.
 - Existing scoped execution, dirty-file ownership, isolated shell outputs and recovery safeguards remain. A task-local check does not silently become a standing Verify command or grant external account access. Legacy verification settings not pinned by the authoritative Direction cannot grant scoped worker authority.
 
+- Mutating creation/work calls cite the actual current human message. This is provenance and a model judgment aid, not a mathematical proof of natural-language consent.
+- A provider response with no visible answer or structured action gets one normal protocol retry. Hidden reasoning never executes as a tool. After read-only or denied tool use, recovery is text-only and cannot authorize new mutation.
+
 A model-generated check is evidence of the tested behavior, not independent proof that every product requirement is satisfied. An actual browser acceptance check is used separately in the real-model release rehearsal. If a confined task-local check fails, the source must meet that check; invalid check or unresolved ownership pauses safely rather than manufacturing a verified commit.
 
 Download the signed Apple Silicon macOS package; replace the existing app in Applications. Existing workspace settings and conversations stay in place.
