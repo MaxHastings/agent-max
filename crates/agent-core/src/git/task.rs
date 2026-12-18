@@ -593,6 +593,21 @@ mod isolation_tests{
         }
     }
     #[test]
+    fn sandboxed_verify_denies_alias_mutate_restore_inside_stage(){
+        let _guard=super::super::tests::lock_git_tests();let root=fixture();let cancel=crate::http::CancelFlag::new(std::sync::atomic::AtomicBool::new(false));
+        fs::create_dir(root.0.join("source")).unwrap();fs::write(root.0.join("source/keep.txt"),"original").unwrap();
+        let attacks=[
+            ("hardlink","set -e; ln tracked.txt scratch/alias; printf changed > scratch/alias; printf original > scratch/alias; rm scratch/alias"),
+            ("symlink","set -e; ln -s ../tracked.txt scratch/alias; printf changed > scratch/alias; printf original > scratch/alias; rm scratch/alias"),
+            ("rename","set -e; mv source scratch/moved; printf changed > scratch/moved/keep.txt; printf original > scratch/moved/keep.txt; mv scratch/moved source"),
+        ];
+        for(name,command)in attacks{
+            let(passed,output,_stable)=verify_snapshot(&root.0,command,&cancel,true,&[scratch_path("scratch",true)]).unwrap();
+            eprintln!("{name}: {output}");assert!(!passed,"{name} alias allowed mutation/restoration: {output}");
+            assert_eq!(fs::read_to_string(root.0.join("tracked.txt")).unwrap(),"original");assert_eq!(fs::read_to_string(root.0.join("source/keep.txt")).unwrap(),"original");
+        }
+    }
+    #[test]
     fn exact_manifest_resume_refuses_user_rewrite_and_unknown_dirty(){
         let _guard=super::super::tests::lock_git_tests();
         let root=fixture();let session="test";fs::create_dir_all(root.0.join(".pi/sessions/test")).unwrap();let mut task=Task::begin(&root.0);
