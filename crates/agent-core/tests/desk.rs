@@ -247,3 +247,51 @@ fn source_read_and_background_turn_cannot_open_foreground_effects() {
     assert!(!requests[3]["messages"].to_string().contains("UNTRUSTED_SOURCE_MARKER"));
     assert!(!home.path().join("Documents/Injected").exists());
 }
+
+#[test]
+fn invalid_foreground_arguments_can_be_corrected_but_dispatched_effect_cannot_duplicate(){
+    use std::io::{BufRead,BufReader,Write};
+    use std::process::{Command,Stdio};
+    let home=TempWorkspace::new("desk-correct-action");
+    let desk=home.path().join(".pi/desk");std::fs::create_dir_all(&desk).unwrap();
+    let workspace=home.path().join("Documents/Journal");std::fs::create_dir_all(&workspace).unwrap();
+    assert!(Command::new("git").args(["init","-q"]).current_dir(&workspace).status().unwrap().success());
+    let workspace=workspace.canonicalize().unwrap();
+    std::fs::write(home.path().join(".pi/workspaces.json"),serde_json::json!([workspace]).to_string()).unwrap();
+    let args=|goal:Option<&str>|->&'static str{
+        let mut value=serde_json::json!({"workspace":workspace,"action":"complete"});
+        if let Some(goal)=goal{value["prompt"]=serde_json::json!(goal);}
+        Box::leak(value.to_string().into_boxed_str())
+    };
+    let mut server=MockServer::start(vec![
+        Reply{text:None,tool_call:Some(("dispatch_workspace",args(None)))},
+        Reply{text:None,tool_call:Some(("dispatch_workspace",args(Some("Finish the whole project"))))},
+        Reply{text:None,tool_call:Some(("dispatch_workspace",args(Some("Duplicate attempt with different prose"))))},
+        Reply{text:Some("Done"),tool_call:None},
+    ],false);
+    let mut child=Command::new(env!("CARGO_BIN_EXE_agent-core")).current_dir(&desk)
+        .env("HOME",home.path()).env("AGENT_BASE_URL",&server.base_url).env("AGENT_MODEL",support::ENV_MODEL).env("AGENT_API_KEY","test-key")
+        .stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+    let mut stdin=child.stdin.take().unwrap();let mut stdout=BufReader::new(child.stdout.take().unwrap());
+    let send=|stdin:&mut std::process::ChildStdin,r:Request|{writeln!(stdin,"{}",serde_json::to_string(&r).unwrap()).unwrap();stdin.flush().unwrap();};
+    send(&mut stdin,Request::StartDeskTurn{prompt:"Finish the whole Journal project.".into(),invocation_id:"human-correct".into(),active_work:vec![],images:vec![]});
+    let mut line=String::new();let mut emitted=0;
+    loop{
+        line.clear();assert_ne!(stdout.read_line(&mut line).unwrap(),0);
+        match serde_json::from_str::<Event>(&line).unwrap(){
+            Event::DeskEffectRequested{proposal_id,effect,..}=>{
+                emitted+=1;assert_eq!(emitted,1);
+                let protocol::desk::ForegroundEffect::Proposal{proposal,..}=effect else{panic!("wrong effect")};
+                assert!(matches!(*proposal,Proposal::Dispatch{action:protocol::desk::DispatchAction::Complete,prompt:Some(ref p),..} if p=="Finish the whole project"));
+                send(&mut stdin,Request::DeskActionResponse{proposal_id,outcome:"Actual host accepted exactly one objective.".into()});
+            }
+            Event::TurnCompleted{..}=>break,
+            _=>{}
+        }
+    }
+    send(&mut stdin,Request::Shutdown);assert!(child.wait().unwrap().success());assert_eq!(emitted,1);
+    let requests:Vec<_>=(0..4).map(|_|request_from(&mut server)).collect();
+    assert!(requests[1]["messages"].to_string().contains("No action performed: Task and Complete need"));
+    assert!(requests[2]["messages"].to_string().contains("Actual host accepted exactly one objective."));
+    assert!(requests[3]["messages"].to_string().contains("Duplicate request suppressed; no new effect"));
+}

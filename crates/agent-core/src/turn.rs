@@ -141,6 +141,7 @@ pub fn run_turn(
     let mut desk_proposal_index = 0u64;
     let mut untrusted_read=false;
     let mut desk_seen = std::collections::HashSet::new();
+    let mut desk_attempts = std::collections::HashSet::new();
     let mut submitted_plan=false;
     // The permitted tool set belongs to this turn's actual authority/phase.
     // An executing task is not a discovery round and cannot propose another task.
@@ -253,7 +254,7 @@ pub fn run_turn(
         // A reaction is terminal, non-authorizing, and bound to the current user
         // turn by Rust. It cannot be mixed with a proposal, other tools, or prose.
         if tools.is_desk() && !visible_prompt.starts_with("Desk review ·") && images.is_empty()
-            && desk_seen.is_empty() && completion.content.is_empty() && completion.tool_calls.len()==1
+            && desk_attempts.is_empty() && completion.content.is_empty() && completion.tool_calls.len()==1
             && completion.tool_calls[0].name=="react" {
             if let Some(emoji)=protocol::desk::reaction_emoji(&completion.tool_calls[0].arguments_value()) {
                 emit(Event::DeskReaction{turn_id,emoji:emoji.into()});
@@ -301,9 +302,11 @@ pub fn run_turn(
                         _=>format!("{}",args["workspace"]),
                     }
                 } else {args.to_string()};
-                let repeat=!desk_seen.insert((call.name.clone(),seen_key));
+                let canonical=(call.name.clone(),seen_key);
+                let repeat=desk_seen.contains(&canonical)||!desk_attempts.insert((call.name.clone(),args.to_string()));
+                let before=desk_proposal_index;
                 let output=if repeat {
-                    "This exact request already ran in this turn; no repeated effect.".into()
+                    "Duplicate request suppressed; no new effect. Use the earlier actual result.".into()
                 } else if foreground_action && (!interactive_desk || invocation_id.is_none() || untrusted_read) {
                     "Local actions require an active human turn before inspecting untrusted source or worker text. No action was performed.".into()
                 } else if call.name=="stop_workspace" {
@@ -388,6 +391,10 @@ pub fn run_turn(
                     },
                     Err(error)=>format!("error: {error}"),
                 }};
+                // Malformed model arguments never consume an effect. A valid
+                // dispatched host request does, even if the host refused it,
+                // so a corrected parse can proceed but a launched action cannot duplicate.
+                if !foreground_action||desk_proposal_index>before{desk_seen.insert(canonical);}
                 if matches!(call.name.as_str(),"source_workspace"|"investigate_workspace"|"workspace_history"|"inspect_workspace"){
                     untrusted_read=true;
                     specs.retain(|spec| !matches!(spec["function"]["name"].as_str(),Some("create_workspace"|"dispatch_workspace"|"stop_workspace"|"answer_decision"|"append_milestone"|"accept_roadmap"|"accept_task"|"accept_advance")));

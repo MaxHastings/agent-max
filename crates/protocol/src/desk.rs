@@ -363,6 +363,7 @@ pub fn foreground_specs(mut specs:Vec<Value>)->Vec<Value>{
             Some("propose_workspace_dispatch")=>{
                 function["name"]=json!("dispatch_workspace");
                 function["parameters"]["properties"]["action"]["enum"]=json!(["build","maintain","task","auto","verify","complete"]);
+                function["parameters"]["properties"]["prompt"]["description"]=json!("Required exact desired outcome for Task or Complete. Optional discovery focus for Build/Maintain. Omit for Auto/Verify.");
                 function["parameters"]["properties"]["editable_paths"]=json!({"type":"array","description":"Optional exact workspace-relative files for Task. Omit for project-local discovery/editing; never absolute paths.","items":{"type":"string"}});
                 function["description"]=json!("Route an actually requested workspace Build, Maintain, or existing milestone Auto; Build/Maintain are read-only discovery; Verify runs the existing saved check without model edits or commit. The host enforces workspace scope and current state. Auto runs one agreed current milestone. Complete owns the requested project outcome across the whole roadmap, including planning an unstructured Direction, until finished, stopped, or blocked. Use Complete up front when the user asks you to finish a project end to end; its worker investigates and acts in the bound workspace. Do not inspect raw source first for this request. Do not call for status or brainstorming. Rust validates target, authority and scope.");
             },
@@ -434,7 +435,7 @@ pub fn proposal_from_tool(name: &str, args: &Value) -> Result<Proposal, String> 
                 .filter(|s| !s.is_empty())
                 .map(str::to_owned);
             if matches!(action,DispatchAction::Task|DispatchAction::Complete) && prompt.is_none() {
-                return Err("A task needs its exact prompt".into());
+                return Err("Task and Complete need the exact requested outcome in prompt.".into());
             }
             if matches!(action,DispatchAction::Auto|DispatchAction::Verify) && prompt.is_some() {
                 return Err("Auto and Verify take no arbitrary prompt".into());
