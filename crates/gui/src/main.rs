@@ -1239,7 +1239,8 @@ fn drain_runtime(state: &mut WorkspaceRuntime, background: bool, focused: bool,
         if terminal.is_some() || worker_exited {
             state.outcome_ready=true;
             if !state.auto.active && state.auto.desk_id.is_some(){
-                if state.auto.objective.as_ref().is_some_and(|o|o.stage.active()){let reason=state.status.clone().unwrap_or_else(||"Interrupted; existing work preserved.".into());workflow::stop_objective(state,protocol::action_history::ObjectiveStage::Paused,&reason);}
+                if state.auto.objective.as_ref().is_some_and(|o|o.stage.active()&&o.stop_requested){workflow::finish_requested_stop(state);}
+                else if state.auto.objective.as_ref().is_some_and(|o|o.stage.active()){let reason=state.status.clone().unwrap_or_else(||"Interrupted; existing work preserved.".into());workflow::stop_objective(state,protocol::action_history::ObjectiveStage::Paused,&reason);}
                 desk_lifecycle::finish_auto_outcome(state,terminal);
             }
         }
@@ -1766,7 +1767,7 @@ fn current_local_discovery(root:&Path,session:&str,turn:u64)->Option<(PathBuf,pr
 }
 fn record_local_continuation(desk:&Path,run:&protocol::action_history::Run,id:&str,proposal:protocol::desk::Proposal)->bool{
     if protocol::action_history::decisions(desk).iter().any(|d|d.continuation_of.as_deref()==Some(run.proposal_id.as_str())){return false;}
-    protocol::action_history::record_decision(desk,&protocol::action_history::Decision{proposal_id:id.into(),workspace:run.workspace.clone(),session:run.session.clone(),proposal,outcome:"Workspace planning decision requested; effect not yet confirmed.".into(),at:protocol::evidence::now(),notify:false,continuation_of:Some(run.proposal_id.clone()),editable_paths:vec![]}).is_ok()
+    protocol::action_history::record_decision(desk,&protocol::action_history::Decision{proposal_id:id.into(),workspace:run.workspace.clone(),session:run.session.clone(),proposal,outcome:"Workspace planning decision requested; effect not yet confirmed.".into(),at:protocol::evidence::now(),notify:false,continuation_of:Some(run.proposal_id.clone()),editable_paths:vec![],known_no_effect:false}).is_ok()
 }
 fn finish_local_continuation(desk:&Path,id:&str,outcome:&str){
     if let Some(mut decision)=protocol::action_history::decisions(desk).into_iter().rev().find(|d|d.proposal_id==id){

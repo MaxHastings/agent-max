@@ -183,8 +183,35 @@ pub(super) fn stop_objective(state:&mut WorkspaceRuntime,stage:ObjectiveStage,de
     }
     state.auto.active=false;
 }
+pub(super) fn mark_objective_stop_requested(state:&mut WorkspaceRuntime)->bool{
+    let Some(o)=state.auto.objective.as_mut().filter(|o|o.stage.active())else{return true;};
+    o.stop_requested=true;
+    o.detail="Stop requested; awaiting actual worker result".into();
+    objective_checkpoint(o)
+}
+/// A Stop request blocks subsequent work immediately, but the worker's actual
+/// terminal fact determines what happened to the in-flight step.
+pub(super) fn finish_requested_stop(state:&mut WorkspaceRuntime){
+    let Some(o)=state.auto.objective.clone().filter(|o|o.stop_requested&&o.stage.active())else{return;};
+    let run=latest_objective_run(&o);
+    let root=Path::new(&o.workspace);
+    let (stage,detail)=stop_disposition(&o,run.as_ref(),protocol::revision::capture(root).as_ref());
+    if stage==ObjectiveStage::Completed{
+        if let Some(obj)=state.auto.objective.as_mut(){if let Some(basis)=DiscoveryBasis::capture(root){obj.basis=basis;}}
+    }
+    stop_objective(state,stage,detail)
+}
+pub(super) fn stop_disposition(o:&Objective,run:Option<&protocol::action_history::Run>,current:Option<&protocol::revision::Revision>)->(ObjectiveStage,&'static str){
+    match run.map(|r|r.phase){
+        Some(RunPhase::Cancelled)=>(ObjectiveStage::Cancelled,"Worker confirmed cancellation; existing edits are preserved."),
+        Some(RunPhase::Finished) if o.bounded_outcome&&run.is_some_and(|r|r.verified_commit()&&current.is_some()&&r.check.as_ref().and_then(|c|c.committed_revision.as_ref())==current)=>(ObjectiveStage::Completed,"The verified commit completed before Stop took effect; no further work was started."),
+        Some(RunPhase::Finished)=>(ObjectiveStage::Cancelled,"The in-flight worker step finished before Stop took effect; no further steps were started. Check the actual result."),
+        Some(RunPhase::Failed)=>(ObjectiveStage::Paused,"The in-flight step failed after Stop was requested; no further work was started."),
+        _=>(ObjectiveStage::Paused,"Stop was requested, but no terminal cancellation was confirmed; existing edits are preserved."),
+    }
+}
 pub(super) fn latest_objective_run(o:&Objective)->Option<protocol::action_history::Run>{
-    protocol::action_history::runs(&protocol::desk::root()?).into_iter().rev().find(|r|r.proposal_id==o.id&&r.workspace==o.workspace).filter(|r| !(o.previous_session.as_deref()==Some(&r.session)&&o.previous_turn==Some(r.turn)) && match o.stage {ObjectiveStage::Advancing=>r.action==protocol::desk::DispatchAction::Verify,ObjectiveStage::Planning=>r.action==protocol::desk::DispatchAction::Complete&&r.discovery_mode.is_some(),ObjectiveStage::Implementing=>r.action==protocol::desk::DispatchAction::Complete&&r.discovery_mode.is_none(),ObjectiveStage::Recovering=>r.action==protocol::desk::DispatchAction::Task&&r.discovery_mode.is_none(),_=>false})
+    protocol::action_history::read_runs(&protocol::desk::root()?).ok()?.into_iter().rev().find(|r|r.proposal_id==o.id&&r.workspace==o.workspace).filter(|r| !(o.previous_session.as_deref()==Some(&r.session)&&o.previous_turn==Some(r.turn)) && match o.stage {ObjectiveStage::Advancing=>r.action==protocol::desk::DispatchAction::Verify,ObjectiveStage::Planning=>r.action==protocol::desk::DispatchAction::Complete&&r.discovery_mode.is_some(),ObjectiveStage::Implementing=>r.action==protocol::desk::DispatchAction::Complete&&r.discovery_mode.is_none(),ObjectiveStage::Recovering=>r.action==protocol::desk::DispatchAction::Task&&r.discovery_mode.is_none(),_=>false})
 }
 fn plan_objective(state:&mut WorkspaceRuntime,previous:Option<&protocol::action_history::Run>)->bool{
     let Some(o)=state.auto.objective.as_ref() else{return false};
@@ -239,7 +266,7 @@ pub(super) fn begin_objective(state:&mut WorkspaceRuntime,id:&str,goal:&str,edit
     let Some(root)=state.workspace.as_ref()else{return false};
     if protocol::desk::root().is_none_or(|desk|protocol::action_history::read_objectives(&desk).map_or(true,|items|items.iter().any(|o|o.stage.active()&&Path::new(&o.workspace)==root)))||(resume.is_none()&&protocol::recovery::has_unresolved(root))||(!editable_paths.is_empty()&&protocol::task_scope::validate_paths(root,&editable_paths).is_err()){return false;}
     let Some(basis)=pinned_initial_basis(root,expected_direction,expected_revision)else{return false};
-    state.auto=AutoState{active:true,step:1,foreground:true,desk_id:Some(id.into()),objective:Some(Objective{id:id.into(),workspace:root.to_string_lossy().into_owned(),goal:goal.into(),bounded_outcome,queued_after:None,editable_paths,basis,stage:ObjectiveStage::Planning,step:1,detail:"Starting project objective".into(),previous_turn:None,previous_session:None,verified_milestone:None,seen_work:vec![]}),..Default::default()};
+    state.auto=AutoState{active:true,step:1,foreground:true,desk_id:Some(id.into()),objective:Some(Objective{id:id.into(),workspace:root.to_string_lossy().into_owned(),goal:goal.into(),bounded_outcome,queued_after:None,editable_paths,basis,stage:ObjectiveStage::Planning,step:1,detail:"Starting project objective".into(),previous_turn:None,previous_session:None,verified_milestone:None,seen_work:vec![],stop_requested:false}),..Default::default()};
     if let Some(resume)=resume {
         let Some(o)=state.auto.objective.as_mut()else{return false;};
         let guard=protocol::desk::DirectTaskGuard{workspace:o.workspace.clone(),direction:o.basis.direction.authoritative.clone(),revision:o.basis.revision.clone(),named_paths:o.editable_paths.clone()};
@@ -268,6 +295,23 @@ pub(super) fn advance_objective(state:&mut WorkspaceRuntime){
     let root=Path::new(&o.workspace);
     let Some(handle)=state.agent.clone()else{stop_objective(state,ObjectiveStage::Paused,"Worker unavailable.");return;};
     if protocol::recovery::has_unresolved(root){
+        // An intentional non-commit is a valid delivery of verified owned edits.
+        // A whole roadmap still pauses before its next milestone; a bounded
+        // outcome is complete at this exact tested revision.
+        if matches!(o.stage,ObjectiveStage::Implementing|ObjectiveStage::Recovering){
+            let exact=protocol::recovery::sole_pending(root).ok().flatten().is_some_and(|(_,pending)|{
+                pending.task_id.as_deref()==Some(&o.id)&&pending.verified_uncommitted.is_some()
+                    &&pending.verified_uncommitted.as_ref()==run.check.as_ref().filter(|c|c.passed==Some(true)).and_then(|c|c.revision.as_ref())
+                    &&pending.verified_uncommitted.as_ref()==protocol::revision::capture(root).as_ref()
+                    &&pending.direction.as_ref()==Some(&o.basis.direction)&&pending.ownership.as_ref().is_some_and(|m|m.conflict.is_none()&&!m.owned.is_empty())
+            });
+            if exact{
+                if let Some(obj)=state.auto.objective.as_mut(){if let Some(basis)=DiscoveryBasis::capture(root){obj.basis=basis;}}
+                stop_objective(state,if o.bounded_outcome{ObjectiveStage::Completed}else{ObjectiveStage::Paused},
+                    if o.bounded_outcome{"Requested outcome implemented; actual local verification passed. Changes retained uncommitted because auto-commit is disabled."}else{"Actual local verification passed; changes retained uncommitted because auto-commit is disabled. Roadmap paused before next milestone."});
+                return;
+            }
+        }
         // Retry only this same objective's retained, verified outputs. Never
         // reinterpret unrelated or legacy dirty bytes as agent-owned.
         if o.stage==ObjectiveStage::Implementing&&o.basis.direction.authoritative.as_deref().and_then(protocol::task_scope::verify_spec).is_some()&&run.commit_error.is_some()&&run.check.as_ref().is_some_and(|c|c.passed==Some(true)) {
@@ -350,7 +394,7 @@ pub(super) fn continue_objective(state:&mut WorkspaceRuntime,mut objective:Objec
     let Some(handle)=state.agent.clone()else{return false;};
     let Some(basis)=run.discovery_basis.clone()else{return false;};
     if !basis.current(Path::new(&objective.workspace)){return false;}
-    objective.id=id.into();objective.basis=basis;objective.stage=ObjectiveStage::Planning;objective.previous_session=None;objective.previous_turn=None;objective.detail="Continuing selected product decisions".into();
+    objective.id=id.into();objective.stop_requested=false;objective.basis=basis;objective.stage=ObjectiveStage::Planning;objective.previous_session=None;objective.previous_turn=None;objective.detail="Continuing selected product decisions".into();
     if !objective_checkpoint(&objective){return false;}
     state.auto=AutoState{active:true,foreground:true,desk_id:Some(id.into()),objective:Some(objective.clone()),phase:objective.detail,..Default::default()};
     state.dispatch_pending=handle.start_linked_planning(id,protocol::desk::DispatchAction::Complete,&format!("User-started objective: {}\n{prompt}",objective.goal),mode);
@@ -361,7 +405,7 @@ pub(super) fn continue_objective(state:&mut WorkspaceRuntime,mut objective:Objec
 pub(super) fn continue_advance_objective(state:&mut WorkspaceRuntime,mut objective:Objective,id:&str,basis:DiscoveryBasis)->bool{
     let Some(handle)=state.agent.clone()else{return false;};
     if !basis.current(Path::new(&objective.workspace)){return false;}
-    objective.id=id.into();objective.basis=basis.clone();objective.stage=ObjectiveStage::Advancing;objective.previous_session=None;objective.previous_turn=None;objective.detail="Verifying the accepted milestone before continuing the project".into();
+    objective.id=id.into();objective.stop_requested=false;objective.basis=basis.clone();objective.stage=ObjectiveStage::Advancing;objective.previous_session=None;objective.previous_turn=None;objective.detail="Verifying the accepted milestone before continuing the project".into();
     if !objective_checkpoint(&objective){return false;}
     state.auto=AutoState{active:true,foreground:true,desk_id:Some(id.into()),objective:Some(objective.clone()),phase:objective.detail,..Default::default()};
     state.dispatch_pending=handle.run_verification(id,basis,true);
@@ -371,8 +415,24 @@ pub(super) fn continue_advance_objective(state:&mut WorkspaceRuntime,mut objecti
 
 pub(super) fn continue_after_saved_check(state:&mut WorkspaceRuntime,mut objective:Objective,id:&str,basis:DiscoveryBasis)->bool{
     objective.basis=basis;
-    objective.id=id.into();objective.previous_session=None;objective.previous_turn=None;objective.stage=ObjectiveStage::Planning;
+    objective.id=id.into();objective.stop_requested=false;objective.previous_session=None;objective.previous_turn=None;objective.stage=ObjectiveStage::Planning;
     state.auto=AutoState{active:true,foreground:true,desk_id:Some(id.into()),objective:Some(objective),phase:"Continuing with the agreed check".into(),..Default::default()};
     if !plan_objective(state,None){stop_objective(state,ObjectiveStage::Paused,"Could not continue after saving the agreed check.");return false;}
     state.auto.active
+}
+
+#[test]
+fn stop_requested_terminal_is_classified_by_worker_fact_not_request_timing(){
+    let revision=protocol::revision::Revision{head:"h".into(),fingerprint:"f".into(),branch:None,content_fingerprint:None};
+    let basis=DiscoveryBasis{revision:revision.clone(),direction:protocol::direction::Snapshot{authoritative:None,legacy:None}};
+    let mut objective=Objective{id:"job".into(),workspace:"/fixture".into(),goal:"Finish".into(),bounded_outcome:true,queued_after:None,editable_paths:vec![],basis,stage:ObjectiveStage::Implementing,step:1,detail:"Stop requested".into(),previous_turn:None,previous_session:None,verified_milestone:None,seen_work:vec![],stop_requested:true};
+    let mut run=protocol::action_history::Run{proposal_id:"job".into(),workspace:"/fixture".into(),session:"worker".into(),turn:1,action:protocol::desk::DispatchAction::Complete,phase:RunPhase::Cancelled,at:1,check:None,commit:None,commit_error:None,workflow_end:None,discovery_basis:None,discovery_mode:None};
+    assert_eq!(stop_disposition(&objective,Some(&run),Some(&revision)).0,ObjectiveStage::Cancelled);
+    run.phase=RunPhase::Finished;run.commit=Some("h".into());run.check=Some(protocol::action_history::Check{command:Some("check".into()),passed:Some(true),revision:Some(revision.clone()),committed_revision:Some(revision.clone())});
+    let (stage,detail)=stop_disposition(&objective,Some(&run),Some(&revision));
+    assert_eq!(stage,ObjectiveStage::Completed);assert!(detail.contains("completed before Stop"));
+    objective.bounded_outcome=false;
+    assert_eq!(stop_disposition(&objective,Some(&run),Some(&revision)).0,ObjectiveStage::Cancelled);
+    run.phase=RunPhase::Interrupted;
+    assert_eq!(stop_disposition(&objective,Some(&run),Some(&revision)).0,ObjectiveStage::Paused);
 }

@@ -170,7 +170,9 @@ pub fn append_desk_event(root: &Path, session_id: &str, event: &Event) -> std::i
 }
 
 /// Read the exact local session events, rejecting invalid session paths.
-pub fn session_events(root:&Path,session_id:&str)->Option<Vec<Event>>{
+pub fn session_events(root:&Path,session_id:&str)->Option<Vec<Event>>{read_session_events(root,session_id,false)}
+pub fn strict_session_events(root:&Path,session_id:&str)->Option<Vec<Event>>{read_session_events(root,session_id,true)}
+fn read_session_events(root:&Path,session_id:&str,strict:bool)->Option<Vec<Event>>{
     if !list_sessions(root).iter().any(|id|id==session_id){return None;}
     let base=protocol::desk::sessions(root).canonicalize().ok()?;
     let dir=base.join(session_id).canonicalize().ok()?;
@@ -178,7 +180,8 @@ pub fn session_events(root:&Path,session_id:&str)->Option<Vec<Event>>{
     let file=dir.join("events.ndjson");
     if !file.symlink_metadata().ok()?.is_file(){return None;}
     let text=fs::read_to_string(file).ok()?;
-    Some(text.lines().filter_map(|line|serde_json::from_str::<Event>(line).ok()).collect())
+    if strict{text.lines().map(|line|serde_json::from_str::<Event>(line).ok()).collect()}
+    else{Some(text.lines().filter_map(|line|serde_json::from_str::<Event>(line).ok()).collect())}
 }
 
 pub fn append_job_outcome_once(root:&Path,session_id:&str,id:&str,message:&str,model_receipt:&str)->std::io::Result<bool>{

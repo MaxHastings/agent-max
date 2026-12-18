@@ -745,13 +745,15 @@ pub fn current_work_state(desk:&Path,workspace:&Path,current:Option<&protocol::r
     let latest=runs.iter().rev().find(|r|Path::new(&r.workspace)==workspace);
     let last_verified=runs.iter().rev().find(|r|Path::new(&r.workspace)==workspace&&r.verified_commit());
     let linked=latest.map_or(Value::Null,|r|{
-        let pending=protocol::recovery::Pending::load(workspace,&r.session).filter(|p|p.task_id.as_deref()==Some(&r.proposal_id));
+        let pending=protocol::recovery::sole_pending(workspace).ok().flatten().map(|(_,p)|p).filter(|p|p.task_id.as_deref()==Some(&r.proposal_id));
         let owned=pending.as_ref().and_then(|p|p.ownership.as_ref()).map(|m|m.owned.len());
         let passed=r.check.as_ref().and_then(|c|c.passed);
         let committed=r.verified_commit();
         let tested_current=passed==Some(true)&&r.check.as_ref().is_some_and(|c|current.is_some_and(|rev|c.committed_revision.as_ref()==Some(rev)||c.revision.as_ref()==Some(rev)));
         let status=if passed==Some(false){
             "Latest request FAILED actual verification. No verified commit for this request; existing pending edits are not verified. Earlier passing commits are historical."
+        }else if pending.as_ref().is_some_and(|p|p.verified_uncommitted.is_some()&&p.verified_uncommitted.as_ref()==current)&&tested_current{
+            "Actual check passed; the exact owned changes are intentionally uncommitted because auto-commit was disabled."
         }else if unresolved{
             "Pending recovery exists. Retained edits are not a confirmed committed result; inspect recovery before further work."
         }else if committed&&tested_current{

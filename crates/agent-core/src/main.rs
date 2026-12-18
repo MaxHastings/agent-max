@@ -228,7 +228,7 @@ fn main() {
                 let mut verified_revision=None;
                 let thread=event_log.session_id.clone();
                 let (task_id,authority)=task_authority.map_or((None,None),|(id,a)|(Some(id),Some(a)));
-                let mut pending=protocol::recovery::Pending{title:title.clone(),description,stage:"Starting task".into(),ownership:None,task_id,authority,direction:protocol::direction::snapshot(tools.root()).ok(),check_history_complete:true,local_check:None,continuation_of:None};
+                let mut pending=protocol::recovery::Pending{title:title.clone(),description,stage:"Starting task".into(),ownership:None,task_id,authority,direction:protocol::direction::snapshot(tools.root()).ok(),check_history_complete:true,local_check:None,continuation_of:None,verified_uncommitted:None};
                 let prepared=(||->Result<git::task::Task,String>{
                     if let Some((session,prior_id))=&continuation{
                         let guard=direct_guard.as_ref().ok_or("Missing direct continuation authority")?;
@@ -327,8 +327,19 @@ fn main() {
                                 }
                             }
                         }
-                        if commit_blocked || settings.auto_commit() && task.has_changes() {let _=task.checkpoint_stage("Commit or verification unresolved. Exact ownership retained for recovery review.");}
-                        else if let Err(e)=task.clear_checkpoint(){eprintln!("Checkpoint cleanup: {e}");}
+                        if task.has_changes(){
+                            // Disabling auto-commit changes delivery, not ownership.
+                            // Never turn verified retained edits into unattributed dirt.
+                            let retained=if !settings.auto_commit(){
+                                verified_revision.clone().filter(|revision|protocol::revision::capture(tools.root()).as_ref()==Some(revision)
+                                    &&scope.as_ref().is_none_or(|s|s.validate_authorization(tools.root()).is_ok())
+                                    &&direct_guard.as_ref().is_none_or(|g|g.validate_authority(tools.root()).is_ok()))
+                                    .is_some_and(|revision|task.mark_verified_uncommitted(revision).is_ok())
+                            }else{false};
+                            if !retained{let _=task.checkpoint_stage("Commit or verification unresolved. Exact ownership retained for recovery review.");}
+                        }else if commit_blocked{
+                            let _=task.checkpoint_stage("Commit unresolved. Exact ownership retained for recovery review.");
+                        }else if let Err(e)=task.clear_checkpoint(){eprintln!("Checkpoint cleanup: {e}");}
                         if !write_event(&mut stdout, &mut event_log, &Event::TurnCompleted { turn_id }) {
                             std::process::exit(1);
                         }

@@ -22,14 +22,15 @@ pub struct Decision {
     pub notify: bool,
     #[serde(default)] pub continuation_of:Option<String>,
     #[serde(default)] pub editable_paths:Vec<String>,
+    #[serde(default)] pub known_no_effect:bool,
 }
 /// Durable lifecycle state; serialized names preserve existing journal history.
 #[derive(Clone,Copy,Debug,PartialEq,Eq,Serialize,Deserialize)]
 #[serde(rename_all="snake_case")]
-pub enum RunPhase{Requested,Started,Finished,Failed,Cancelled}
+pub enum RunPhase{Requested,Started,Finished,Failed,Cancelled,Interrupted}
 impl RunPhase{
-    pub fn as_str(self)->&'static str{match self{Self::Requested=>"requested",Self::Started=>"started",Self::Finished=>"finished",Self::Failed=>"failed",Self::Cancelled=>"cancelled"}}
-    pub fn terminal(self)->bool{matches!(self,Self::Finished|Self::Failed|Self::Cancelled)}
+    pub fn as_str(self)->&'static str{match self{Self::Requested=>"requested",Self::Started=>"started",Self::Finished=>"finished",Self::Failed=>"failed",Self::Cancelled=>"cancelled",Self::Interrupted=>"interrupted"}}
+    pub fn terminal(self)->bool{matches!(self,Self::Finished|Self::Failed|Self::Cancelled|Self::Interrupted)}
 }
 impl std::fmt::Display for RunPhase{fn fmt(&self,f:&mut std::fmt::Formatter<'_>)->std::fmt::Result{f.write_str(self.as_str())}}
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -52,6 +53,41 @@ pub struct Run {
 impl Run{
     pub fn verified_commit(&self)->bool{self.check.as_ref().is_some_and(|c|c.passed==Some(true)&&c.committed_revision.is_some())&&self.commit.is_some()}
 }
+/// Recover a dead worker's last exact linked turn from its own event stream.
+/// Call only while holding the workspace lease (or after its worker is joined).
+/// Absence of a terminal event is interruption, never manufactured success.
+pub fn reconcile_dead_run(mut run:Run,events:&[crate::Event])->Run{
+    if run.phase.terminal(){return run;}
+    let mut inside=false;let mut started=false;
+    for event in events {
+        match event {
+            crate::Event::DeskDispatchLinked{proposal_id,action,turn_id,session_id,..}=>{
+                if inside{break;}
+                inside=*proposal_id==run.proposal_id&&*action==run.action&&*turn_id==run.turn&&*session_id==run.session;
+            }
+            crate::Event::TurnStarted{turn_id,..} if inside=>{
+                if *turn_id!=run.turn||started{break;}
+                started=true;
+            }
+            crate::Event::VerificationObserved{turn_id,command,passed,revision,..} if inside&&started&&*turn_id==run.turn=>{
+                run.check=Some(Check{command:Some(command.clone()),passed:Some(*passed),revision:revision.clone(),committed_revision:None});
+            }
+            crate::Event::VerificationSkipped{turn_id,..} if inside&&started&&*turn_id==run.turn=>run.check=Some(Check{command:None,passed:None,revision:None,committed_revision:None}),
+            crate::Event::CommitResult{hash,error,..} if inside&&started=>{run.commit=hash.clone();run.commit_error=error.clone();}
+            crate::Event::VerificationCommitted{turn_id,tested,committed} if inside&&started&&*turn_id==run.turn=>{
+                if let Some(check)=run.check.as_mut().filter(|c|c.passed==Some(true)&&c.revision.as_ref()==Some(tested)){check.committed_revision=Some(committed.clone());}
+            }
+            crate::Event::TurnCompleted{turn_id}|crate::Event::TurnFailed{turn_id,..}|crate::Event::TurnCancelled{turn_id} if inside&&*turn_id==run.turn=>{
+                run.phase=match event{crate::Event::TurnCompleted{..} if started=>RunPhase::Finished,crate::Event::TurnCancelled{..}=>RunPhase::Cancelled,crate::Event::TurnFailed{..}=>RunPhase::Failed,_=>RunPhase::Interrupted};
+                return run;
+            }
+            _=>(),
+        }
+    }
+    run.phase=RunPhase::Interrupted;
+    run
+}
+
 /// Exact read-only discovery basis, retained for restart-safe continuation.
 #[derive(Clone,Debug,PartialEq,Eq,Serialize,Deserialize)]
 pub struct DiscoveryBasis{
@@ -101,7 +137,26 @@ fn read<T: serde::de::DeserializeOwned>(root: &Path, name: &str) -> Vec<T> {
         })
         .unwrap_or_default()
 }
+fn read_strict<T:serde::de::DeserializeOwned>(root:&Path,name:&str)->std::io::Result<Vec<T>>{
+    let path=root.join(name);
+    match path.symlink_metadata(){
+        Err(e) if e.kind()==std::io::ErrorKind::NotFound=>return Ok(vec![]),
+        Ok(meta) if meta.is_file()=>(),
+        _=>return Err(std::io::Error::other("Desk authority journal unavailable")),
+    }
+    BufReader::new(fs::File::open(path)?).lines().map(|line|serde_json::from_str(&line?).map_err(std::io::Error::other)).collect()
+}
+pub fn read_decisions(root:&Path)->std::io::Result<Vec<Decision>>{read_strict(root,"decisions.ndjson")}
+pub fn read_runs(root:&Path)->std::io::Result<Vec<Run>>{read_strict(root,"runs.ndjson")}
+/// A requested or unknown continuation still consumes consent. Only a final
+/// explicitly known-no-effect receipt can leave the exact original available.
+pub fn continuation_consumed(decisions:&[Decision],job:&str)->bool{
+    let mut latest=std::collections::BTreeMap::new();
+    for d in decisions.iter().filter(|d|d.continuation_of.as_deref()==Some(job)){latest.insert(&d.proposal_id,d);}
+    latest.values().any(|d|!d.known_no_effect)
+}
 pub fn record_decision(root: &Path, item: &Decision) -> std::io::Result<()> {
+    read_decisions(root)?;
     append(root, "decisions.ndjson", item)
 }
 pub fn record_run(root: &Path, item: &Run) -> std::io::Result<()> {
@@ -231,7 +286,7 @@ fn queued_direction_survives_restart_and_stale_document_refuses_overwrite() {
         outcome: crate::desk::QUEUED_DIRECTION.into(),
         at: 1,
         notify:false,
-        continuation_of:None,editable_paths:vec![],
+        continuation_of:None,editable_paths:vec![],known_no_effect:false,
     };
     record_decision(&desk, &decision).unwrap();
     assert_eq!(queued_directions(&desk), vec![decision.clone()]); // a fresh reader sees authorization
@@ -264,7 +319,7 @@ fn history_pages_distinct_actions_and_retrieves_exact_originals_without_mutating
     let snapshot=crate::evidence::Snapshot{head:Some("0123456789abcdef".into()),branch:Some("main".into()),dirty:Some(false),commits:vec!["old commit".into()],tags_at_head:vec![],recent_tags:vec![],diff_stat:None,changed_paths:None,direction:Some(full_direction.clone()),verification:None,revision:None,verification_current:None,pending_recovery:false,coherent:true};
     for i in 0..12 {
         append(&root,"evidence.ndjson",&crate::evidence::Observation{id:i+1,at:i,workspace:workspace_name.clone(),snapshot:snapshot.clone()}).unwrap();
-        let mut d=Decision{proposal_id:format!("p{i}"),workspace:workspace_name.clone(),session:"desk".into(),proposal:Proposal::Direction{workspace:workspace_name.clone(),content:full_direction.clone(),summary:format!("direction {i}"),expected:None,expected_legacy:None},outcome:"approved".into(),at:i,notify:false,continuation_of:None,editable_paths:vec![]};
+        let mut d=Decision{proposal_id:format!("p{i}"),workspace:workspace_name.clone(),session:"desk".into(),proposal:Proposal::Direction{workspace:workspace_name.clone(),content:full_direction.clone(),summary:format!("direction {i}"),expected:None,expected_legacy:None},outcome:"approved".into(),at:i,notify:false,continuation_of:None,editable_paths:vec![],known_no_effect:false};
         record_decision(&root,&d).unwrap();
         d.outcome="Stop requested; waiting for worker".into();record_decision(&root,&d).unwrap();
         let mut r=Run{proposal_id:format!("p{i}"),workspace:workspace_name.clone(),session:"worker".into(),turn:i,action:DispatchAction::Task,phase:RunPhase::Started,at:i,check:None,commit:None,commit_error:None,workflow_end:None,discovery_basis:None,discovery_mode:None};
@@ -311,6 +366,7 @@ pub struct Objective {
     pub previous_session:Option<String>,
     #[serde(default)] pub verified_milestone:Option<u32>,
     #[serde(default)] pub seen_work:Vec<String>,
+    #[serde(default)] pub stop_requested:bool,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all="snake_case")]
@@ -344,5 +400,32 @@ fn malformed_objective_journal_never_looks_like_empty_authority(){
     assert!(read_objectives(&root).unwrap().is_empty());
     fs::write(root.join("objectives.ndjson"),b"{incomplete").unwrap();
     assert!(read_objectives(&root).is_err());
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn dead_worker_reconciliation_never_turns_missing_terminal_into_success(){
+    let run=Run{proposal_id:"exact".into(),workspace:"/fixture".into(),session:"worker".into(),turn:4,action:DispatchAction::Task,phase:RunPhase::Started,at:1,check:None,commit:None,commit_error:None,workflow_end:None,discovery_basis:None,discovery_mode:None};
+    let linked=crate::Event::DeskDispatchLinked{proposal_id:"exact".into(),action:DispatchAction::Task,turn_id:4,session_id:"worker".into(),mode:None};
+    let started=crate::Event::TurnStarted{turn_id:4,prompt:"work".into()};
+    let wrong=crate::Event::TurnCompleted{turn_id:5};
+    assert_eq!(reconcile_dead_run(run.clone(),&[linked.clone(),started.clone(),wrong]).phase,RunPhase::Interrupted);
+    assert_eq!(reconcile_dead_run(run.clone(),&[linked.clone(),started.clone(),crate::Event::TurnCancelled{turn_id:4}]).phase,RunPhase::Cancelled);
+    assert_eq!(reconcile_dead_run(run.clone(),&[linked,started,crate::Event::TurnCompleted{turn_id:4}]).phase,RunPhase::Finished);
+    assert_eq!(reconcile_dead_run(run,&[crate::Event::TurnCompleted{turn_id:4}]).phase,RunPhase::Interrupted);
+}
+
+#[test]
+fn malformed_authority_and_unknown_continuation_never_authorize_retry(){
+    let root=std::env::temp_dir().join(format!("strict-authority-{}-{}",std::process::id(),crate::evidence::timestamp()));
+    fs::create_dir_all(&root).unwrap();
+    let mut item=Decision{proposal_id:"next".into(),workspace:"/fixture".into(),session:"desk".into(),proposal:Proposal::Dispatch{workspace:"/fixture".into(),action:DispatchAction::Task,prompt:None,expected_direction:None,expected_revision:None},outcome:"Requested".into(),at:1,notify:true,continuation_of:Some("old".into()),editable_paths:vec![],known_no_effect:false};
+    record_decision(&root,&item).unwrap();
+    assert!(continuation_consumed(&read_decisions(&root).unwrap(),"old"));
+    item.known_no_effect=true;item.outcome="Explicitly not dispatched".into();record_decision(&root,&item).unwrap();
+    assert!(!continuation_consumed(&read_decisions(&root).unwrap(),"old"));
+    fs::OpenOptions::new().append(true).open(root.join("decisions.ndjson")).unwrap().write_all(b"{partial").unwrap();
+    assert!(read_decisions(&root).is_err());
+    assert!(record_decision(&root,&item).is_err());
     fs::remove_dir_all(root).unwrap();
 }

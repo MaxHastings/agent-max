@@ -295,6 +295,15 @@ impl Task {
         pending.local_check=Some(check);
         self.checkpoint_stage("Pinned exact task-local verification")
     }
+    pub fn mark_verified_uncommitted(&mut self,revision:protocol::revision::Revision)->Result<()>{
+        let ownership=self.ownership();
+        let (_,pending)=self.checkpoint.as_ref().ok_or("Missing ownership checkpoint")?;
+        let mut exact=pending.clone();exact.ownership=ownership;
+        Self::resume(&self.root,&exact)?;
+        if protocol::revision::capture(&self.root).as_ref()!=Some(&revision){return Err("Verified source changed".into());}
+        self.checkpoint.as_mut().unwrap().1.verified_uncommitted=Some(revision);
+        self.checkpoint_stage("Actual verification passed; auto-commit disabled; exact owned outputs retained")
+    }
     pub fn checkpoint_stage(&mut self, stage: &str) -> Result<()> {
         let ownership=self.ownership();
         if let Some((id,pending))=self.checkpoint.as_mut(){
@@ -656,7 +665,7 @@ mod isolation_tests{
     fn exact_manifest_resume_refuses_user_rewrite_and_unknown_dirty(){
         let _guard=super::super::tests::lock_git_tests();
         let root=fixture();let session="test";fs::create_dir_all(root.0.join(".pi/sessions/test")).unwrap();let mut task=Task::begin(&root.0);
-        let pending=protocol::recovery::Pending{check_history_complete:false,local_check:None,continuation_of:None,task_id:Some("job".into()),authority:Some(protocol::desk::TaskAuthority::Reviewed),direction:None,title:"task".into(),description:"test".into(),stage:"start".into(),ownership:None};
+        let pending=protocol::recovery::Pending{check_history_complete:false,local_check:None,continuation_of:None,verified_uncommitted:None,task_id:Some("job".into()),authority:Some(protocol::desk::TaskAuthority::Reviewed),direction:None,title:"task".into(),description:"test".into(),stage:"start".into(),ownership:None};
         task.attach_checkpoint(session.into(),pending).unwrap();task.before_write("tracked.txt");fs::write(root.0.join("tracked.txt"),"owned").unwrap();task.wrote("tracked.txt");
         let saved=protocol::recovery::Pending::load(&root.0,session).unwrap();assert!(Task::resume(&root.0,&saved).is_ok());
         fs::write(root.0.join("unrelated.txt"),"unknown").unwrap();assert!(Task::resume(&root.0,&saved).is_err());fs::remove_file(root.0.join("unrelated.txt")).unwrap();

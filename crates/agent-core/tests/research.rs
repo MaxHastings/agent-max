@@ -704,3 +704,36 @@ fn explicit_directory_scope_allows_children_but_not_prefix_sibling_or_private_pa
     assert!(!root.join("src-other").exists());
     assert!(events.iter().any(|e|matches!(e,Event::VerificationCommitted{..})));
 }
+
+#[test]
+fn auto_commit_disabled_preserves_exact_verified_owned_edits_across_new_task() {
+    use protocol::desk::{DirectTaskGuard,TaskAuthority};
+    let (home,_workspace,_desk,root)=fixture("verified-uncommitted");
+    fs::create_dir_all(root.join(".pi")).unwrap();
+    fs::write(root.join(".pi/settings.json"),r#"{"auto_commit":false}"#).unwrap();
+    let guard=||DirectTaskGuard{workspace:root.display().to_string(),direction:None,revision:protocol::revision::capture(&root).unwrap(),named_paths:vec![]};
+    let original=Request::RunDeskTask{proposal_id:"original".into(),action:protocol::desk::DispatchAction::Complete,title:"Implement".into(),description:"Write verified draft".into(),authority:TaskAuthority::Foreground{guard:guard()}};
+    let server=MockServer::start(vec![
+        Reply{text:None,tool_call:Some(("write",r#"{"path":"src/lib.rs","content":"first verified"}"#))},
+        Reply{text:None,tool_call:Some(("local_check",r#"{"command":"grep -q verified src/lib.rs","purpose":"Test actual result"}"#))},
+        Reply{text:Some("Done."),tool_call:None}
+    ],false);
+    let run=|request:&Request,server:&MockServer|run_stdin_with_env(&root,&server.base_url,&[serde_json::to_string(request).unwrap(),r#"{"type":"shutdown"}"#.into()],&[("HOME",home.path().display().to_string())]).0;
+    let events=run(&original,&server);
+    assert!(events.iter().any(|e|matches!(e,Event::VerificationObserved{passed:true,..})));
+    assert!(!events.iter().any(|e|matches!(e,Event::VerificationCommitted{..})));
+    let (session,pending)=protocol::recovery::sole_pending(&root).unwrap().unwrap();
+    assert_eq!(pending.verified_uncommitted,protocol::revision::capture(&root));
+    let request=Request::ResumeDeskTask{proposal_id:"followup".into(),pending_session:session,task_id:"original".into(),title:"Continue".into(),description:"Amend same verified result".into(),guard:guard()};
+    let server=MockServer::start(vec![
+        Reply{text:None,tool_call:Some(("write",r#"{"path":"src/lib.rs","content":"second verified"}"#))},
+        Reply{text:Some("Done."),tool_call:None}
+    ],false);
+    let events=run(&request,&server);
+    assert!(events.iter().any(|e|matches!(e,Event::VerificationObserved{passed:true,..})));
+    assert!(!events.iter().any(|e|matches!(e,Event::VerificationCommitted{..})));
+    let (_,pending)=protocol::recovery::sole_pending(&root).unwrap().unwrap();
+    assert_eq!(pending.task_id.as_deref(),Some("followup"));
+    assert_eq!(pending.verified_uncommitted,protocol::revision::capture(&root));
+    assert_eq!(fs::read_to_string(root.join("src/lib.rs")).unwrap(),"second verified");
+}

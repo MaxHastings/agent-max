@@ -53,6 +53,8 @@ pub struct Pending {
     pub local_check: Option<LocalCheck>,
     #[serde(default)]
     pub continuation_of: Option<String>,
+    #[serde(default)]
+    pub verified_uncommitted:Option<crate::revision::Revision>,
 }
 
 fn path(root: &Path, id: &str) -> io::Result<PathBuf> {
@@ -111,14 +113,19 @@ pub struct ForegroundContinuation {
     pub prior_scope:Vec<String>,
 }
 pub fn foreground_continuation(desk:&Path,target:&Path)->Option<ForegroundContinuation>{
+    crate::action_history::read_decisions(desk).ok()?;
     let (pending_session,pending)=sole_pending(target).ok().flatten()?;
     let task_id=pending.task_id.as_ref()?;
     let ownership=pending.ownership.as_ref()?;
     if !pending.check_history_complete||!matches!(pending.authority,Some(crate::desk::TaskAuthority::Foreground{..}))||pending.direction.as_ref()!=crate::direction::snapshot(target).ok().as_ref()||ownership.conflict.is_some(){return None;}
     let workspace=target.to_string_lossy();
-    let original=crate::action_history::read_objectives(desk).ok()?.into_iter().find(|o|o.id==*task_id&&o.workspace==workspace&&matches!(o.stage,crate::action_history::ObjectiveStage::Paused|crate::action_history::ObjectiveStage::Cancelled))?;
-    let run=crate::action_history::runs(desk).into_iter().rev().find(|r|r.proposal_id==*task_id&&r.workspace==workspace)?;
-    if !run.phase.terminal()||run.verified_commit(){return None;}
+    let original=crate::action_history::read_objectives(desk).ok()?.into_iter().find(|o|o.id==*task_id&&o.workspace==workspace&&(matches!(o.stage,crate::action_history::ObjectiveStage::Paused|crate::action_history::ObjectiveStage::Cancelled)||(o.stage==crate::action_history::ObjectiveStage::Completed&&pending.verified_uncommitted.as_ref()==crate::revision::capture(target).as_ref()&&pending.verified_uncommitted.is_some())))?;
+    let run=crate::action_history::read_runs(desk).ok()?.into_iter().rev().find(|r|r.proposal_id==*task_id&&r.workspace==workspace)?;
+    if run.verified_commit(){return None;}
+    // A dead worker may never have emitted a terminal receipt. The exclusive
+    // lease, exact checkpoint identity and old authority distinguish this
+    // interruption from a live worker; never infer completion.
+    if !run.phase.terminal()&&crate::lease::acquire(target).is_err(){return None;}
     Some(ForegroundContinuation{pending_session,task_id:task_id.clone(),prior_goal:original.goal,owned_paths:ownership.owned.keys().cloned().collect(),prior_scope:original.editable_paths})
 }
 
@@ -178,7 +185,7 @@ fn checkpoint_survives_restart_and_stale_clear_is_refused() {
         title: "Example".into(),
         description: "Fix tests".into(),
         stage: "Starting".into(),
-        ownership: None, check_history_complete:false, local_check:None, continuation_of:None,
+        ownership: None, check_history_complete:false, local_check:None, continuation_of:None,verified_uncommitted:None,
     };
     task.save(&root, "test").unwrap();
     let old = Pending::load(&root, "test").unwrap();
@@ -212,7 +219,7 @@ fn recovery_selection_rejects_ambiguous_or_unsafe_checkpoint_paths(){
     let root=std::env::temp_dir().join(format!("recovery-select-{}",std::process::id()));
     let a=root.join(".pi/sessions/a");let b=root.join(".pi/sessions/b");
     fs::create_dir_all(&a).unwrap();fs::create_dir_all(&b).unwrap();
-    let prior=Pending{task_id:Some("a".into()),authority:None,direction:None,title:"Task".into(),description:"Prior".into(),stage:"Stopped".into(),ownership:None,check_history_complete:true,local_check:None,continuation_of:None};
+    let prior=Pending{task_id:Some("a".into()),authority:None,direction:None,title:"Task".into(),description:"Prior".into(),stage:"Stopped".into(),ownership:None,check_history_complete:true,local_check:None,continuation_of:None,verified_uncommitted:None};
     prior.save(&root,"a").unwrap();
     assert_eq!(sole_pending(&root).unwrap(),Some(("a".into(),prior.clone())));
     fs::write(b.join("pending.json"),"broken").unwrap();
