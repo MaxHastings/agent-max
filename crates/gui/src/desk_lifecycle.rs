@@ -137,19 +137,20 @@ pub(super) fn request_stop(runtime: &mut WorkspaceRuntime) -> String {
         }
     }
     let stop_saved=workflow::mark_objective_stop_requested(runtime);
-    if !stop_saved{runtime.status=Some("Stop requested, but the durable stop could not be saved; do not restart until journal is repaired.".into());}
+    let warning=if stop_saved{""}else{" Durable Stop could not be recorded; do not restart until the journal is repaired."};
+    if !stop_saved{runtime.status=Some(format!("Stop requested.{warning}"));}
     runtime.auto.active = false;
     if runtime.stop_requested { return "Stop already requested; waiting for the worker.".into(); }
     if let (Some(handle), Some(turn_id)) = (runtime.agent.as_ref(), runtime.streaming_turn) {
         if handle.cancel(turn_id) {
             runtime.stop_requested=true;
-            return "Stop requested; waiting for the worker. Any existing edits are preserved for review.".into();
+            return format!("Stop requested; waiting for the worker. Any existing edits are preserved for review.{warning}");
         }
         return "Could not send Stop; the worker is unavailable.".into();
     }
     if runtime.dispatch_pending && runtime.agent.is_some() {
         runtime.stop_requested=true;
-        return "Stop requested for the queued dispatch; waiting for the worker to start.".into();
+        return format!("Stop requested for the queued dispatch; waiting for the worker to start.{warning}");
     }
     if was_auto {workflow::finish_requested_stop(runtime);runtime.status.get_or_insert_with(||"Auto paused at your request.".into());runtime.outcome_ready=true;finish_auto_outcome(runtime,None); "Auto paused.".into() } else { "No active work to stop.".into() }
 }
@@ -945,13 +946,15 @@ fn deliver_job_outcomes(delegate:&AppDelegate,root:&Path)->bool{
         let failure_evidence=if run.check.as_ref().is_some_and(|c|c.passed==Some(false)){
             if protocol::recovery::has_unresolved(workspace){" Actual verification FAILED; no verified commit for this request. Pending edits are preserved and unverified."}else{" Actual verification FAILED; no verified commit for this request."}
         }else{""};
-        let message=if let Some(o)=objective{format!("{}: {} {} verified implementation step(s).{}{failure_evidence}",workspace.file_name().unwrap_or_default().to_string_lossy(),o.detail,verified.len(),if let Some(decision)=objective_decision_detail(run,&matching){format!(" {decision}")}else if let Some(error)=run.commit_error.as_deref(){format!(" {}Commit blocked: {}.",if run.check.as_ref().is_some_and(|c|c.passed==Some(true)){"Saved verification passed. "}else{""},short_text(error,200))}else{String::new()})}else if observed_advanced{format!("{}: Verify was interrupted before a terminal receipt, but the saved check passed and current Direction already reflects the exact authorized milestone advance. No commit was confirmed.",workspace.file_name().unwrap_or_default().to_string_lossy())}else{job_message(run,&matching,verified.len())};
+        let retained_verified=protocol::recovery::sole_pending(workspace).ok().flatten().is_some_and(|(_,p)|p.task_id.as_deref()==Some(&id)&&p.verified_uncommitted.is_some()&&p.verified_uncommitted.as_ref()==protocol::revision::capture(workspace).as_ref());
+        let step_label=if retained_verified{"verified committed implementation step(s)"}else{"verified implementation step(s)"};
+        let message=if let Some(o)=objective{format!("{}: {} {} {step_label}.{}{failure_evidence}",workspace.file_name().unwrap_or_default().to_string_lossy(),o.detail,verified.len(),if let Some(decision)=objective_decision_detail(run,&matching){format!(" {decision}")}else if let Some(error)=run.commit_error.as_deref(){format!(" {}Commit blocked: {}.",if run.check.as_ref().is_some_and(|c|c.passed==Some(true)){"Saved verification passed. "}else{""},short_text(error,200))}else{String::new()})}else if observed_advanced{format!("{}: Verify was interrupted before a terminal receipt, but the saved check passed and current Direction already reflects the exact authorized milestone advance. No commit was confirmed.",workspace.file_name().unwrap_or_default().to_string_lossy())}else{job_message(run,&matching,verified.len())};
         let plan=if run.phase==protocol::action_history::RunPhase::Finished{linked_plan(run,&matching)}else{None};
         let proposed=plan.as_ref().is_some_and(|p|p.section().is_some()||p.work().is_some());
         let blocked=run.commit_error.is_some()||matching.iter().any(|e|matches!(e,Event::CommitResult{error:Some(_),..}));
         let forks=plan.as_ref().and_then(LinkedPlan::choices);
         let choice=forks.is_some();
-        let stage=if let Some(o)=objective{format!("objective {:?}: {}; {} verified implementation step(s)",o.stage,o.detail,verified.len())}else if matches!(run.action,DispatchAction::Auto|DispatchAction::Complete){format!("workflow stopped after {} verified step(s); last worker turn {}",verified.len(),run.phase)}
+        let stage=if let Some(o)=objective{format!("objective {:?}: {}; {} {step_label}",o.stage,o.detail,verified.len())}else if matches!(run.action,DispatchAction::Auto|DispatchAction::Complete){format!("workflow stopped after {} verified step(s); last worker turn {}",verified.len(),run.phase)}
             else if matches!(run.action,DispatchAction::Build|DispatchAction::Maintain){format!("discovery {}",run.phase)}else{run.phase.to_string()};
         let choices=forks.map_or(String::new(),|forks|format!(" Pending choice job {id}: {}",forks.iter().enumerate().map(|(i,f)|format!("Question {}: {}. Options: {}.",i+1,short_text(&f.question,160),f.options.iter().enumerate().map(|(j,o)|format!("{}: {} — {}",j+1,short_text(&o.label,100),short_text(&o.detail,140))).collect::<Vec<_>>().join("; "))).collect::<Vec<_>>().join(" ")));
         let roadmap=if objective.is_some_and(|o|o.bounded_outcome)||objective.is_some()&&!choice&&!matches!(plan,Some(LinkedPlan::Typed(protocol::planning::Result::Advance{..}))){String::new()}else{plan.as_ref().map_or(String::new(),|p|if p.section().is_some(){format!(" Exact pending roadmap job {id}.")}else if let Some((title,description))=p.work(){format!(" Exact pending task job {id}: {} — {}.",short_text(&title,100),short_text(&description,260))}else if matches!(p,LinkedPlan::Typed(protocol::planning::Result::Advance{..})){format!(" Exact pending milestone transition job {id}.")}else{String::new()})};

@@ -203,7 +203,7 @@ pub(super) fn finish_requested_stop(state:&mut WorkspaceRuntime){
 }
 pub(super) fn stop_disposition(o:&Objective,run:Option<&protocol::action_history::Run>,current:Option<&protocol::revision::Revision>)->(ObjectiveStage,&'static str){
     match run.map(|r|r.phase){
-        Some(RunPhase::Cancelled)=>(ObjectiveStage::Cancelled,"Worker confirmed cancellation; existing edits are preserved."),
+        Some(RunPhase::Cancelled)=>(ObjectiveStage::Cancelled,"Stopped at your request. Worker confirmed cancellation; existing edits are preserved."),
         Some(RunPhase::Finished) if o.bounded_outcome&&run.is_some_and(|r|r.verified_commit()&&current.is_some()&&r.check.as_ref().and_then(|c|c.committed_revision.as_ref())==current)=>(ObjectiveStage::Completed,"The verified commit completed before Stop took effect; no further work was started."),
         Some(RunPhase::Finished)=>(ObjectiveStage::Cancelled,"The in-flight worker step finished before Stop took effect; no further steps were started. Check the actual result."),
         Some(RunPhase::Failed)=>(ObjectiveStage::Paused,"The in-flight step failed after Stop was requested; no further work was started."),
