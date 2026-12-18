@@ -1,0 +1,61 @@
+{
+  "alien": {
+    "projects": [
+      "AlienNameToy",
+      "RockToy"
+    ],
+    "prompts": [
+      "hiya",
+      "i have like ten things i wanna make. can we just talk for a sec? what if a tiny site gave me silly alien names or a game where i click a rock. dont make anything yet",
+      "alien names wins lol. i just need one button and the name, i dont want an install or internet. is that easy?",
+      "okay make it in AlienNameToy now, just the name generator. don't touch RockToy",
+      "wait actually make it so the next click can't give me the same name twice in a row. keep everything else",
+      "hey what did we actually get done? can i play with it right now?"
+    ],
+    "waiting": [
+      3,
+      4
+    ],
+    "focus": "AlienNameToy"
+  },
+  "mood": {
+    "projects": [
+      "MoodMixer",
+      "SpaceGarden"
+    ],
+    "prompts": [
+      "heyyy i have an idea wait actually two ideas",
+      "what if i made a little mood picker thing where i press a color and it makes a message, or a space flower garden?? just bouncing ideas rn",
+      "forget the space flowers lol. if the mood thing just had orange purple green and a way to clear it that'd be fun. no downloads or anything. can we do that in a webpage?",
+      "lets make that little thing in MoodMixer for real now pls. i wanna click the buttons today and see it change. leave SpaceGarden alone",
+      "oh wait i meant clear should make the page look like it did when i first opened it, not just blank the message. fix that too",
+      "im thinking what if SpaceGarden had like black holes eating flowers haha. actually no don't start anything over there. how is my mood thing?",
+      "hi again! what did you actually end up changing? can i try it?"
+    ],
+    "waiting": [
+      3,
+      4
+    ],
+    "focus": "MoodMixer"
+  },
+  "snack": {
+    "projects": [
+      "SnackScore",
+      "MarbleRace"
+    ],
+    "prompts": [
+      "yo im bored and i have a goofy idea",
+      "could we make like a snack tracker? every time my friend eats one he clicks a thing and it counts it. or a marble racing game idk. what would be easier to make without downloads",
+      "the snack one sounds funny. maybe a big number and a button that says NOM and another for undo. think that would work?",
+      "lol okay lets actually do the snack thing now in SnackScore. dont do anything to MarbleRace yet",
+      "oh no what if he hits undo too much. make it so the number never goes below zero please",
+      "actually marble racing sounds fun too but nah hold off. i just wanna see the snack thing when im back",
+      "back! did the snack counter actually get made? how do i use it?"
+    ],
+    "waiting": [
+      3,
+      4
+    ],
+    "focus": "SnackScore"
+  }
+}
