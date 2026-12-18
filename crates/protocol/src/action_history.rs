@@ -97,25 +97,74 @@ pub fn queued_directions(root: &Path) -> Vec<Decision> {
         })
         .collect()
 }
+/// Small model-facing pages; the append-only journals remain the source of truth.
+/// The default is newest distinct actions, not every state transition. An exact
+/// proposal selection returns the original decision/run records (paged).
+const HISTORY_PAGE_SIZE: usize = 8;
+
 pub fn workspace_history(
     root: &Path,
     workspace: &Path,
     evidence_id: Option<u64>,
+    proposal_id: Option<&str>,
+    offset: usize,
 ) -> serde_json::Value {
+    use serde_json::json;
     let workspace = workspace.to_string_lossy();
-    let evidence=crate::evidence::read(root).into_iter().filter(|r|r.workspace==workspace&&evidence_id.is_none_or(|id|id==r.id))
-        .map(|r|if evidence_id.is_some(){serde_json::to_value(&r).unwrap_or_default()}else{
-            serde_json::json!({"id":r.id,"at":r.at,"head":r.snapshot.head,"dirty":r.snapshot.dirty,"commits":r.snapshot.commits,"verification":r.snapshot.verification})
-        }).collect::<Vec<_>>();
-    let decisions = decisions(root)
-        .into_iter()
-        .filter(|d| d.workspace == workspace)
-        .collect::<Vec<_>>();
-    let runs = runs(root)
-        .into_iter()
-        .filter(|r| r.workspace == workspace)
-        .collect::<Vec<_>>();
-    serde_json::json!({"observations":evidence,"human_or_standing_decisions":decisions,"actual_linked_runs":runs})
+    if evidence_id.is_some() && proposal_id.is_some() {
+        return json!({"error":"Choose evidence_id or proposal_id, not both."});
+    }
+    let observations: Vec<_> = if proposal_id.is_some() { vec![] } else {
+        crate::evidence::read(root).into_iter().rev()
+            .filter(|r|r.workspace==workspace&&evidence_id.is_none_or(|id|id==r.id))
+            .collect()
+    };
+    let mut all_decisions = Vec::new();
+    let mut all_runs = Vec::new();
+    if evidence_id.is_none() {
+        let mut seen_decisions = std::collections::BTreeSet::new();
+        let mut seen_runs = std::collections::BTreeSet::new();
+        for d in decisions(root).into_iter().rev().filter(|d| d.workspace==workspace) {
+            if proposal_id.is_some_and(|id| id != d.proposal_id) {continue;}
+            if proposal_id.is_some() || seen_decisions.insert(d.proposal_id.clone()) { all_decisions.push(d); }
+        }
+        for r in runs(root).into_iter().rev().filter(|r|r.workspace==workspace) {
+            if proposal_id.is_some_and(|id| id != r.proposal_id) {continue;}
+            if proposal_id.is_some() || seen_runs.insert((r.proposal_id.clone(),r.session.clone(),r.turn)) { all_runs.push(r); }
+        }
+    }
+    let totals=[observations.len(),all_decisions.len(),all_runs.len()];
+    let next=offset.saturating_add(HISTORY_PAGE_SIZE);
+    let evidence:Vec<_>=observations.into_iter().skip(offset).take(HISTORY_PAGE_SIZE).map(|r|{
+        if evidence_id.is_some(){serde_json::to_value(r).unwrap_or_default()}else{json!({
+            "id":r.id,"at":r.at,"head":r.snapshot.head,"dirty":r.snapshot.dirty,"coherent":r.snapshot.coherent,
+            "verification":r.snapshot.verification.map(|v|json!({"session":v.session,"turn":v.turn,"passed":v.passed,"terminal":v.terminal})),
+            "verification_current_at_observation":r.snapshot.verification_current,
+        })}
+    }).collect();
+    let decisions:Vec<_>=all_decisions.into_iter().skip(offset).take(HISTORY_PAGE_SIZE).map(|d|{
+        if proposal_id.is_some(){serde_json::to_value(d).unwrap_or_default()}else{
+            let (kind,action,summary)=match &d.proposal{
+                Proposal::Dispatch{action,prompt,..}=>("dispatch",Some(*action),prompt.as_deref()),
+                Proposal::Direction{summary,..}=>("direction",None,Some(summary.as_str())),
+                Proposal::CreateWorkspace{..}=>("create_workspace",None,None),
+                Proposal::SelfUpdate{..}=>("self_update",None,None),
+            };
+            json!({"proposal_id":d.proposal_id,"session":d.session,"at":d.at,"kind":kind,"action":action,
+                   "summary":summary.map(|s|s.chars().take(240).collect::<String>()),"outcome":d.outcome.chars().take(500).collect::<String>()})
+        }
+    }).collect();
+    let runs:Vec<_>=all_runs.into_iter().skip(offset).take(HISTORY_PAGE_SIZE).map(|r|{
+        if proposal_id.is_some(){serde_json::to_value(r).unwrap_or_default()}else{json!({
+            "proposal_id":r.proposal_id,"session":r.session,"turn":r.turn,"action":r.action,"phase":r.phase,"at":r.at,"commit":r.commit,
+            "check":r.check.map(|c|json!({"command":c.command,"passed":c.passed,"tested_head":c.revision.map(|v|v.head),"committed_head":c.committed_revision.map(|v|v.head)})),
+        })}
+    }).collect();
+    json!({"workspace":workspace,"observations":evidence,"human_or_standing_decisions":decisions,"actual_linked_runs":runs,
+       "history_page":{"mode":if evidence_id.is_some(){"exact_evidence"}else if proposal_id.is_some(){"exact_proposal"}else{"recent_distinct_actions"},
+         "offset":offset,"page_size":HISTORY_PAGE_SIZE,"next_offset":totals.iter().any(|&n|n>next).then_some(next),
+         "total_observations":totals[0],"total_decisions":totals[1],"total_runs":totals[2]},
+       "note":"Newest first. Recent rows are summaries; request evidence_id for an original observation or proposal_id for original decision/run transitions. Offsets refer to the live journal."})
 }
 
 #[test]
@@ -171,4 +220,43 @@ fn queued_direction_survives_restart_and_stale_document_refuses_overwrite() {
     record_decision(&desk, &decision).unwrap();
     assert!(queued_directions(&desk).is_empty());
     std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn history_pages_distinct_actions_and_retrieves_exact_originals_without_mutating_journal() {
+    let root=std::env::temp_dir().join(format!("desk-history-{}-{}",std::process::id(),crate::evidence::timestamp()));
+    let workspace=root.join("project"); let workspace_name=workspace.display().to_string();
+    std::fs::create_dir_all(&workspace).unwrap();
+    let full_direction="original complete direction\n".repeat(300);
+    let snapshot=crate::evidence::Snapshot{head:Some("0123456789abcdef".into()),branch:Some("main".into()),dirty:Some(false),commits:vec!["old commit".into()],tags_at_head:vec![],recent_tags:vec![],diff_stat:None,changed_paths:None,direction:Some(full_direction.clone()),verification:None,revision:None,verification_current:None,pending_recovery:false,coherent:true};
+    for i in 0..12 {
+        append(&root,"evidence.ndjson",&crate::evidence::Observation{id:i+1,at:i,workspace:workspace_name.clone(),snapshot:snapshot.clone()}).unwrap();
+        let mut d=Decision{proposal_id:format!("p{i}"),workspace:workspace_name.clone(),session:"desk".into(),proposal:Proposal::Direction{workspace:workspace_name.clone(),content:full_direction.clone(),summary:format!("direction {i}"),expected:None,expected_legacy:None},outcome:"approved".into(),at:i};
+        record_decision(&root,&d).unwrap();
+        d.outcome="Stop requested; waiting for worker".into();record_decision(&root,&d).unwrap();
+        let mut r=Run{proposal_id:format!("p{i}"),workspace:workspace_name.clone(),session:"worker".into(),turn:i,action:DispatchAction::Task,phase:"started".into(),at:i,check:None,commit:None};
+        record_run(&root,&r).unwrap();r.phase="cancelled".into();record_run(&root,&r).unwrap();
+    }
+    let before=["evidence.ndjson","decisions.ndjson","runs.ndjson"].map(|name|fs::read(root.join(name)).unwrap());
+    let first=workspace_history(&root,&workspace,None,None,0);
+    for k in ["observations","human_or_standing_decisions","actual_linked_runs"]{assert_eq!(first[k].as_array().unwrap().len(),8);}
+    assert_eq!(first["history_page"]["total_runs"],12);assert_eq!(first["history_page"]["next_offset"],8);
+    assert_eq!(first["actual_linked_runs"][0]["phase"],"cancelled");
+    assert_eq!(first["human_or_standing_decisions"][0]["outcome"],"Stop requested; waiting for worker");
+    assert_eq!(first["observations"][0]["id"],12);
+    assert!(!first.to_string().contains("original complete direction"));
+    let second=workspace_history(&root,&workspace,None,None,8);
+    assert_eq!(second["observations"].as_array().unwrap().len(),4);assert!(second["history_page"]["next_offset"].is_null());
+    assert_eq!(second["observations"][3]["id"],1);
+    let original=workspace_history(&root,&workspace,Some(1),None,0);
+    assert_eq!(original["observations"].as_array().unwrap().len(),1);
+    assert_eq!(original["observations"][0]["snapshot"]["direction"],full_direction);
+    assert!(original["actual_linked_runs"].as_array().unwrap().is_empty());
+    let exact=workspace_history(&root,&workspace,None,Some("p0"),0);
+    assert_eq!(exact["human_or_standing_decisions"].as_array().unwrap().len(),2);
+    assert_eq!(exact["human_or_standing_decisions"][1]["proposal"]["content"],full_direction);
+    assert_eq!(exact["actual_linked_runs"][1]["phase"],"started");
+    assert_eq!(workspace_history(&root,&root.join("other"),None,Some("p0"),0)["history_page"]["total_runs"],0);
+    assert_eq!(before,["evidence.ndjson","decisions.ndjson","runs.ndjson"].map(|name|fs::read(root.join(name)).unwrap()));
+    fs::remove_dir_all(root).unwrap();
 }

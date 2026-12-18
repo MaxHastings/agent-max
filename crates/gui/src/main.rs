@@ -1541,24 +1541,51 @@ fn begin_auto_linked(state: &mut WorkspaceRuntime,link:Option<&str>,scope:Option
     }
     queued
 }
+// These are model-facing summaries, not new state. Exact identities and full
+// observations remain in the existing append-only journals and inspection tools.
+fn short_head(s: &str) -> &str { s.get(..12).unwrap_or(s) }
+fn check_word(passed: Option<bool>) -> &'static str {
+    match passed { Some(true)=>"passed",Some(false)=>"failed",None=>"skipped/no verdict" }
+}
+fn compact_linked_run(r:&protocol::action_history::Run, historical:bool)->String {
+    let check=r.check.as_ref().map_or_else(||"no recorded check".into(),|c|{
+        let mut check=format!("check {}",check_word(c.passed));
+        if let Some(v)=&c.committed_revision {check.push_str(&format!("; verified commit {}",short_head(&v.head)));}
+        check
+    });
+    format!("{}linked {} {} [proposal {}, session {}, turn {}, at {}; {}; commit {}]",
+        if historical {"Historical "}else{"Latest "},r.action.label(),r.phase,r.proposal_id,r.session,r.turn,r.at,check,
+        r.commit.as_deref().map(short_head).unwrap_or("none"))
+}
+fn compact_observation(r:&protocol::evidence::Observation)->String {
+    let s=&r.snapshot;
+    let check=s.verification.as_ref().map_or_else(||"no recorded check".into(),|v|
+        format!("last check {} ({}, turn {}, {})",check_word(v.passed),v.session,v.turn,v.terminal));
+    let current=match s.verification_current {Some(true)=>"verified at observation",Some(false)=>"not verified at observation",None=>"verification current unknown"};
+    format!("Evidence #{} at {} [{}; {}; HEAD {}; {}; {}; {}]",r.id,r.at,
+        if s.coherent {"coherent"}else{"incoherent"},s.branch.as_deref().unwrap_or("branch unknown"),
+        s.head.as_deref().map(short_head).unwrap_or("unknown"),match s.dirty {Some(true)=>"dirty",Some(false)=>"clean",None=>"dirty unknown"},check,current)
+}
 fn desk_chat_prompt(delegate: &AppDelegate, prompt: &str) -> String {
     let active = delegate.ivars().state.borrow();
     let background = delegate.ivars().background.borrow();
     let Some(state) = active.workspace.as_deref().filter(|p|protocol::desk::is_desk(p)).map(|_|&*active)
         .or_else(||background.values().find(|r|r.workspace.as_deref().is_some_and(protocol::desk::is_desk))) else {return prompt.to_string();};
 
-    let mut outcomes:HashMap<String,String> = HashMap::new();
+    let mut outcomes:HashMap<String,(String,String)> = HashMap::new();
+    let mut runs=HashMap::new();
     if let Some(root)=protocol::desk::root(){
-        for record in protocol::action_history::decisions(&root){outcomes.insert(record.workspace,record.outcome);}
+        for record in protocol::action_history::decisions(&root){outcomes.insert(record.workspace,(record.proposal_id,record.outcome));}
+        for run in protocol::action_history::runs(&root){runs.insert(run.workspace.clone(),run);}
     }
     for row in state.transcript.rows().iter().rev() {
-        if let transcript::Row::DeskProposal { proposal, outcome: Some(outcome), .. } = row {
-            outcomes.entry(proposal.workspace().to_string()).or_insert_with(||outcome.clone());
+        if let transcript::Row::DeskProposal { proposal_id,proposal, outcome: Some(outcome), .. } = row {
+            outcomes.entry(proposal.workspace().to_string()).or_insert_with(||(proposal_id.clone(),outcome.clone()));
         }
     }
-    let mut runs=HashMap::new();
-    if let Some(root)=protocol::desk::root(){for run in protocol::action_history::runs(&root){runs.insert(run.workspace.clone(),run);}}
-    let statuses: Vec<_> = protocol::desk::known_workspaces().iter().map(|path| {
+    let evidence = delegate.ivars().evidence.borrow();
+    let known=protocol::desk::known_workspaces();
+    let statuses: Vec<_> = known.iter().map(|path| {
         let runtime = background.get(path).or_else(|| (active.workspace.as_deref()==Some(path)).then_some(&*active));
         let status = runtime.map_or(if protocol::recovery::has_unresolved(path){"Needs recovery review"}else{"Idle (worker not started)"}, |r| {
             if r.stop_requested { "Stop requested; waiting for worker" }
@@ -1568,19 +1595,22 @@ fn desk_chat_prompt(delegate: &AppDelegate, prompt: &str) -> String {
             else { r.notice.unwrap_or("Idle") }
         });
         let milestone = protocol::milestones::read_from(path).and_then(|p| milestone_summary(p.active())).unwrap_or_else(|| "no active milestone".into());
-        let active_identity=runtime.and_then(|r|r.active_session.as_ref().map(|session|format!(" | Current runtime session {session}, turn {:?}",r.streaming_turn))).unwrap_or_default();
         let running=runtime.is_some_and(|r|r.dispatch_pending||r.streaming_turn.is_some()||r.auto.active);
+        let identity=runtime.and_then(|r|r.active_session.as_deref().zip(r.streaming_turn));
         let path = path.display().to_string();
-        format!("- {path} | {status} | {milestone}{active_identity}{}{}", outcomes.get(path.as_str()).map(|s| format!(" | Latest Desk receipt: {s}")).unwrap_or_default(),
-            runs.get(path.as_str()).map(|r|format!(" | {}linked {} {} (session {}, turn {}, check {:?}, commit {:?})",if running&&r.phase=="finished"{"Historical "}else{"Latest "},r.action.label(),r.phase,r.session,r.turn,r.check,r.commit)).unwrap_or_default())
+        let run=runs.get(path.as_str());
+        let linked_current=run.is_some_and(|r|identity.is_some_and(|(session,turn)|r.session==session&&r.turn==turn));
+        let active_identity=identity.filter(|_|!linked_current).map_or_else(String::new,|(session,turn)|format!(" | Current runtime {session}, turn {turn}"));
+        let receipt=outcomes.get(path.as_str()).map_or_else(String::new,|(id,outcome)|{
+            if run.is_some_and(|r|r.proposal_id==*id){format!(" | Latest Desk receipt: {outcome}")}
+            else{format!(" | Latest Desk receipt [{id}]: {outcome}")}
+        });
+        let linked=run.map_or_else(String::new,|r|format!(" | {}",compact_linked_run(r,running&&!linked_current)));
+        let observed=evidence.latest.iter().find(|r|r.workspace==path).map_or_else(String::new,|r|format!(" | {}",compact_observation(r)));
+        format!("- {path} | {status} | {milestone}{active_identity}{receipt}{linked}{observed}")
     }).collect();
-    let evidence = delegate.ivars().evidence.borrow();
-    let facts = evidence.latest.iter().filter(|r|protocol::desk::known_workspaces().iter().any(|p|p.as_os_str()==r.workspace.as_str())).map(|r| {
-        let s = &r.snapshot;
-        format!("Evidence #{} for {} observed at {}: branch={:?}, HEAD={:?}, dirty={:?}, recent commits={:?}, local tags at HEAD={:?}, recent local tags={:?}, most recent actual verification={:?}. Local tags do not prove a hosted release; the check refers to its historical turn, not necessarily current HEAD.", r.id, r.workspace, r.at, s.branch, s.head, s.dirty, s.commits, s.tags_at_head, s.recent_tags, s.verification)
-    }).collect::<Vec<_>>().join("\n");
     let app_version=running_bundle_version();
-    format!("{prompt}{}Agent Max running bundle: {app_version}. Current runtime status is authoritative; linked historical receipts are not live status.\n{}\n{facts}", protocol::desk::CONTEXT_MARKER, if statuses.is_empty() { "No known workspaces.".into() } else { statuses.join("\n") })
+    format!("{prompt}{}Agent Max running bundle: {app_version}. {} registered workspace(s). Runtime status is authoritative; receipts and timestamped Git evidence are historical, not live. Use inspect_workspace for current Git facts; workspace_history for exact evidence/proposal records. Local tags do not prove hosted releases.\n{}", protocol::desk::CONTEXT_MARKER,known.len(),if statuses.is_empty() { "No known workspaces.".into() } else { statuses.join("\n") })
 }
 
 fn running_bundle_version()->&'static str{
@@ -2087,6 +2117,23 @@ Exit criteria: Build stays focused on the active milestone.
             !decision::is_roadmap_question("") && !decision::is_advance_question(""),
             "an empty question never matches"
         );
+    }
+
+    #[test]
+    fn compact_desk_facts_keep_terminal_and_evidence_provenance() {
+        use protocol::{action_history::{Run,Check},desk::DispatchAction,evidence::{Observation,Snapshot,Verification},revision::Revision};
+        let revision=Revision{head:"0123456789abcdef".into(),branch:Some("main".into()),fingerprint:"EXACT_FINGERPRINT".into(),content_fingerprint:Some("EXACT_CONTENT".into())};
+        let mut run=Run{proposal_id:"p1".into(),workspace:"fixture".into(),session:"worker".into(),turn:2,action:DispatchAction::Task,phase:"finished".into(),at:17,check:Some(Check{command:Some("cargo test".into()),passed:Some(true),revision:Some(revision.clone()),committed_revision:Some(revision.clone())}),commit:Some(revision.head.clone())};
+        let finished=compact_linked_run(&run,true);
+        assert!(finished.contains("Historical linked Task finished")&&finished.contains("check passed")&&finished.contains("verified commit 0123456789ab")&&finished.contains("proposal p1, session worker, turn 2"));
+        assert!(!finished.contains("EXACT_")&&!finished.contains("0123456789abcdef"));
+        run.phase="cancelled".into();run.check=None;run.commit=None;
+        let stopped=compact_linked_run(&run,false);
+        assert!(stopped.contains("Latest linked Task cancelled")&&stopped.contains("no recorded check")&&stopped.contains("commit none"));
+        let evidence=Observation{id:73,at:16,workspace:"fixture".into(),snapshot:Snapshot{head:Some(revision.head.clone()),branch:Some("main".into()),dirty:Some(true),commits:vec!["FULL_COMMIT_LIST".into()],tags_at_head:vec!["FULL_TAGS".into()],recent_tags:vec![],diff_stat:None,changed_paths:None,direction:None,verification:Some(Verification{session:"older".into(),turn:1,command:Some("cargo test".into()),passed:Some(true),terminal:"finished".into(),revision:Some(revision.clone()),observed_at:Some(16),reason:None,committed_revision:None}),revision:Some(revision),verification_current:Some(false),pending_recovery:true,coherent:true}};
+        let observed=compact_observation(&evidence);
+        assert!(observed.contains("Evidence #73 at 16")&&observed.contains("dirty")&&observed.contains("last check passed (older, turn 1, finished)")&&observed.contains("not verified at observation"));
+        assert!(!observed.contains("FULL_")&&!observed.contains("EXACT_"));
     }
 
     #[test]

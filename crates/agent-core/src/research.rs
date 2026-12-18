@@ -600,6 +600,24 @@ pub fn source_receipt(output: &str) -> String {
     if result.get("data").is_some() {
         result["data"] = json!("Source inspected this turn; re-read to inspect current contents.");
     }
+    if (result.get("history_page").is_some() || result.get("human_or_standing_decisions").is_some()) && result.get("history_receipt").is_none() {
+        // Preserve lookup identities and page boundaries, not full project
+        // history (which otherwise repeats into every later turn/re-open).
+        let latest_rows = |key: &str| -> Vec<&Value> {
+            let Some(rows)=result[key].as_array() else{return vec![];};
+            // Old saved results had no paging and were oldest first.
+            if result.get("history_page").is_some(){rows.iter().take(8).collect()}else{rows.iter().rev().take(8).collect()}
+        };
+        let ids = |key: &str, field: &str| latest_rows(key).into_iter()
+            .filter_map(|row|row.get(field).cloned()).collect::<Vec<_>>();
+        let runs = latest_rows("actual_linked_runs").into_iter().map(|r|
+            json!({"proposal_id":r["proposal_id"],"session":r["session"],"turn":r["turn"],"phase":r["phase"],"commit":r["commit"]})).collect::<Vec<_>>();
+        result["history_receipt"] = json!({"evidence_ids":ids("observations","id"),"proposal_ids":ids("human_or_standing_decisions","proposal_id"),"runs":runs});
+        if let Some(obj)=result.as_object_mut() {
+            for key in ["observations","human_or_standing_decisions","actual_linked_runs"] {obj.remove(key);}
+        }
+        result["note"] = json!("History inspected this turn. Request the page or exact evidence_id/proposal_id again for current/full records.");
+    }
     if result["latest_worker_report"].is_object() {
         let report = &result["latest_worker_report"];
         result["latest_worker_report"] = json!({"session":report["session"],"turn":report["turn"],"phase":report["phase"],"note":"Historical report inspected this turn; inspect again for full findings."});
@@ -693,17 +711,37 @@ pub fn current_workspace_report(desk: &Path, workspace: &Path, caller: Option<&S
 pub fn workspace_history(
     desk: &Path,
     workspace: &Path,
-    evidence_id: Option<u64>,
+    args: &Value,
     caller: Option<&Settings>,
 ) -> Value {
-    let mut history = protocol::action_history::workspace_history(desk, workspace, evidence_id);
-    history["latest_worker_report"] = current_workspace_report(desk, workspace, caller);
+    let evidence_id=match args.get("evidence_id") {Some(v) if !v.is_null()=>match v.as_u64(){Some(id)=>Some(id),None=>return json!({"error":"evidence_id must be a nonnegative integer"})},_=>None};
+    let proposal_id=match args.get("proposal_id") {Some(v) if !v.is_null()=>match v.as_str().filter(|s|!s.is_empty()){Some(id)=>Some(id),None=>return json!({"error":"proposal_id must be a nonempty identifier"})},_=>None};
+    let offset=match args.get("offset") {Some(v) if !v.is_null()=>match v.as_u64().and_then(|n|usize::try_from(n).ok()){Some(n)=>n,None=>return json!({"error":"offset must be a nonnegative integer"})},_=>0};
+    let mut history = protocol::action_history::workspace_history(desk, workspace, evidence_id, proposal_id, offset);
+    if offset==0 && evidence_id.is_none() && proposal_id.is_none() {
+        history["latest_worker_report"] = current_workspace_report(desk, workspace, caller);
+    }
     history
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn retained_history_receipt_keeps_lookup_ids_without_old_raw_payload() {
+        let original=json!({"workspace":"fixture","history_page":{"mode":"exact_proposal","offset":0},"observations":[{"id":17,"snapshot":{"direction":"RAW_OBSERVATION"}}],"human_or_standing_decisions":[{"proposal_id":"task-1","proposal":{"content":"RAW_DIRECTION"}}],"actual_linked_runs":[{"proposal_id":"task-1","session":"worker","turn":2,"phase":"cancelled","commit":null}],"latest_worker_report":{"session":"worker","turn":2,"phase":"cancelled","reported_findings":"RAW_FINDINGS"}}).to_string();
+        let receipt=source_receipt(&original);
+        assert!(!receipt.contains("RAW_"));
+        let decoded:Value=serde_json::from_str(&receipt).unwrap();
+        assert_eq!(decoded["history_receipt"]["evidence_ids"],json!([17]));
+        assert_eq!(decoded["history_receipt"]["runs"][0]["phase"],"cancelled");
+        assert_eq!(source_receipt(&receipt),receipt);
+        let old=json!({"observations":(0..100).map(|id|json!({"id":id,"direction":"RAW_OLD"})).collect::<Vec<_>>(),"human_or_standing_decisions":[],"actual_linked_runs":[]}).to_string();
+        let saved:Value=serde_json::from_str(&source_receipt(&old)).unwrap();
+        assert_eq!(saved["history_receipt"]["evidence_ids"],json!([99,98,97,96,95,94,93,92]));
+        assert!(!saved.to_string().contains("RAW_OLD"));
+    }
+
     #[test]
     fn source_paths_and_secret_detection_are_specific() {
         assert!(!public_source(".pi/settings.json"));

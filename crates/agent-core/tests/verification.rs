@@ -174,3 +174,15 @@ fn identical_failure_without_changes_pauses() {
 fn checkpoint(root: &std::path::Path) -> std::path::PathBuf {
     std::fs::read_dir(root.join(".pi/sessions")).unwrap().next().unwrap().unwrap().path().join("pending.json")
 }
+
+#[test]
+fn executing_task_does_not_advertise_or_emit_nested_proposals() {
+    let work=TempWorkspace::new("approved-no-proposals");
+    let server=MockServer::start(vec![Reply{text:None,tool_call:Some(("propose_task",r#"{"title":"Another task","description":"Not authorized"}"#))},Reply{text:Some("Finished"),tool_call:None}],false);
+    let (events,code,_)=run_requests(work.path(),&server.base_url,&[Request::RunApprovedTask{title:"Task".into(),description:"Keep working".into()}]);
+    assert_eq!(code,Some(0));
+    assert!(!events.iter().any(|e|matches!(e,Event::Proposal{..})));
+    assert!(events.iter().any(|e|matches!(e,Event::ToolResult{name,output,..}if name=="propose_task"&&output.contains("Task already executing"))));
+    let requests:Vec<_>=server.requests.try_iter().collect();assert_eq!(requests.len(),2);
+    for raw in requests {let req:serde_json::Value=serde_json::from_str(&raw).unwrap();assert!(req["tools"].as_array().unwrap().iter().all(|s|s["function"]["name"]!="propose_task"));assert!(!req["messages"][0]["content"].as_str().unwrap().contains("propose_task"));}
+}
