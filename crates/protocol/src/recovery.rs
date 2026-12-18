@@ -253,3 +253,28 @@ fn recovery_selection_rejects_ambiguous_or_unsafe_checkpoint_paths(){
     assert!(sole_pending(&root).is_err());
     fs::remove_dir_all(&root).unwrap();
 }
+
+#[test]
+fn fresh_worker_lease_reconciles_exact_prior_pending_turn_without_inventing_success(){
+    use crate::{action_history::{Run,RunPhase},desk::{DirectTaskGuard,DispatchAction,TaskAuthority}};
+    let temp=std::env::temp_dir().join(format!("recover-dead-worker-{}-{}",std::process::id(),crate::evidence::timestamp()));
+    let root=temp.join("workspace");let desk=temp.join("desk");
+    fs::create_dir_all(root.join(".pi/sessions/worker")).unwrap();
+    let root=root.canonicalize().unwrap();
+    let revision=crate::revision::Revision{head:"h".into(),branch:None,fingerprint:"f".into(),content_fingerprint:None};
+    let guard=DirectTaskGuard{workspace:root.to_string_lossy().into_owned(),direction:None,revision,named_paths:vec![]};
+    let pending=Pending{task_id:Some("job".into()),authority:Some(TaskAuthority::Foreground{guard}),direction:None,title:"Prior task".into(),description:"Work".into(),stage:"Recorded output".into(),ownership:None,check_history_complete:true,local_check:None,continuation_of:None,verified_uncommitted:None};
+    pending.save(&root,"worker").unwrap();
+    let run=Run{proposal_id:"job".into(),workspace:root.to_string_lossy().into_owned(),session:"worker".into(),turn:4,action:DispatchAction::Complete,phase:RunPhase::Started,at:1,check:None,commit:None,commit_error:None,workflow_end:None,discovery_basis:None,discovery_mode:None};
+    crate::action_history::record_run(&desk,&run).unwrap();
+    let events=[crate::Event::DeskDispatchLinked{proposal_id:"job".into(),action:DispatchAction::Complete,turn_id:4,session_id:"worker".into(),mode:None},crate::Event::TurnStarted{turn_id:4,prompt:"work".into()}];
+    fs::write(root.join(".pi/sessions/worker/events.ndjson"),events.iter().map(|e|e.to_line().unwrap()+"\n").collect::<String>()).unwrap();
+    let lease=crate::lease::acquire(&root).unwrap();
+    reconcile_dead_pending_run(&desk,&root).unwrap();
+    let runs=crate::action_history::read_runs(&desk).unwrap();
+    assert_eq!(runs.last().unwrap().phase,RunPhase::Interrupted);assert!(!runs.last().unwrap().verified_commit());
+    reconcile_dead_pending_run(&desk,&root).unwrap();
+    assert_eq!(crate::action_history::read_runs(&desk).unwrap().len(),runs.len());
+    assert_eq!(sole_pending(&root).unwrap().unwrap().1,pending);
+    drop(lease);fs::remove_dir_all(temp).unwrap();
+}
