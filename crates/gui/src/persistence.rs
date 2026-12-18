@@ -18,14 +18,21 @@ pub fn load_recent_workspaces() -> Vec<PathBuf> {
     let Ok(list) = serde_json::from_str::<Vec<String>>(&text) else {
         return Vec::new();
     };
-    list.into_iter().filter_map(|p| PathBuf::from(p).canonicalize().ok()).filter(|p| p.is_dir() && !protocol::desk::is_desk(p)).take(20).collect()
+    {
+        let mut paths=Vec::new();
+        for path in list {
+            if let Ok(path)=protocol::desk::workspace_identity(Path::new(&path)){
+                if path.is_dir()&&!protocol::desk::is_desk(&path)&&!paths.contains(&path){paths.push(path);}
+            }
+        }
+        paths
+    }
 }
 
 pub fn record_recent_workspace(list: &mut Vec<PathBuf>, dir: &Path) {
     if protocol::desk::is_desk(dir) { return; }
     list.retain(|p| p != dir);
     list.insert(0, dir.to_path_buf());
-    list.truncate(20);
     if let Some(path) = pi_home_file("workspaces.json") {
         if let Some(parent) = path.parent() {
             let _ = std::fs::create_dir_all(parent);

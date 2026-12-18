@@ -64,9 +64,9 @@ fn opening_an_older_session_id_rebuilds_its_events_into_history() {
             // Every launch reports the settings it resolved before any request.
             Event::Config { base_url: server.base_url.to_string(), model: ENV_MODEL.to_string() },
             Event::SessionStarted { session_id: older.clone() },
-            Event::TurnStarted { turn_id: 1, prompt: "continue the first session".to_string() },
-            Event::AssistantDelta { turn_id: 1, text: "third session reply".to_string() },
-            Event::TurnCompleted { turn_id: 1 },
+            Event::TurnStarted { turn_id: 3, prompt: "continue the first session".to_string() },
+            Event::AssistantDelta { turn_id: 3, text: "third session reply".to_string() },
+            Event::TurnCompleted { turn_id: 3 },
         ],
         "the launch should answer open_session with session_started and then run its turn"
     );

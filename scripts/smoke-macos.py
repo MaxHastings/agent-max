@@ -79,6 +79,15 @@ Rule: Prefer early playable feedback."""
                 "name":"propose_direction_update","arguments":json.dumps({"workspace":str(home / "beta"),"summary":"Focus on reliability","content":direction})
             }}
             send_event({"choices":[{"delta":{"tool_calls":[call]},"finish_reason":"tool_calls"}]})
+        elif prompt.startswith("Learn from beta history"):
+            call={"index":0,"id":"desk-history","type":"function","function":{"name":"workspace_history","arguments":json.dumps({"workspace":str(home/"beta")})}}
+            send_event({"choices":[{"delta":{"tool_calls":[call]},"finish_reason":"tool_calls"}]})
+        elif body["messages"][-1].get("tool_call_id")=="desk-history":
+            story=json.loads(prompt)
+            assert story["observations"]
+            assert any("standing permission" in e["outcome"] for e in story["human_or_standing_decisions"])
+            assert any(r["phase"]=="finished" and r["action"]=="maintain" for r in story["actual_linked_runs"])
+            send_event({"choices":[{"delta":{"content":"Beta history is grounded in observed changes and review receipts."},"finish_reason":"stop"}]})
         elif prompt.startswith("Desk review ·"):
             proactive_reviews.append(prompt)
             index = len(proactive_reviews)
@@ -228,7 +237,7 @@ with tempfile.TemporaryDirectory() as tmp, http.server.ThreadingHTTPServer(("127
     # These are the actual titles rendered by the WKWebView sidebar, reported over
     # the same bridge as the smoke result. The host checks every generated flow.
     assert set(expected_internal_titles).issubset(sidebar_titles), sidebar_titles
-    assert len(requests) == 21, f"Unexpected provider request count: {len(requests)}"
+    assert len(requests) == 23, f"Unexpected provider request count: {len(requests)}"
     director_requests = [r for r in requests if r["model"] == "smoke-director"]
     assert director_requests and all(r["_server_port"] == director_server.server_port and r["_authorization"] == "Bearer director-test-key" for r in director_requests)
     assert all(r["_server_port"] == server.server_port and r["_authorization"] == "Bearer test" for r in requests if r["model"] == "smoke-builder")
@@ -242,8 +251,8 @@ with tempfile.TemporaryDirectory() as tmp, http.server.ThreadingHTTPServer(("127
     observed = [json.loads(line) for line in journal.read_text().splitlines()]
     assert any(e["workspace"] == str(other) and "Legacy polished" in e["snapshot"]["direction"] for e in observed), observed
     desk_logs = list((home / ".pi/desk/sessions").glob("*/events.ndjson"))
-    assert len(desk_logs) == 1
-    desk_events = [json.loads(line) for line in desk_logs[0].read_text().splitlines()]
+    assert len(desk_logs) == 2
+    desk_events = [json.loads(line) for log in desk_logs for line in log.read_text().splitlines()]
     assert sum(e["type"] == "desk_proposal" for e in desk_events) == 4
     assert any(e["type"] == "desk_decision" and "Direction saved" in e["outcome"] for e in desk_events)
     assert any(e["type"] == "desk_decision" and "Dispatched Maintain" in e["outcome"] for e in desk_events)
@@ -253,6 +262,9 @@ with tempfile.TemporaryDirectory() as tmp, http.server.ThreadingHTTPServer(("127
     assert len(review_state["attempts"]) == 1 and review_state["attempts"][0]["action"] == "maintain", review_state
     beta_events = [json.loads(line) for log in (other / ".pi/sessions").glob("*/events.ndjson") for line in log.read_text().splitlines()]
     assert len([e for e in beta_events if e["type"] == "desk_dispatch_linked"]) == 2
+    action_runs=[json.loads(line) for line in (home/".pi/desk/runs.ndjson").read_text().splitlines()]
+    assert sum(r["phase"]=="finished" and r["workspace"]==str(other) for r in action_runs)==2
+    assert (home/".pi/desk/decisions.ndjson").is_file()
     assert all("Observed Desk workspace status" not in e["prompt"] for e in desk_events if e["type"] == "turn_started")
 
 

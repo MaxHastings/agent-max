@@ -192,9 +192,7 @@
   $("btn-direction-close").addEventListener("click", () => toggleDirection(false));
   $("btn-direction-save").addEventListener("click", () => {
     post({ kind: "save_direction", text: $("direction-input").value });
-    state.lastDirectionKey = "";
-    state.directionRefresh = true;
-    toggleDirection(false);
+    state.directionSavePending=true;
   });
   $("btn-terminal").addEventListener("click", () => toggleTerminal());
   $("btn-terminal-close").addEventListener("click", () => toggleTerminal(false));
@@ -523,7 +521,7 @@
         const field=document.createElement("label");field.className="checkbox-field";
         const input=document.createElement("input");input.type="checkbox";input.dataset.grant=action;input.checked=valid;
         input.disabled=scoped&&(!scope.direction||(action==="auto"&&!scope.milestone));
-        const span=document.createElement("span");span.textContent=text+(grant&&!valid?" (scope changed; reapprove)":"");
+        const span=document.createElement("span");span.textContent=text+(grant&&!valid?" (scope changed; reapprove)":scoped&&grant&&(policy.used_grants||[]).includes(grant.id)?" (used; uncheck to revoke)":"");
         field.append(input,span);group.appendChild(field);
         if (scoped) {
           const sub=document.createElement("div");sub.className="desk-grant-scope";
@@ -1259,6 +1257,11 @@
         $("direction-source-status").textContent = p.direction_source?.authoritative
           ? "Edits are saved to PROJECT_DIRECTION.md."
           : ".pi/direction.md is read-only. Saving creates PROJECT_DIRECTION.md and leaves the legacy file unchanged.";
+      }
+      if (state.directionSavePending && p.direction_save_result) {
+        state.directionSavePending=false;
+        if (p.direction_save_result==="saved") {state.lastDirectionKey="";state.directionRefresh=true;toggleDirection(false);}
+        else { $("direction-source-status").textContent="Direction changed externally. Your draft is kept; copy it before reopening to refresh."; }
       }
       if ((!state.directionOpen && typeof p.direction === "string") || state.directionRefresh || state.lastDirectionWorkspace !== p.workspace_path) {
         $("direction-input").value = p.direction || "";

@@ -62,8 +62,11 @@ impl Agent {
     pub fn run_scoped_task(&self,title:&str,description:&str,scope:protocol::task_scope::Scope)->bool{
         self.requests.send(Request::RunScopedTask{title:title.into(),description:description.into(),scope}).is_ok()
     }
-    pub fn link_desk_dispatch(&self,proposal_id:&str,action:protocol::desk::DispatchAction)->bool{
-        self.requests.send(Request::LinkDeskDispatch{proposal_id:proposal_id.into(),action}).is_ok()
+    pub fn start_desk_discovery(&self,proposal_id:&str,action:protocol::desk::DispatchAction,prompt:&str)->bool{
+        self.requests.send(Request::StartDeskDiscovery{proposal_id:proposal_id.into(),action,prompt:prompt.into()}).is_ok()
+    }
+    pub fn run_desk_task(&self,proposal_id:&str,action:protocol::desk::DispatchAction,title:&str,description:&str,scope:Option<protocol::task_scope::Scope>)->bool{
+        self.requests.send(Request::RunDeskTask{proposal_id:proposal_id.into(),action,title:title.into(),description:description.into(),scope}).is_ok()
     }
     /// Close the session the agent is appending to and start a new one: the agent
     /// mints a fresh session directory, drops its conversation history, and reports

@@ -56,13 +56,18 @@ use tools::ToolRegistry;
 use protocol::{Event, Request, WorktreeChange};
 use serde_json::{json, Value};
 fn main() {
+    let root=std::env::current_dir().ok().and_then(|path|protocol::desk::workspace_identity(&path).ok());
+    let _lease=match root.as_deref().map(protocol::lease::acquire).transpose(){
+        Ok(lease)=>lease,Err(e)=>{eprintln!("{e}");std::process::exit(1);}
+    };
     let mut stdout = io::stdout();
-    let mut next_turn_id: u64 = 1;
+
     // Accumulated conversation history for the whole session: every turn's
     // user prompts, assistant replies, tool calls, and tool results stay in it
     // so later chat-completions requests carry the full context. A resumed
     // session starts from the history its recorded events rebuild.
     let mut event_log = SessionLog::open();
+    let mut next_turn_id=event_log.next_turn_id();
     let mut history = rebuild_history(event_log.replayed());
     if event_log.resumed {
         seed_system_prompt(&mut history);
@@ -107,13 +112,19 @@ fn main() {
     spawn_request_reader(requests, tty, approvals, Arc::clone(&cancel));
 
     while let Ok(request) = received.recv() {
+        let (request,link)=match request{
+            Request::StartDeskDiscovery{proposal_id,action,prompt}=>(Request::StartDiscovery{prompt,fresh_context:true},Some((proposal_id,action))),
+            Request::RunDeskTask{proposal_id,action,title,description,scope}=>(if let Some(scope)=scope{Request::RunScopedTask{title,description,scope}}else{Request::RunApprovedTask{title,description}},Some((proposal_id,action))),
+            other=>(other,None),
+        };
+        if let Some((proposal_id,action))=link{
+            let session_id=event_log.session_id.clone();
+            if !write_event(&mut stdout,&mut event_log,&Event::DeskDispatchLinked{proposal_id,action,turn_id:next_turn_id,session_id}){std::process::exit(1);}
+        }
         let scope=match &request {Request::RunScopedTask{scope,..}=>Some(scope.clone()),_=>None};
         let autonomous = matches!(request, Request::RunApprovedTask { .. } | Request::RunScopedTask { .. });
         match request {
-            Request::LinkDeskDispatch{proposal_id,action} => {
-                let session_id=event_log.session_id.clone();
-                if !write_event(&mut stdout,&mut event_log,&Event::DeskDispatchLinked{proposal_id,action,turn_id:next_turn_id,session_id}) {std::process::exit(1);}
-            }
+            Request::StartDeskDiscovery{..}|Request::RunDeskTask{..}=>unreachable!("Desk requests are normalized above"),
             Request::Shutdown => {
                 let _ = stdout.flush();
                 return;
@@ -161,12 +172,12 @@ fn main() {
                 let prompt = format!("{title}: {description}");
                 let mut fresh_context: Vec<Value> = Vec::new();
                 if let Some(scope)=&scope {
-                    if let Err(error)=scope.validate(tools.root()) {
+                    if let Err(error)=scope.validate_initial(tools.root(),&description) {
                         if !write_event(&mut stdout,&mut event_log,&Event::TurnFailed{turn_id,error}) {std::process::exit(1);}
                         continue;
                     }
                 }
-                let mut verified=false;
+                let mut verified_revision=None;
                 let mut task = git::task::Task::begin(tools.root());
                 let thread=event_log.session_id.clone();
                 let mut pending=protocol::recovery::Pending{title:title.clone(),description,stage:"Starting task".into()};
@@ -181,7 +192,7 @@ fn main() {
                         read_only: false, task: Some(&mut task), scope: scope.as_ref(),
                     },
                     &mut |event| {
-                        if let Event::VerificationObserved{passed,..}=&event {verified = *passed;}
+                        if let Event::VerificationObserved{passed,revision,..}=&event {verified_revision=if *passed{revision.clone()}else{None};}
                         if let Event::ToolCall{name,..}=&event {
                             if matches!(name.as_str(),"write"|"edit"|"exec"|"verify"){
                                 pending.stage=format!("Started {name}. Check its result.");
@@ -212,7 +223,7 @@ fn main() {
                     Ok(()) => {
                         pending.stage="Task returned. Check Review and Git history before continuing.".into();
                         checkpoint(&pending);
-                        if settings.auto_commit() && verified && !cancel.load(Ordering::SeqCst) && scope.as_ref().is_none_or(|s|s.validate(tools.root()).is_ok()) {
+                        if settings.auto_commit() && verified_revision.is_some() && verified_revision==protocol::revision::capture(tools.root()) && !cancel.load(Ordering::SeqCst) && scope.as_ref().is_none_or(|s|s.validate_authorization(tools.root()).is_ok()) {
                             let result = match task.commit(&title) {
                                 Ok(Some((hash, subject))) => Some(Event::CommitResult {
                                     hash: Some(hash), subject: Some(subject), error: None,
@@ -220,7 +231,7 @@ fn main() {
                                 Ok(None) => None,
                                 Err(error) => Some(Event::CommitResult { hash: None, subject: None, error: Some(error) }),
                             };
-                            if result.is_some_and(|event| !write_live_event(&mut stdout, &event)) {
+                            if result.is_some_and(|event| !write_event(&mut stdout, &mut event_log, &event)) {
                                 std::process::exit(1);
                             }
                         }
@@ -254,6 +265,7 @@ fn main() {
                 match event_log.open_existing(&session_id) {
                     Ok(()) => {
                         history = rebuild_history(event_log.replayed());
+                        next_turn_id=next_turn_id.max(event_log.next_turn_id());
                         let opened = event_log.session_id.clone();
                         if !write_event(&mut stdout, &mut event_log, &Event::SessionStarted { session_id: opened }) {
                             std::process::exit(1);
@@ -754,6 +766,7 @@ fn write_event(out: &mut impl Write, event_log: &mut SessionLog, event: &Event) 
         }
     };
     event_log.record(&line);
+    event_log.record_linked_run(event);
     if out.write_all(format!("{line}\n").as_bytes()).is_err() || out.flush().is_err() {
         eprintln!("agent-core: failed to write stdout");
         return false;
@@ -885,6 +898,7 @@ fn read_workspace_file(root: &Path, rel: &str) -> Event {
 /// minting a new one, and hands back the lines that session already recorded so
 /// they can be replayed into the conversation history.
 struct SessionLog {
+    linked:Option<protocol::action_history::Run>,
     session_id: String,
     /// True when an existing session was resumed rather than minted.
     resumed: bool,
@@ -898,7 +912,7 @@ impl SessionLog {
     /// `events.ndjson` for appending, or mint a new session id when there is none.
     fn open() -> Self {
         let Some(sessions_dir) = sessions_dir() else {
-            return SessionLog { session_id: String::new(), resumed: false, file: None, replayed: Vec::new() };
+            return SessionLog { linked:None, session_id: String::new(), resumed: false, file: None, replayed: Vec::new() };
         };
 
         match latest_session(&sessions_dir) {
@@ -912,7 +926,7 @@ impl SessionLog {
                         None
                     }
                 };
-                SessionLog { session_id, resumed: true, file, replayed }
+                SessionLog { linked:None, session_id, resumed: true, file, replayed }
             }
             // Nothing recorded yet in this workspace: mint the launch's first session.
             None => mint(&sessions_dir),
@@ -931,6 +945,32 @@ impl SessionLog {
         *self = mint(&sessions_dir);
     }
 
+    fn record_linked_run(&mut self,event:&Event){
+        use protocol::action_history::{Run,Check};
+        let mut write=false;
+        match event{
+            Event::DeskDispatchLinked{proposal_id,action,turn_id,session_id}=>{
+                let Some(workspace)=std::env::current_dir().ok().map(|p|p.display().to_string())else{return};
+                self.linked=Some(Run{proposal_id:proposal_id.clone(),workspace,session:session_id.clone(),turn:*turn_id,action:*action,phase:"requested".into(),at:protocol::evidence::now(),check:None,commit:None});
+                write=true;
+            }
+            Event::TurnStarted{turn_id,..}=>if let Some(run)=self.linked.as_mut().filter(|r|r.turn==*turn_id){run.phase="started".into();write=true;},
+            Event::VerificationObserved{turn_id,command,passed,revision,..}=>if let Some(run)=self.linked.as_mut().filter(|r|r.turn==*turn_id){run.check=Some(Check{command:Some(command.clone()),passed:Some(*passed),revision:revision.clone()});write=true;},
+            Event::VerificationSkipped{turn_id,..}=>if let Some(run)=self.linked.as_mut().filter(|r|r.turn==*turn_id){run.check=Some(Check{command:None,passed:None,revision:None});write=true;},
+            Event::CommitResult{hash,..}=>if let Some(run)=self.linked.as_mut(){run.commit=hash.clone();write=true;},
+            Event::TurnCompleted{turn_id}|Event::TurnCancelled{turn_id}|Event::TurnFailed{turn_id,..}=>if let Some(run)=self.linked.as_mut().filter(|r|r.turn==*turn_id){
+                run.phase=match event{Event::TurnCompleted{..}=>"finished",Event::TurnCancelled{..}=>"cancelled",_=>"failed"}.into();write=true;
+            },
+            _=>{},
+        }
+        if write{
+            if let (Some(root),Some(run))=(protocol::desk::root(),self.linked.as_mut()){
+                run.at=protocol::evidence::now();
+                if let Err(e)=protocol::action_history::record_run(&root,run){eprintln!("Desk outcome journal unavailable: {e}");}
+            }
+        }
+        if matches!(event,Event::TurnCompleted{..}|Event::TurnFailed{..}|Event::TurnCancelled{..}){self.linked=None;}
+    }
     /// Append one already-serialized NDJSON line, mirroring stdout.
     fn record(&mut self, line: &str) {
         let file = match self.file.as_mut() {
@@ -943,6 +983,9 @@ impl SessionLog {
         }
     }
 
+    fn next_turn_id(&self)->u64{
+        self.replayed.iter().filter_map(|line|serde_json::from_str::<Value>(line).ok()?.get("turn_id")?.as_u64()).max().unwrap_or(0).saturating_add(1)
+    }
     /// The event lines this launch inherits, empty for a fresh session.
     fn replayed(&self) -> &[String] {
         &self.replayed
@@ -995,7 +1038,7 @@ fn open_session_dir(sessions_dir: &Path, session_id: &str) -> Result<SessionLog,
         }
     };
 
-    Ok(SessionLog { session_id: session_id.to_string(), resumed: true, file, replayed })
+    Ok(SessionLog { linked:None, session_id: session_id.to_string(), resumed: true, file, replayed })
 }
 
 /// Create one fresh session directory under `sessions_dir` and open its log for
@@ -1029,7 +1072,7 @@ fn mint(sessions_dir: &Path) -> SessionLog {
         }
     };
 
-    SessionLog { session_id, resumed: false, file, replayed: Vec::new() }
+    SessionLog { linked:None, session_id, resumed: false, file, replayed: Vec::new() }
 }
 
 

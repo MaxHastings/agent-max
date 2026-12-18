@@ -35,7 +35,7 @@ fn desk_tools_propose_without_writing_or_dispatching() {
     assert!(events.iter().any(|e| matches!(e, Event::ToolResult{name,output,..} if name == "exec" && output.starts_with("error:"))));
     let request = request_from(&mut server);
     let names: Vec<_> = request["tools"].as_array().unwrap().iter().map(|t| t["function"]["name"].as_str().unwrap()).collect();
-    assert_eq!(names, ["inspect_workspace","propose_direction_update","propose_workspace_dispatch"]);
+    assert_eq!(names, ["workspace_history","inspect_workspace","propose_direction_update","propose_workspace_dispatch"]);
     assert!(desk.join("sessions").is_dir());
     assert!(!desk.join(".pi/sessions").exists());
 }
@@ -53,10 +53,46 @@ fn standing_task_enforces_paths_and_denies_model_shell_exec() {
         Reply{text:None,tool_call:Some(("write",r#"{"path":"src/ok.rs","content":"fn ok() {}"}"#))},
         Reply{text:Some("Done"),tool_call:None},
     ],false);
-    let scope=protocol::task_scope::Scope{authorization_id:"approval-1".into(),workspace:root.display().to_string(),direction:direction.into(),editable_paths:vec!["src/".into()]};
-    let (events,_,_)=support::run_requests(&root,&server.base_url,&[Request::RunScopedTask{title:"Scoped".into(),description:"Write ok.rs".into(),scope}]);
+    let scope=protocol::task_scope::Scope{authorization_id:"approval-1".into(),grant_id:"grant-1".into(),expected_revision:None,workspace:root.display().to_string(),direction:direction.into(),editable_paths:vec!["src/".into()]};
+    let home=TempWorkspace::new("standing-home");
+    let desk=home.path().join(".pi/desk");
+    std::fs::create_dir_all(&desk).unwrap();
+    let policy=protocol::desk_policy::Policy{enabled:true,interval_minutes:60,grants:vec![protocol::desk_policy::Grant{id:"grant-1".into(),workspace:scope.workspace.clone(),action:protocol::desk::DispatchAction::Task,expected_direction:Some(direction.into()),prompt:Some("Write ok.rs".into()),editable_paths:scope.editable_paths.clone()}]};
+    protocol::desk_policy::save(&desk,"policy.json",&policy).unwrap();
+    let review=protocol::desk_policy::ReviewState{attempts:vec![protocol::desk_policy::DispatchReceipt{grant_id:"grant-1".into(),workspace:scope.workspace.clone(),action:protocol::desk::DispatchAction::Task,evidence_id:1,approval_id:"approval-1".into()}],..Default::default()};
+    protocol::desk_policy::save(&desk,"review.json",&review).unwrap();
+    let lines=[serde_json::to_string(&Request::RunScopedTask{title:"Scoped".into(),description:"Write ok.rs".into(),scope}).unwrap(),r#"{"type":"shutdown"}"#.to_owned()];
+    let (events,_,_)=support::run_stdin_with_env(&root,&server.base_url,&lines,&[("HOME",home.path().display().to_string())]);
     assert!(root.join("src/ok.rs").is_file());
     assert!(!root.join("outside.txt").exists()&&!root.join("escaped").exists());
     assert!(events.iter().any(|e|matches!(e,Event::VerificationObserved{passed:true,..})));
     assert_eq!(events.iter().filter(|e|matches!(e,Event::ToolResult{output,..}if output.contains("standing permission only allows"))).count(),2);
+}
+
+#[test]
+fn revoking_a_standing_grant_stops_the_next_worker_action(){
+    let workspace=TempWorkspace::new("revoke-work");
+    let root=workspace.path().canonicalize().unwrap();
+    let direction="## Verify Command\ntrue\n";
+    std::fs::write(root.join("PROJECT_DIRECTION.md"),direction).unwrap();
+    std::fs::create_dir(root.join("src")).unwrap();
+    let home=TempWorkspace::new("revoke-home");
+    let desk=home.path().join(".pi/desk");
+    std::fs::create_dir_all(&desk).unwrap();
+    let scope=protocol::task_scope::Scope{authorization_id:"id".into(),grant_id:"grant".into(),expected_revision:None,workspace:root.display().to_string(),direction:direction.into(),editable_paths:vec!["src/".into()]};
+    let policy=protocol::desk_policy::Policy{enabled:true,interval_minutes:60,grants:vec![protocol::desk_policy::Grant{id:"grant".into(),workspace:scope.workspace.clone(),action:protocol::desk::DispatchAction::Task,expected_direction:Some(direction.into()),prompt:Some("Edit approved files".into()),editable_paths:scope.editable_paths.clone()}]};
+    protocol::desk_policy::save(&desk,"policy.json",&policy).unwrap();
+    let review=protocol::desk_policy::ReviewState{attempts:vec![protocol::desk_policy::DispatchReceipt{grant_id:"grant".into(),workspace:scope.workspace.clone(),action:protocol::desk::DispatchAction::Task,evidence_id:1,approval_id:"id".into()}],..Default::default()};
+    protocol::desk_policy::save(&desk,"review.json",&review).unwrap();
+    let policy_root=desk.clone();
+    let server=MockServer::start_with_hook(vec![
+        Reply{text:None,tool_call:Some(("write",r#"{"path":"src/first.rs","content":"one"}"#))},
+        Reply{text:None,tool_call:Some(("write",r#"{"path":"src/second.rs","content":"two"}"#))},
+    ],false,move|i|{if i==1{protocol::desk_policy::save(&policy_root,"policy.json",&protocol::desk_policy::Policy::default()).unwrap();}});
+    let lines=[serde_json::to_string(&Request::RunScopedTask{title:"Task".into(),description:"Edit approved files".into(),scope}).unwrap(),r#"{"type":"shutdown"}"#.into()];
+    let (events,_,_)=support::run_stdin_with_env(&root,&server.base_url,&lines,&[("HOME",home.path().display().to_string())]);
+    assert!(root.join("src/first.rs").is_file());
+    assert!(!root.join("src/second.rs").exists());
+    assert!(events.iter().any(|e|matches!(e,Event::TurnFailed{error,..}if error.contains("revoked"))));
+    assert!(!events.iter().any(|e|matches!(e,Event::VerificationObserved{..})));
 }

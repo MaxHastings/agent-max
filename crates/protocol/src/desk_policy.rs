@@ -12,6 +12,7 @@ pub struct Policy {
 impl Default for Policy { fn default()->Self {Self{enabled:false,interval_minutes:60,grants:vec![]}} }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Grant {
+    #[serde(default)] pub id:String,
     pub workspace: String,
     pub action: DispatchAction,
     pub expected_direction: Option<String>,
@@ -28,6 +29,7 @@ pub struct ReviewState {
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DispatchReceipt {
+    #[serde(default)] pub grant_id:String,
     pub workspace: String,
     pub action: DispatchAction,
     pub evidence_id: u64,
@@ -64,7 +66,8 @@ impl Policy {
                     && g.prompt.as_deref()==prompt
                 }
             })?;
-        if state.attempts.iter().any(|r|r.workspace==grant.workspace && r.action==action && r.evidence_id==observation.id){return None;}
+        if state.attempts.iter().any(|r|r.workspace==grant.workspace && r.action==action &&
+            (r.evidence_id==observation.id || (matches!(action,DispatchAction::Task|DispatchAction::Auto) && r.grant_id==grant.id))){return None;}
         Some(grant.clone())
     }
 }
@@ -92,7 +95,7 @@ pub fn from_ui(value:&serde_json::Value,known:&[PathBuf])->Result<Policy,String>
             }
             _=>None,
         };
-        grants.push(Grant{workspace:workspace.into(),action,expected_direction,prompt,editable_paths});
+        grants.push(Grant{id:format!("{}-{}-{}",std::process::id(),std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos(),grants.len()),workspace:workspace.into(),action,expected_direction,prompt,editable_paths});
     }
     Ok(Policy{enabled,interval_minutes,grants})
 }
@@ -122,7 +125,7 @@ mod tests{
         assert!(policy.grant_for(&root,DispatchAction::Task,Some("Fix bug"),&observation,&state).is_some());
         assert!(policy.grant_for(&root,DispatchAction::Task,Some("Fix everything"),&observation,&state).is_none());
         assert!(policy.grant_for(&root,DispatchAction::Auto,None,&observation,&state).is_some());
-        state.attempts.push(DispatchReceipt{workspace:observation.workspace.clone(),action:DispatchAction::Maintain,evidence_id:1,approval_id:"id".into()});
+        state.attempts.push(DispatchReceipt{grant_id:policy.grants[0].id.clone(),workspace:observation.workspace.clone(),action:DispatchAction::Maintain,evidence_id:1,approval_id:"id".into()});
         assert!(policy.grant_for(&root,DispatchAction::Maintain,None,&observation,&state).is_none());
         fs::write(root.join("PROJECT_DIRECTION.md"),direction.replace("Build","Changed goal")).unwrap();
         assert!(policy.grant_for(&root,DispatchAction::Task,Some("Fix bug"),&observation,&state).is_none());

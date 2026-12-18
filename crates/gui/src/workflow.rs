@@ -9,6 +9,7 @@ pub(super) struct AutoState {
     pub scope: Option<String>,
     pub direction_revision: Option<String>,
     pub standing_scope: Option<protocol::task_scope::Scope>,
+    pub desk_id:Option<String>,
     pub running: bool,
     pub progress: bool,
     pub pending_proposal: Option<(u64, String, String)>,
@@ -55,7 +56,10 @@ pub(super) fn advance_auto_loop(state: &mut WorkspaceRuntime) {
     };
     let milestone = active_milestone_summary(state);
     let current_direction=state.workspace.as_deref().and_then(protocol::direction::read).map(|doc|doc.text);
-    let action = if current_direction!=state.auto.direction_revision {
+    let revoked=state.auto.standing_scope.as_ref().is_some_and(|scope|
+        state.workspace.as_deref().is_none_or(|root|scope.validate_authorization(root).is_err()));
+    let action = if revoked{Err("Standing permission was revoked.")}
+    else if current_direction!=state.auto.direction_revision {
         Err("Project Direction changed.")
     } else if active_decision(state).is_some() {
         Err("Decision needed.")
@@ -74,9 +78,11 @@ pub(super) fn advance_auto_loop(state: &mut WorkspaceRuntime) {
                 .transcript
                 .decide_proposal(id, &title, &description, true);
             state.auto.phase = format!("Step {} · Running: {title}", state.auto.step);
-            let queued = if let Some(scope)=&state.auto.standing_scope {
-                handle.link_desk_dispatch(&scope.authorization_id,protocol::desk::DispatchAction::Auto)
-                    && handle.run_scoped_task(&title,&description,scope.clone())
+            let queued = if let Some(id)=&state.auto.desk_id{
+                let scope=state.auto.standing_scope.clone().map(|mut scope|{
+                    scope.expected_revision=state.workspace.as_deref().and_then(protocol::revision::capture);scope
+                });
+                handle.run_desk_task(id,protocol::desk::DispatchAction::Auto,&title,&description,scope)
             }else{handle.run_approved_task(&title,&description)};
             state.dispatch_pending=queued;
             if !queued{state.auto.active=false;state.status=Some("Auto paused: worker unavailable.".into());}
@@ -89,7 +95,7 @@ pub(super) fn advance_auto_loop(state: &mut WorkspaceRuntime) {
                 ("Discovering next step", auto::prompt(milestone.as_deref()))
             };
             state.auto.phase = format!("Step {} · {label}…", state.auto.step);
-            state.dispatch_pending=handle.start_discovery(&prompt, true);
+            state.dispatch_pending=if let Some(id)=&state.auto.desk_id{handle.start_desk_discovery(id,protocol::desk::DispatchAction::Auto,&prompt)}else{handle.start_discovery(&prompt,true)};
             if !state.dispatch_pending{state.auto.active=false;state.status=Some("Auto paused: worker unavailable.".into());}
         }
     }

@@ -42,12 +42,15 @@ pub struct MockServer {
 impl MockServer {
     /// Bind an ephemeral port and serve `replies` in order.
     pub fn start(replies: Vec<Reply>, chunked: bool) -> Self {
+        Self::start_with_hook(replies,chunked,|_|{})
+    }
+    pub fn start_with_hook(replies:Vec<Reply>,chunked:bool,hook:impl Fn(usize)+Send+'static)->Self{
         let listener = TcpListener::bind("127.0.0.1:0").expect("failed to bind mock server");
         let base_url = format!("http://{}", listener.local_addr().expect("local addr"));
 
         let (sender, requests) = mpsc::channel();
         let handle = thread::spawn(move || {
-            for reply in replies {
+            for (i,reply) in replies.into_iter().enumerate() {
                 let (mut stream, _) = match listener.accept() {
                     Ok(pair) => pair,
                     Err(_) => return,
@@ -57,6 +60,7 @@ impl MockServer {
                     Err(_) => return,
                 };
                 let _ = sender.send(body);
+                hook(i);
                 let _ = write_sse(&mut stream, &reply, chunked);
             }
         });

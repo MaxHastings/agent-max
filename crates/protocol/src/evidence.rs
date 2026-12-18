@@ -13,10 +13,15 @@ pub struct Snapshot {
     pub changed_paths: Option<String>,
     pub direction: Option<String>,
     pub verification: Option<Verification>,
+    #[serde(default)] pub revision:Option<crate::revision::Revision>,
+    #[serde(default)] pub verification_current:Option<bool>,
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Verification {
-    pub session: String, pub turn: u64, pub command: String, pub passed: bool, pub terminal: String,
+    pub session: String, pub turn: u64, pub command: Option<String>, pub passed: Option<bool>, pub terminal: String,
+    #[serde(default)] pub revision: Option<crate::revision::Revision>,
+    #[serde(default)] pub observed_at: Option<u64>,
+    #[serde(default)] pub reason: Option<String>,
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Observation {
@@ -27,6 +32,7 @@ fn git(path: &Path, args: &[&str]) -> Option<String> {
     out.status.success().then(|| String::from_utf8_lossy(&out.stdout).trim().to_owned())
 }
 pub fn now() -> u64 { SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs() }
+pub fn timestamp()->u64{SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos().try_into().unwrap_or(u64::MAX)}
 
 /// Only explicit harness verification events qualify. A finished chat or model assurance is not a check.
 fn verification(path: &Path) -> Option<Verification> {
@@ -34,27 +40,35 @@ fn verification(path: &Path) -> Option<Verification> {
     let mut logs: Vec<_> = fs::read_dir(dirs).ok()?.flatten()
         .filter(|e| e.file_type().is_ok_and(|kind| kind.is_dir())).map(|e| e.path()).collect();
     logs.sort();
+    let mut newest:Option<Verification>=None;
     for dir in logs.into_iter().rev() {
         let log = dir.join("events.ndjson");
         if !log.symlink_metadata().is_ok_and(|m| m.is_file()) { continue; }
         let Ok(file) = fs::File::open(log) else {continue};
-        let mut last = None; let mut terminal = BTreeMap::new();
+        let session=dir.file_name()?.to_string_lossy().into_owned();
+        let mut last:Option<Verification>=None; let mut terminal = BTreeMap::new();
         for event in BufReader::new(file).lines().map_while(Result::ok).filter_map(|line| serde_json::from_str::<Event>(&line).ok()) {
             match event {
-                Event::VerificationObserved {turn_id, command, passed} => last = Some((turn_id, command, passed)),
+                Event::VerificationObserved {turn_id,command,passed,revision,observed_at} => last=Some(Verification{session:session.clone(),turn:turn_id,command:Some(command),passed:Some(passed),terminal:String::new(),revision,observed_at,reason:None}),
+                Event::VerificationSkipped {turn_id,reason,observed_at} => last=Some(Verification{session:session.clone(),turn:turn_id,command:None,passed:None,terminal:String::new(),revision:None,observed_at,reason:Some(reason)}),
                 Event::TurnCompleted {turn_id} => {terminal.insert(turn_id, "finished");}
                 Event::TurnFailed {turn_id,..} => {terminal.insert(turn_id, "failed");}
                 Event::TurnCancelled {turn_id} => {terminal.insert(turn_id, "cancelled");}
                 _ => {}
             }
         }
-        if let Some((turn, command, passed)) = last {
-            return Some(Verification {session:dir.file_name()?.to_string_lossy().into_owned(),turn,command,passed,terminal:terminal.get(&turn).copied().unwrap_or("in progress or interrupted").into()});
+        if let Some(mut record)=last {
+            record.terminal=terminal.get(&record.turn).copied().unwrap_or("in progress or interrupted").into();
+            if newest.as_ref().is_none_or(|old|record.observed_at.unwrap_or(0)>old.observed_at.unwrap_or(0)){newest=Some(record);}
         }
     }
-    None
+    newest
 }
+
 pub fn snapshot(path: &Path) -> Snapshot {
+    let revision=crate::revision::capture(path);
+    let verification=verification(path);
+    let verification_current=verification.as_ref().map(|check|check.passed==Some(true)&&check.revision.is_some()&&check.revision==revision&&check.terminal=="finished");
     Snapshot {
         head: git(path,&["rev-parse","HEAD"]),
         branch: git(path,&["branch","--show-current"]),
@@ -63,7 +77,7 @@ pub fn snapshot(path: &Path) -> Snapshot {
         diff_stat: git(path,&["diff","--no-ext-diff","--no-textconv","--stat","HEAD","--",".",":(exclude).pi"]),
         changed_paths: git(path,&["status","--porcelain=v1","--untracked-files=normal","--",".",":(exclude).pi"]),
         direction: crate::direction::read(path).map(|d|d.text),
-        verification: verification(path),
+        verification,revision,verification_current,
     }
 }
 pub fn read(root: &Path) -> Vec<Observation> {
@@ -126,12 +140,12 @@ mod tests {
         fs::write(ws.join(".git/info/exclude"),".pi/\n").unwrap();
         assert!(snapshot(&ws).verification.is_none());
         let mut f=fs::OpenOptions::new().append(true).open(log).unwrap();
-        writeln!(f,"{}",Event::VerificationObserved{turn_id:2,command:"cargo test".into(),passed:false}.to_line().unwrap()).unwrap();
+        writeln!(f,"{}",Event::VerificationObserved{turn_id:2,command:"cargo test".into(),passed:false,revision:None,observed_at:Some(now())}.to_line().unwrap()).unwrap();
         writeln!(f,"{}",Event::TurnFailed{turn_id:2,error:"verify failed".into()}.to_line().unwrap()).unwrap();
         let next=observe(&journal,&paths).unwrap();
         assert_eq!(next.len(),1);
         assert_eq!(next[0].snapshot.verification.as_ref().unwrap().terminal,"failed");
-        assert!(!next[0].snapshot.verification.as_ref().unwrap().passed);
+        assert_eq!(next[0].snapshot.verification.as_ref().unwrap().passed,Some(false));
         assert!(observe(&journal,&paths).unwrap().is_empty());
         assert_eq!(recent(&journal,&paths)[0].id,next[0].id);
         fs::remove_dir_all(root).unwrap();

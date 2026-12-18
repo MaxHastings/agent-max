@@ -29,8 +29,11 @@ fn the_terminal_pane_shows_the_shells_output_escaped_before_the_shell_exits() {
         return;
     };
 
+    let workspace=std::env::temp_dir().join(format!("gui-terminal_pane-{}",std::process::id()));
+    std::fs::create_dir_all(&workspace).unwrap();
+    std::fs::write(workspace.join("Cargo.toml"),"[workspace]\n").unwrap();
     let (updates, received) = mpsc::channel();
-    let agent = agent::start(&binary, updates).expect("failed to start agent-core");
+    let agent = agent::start_in(&binary,&workspace,updates).expect("failed to start agent-core");
 
     for line in TYPED {
         agent.terminal_input(line);
@@ -80,4 +83,5 @@ fn the_terminal_pane_shows_the_shells_output_escaped_before_the_shell_exits() {
         Ok(other) => panic!("expected the agent to exit after shutdown, got {other:?}"),
         Err(err) => panic!("agent did not exit after shutdown: {err}"),
     }
+    let _=std::fs::remove_dir_all(workspace);
 }

@@ -33,11 +33,11 @@ cargo build -p agent-core && cargo test --workspace && cargo clippy --workspace 
 - Standing permissions explicitly bound to a workspace and action, with task/Auto grants tied to exact direction and granted scope.
 - Exit criteria: no unapproved dispatch, no repeated feedback loops, no focus theft, persisted audit receipts, and stale permissions rejected.
 
-### Milestone 12 (CURRENT): Grounded Cross-Project Continuity
+### Milestone 12 (DONE): Grounded Cross-Project Continuity
 - Connect prior decisions and outcomes to subsequent recommendations through durable evidence.
 - Exit criteria: restart, revoked permissions, historical checks and relevant findings remain traceable; unchanged work does not prompt repetitive suggestions.
 
-### Milestone 13 (UPCOMING): Safe Self-Improvement
+### Milestone 13 (CURRENT): Safe Self-Improvement
 - Build and verify a candidate separately, approve a deterministic update handoff, relaunch with preserved Desk/pending-work state, retain a known-good rollback.
 - Exit criteria: real packaged health and restart test, successful candidate and failed startup both exercised in isolated profiles.
 

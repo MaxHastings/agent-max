@@ -27,8 +27,16 @@ pub(super) fn save_policy(delegate:&AppDelegate,value:&Value) {
     let ivars=delegate.ivars();
     let mut active=ivars.state.borrow_mut();
     let Some(root)=active.workspace.clone().filter(|p|protocol::desk::is_desk(p)) else{return};
-    let result=desk_policy::from_ui(value,&protocol::desk::known_workspaces())
-        .and_then(|policy|desk_policy::save(&root,"policy.json",&policy).map(|_|policy).map_err(|e|e.to_string()));
+    let old:Policy=desk_policy::load(&root,"policy.json");
+    let result=desk_policy::from_ui(value,&protocol::desk::known_workspaces()).and_then(|mut policy|{
+        for grant in &mut policy.grants{
+            if let Some(previous)=old.grants.iter().find(|g|g.workspace==grant.workspace&&g.action==grant.action
+                &&g.expected_direction==grant.expected_direction&&g.prompt==grant.prompt&&g.editable_paths==grant.editable_paths){
+                grant.id=previous.id.clone();
+            }
+        }
+        desk_policy::save(&root,"policy.json",&policy).map(|_|policy).map_err(|e|e.to_string())
+    });
     match result {
         Ok(policy)=>{ let mut control=ivars.desk_control.borrow_mut();control.load(&root);control.policy=policy;let mut poll=ivars.evidence.borrow_mut();poll.last=None;poll.latest.clear();active.status=Some("Desk review preferences saved.".into()); }
         Err(e)=>active.status=Some(format!("Desk preferences not saved: {e}")),
@@ -55,7 +63,9 @@ fn busy(r:&WorkspaceRuntime)->bool {
 pub(super) fn target_busy(delegate:&AppDelegate,target:&Path)->bool {
     desk_runtime(delegate,target,|r|busy(r)).unwrap_or(false)
 }
-pub(super) fn update_desk_receipt(delegate:&AppDelegate,root:&Path,session_id:&str,event:&Event)->Result<(),String>{
+pub(super) fn update_desk_receipt(delegate:&AppDelegate,root:&Path,session_id:&str,event:&Event,proposal:&Proposal)->Result<(),String>{
+    let Event::DeskDecision{proposal_id,outcome}=event else{return Err("Invalid Desk receipt".into());};
+    protocol::action_history::record_decision(root,&protocol::action_history::Decision{proposal_id:proposal_id.clone(),workspace:proposal.workspace().into(),session:session_id.into(),proposal:proposal.clone(),outcome:outcome.clone(),at:protocol::evidence::now()}).map_err(|e|e.to_string())?;
     session::append_desk_event(root,session_id,event).map_err(|e|e.to_string())?;
     desk_runtime(delegate,root,|r|{
         if r.active_session.as_deref()==Some(session_id){r.transcript.apply(event);}
@@ -63,8 +73,9 @@ pub(super) fn update_desk_receipt(delegate:&AppDelegate,root:&Path,session_id:&s
     Ok(())
 }
 pub(super) fn execute(delegate:&AppDelegate,proposal:Proposal,target:&Path,id:&str,scope:Option<protocol::task_scope::Scope>)->String {
+    if let Err(e)=proposal.validate_dispatch(target){return format!("Not dispatched: {e}");}
     match proposal {
-        Proposal::Direction{content,expected,..}=>match protocol::direction::write_if_unchanged(target,expected.as_deref(),&content){
+        Proposal::Direction{content,expected,expected_legacy,..}=>match protocol::direction::write_snapshot(target,&protocol::direction::Snapshot{authoritative:expected,legacy:expected_legacy},&content){
             Ok(())=>{desk_runtime(delegate,target,|runtime|{
                 runtime.direction=content;
                 runtime.status=Some("Direction updated by approved Desk proposal".into());
@@ -80,13 +91,11 @@ pub(super) fn execute(delegate:&AppDelegate,proposal:Proposal,target:&Path,id:&s
             desk_runtime(delegate,target,|runtime|{
                 if busy(runtime){return "Not dispatched: workspace is busy".into();}
                 if runtime.agent.is_none(){start_runtime(runtime);}
-                if !runtime.agent.as_ref().is_some_and(|h|h.link_desk_dispatch(id,action)){return "Not dispatched: worker unavailable".into();}
                 let queued=match action{
-                    DispatchAction::Build=>begin_discovery(runtime,true,prompt.as_deref()),
-                    DispatchAction::Maintain=>begin_discovery(runtime,false,prompt.as_deref()),
-                    DispatchAction::Task=>runtime.agent.as_ref().is_some_and(|h|prompt.as_deref().is_some_and(|p|
-                        if let Some(scope)=scope.clone(){h.run_scoped_task("Desk task",p,scope)}else{h.run_approved_task("Desk task",p)})),
-                    DispatchAction::Auto=>{let queued=begin_auto(runtime);if queued{runtime.auto.standing_scope=scope;}queued},
+                    DispatchAction::Build=>begin_discovery_linked(runtime,true,prompt.as_deref(),Some(id)),
+                    DispatchAction::Maintain=>begin_discovery_linked(runtime,false,prompt.as_deref(),Some(id)),
+                    DispatchAction::Task=>runtime.agent.as_ref().is_some_and(|h|prompt.as_deref().is_some_and(|p|h.run_desk_task(id,action,"Desk task",p,scope.clone()))),
+                    DispatchAction::Auto=>begin_auto_linked(runtime,Some(id),scope),
                 };
                 if queued{runtime.dispatch_pending=true;runtime.notice=None;format!("Dispatched {} to {}",action.label(),target.file_name().unwrap_or_default().to_string_lossy())}
                 else{format!("Not dispatched: {}",runtime.status.as_deref().unwrap_or("worker unavailable"))}
@@ -105,22 +114,21 @@ fn finish_review(delegate:&AppDelegate,root:&Path,run:ProactiveRun,proposals:Vec
         let Some(observation)=run.evidence.iter().find(|o|o.workspace==proposal.workspace()) else{continue;};
         let ivars=delegate.ivars();
         let mut control=ivars.desk_control.borrow_mut();
+        control.policy=desk_policy::load(root,"policy.json");
         let Some(grant)=control.policy.grant_for(&target,*action,prompt.as_deref(),observation,&control.review) else{continue;};
         // Never run again from old evidence after the underlying workspace changes.
-        if protocol::direction::read(&target).map(|d|d.text)!=observation.snapshot.direction {continue;}
+        if protocol::direction::read(&target).map(|d|d.text)!=observation.snapshot.direction || protocol::revision::capture(&target)!=observation.snapshot.revision {continue;}
+        if proposal.validate_dispatch(&target).is_err(){continue;}
+        if matches!(action,DispatchAction::Task|DispatchAction::Auto)&&protocol::revision::capture(&target).is_none(){continue;}
         let receipt=Event::DeskDecision{proposal_id:id.clone(),outcome:"Approved by standing permission — dispatch not yet confirmed".into()};
-        if update_desk_receipt(delegate,root,&run.session,&receipt).is_err(){continue;}
-        control.review.attempts.push(DispatchReceipt{workspace:grant.workspace.clone(),action:*action,evidence_id:observation.id,approval_id:id.clone()});
+        if update_desk_receipt(delegate,root,&run.session,&receipt,&proposal).is_err(){continue;}
+        control.review.attempts.push(DispatchReceipt{grant_id:grant.id.clone(),workspace:grant.workspace.clone(),action:*action,evidence_id:observation.id,approval_id:id.clone()});
         if desk_policy::save(root,"review.json",&control.review).is_err(){continue;}
-        if matches!(action,DispatchAction::Task|DispatchAction::Auto){
-            control.policy.grants.retain(|g|g!=&grant);
-            if desk_policy::save(root,"policy.json",&control.policy).is_err(){continue;}
-        }
-        let scope=grant.expected_direction.as_ref().map(|direction|protocol::task_scope::Scope{authorization_id:id.clone(),workspace:grant.workspace.clone(),direction:direction.clone(),editable_paths:grant.editable_paths.clone()});
+        let scope=grant.expected_direction.as_ref().map(|direction|protocol::task_scope::Scope{authorization_id:id.clone(),grant_id:grant.id.clone(),expected_revision:protocol::revision::capture(&target),workspace:grant.workspace.clone(),direction:direction.clone(),editable_paths:grant.editable_paths.clone()});
         drop(control);
-        let outcome=execute(delegate,proposal,&target,&id,scope);
+        let outcome=execute(delegate,proposal.clone(),&target,&id,scope);
         let result=Event::DeskDecision{proposal_id:id,outcome:format!("{outcome} · standing permission")};
-        let _=update_desk_receipt(delegate,root,&run.session,&result);
+        let _=update_desk_receipt(delegate,root,&run.session,&result,&proposal);
     }
 }
 pub(super) fn tick(delegate:&AppDelegate,focused:bool)->bool{

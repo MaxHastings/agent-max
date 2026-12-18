@@ -25,8 +25,11 @@ fn a_streamed_turn_renders_rows_and_shutdown_exits_cleanly() {
     std::env::set_var("AGENT_BASE_URL", server.base_url());
     std::env::set_var("AGENT_MODEL", "mock-model");
 
+    let workspace=std::env::temp_dir().join(format!("gui-agent_stream-{}",std::process::id()));
+    std::fs::create_dir_all(&workspace).unwrap();
+    std::fs::write(workspace.join("Cargo.toml"),"[workspace]\n").unwrap();
     let (updates, received) = mpsc::channel();
-    let agent = agent::start(&binary, updates).expect("failed to start agent-core");
+    let agent = agent::start_in(&binary,&workspace,updates).expect("failed to start agent-core");
     agent.start_turn("read the manifest");
 
     let mut transcript = transcript::Transcript::default();
@@ -76,4 +79,5 @@ fn a_streamed_turn_renders_rows_and_shutdown_exits_cleanly() {
         Ok(other) => panic!("expected the agent to exit after shutdown, got {other:?}"),
         Err(err) => panic!("agent did not exit after shutdown: {err}"),
     }
+    let _=std::fs::remove_dir_all(workspace);
 }

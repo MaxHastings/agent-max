@@ -235,7 +235,7 @@
         <div class="field-label">Proactive review</div>
         <label class="checkbox-field"><input id="desk-review-enabled" type="checkbox" /> <span>Review meaningful project changes while Agent Max is running</span></label>
         <label class="field"><span>Quiet-project review interval (minutes)</span><input id="desk-review-interval" type="number" min="1" value="60" /></label>
-        <p class="muted desk-policy-help">Desk advises by default. It never changes projects without explicit approvals or the precise standing permissions below. Overdue reviews resume on reopen.</p>
+        <p class="muted desk-policy-help">Desk sends workspace names, Git metadata, saved direction and verification records to the configured provider. Desk advises by default. It never changes projects without explicit approvals or the precise standing permissions below. Overdue reviews resume on reopen. Scoped tasks edit only allowed paths directly; the saved Verify Command runs trusted project code with normal process access, not in an OS sandbox.</p>
         <details><summary>Standing workspace permissions</summary><div id="desk-grants" class="desk-grants"></div></details>
       </section>
       <label class="checkbox-field">

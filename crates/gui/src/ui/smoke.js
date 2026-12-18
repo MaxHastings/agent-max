@@ -317,6 +317,12 @@
     await wait("proactive standing dispatch completed",()=>!find('[data-ws-path$="/beta"] .activity-dot'));
     shortcut("0");
     await wait("proactive standing receipt",()=>find("#workspace-name").textContent==="Desk" && [...document.querySelectorAll(".desk-proposal .dc-resolved")].some(row=>row.textContent.includes("standing permission")));
+    const totalDeskThreads=document.querySelectorAll(".thread-row").length;
+    shortcut("n");
+    await wait("new Desk thread",()=>document.querySelectorAll(".thread-row").length===totalDeskThreads+1&&find("#transcript").textContent==="");
+    find("#prompt-input").value="Learn from beta history";
+    click("#btn-send");
+    await wait("durable Desk history in a fresh thread",()=>find("#transcript").textContent.includes("Beta history is grounded")&&find("#btn-cancel").classList.contains("hidden"));
     report("");
   } catch (error) {
     report(String(error) + " " + error.stack);

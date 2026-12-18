@@ -58,19 +58,40 @@ pub fn read_authoritative(root: &Path) -> std::io::Result<Option<String>> {
     }
 }
 
+#[derive(Debug,Clone,PartialEq,Eq,serde::Serialize,serde::Deserialize)]
+pub struct Snapshot {pub authoritative:Option<String>,pub legacy:Option<String>}
+pub fn snapshot(root:&Path)->std::io::Result<Snapshot>{
+    let authoritative=read_authoritative(root)?;
+    let legacy=if authoritative.is_none(){
+        let path=root.join(LEGACY_FILE);
+        match path.symlink_metadata(){
+            Ok(m) if m.is_file()=>Some(std::fs::read_to_string(path)?),
+            Ok(_)=>return Err(std::io::Error::other("Legacy direction must be a regular file")),
+            Err(e) if e.kind()==std::io::ErrorKind::NotFound=>None,
+            Err(e)=>return Err(e),
+        }
+    }else{None};
+    Ok(Snapshot{authoritative,legacy})
+}
+
 /// Write the exact approved document atomically, rejecting an intervening edit.
 pub fn write_if_unchanged(root: &Path, expected: Option<&str>, text: &str) -> std::io::Result<()> {
+    let state=snapshot(root)?;
+    if state.authoritative.as_deref()!=expected{return Err(std::io::Error::other("Direction changed. Review again."));}
+    write_snapshot(root,&state,text)
+}
+pub fn write_snapshot(root:&Path,expected:&Snapshot,text:&str)->std::io::Result<()> {
     use std::{fs, io::{Error, Write}};
     let path = root.join(AUTHORITATIVE_FILE);
     let tmp = root.join(format!(".direction-write-{}-{}.tmp", std::process::id(),
         std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos()));
     let mut file = fs::File::create_new(&tmp)?;
     let result = (|| {
-        if read_authoritative(root)?.as_deref() != expected { return Err(Error::other("Direction changed. Review again.")); }
+        if snapshot(root)? != *expected { return Err(Error::other("Direction changed. Review again.")); }
         if let Ok(meta) = path.symlink_metadata() { file.set_permissions(meta.permissions())?; }
         file.write_all(text.as_bytes())?;
         file.sync_all()?;
-        if read_authoritative(root)?.as_deref() != expected { return Err(Error::other("Direction changed. Review again.")); }
+        if snapshot(root)? != *expected { return Err(Error::other("Direction changed. Review again.")); }
         fs::rename(&tmp, path)
     })();
     if result.is_err() { let _ = fs::remove_file(tmp); }
@@ -183,4 +204,21 @@ mod tests {
 
         assert!(read(&scratch.0).is_none());
     }
+    #[test]
+    fn stale_legacy_and_authoritative_snapshots_are_rejected(){
+        let root=std::env::temp_dir().join(format!("desk-dir-cas-{}",std::process::id()));
+        std::fs::create_dir_all(root.join(".pi")).unwrap();
+        std::fs::write(root.join(LEGACY_FILE),"Original").unwrap();
+        let baseline=snapshot(&root).unwrap();
+        std::fs::write(root.join(LEGACY_FILE),"External").unwrap();
+        assert!(write_snapshot(&root,&baseline,"Old draft").is_err());
+        assert!(!root.join(AUTHORITATIVE_FILE).exists());
+        write_snapshot(&root,&snapshot(&root).unwrap(),"New").unwrap();
+        let snapshot_before=snapshot(&root).unwrap();
+        std::fs::write(root.join(AUTHORITATIVE_FILE),"New external edit").unwrap();
+        assert!(write_snapshot(&root,&snapshot_before,"Old draft").is_err());
+        assert_eq!(std::fs::read_to_string(root.join(AUTHORITATIVE_FILE)).unwrap(),"New external edit");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
 }

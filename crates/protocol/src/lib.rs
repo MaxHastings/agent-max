@@ -10,6 +10,9 @@ pub mod desk;
 pub mod evidence;
 pub mod desk_policy;
 pub mod task_scope;
+pub mod revision;
+pub mod lease;
+pub mod action_history;
 pub mod milestones;
 pub mod recovery;
 
@@ -34,7 +37,8 @@ pub enum Request {
     /// local auto-commit on completion.
     RunApprovedTask { title: String, description: String },
     RunScopedTask { title: String, description: String, scope: task_scope::Scope },
-    LinkDeskDispatch { proposal_id: String, action: desk::DispatchAction },
+    StartDeskDiscovery {proposal_id:String,action:desk::DispatchAction,prompt:String},
+    RunDeskTask {proposal_id:String,action:desk::DispatchAction,title:String,description:String,scope:Option<task_scope::Scope>},
     /// Abandon the in-flight turn: the agent stops streaming and reports it as cancelled.
     Cancel { turn_id: u64 },
     /// Answer one pending tool approval. `call_id` names the tool call the agent
@@ -165,8 +169,11 @@ pub enum Event {
     /// The output of one tool call, tagged with the `call_id` it answers.
     ToolResult { turn_id: u64, call_id: String, name: String, output: String },
     /// Actual exit status of the harness-owned verification command.
-    VerificationObserved { turn_id: u64, command: String, passed: bool },
-    VerificationSkipped { turn_id: u64, reason: String },
+    VerificationObserved { turn_id: u64, command: String, passed: bool,
+        #[serde(default)] revision: Option<revision::Revision>,
+        #[serde(default)] observed_at: Option<u64>,
+    },
+    VerificationSkipped { turn_id: u64, reason: String, #[serde(default)] observed_at: Option<u64> },
     TurnCompleted { turn_id: u64 },
     /// A turn could not finish: carries the failure reason the agent reported.
     TurnFailed { turn_id: u64, error: String },

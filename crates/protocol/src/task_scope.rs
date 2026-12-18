@@ -5,6 +5,8 @@ use std::path::{Path,PathBuf,Component};
 #[derive(Clone,Debug,PartialEq,Eq,Serialize,Deserialize)]
 pub struct Scope{
     pub authorization_id:String,
+    pub grant_id:String,
+    #[serde(default)] pub expected_revision:Option<crate::revision::Revision>,
     pub workspace:String,
     pub direction:String,
     pub editable_paths:Vec<String>,
@@ -59,6 +61,27 @@ impl Scope{
         validate_paths(root,&self.editable_paths)?;
         verify_command(&self.direction).ok_or("Scoped task requires a saved Verify Command.".into())
     }
+    pub fn validate_authorization(&self,root:&Path)->Result<String,String>{
+        let command=self.validate(root)?;
+        let desk=crate::desk::root().ok_or("Desk profile unavailable.")?;
+        let policy:crate::desk_policy::Policy=crate::desk_policy::load(&desk,"policy.json");
+        let review:crate::desk_policy::ReviewState=crate::desk_policy::load(&desk,"review.json");
+        let active=policy.enabled&&policy.grants.iter().any(|g|g.id==self.grant_id&&g.workspace==self.workspace
+            && g.expected_direction.as_deref()==Some(self.direction.as_str())&&g.editable_paths==self.editable_paths)
+            && review.attempts.iter().any(|r|r.grant_id==self.grant_id&&r.approval_id==self.authorization_id&&r.workspace==self.workspace);
+        if !active{return Err("Standing authorization was revoked or is unavailable.".into());}
+        Ok(command)
+    }
+    pub fn validate_initial(&self,root:&Path,description:&str)->Result<String,String>{
+        let command=self.validate_authorization(root)?;
+        let desk=crate::desk::root().ok_or("Desk profile unavailable.")?;
+        let policy:crate::desk_policy::Policy=crate::desk_policy::load(&desk,"policy.json");
+        let grant=policy.grants.iter().find(|g|g.id==self.grant_id).ok_or("Standing grant unavailable.")?;
+        if grant.action==crate::desk::DispatchAction::Task&&grant.prompt.as_deref()!=Some(description){return Err("Task differs from the exact standing prompt.".into());}
+        if !matches!(grant.action,crate::desk::DispatchAction::Task|crate::desk::DispatchAction::Auto){return Err("Grant does not authorize edits.".into());}
+        if self.expected_revision.is_some()&&self.expected_revision!=crate::revision::capture(root){return Err("Workspace changed before this task started.".into());}
+        Ok(command)
+    }
     pub fn allows_write(&self,root:&Path,path:&str)->Result<(),String>{
         self.validate(root)?;
         let path=safe_relative(path)?;
@@ -78,7 +101,7 @@ mod tests {
         let direction="## Verify Command\ntrue\n";
         std::fs::write(root.join("PROJECT_DIRECTION.md"),direction).unwrap();
         let root=root.canonicalize().unwrap();
-        let scope=Scope{authorization_id:"approval".into(),workspace:root.display().to_string(),direction:direction.into(),editable_paths:vec!["src/".into()]};
+        let scope=Scope{authorization_id:"approval".into(),grant_id:"grant".into(),expected_revision:None,workspace:root.display().to_string(),direction:direction.into(),editable_paths:vec!["src/".into()]};
         assert!(scope.allows_write(&root,"src/main.rs").is_ok());
         assert!(scope.allows_write(&root,"README.md").is_err());
         assert!(scope.allows_write(&root,"src/../PROJECT_DIRECTION.md").is_err());
