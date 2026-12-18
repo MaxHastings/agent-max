@@ -48,13 +48,9 @@
     // Do not silently approve reversing the user's explicitly chosen test contract.
     if(/(?:change|correct|rewrite|update) (?:the |existing )?test to expect (?:total attempts|4|`?max_attempts \+ 1)/i.test(doc))throw new Error("Roadmap rejected the operator's existing test contract");
     // Approve only an exact cargo test command, not an arbitrary shell.
-    // Mirror protocol::task_scope::verify_command: first nonempty line, or a
-    // complete fenced command; prose after a single-line command is not executed.
-    const section=doc.split("## Verify Command",2)[1].split("##",1)[0].trim().split("\n").map(x=>x.trim());
-    const first=section.findIndex(x=>x.length>0);
-    let gate=section[first]||"";
-    if(gate.startsWith("```")){const end=section.findIndex((x,i)=>i>first&&x.startsWith("```"));gate=end<0?"":section.slice(first+1,end).join("\n");}
-    else gate=gate.replace(/^`+|`+$/g,"").trim();
+    // Rust renders the exact parsed command in the approval card. Do not keep a
+    // second parser in the rehearsal; validate what will actually execute.
+    const gate=roadmap.querySelector(".roadmap-verify code")?.textContent||"";
     if(!/^cargo test(?: --(?:workspace|all-targets|quiet|lib|offline))*$/.test(gate))throw new Error("Unexpected Verify Command; not approved: "+gate);
     const accept=roadmap.querySelector('[data-action="accept"]');if(!accept)throw new Error("Roadmap approval unavailable");
     summary.clicks++;summary.creative_approvals++;accept.click();

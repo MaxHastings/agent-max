@@ -17,14 +17,28 @@ pub fn verify_command(document: &str) -> Option<String> {
     lines.find(|line| *line == "## Verify Command")?;
     let first = lines.find(|line| !line.is_empty())?;
     let command = if first.starts_with("```") {
-        lines
-            .take_while(|line| !line.starts_with("```"))
-            .collect::<Vec<_>>()
-            .join("\n")
+        let mut command = Vec::new();
+        loop {
+            let line = lines.next()?;
+            if line.starts_with("```") {
+                break;
+            }
+            command.push(line);
+        }
+        command.join("\n")
     } else if first.starts_with('#') {
         return None;
+    } else if let Some(inline) = first.strip_prefix('`') {
+        // Markdown inline-code explicitly delimits the operator-approved shell
+        // command. Any natural-language explanation after it is never executed.
+        let (code, tail) = inline.split_once('`')?;
+        let tail = tail.trim_start();
+        if tail.starts_with(['`', ';', '&', '|']) {
+            return None;
+        }
+        code.trim().to_owned()
     } else {
-        first.trim_matches('`').trim().to_owned()
+        first.to_owned()
     };
     (!command.is_empty()).then_some(command)
 }
@@ -48,7 +62,7 @@ fn safe_path(root: &Path, relative: &Path) -> Result<(), String> {
         current.push(c);
         match current.symlink_metadata() {
             Ok(meta) if meta.file_type().is_symlink() => {
-                return Err("Standing grant cannot follow a symbolic link.".into())
+                return Err("Standing grant cannot follow a symbolic link.".into());
             }
             Ok(meta) if meta.is_file() => {
                 #[cfg(unix)]
@@ -95,7 +109,9 @@ impl Scope {
     }
     pub fn validate_authorization(&self, root: &Path) -> Result<String, String> {
         let command = self.validate(root)?;
-        if !crate::desk::registered_workspace(root){return Err("Workspace registration was removed.".into());}
+        if !crate::desk::registered_workspace(root) {
+            return Err("Workspace registration was removed.".into());
+        }
         let desk = crate::desk::root().ok_or("Desk profile unavailable.")?;
         let policy: crate::desk_policy::Policy = crate::desk_policy::load(&desk, "policy.json");
         let review: crate::desk_policy::ReviewState =
@@ -167,6 +183,25 @@ impl Scope {
 mod tests {
     use super::*;
     #[test]
+    fn inline_markdown_verify_command_never_executes_explanation() {
+        let doc = "## Verify Command\n\n`cargo test` (single test binary, `src/lib.rs` only; no services required)\n\n## Milestones";
+        assert_eq!(verify_command(doc).as_deref(), Some("cargo test"));
+        assert_eq!(
+            verify_command("## Verify Command\n`cargo test` ; echo not-part-of-command"),
+            None
+        );
+        assert_eq!(
+            verify_command("## Verify Command\n`cargo test` `cargo fmt`"),
+            None
+        );
+        assert_eq!(verify_command("## Verify Command\n```sh\ncargo test"), None);
+        assert_eq!(
+            verify_command("## Verify Command\n```sh\ncargo test\n```\nOther prose").as_deref(),
+            Some("cargo test")
+        );
+        assert_eq!(verify_command("## Verify Command\n`cargo test"), None);
+    }
+    #[test]
     fn scoped_paths_cannot_escape_or_edit_direction() {
         let root = std::env::temp_dir().join(format!("desk-scope-{}", std::process::id()));
         std::fs::create_dir_all(root.join("src")).unwrap();
@@ -183,9 +218,11 @@ mod tests {
         };
         assert!(scope.allows_write(&root, "src/main.rs").is_ok());
         assert!(scope.allows_write(&root, "README.md").is_err());
-        assert!(scope
-            .allows_write(&root, "src/../PROJECT_DIRECTION.md")
-            .is_err());
+        assert!(
+            scope
+                .allows_write(&root, "src/../PROJECT_DIRECTION.md")
+                .is_err()
+        );
         #[cfg(unix)]
         {
             std::os::unix::fs::symlink("/tmp", root.join("src/escape")).unwrap();

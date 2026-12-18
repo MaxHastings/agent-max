@@ -402,7 +402,10 @@ fn render_row(idx: usize, row: &transcript::Row, strip_decision: bool) -> Option
                 Some(_) => "<div class=\"dc-resolved\">Declined</div>".to_string(),
             };
             let kicker=if roadmap{"Project direction"}else{"Suggested task"};
-            let detail=if roadmap{format!("<pre class=\"roadmap-preview\">{}</pre>",escape_html(description))}
+            let detail=if roadmap{
+                let verify=protocol::task_scope::verify_command(description).map(|command|format!("<div class=\"dc-option-detail roadmap-verify\">Verify command: <code>{}</code></div>",escape_html(&command))).unwrap_or_else(||"<div class=\"dc-option-detail roadmap-verify\">Verify command missing or invalid.</div>".into());
+                format!("{verify}<pre class=\"roadmap-preview\">{}</pre>",escape_html(description))
+            }
                 else{format!("<div class=\"dc-option-detail\">{}</div>",render_inline_code(description))};
             json!({
                 "kind": "proposal",

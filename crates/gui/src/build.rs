@@ -28,7 +28,7 @@ pub fn bootstrap_prompt(direction: &str) -> String {
 /// The model drafts a complete document; the human approves the exact bytes.
 pub fn bootstrap_followup(answers: &[(String, String)]) -> String {
     let choices = crate::decision::format_decision_reply(answers);
-    format!("{choices}\nThe operator answered the project forks. Do not write files. Call propose_task exactly once, title exactly {BOOTSTRAP_TITLE:?}, description exactly the full proposed PROJECT_DIRECTION.md markdown (no code fences): ## Goal, ## Verify Command grounded in repository evidence, ## Milestones; ordered ### Milestone N (STATUS): Title, first CURRENT, later UPCOMING, each with Exit criteria:. On explicit approval Rust writes this document. Do not propose other tasks.")
+    format!("{choices}\nThe operator answered the project forks. Do not write files. Call propose_task exactly once, title exactly {BOOTSTRAP_TITLE:?}, description exactly the full proposed PROJECT_DIRECTION.md markdown (no code fences): ## Goal, ## Verify Command grounded in repository evidence (one executable command on its own line, explanatory prose outside the command), ## Milestones; ordered ### Milestone N (STATUS): Title, first CURRENT, later UPCOMING, each with Exit criteria:. On explicit approval Rust writes this document. Do not propose other tasks.")
 }
 
 /// The prompt the Build button sends as one turn.
