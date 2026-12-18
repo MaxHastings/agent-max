@@ -477,6 +477,7 @@ pub fn run_turn(
         let mut round_host_effect=false;
         let mut round_stop_effect=false;
         let mut round_blocked_effects=Vec::new();
+        let mut round_new_operation=false;
         for call in &completion.tool_calls {
             // Cancelled before this call was even announced: the turn stops here, so the
             // call is neither shown to the operator, asked about, nor run.
@@ -489,14 +490,6 @@ pub fn run_turn(
                 input: call.arguments.clone(),
             });
 
-            if selecting&&conversation_assessment.as_ref().is_some_and(|route|!crate::desk_intent::selection_capability(route,&call.name,&specs)){
-                let output="This action is not a foreground capability for the current disposition. No action was performed.".to_owned();
-                last_blocker=Some("No new action was started; the selected operation was not available.".into());
-                round_blocked_effects.push("An unavailable selected operation: No action was performed.".into());
-                emit(Event::ToolResult{turn_id,call_id:call.id.clone(),name:call.name.clone(),output:output.clone()});
-                messages.push(json!({"role":"tool","tool_call_id":call.id,"content":output}));
-                continue;
-            }
             if tools.is_desk() {
                 // The request and result are still logged for provider replay, but
                 // the only effect is a typed proposal card. Unknown calls cannot run.
@@ -523,6 +516,15 @@ pub fn run_turn(
                 } else {args.to_string()};
                 let canonical=(call.name.clone(),seen_key);
                 let repeat=desk_seen.contains(&canonical)||!desk_attempts.insert((call.name.clone(),args.to_string()));
+                round_new_operation|=!repeat;
+                if selecting&&conversation_assessment.as_ref().is_some_and(|route|!crate::desk_intent::selection_capability(route,&call.name,&specs)){
+                    let output="This action is not a foreground capability for the current disposition. No action was performed.".to_owned();
+                    last_blocker=Some("No new action was started; the selected operation was not available.".into());
+                    round_blocked_effects.push("An unavailable selected operation: No action was performed.".into());
+                    emit(Event::ToolResult{turn_id,call_id:call.id.clone(),name:call.name.clone(),output:output.clone()});
+                    messages.push(json!({"role":"tool","tool_call_id":call.id,"content":output}));
+                    continue;
+                }
                 let before=desk_proposal_index;
                 // Source is evidence, not authority. Independent assessments
                 // never receive the current raw source/tool output.
@@ -966,6 +968,15 @@ pub fn run_turn(
         if tools.is_desk()&&interactive_desk&&round_host_effect{
             report_usage(emit,&completion,usage_rounds.as_deref(),limits,client.model());
             emit(Event::TurnCompleted{turn_id});return Ok(());
+        }
+        if selecting&&!round_new_operation&&!round_host_effect&&!round_stop_effect{
+            // Every selection repeated an operation already attempted at the
+            // same authority/argument basis. No new evidence or native
+            // effect occurred. A different legitimate operation in this
+            // round would still have proceeded; don't spin on stale denials.
+            let reply=last_blocker.clone().unwrap_or_else(||if conversation_assessment.as_ref().is_some_and(|a|a.intent==protocol::desk::SpeechAct::Act){"No new work was started. I couldn't dispatch the requested action.".into()}else{"I couldn't retrieve current project evidence.".into()});
+            messages.push(json!({"role":"assistant","content":reply}));emit(Event::AssistantDelta{turn_id,text:reply});
+            report_usage(emit,&completion,usage_rounds.as_deref(),limits,client.model());emit(Event::TurnCompleted{turn_id});return Ok(());
         }
         if round_stop_effect{stop_followup=true;}
         // A typed planning result is a terminal host transition, not another

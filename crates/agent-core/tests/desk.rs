@@ -1136,3 +1136,29 @@ fn explicit_stop_after_source_read_uses_initial_scope_and_exact_effect_judge(){
     assert!(req[0].get("tools").is_none()&&req[3].get("tools").is_none());
     assert!(req[3]["messages"].to_string().contains("observed_active_work")&&!req[3]["messages"].to_string().contains("Current source evidence."));
 }
+
+
+#[test]
+fn repeated_identical_denied_selection_stops_without_another_provider_round(){
+    let home=TempWorkspace::new("repeat-denied-selection");let desk=home.path().join(".pi/desk");std::fs::create_dir_all(&desk).unwrap();
+    let repo=home.path().join("Documents/Repo");std::fs::create_dir_all(&repo).unwrap();
+    assert!(std::process::Command::new("git").args(["init","-q"]).current_dir(&repo).status().unwrap().success());
+    let repo=repo.canonicalize().unwrap();
+    std::fs::write(home.path().join(".pi/workspaces.json"),serde_json::json!([repo]).to_string()).unwrap();
+    let action=Box::leak(serde_json::json!({"workspace":repo,"outcome":"Change requested file"}).to_string().into_boxed_str());
+    let mut server=MockServer::start(vec![
+        Reply{text:Some(r#"{"intent":"discuss","holds":[{"source_turn":1,"workspace":null,"scope":"thread"}],"lift_for":[],"reply":"Nothing changed."}"#),tool_call:None},
+        Reply{text:Some(r#"{"intent":"act","holds":[],"lift_for":[],"evidence_for":["Repo"]}"#),tool_call:None},
+        Reply{text:None,tool_call:Some(("work_on_project",action))},
+        Reply{text:None,tool_call:Some(("work_on_project",action))},
+    ],false);
+    let inputs=[Request::StartDeskTurn{prompt:"Do not start changing projects yet.".into(),invocation_id:"one".into(),active_work:vec![],images:vec![]},Request::StartDeskTurn{prompt:"Maybe that change would help?".into(),invocation_id:"two".into(),active_work:vec![],images:vec![]},Request::Shutdown].map(|r|serde_json::to_string(&r).unwrap());
+    let (events,code,_)=run_stdin_with_env(&desk,&server.base_url,&inputs,&[("HOME",home.path().display().to_string())]);
+    assert_eq!(code,Some(0));
+    assert!(!events.iter().any(|e|matches!(e,Event::DeskEffectRequested{..})));
+    assert!(events.iter().any(|e|matches!(e,Event::ToolResult{output,..}if output.contains("Duplicate request suppressed"))));
+    assert!(events.iter().any(|e|matches!(e,Event::TurnCompleted{turn_id:2})));
+    let reqs:Vec<_>=(0..4).map(|_|request_from(&mut server)).collect();
+    assert!(reqs[2]["messages"][0].to_string().contains("Select actual project operations"));
+    assert!(server.requests.try_iter().next().is_none());
+}
