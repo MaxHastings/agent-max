@@ -284,10 +284,10 @@ pub fn run_turn(
             }
             if let Some(scope)=scope{scope.validate_authorization(tools.root()).map_err(HttpError::Policy)?;}
             if let Some(guard)=direct_guard{guard.validate_authority(tools.root()).map_err(HttpError::Policy)?;}
-            if dynamic_check&&verify.is_none()&&(!changed_files.is_empty()||task.as_ref().is_some_and(|task|task.has_changes())){
-                if requested_check{return Err(HttpError::Policy("No confined local check was supplied for the changed outcome; edits are preserved for review.".into()));}
+            if dynamic_check&&verify.is_none(){
+                if requested_check{return Err(HttpError::Policy("No confined local check was supplied for the requested outcome; any edits are preserved for review.".into()));}
                 requested_check=true;
-                messages.push(json!({"role":"user","content":"The harness cannot commit changed files without an actual check. Use local_check with the exact command that tests the requested behavior; it runs from a disposable source snapshot. No additional permission is needed for this confined check."}));
+                messages.push(json!({"role":"user","content":"The harness cannot confirm the requested outcome without an actual check, even if no edits were needed. Use local_check with the exact command that tests the requested behavior; it runs from a disposable source snapshot. No additional permission is needed for this confined check."}));
                 continue;
             }
             if let Some(command) = &verify {
@@ -418,11 +418,9 @@ pub fn run_turn(
                 let canonical=(call.name.clone(),seen_key);
                 let repeat=desk_seen.contains(&canonical)||!desk_attempts.insert((call.name.clone(),args.to_string()));
                 let before=desk_proposal_index;
-                // Source is evidence, not authority. The independent assessments
-                // never receive the current raw source/tool output. Keep the
-                // unjudged read-only planning shortcut closed after such reads.
-                let unjudged_plan_after_read=untrusted_read&&call.name=="plan_project";
-                let eligible=foreground_action&&interactive_desk&&invocation_id.is_some()&&!unjudged_plan_after_read&&!repeat;
+                // Source is evidence, not authority. Independent assessments
+                // never receive the current raw source/tool output.
+                let eligible=foreground_action&&interactive_desk&&invocation_id.is_some()&&!repeat;
                 let proposal=if eligible&&matches!(call.name.as_str(),"create_workspace"|"work_on_project"|"plan_project"|"verify_workspace"|"append_milestone"){
                     Some(protocol::desk::proposal_from_tool(&call.name,&args))
                 }else{None};
@@ -436,6 +434,23 @@ pub fn run_turn(
                     proposal.as_ref().and_then(|p|p.as_ref().ok()).and_then(|p|protocol::desk::root().and_then(|desk|protocol::recovery::foreground_continuation(&desk,std::path::Path::new(p.workspace()))))
                 }else{None};
                 let mut refusal:Option<String>=None;
+                if eligible&&valid_candidate&&call.name=="plan_project"&&untrusted_read {
+                    // A read-only discovery has no mutation authority or hold
+                    // to lift, but after untrusted research it still needs a
+                    // genuine human request to delegate another planning job.
+                    if semantic_denied {
+                        refusal=Some("No planning job dispatched: the turn's prior action was not authorized.".into());
+                    }else{
+                        let action=json!({"workspace":args["workspace"],"focus":args["focus"],"purpose":args["purpose"]});
+                        let result=crate::desk_intent::authorize(desk_dialogue,visible_prompt,&call.name,&action,None,budget,client,cancel);
+                        let judgment=foreground_result(result,messages,round_start)?;
+                        let verdict=record_judgment_usage(judgment,&mut usage_rounds,client.model());
+                        if !verdict.is_some_and(|v|v.decision==crate::desk_intent::Decision::Allow){
+                            semantic_denied=true;
+                            refusal=Some("No planning job dispatched: the human did not clearly request a separate read-only planning job, or the independent check was unavailable. Answer using current evidence.".into());
+                        }
+                    }
+                }
                 if eligible&&valid_candidate&&call.name!="plan_project"&&(call.name!="stop_workspace"||untrusted_read) {
                     if conversation_assessment.is_none(){
                         let result=crate::desk_intent::assess(desk_dialogue,visible_prompt,turn_id,budget,client,cancel);
@@ -499,8 +514,8 @@ pub fn run_turn(
                 }
                 let output=if repeat {
                     "Duplicate request suppressed; no new effect. Use the earlier actual result.".into()
-                } else if foreground_action && (!interactive_desk || invocation_id.is_none() || unjudged_plan_after_read) {
-                    "No action performed: an active human turn and authorized effect are required. Read-only source research does not authorize another planning dispatch.".into()
+                } else if foreground_action && (!interactive_desk || invocation_id.is_none() ) {
+                    "No action performed: an active human turn and authorized effect are required.".into()
                 } else if let Some(refusal)=refusal {
                     refusal
                 } else if call.name=="stop_workspace" {
@@ -599,7 +614,6 @@ pub fn run_turn(
                 if !foreground_action||desk_proposal_index>before{desk_seen.insert(canonical);}
                 if matches!(call.name.as_str(),"source_workspace"|"investigate_workspace"|"workspace_history"|"inspect_workspace"){
                     untrusted_read=true;
-                    specs.retain(|spec| spec["function"]["name"].as_str()!=Some("plan_project"));
                 }
                 let persisted=if matches!(call.name.as_str(),"source_workspace"|"investigate_workspace"|"workspace_history"|"inspect_workspace"|"workspace_status"){crate::research::source_receipt(&output)}else{output.clone()};
                 emit(Event::ToolResult { turn_id, call_id: call.id.clone(), name: call.name.clone(), output: persisted });

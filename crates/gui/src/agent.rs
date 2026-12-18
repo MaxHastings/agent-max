@@ -97,8 +97,8 @@ impl Agent {
     /// Re-open a past session: the agent closes the log it is appending to, re-opens
     /// `session_id`'s recorded log, replays its events into its conversation history, and
     /// reports the switch back as `session_started` naming that session.
-    pub fn open_session(&self, session_id: &str) {
-        let _ = self.requests.send(Request::OpenSession { session_id: session_id.to_string() });
+    pub fn open_session(&self, session_id: &str) -> bool {
+        self.requests.send(Request::OpenSession { session_id: session_id.to_string() }).is_ok()
     }
 
     /// Abandon the turn the agent is streaming: the agent stops reading the

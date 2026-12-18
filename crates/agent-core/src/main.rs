@@ -432,7 +432,7 @@ fn main() {
                             std::process::exit(1);
                         }
                     }
-                    Err(err) => eprintln!("agent-core: failed to open session {session_id:?}: {err}"),
+                    Err(err) => {if !write_live_event(&mut stdout,&Event::SessionOpenFailed{session_id,error:err.to_string()}){std::process::exit(1);}},
                 }
             }
             Request::SetDirection { text } => {
@@ -1417,6 +1417,7 @@ fn rebuild_history(lines: &[String]) -> Vec<Value> {
             // The terminal's screen and its lifetime belong to the terminal pane, not
             // the conversation: replaying them adds no message.
             Event::TerminalStarted
+            | Event::SessionOpenFailed { .. }
             | Event::TerminalOutput { .. }
             | Event::TerminalExited { .. }
             | Event::ReasoningDelta { .. }

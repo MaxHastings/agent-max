@@ -657,3 +657,26 @@ fn rejected_scratch_addition_preserves_previously_admitted_check_scope() {
     assert!(!root.join("generated.tmp").exists());
     assert!(!protocol::recovery::has_unresolved(&root));
 }
+
+#[test]
+fn already_satisfied_bounded_outcome_must_verify_without_forcing_a_commit(){
+    let (home,_workspace,_desk,root)=fixture("direct-local-check-noop");
+    let initial=protocol::revision::capture(&root).unwrap();
+    let guard=protocol::desk::DirectTaskGuard{workspace:root.display().to_string(),direction:None,revision:initial.clone(),named_paths:vec!["src/lib.rs".into()]};
+    let mut server=MockServer::start(vec![
+        Reply{text:None,tool_call:Some(("read",r#"{"path":"src/lib.rs"}"#))},
+        Reply{text:Some("The existing behavior is correct."),tool_call:None},
+        Reply{text:None,tool_call:Some(("local_check",r#"{"command":"grep -Fq 'n+1' src/lib.rs","purpose":"Confirm requested current behavior"}"#))},
+        Reply{text:Some("Existing implementation checked."),tool_call:None},
+    ],false);
+    let request=Request::RunDeskTask{proposal_id:"direct-noop-check".into(),action:protocol::desk::DispatchAction::Complete,title:"Requested outcome".into(),description:"Ensure retry count increments by one.".into(),authority:protocol::desk::TaskAuthority::Foreground{guard}};
+    let (events,code,_)=run_stdin_with_env(&root,&server.base_url,&[serde_json::to_string(&request).unwrap(),r#"{"type":"shutdown"}"#.into()],&[("HOME",home.path().display().to_string())]);
+    assert_eq!(code,Some(0));
+    assert!(events.iter().any(|e|matches!(e,Event::VerificationObserved{passed:true,revision:Some(revision),..}if revision==&initial)));
+    assert!(events.iter().any(|e|matches!(e,Event::TurnCompleted{..})));
+    assert!(!events.iter().any(|e|matches!(e,Event::CommitResult{hash:Some(_),..}|Event::VerificationCommitted{..}|Event::FilesChanged{..})));
+    assert_eq!(protocol::revision::capture(&root).unwrap(),initial);
+    assert!(!protocol::recovery::has_unresolved(&root));
+    let req:Vec<_>=(0..4).map(|_|request_from(&mut server)).collect();
+    assert!(req[2]["messages"].to_string().contains("even if no edits were needed"));
+}

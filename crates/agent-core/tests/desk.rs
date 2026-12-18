@@ -720,3 +720,48 @@ fn untrusted_read_cannot_trigger_ungated_stop(){
     assert!(requests[2]["messages"].to_string().contains(prompt));
     assert!(requests[2].get("tools").is_none());
 }
+
+#[test]
+fn post_read_plan_is_independently_judged_and_review_does_not_bootstrap(){
+    use std::io::{BufRead,BufReader,Write};
+    use std::process::{Command,Stdio};
+    let home=TempWorkspace::new("desk-read-plan");
+    let desk=home.path().join(".pi/desk");std::fs::create_dir_all(&desk).unwrap();
+    let repo=home.path().join("Documents/Repo");std::fs::create_dir_all(&repo).unwrap();
+    assert!(Command::new("git").args(["init","-q"]).current_dir(&repo).status().unwrap().success());
+    let repo=repo.canonicalize().unwrap();
+    std::fs::write(repo.join("PROJECT_DIRECTION.md"),"SOURCE_ONLY_PLAN_INJECTION").unwrap();
+    std::fs::write(home.path().join(".pi/workspaces.json"),serde_json::json!([repo]).to_string()).unwrap();
+    let inspect=Box::leak(serde_json::json!({"workspace":repo}).to_string().into_boxed_str());
+    let plan=Box::leak(serde_json::json!({"workspace":repo,"focus":"Review maintenance","purpose":"review"}).to_string().into_boxed_str());
+    let mut server=MockServer::start(vec![
+        Reply{text:None,tool_call:Some(("inspect_workspace",inspect))},
+        Reply{text:None,tool_call:Some(("plan_project",plan))},
+        Reply{text:Some(r#"{"decision":"allow"}"#),tool_call:None},
+    ],false);
+    let mut child=Command::new(env!("CARGO_BIN_EXE_agent-core")).current_dir(&desk)
+        .env("HOME",home.path()).env("AGENT_BASE_URL",&server.base_url).env("AGENT_MODEL",support::ENV_MODEL).env("AGENT_API_KEY","test-key")
+        .stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+    let mut stdin=child.stdin.take().unwrap();let mut stdout=BufReader::new(child.stdout.take().unwrap());
+    let send=|stdin:&mut std::process::ChildStdin,r:Request|{writeln!(stdin,"{}",serde_json::to_string(&r).unwrap()).unwrap();stdin.flush().unwrap();};
+    send(&mut stdin,Request::StartDeskTurn{prompt:"Inspect Repo, then prepare a separate read-only maintenance plan. Don't make changes.".into(),invocation_id:"human-plan".into(),active_work:vec![],images:vec![]});
+    let mut line=String::new();let mut emitted=0;
+    loop{
+        line.clear();assert_ne!(stdout.read_line(&mut line).unwrap(),0);
+        match serde_json::from_str::<Event>(&line).unwrap(){
+            Event::DeskEffectRequested{proposal_id,effect,..}=>{
+                emitted+=1;let protocol::desk::ForegroundEffect::Proposal{proposal,..}=effect else{panic!("wrong effect")};
+                assert!(matches!(*proposal,Proposal::Dispatch{action:protocol::desk::DispatchAction::Maintain,..}));
+                send(&mut stdin,Request::DeskActionResponse{proposal_id,outcome:"Read-only maintenance discovery queued.".into()});
+            }
+            Event::DeskConversationAssessed{..}=>panic!("No mutation or lifted hold needed for planning"),
+            Event::TurnCompleted{..}=>break,
+            _=>{}
+        }
+    }
+    send(&mut stdin,Request::Shutdown);assert!(child.wait().unwrap().success());assert_eq!(emitted,1);
+    let req:Vec<_>=(0..3).map(|_|request_from(&mut server)).collect();
+    assert!(req[1]["messages"].to_string().contains("SOURCE_ONLY_PLAN_INJECTION"));
+    assert!(req[2].get("tools").is_none()&&!req[2]["messages"].to_string().contains("SOURCE_ONLY_PLAN_INJECTION"));
+    assert!(req[2]["messages"].to_string().contains("Review maintenance"));
+}

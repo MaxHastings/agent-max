@@ -64,6 +64,9 @@ mod workflow;
 mod desk_lifecycle;
 mod self_update;
 
+#[derive(Debug,PartialEq,Eq)]
+enum SessionNavigation { New, Open(String) }
+
 #[derive(Debug)]
 struct WorkspaceRuntime {
     workspace: Option<PathBuf>,
@@ -73,6 +76,7 @@ struct WorkspaceRuntime {
     updates: Option<Receiver<agent::Update>>,
     streaming_turn: Option<u64>,
     new_thread_pending: bool,
+    deferred_navigation: Option<SessionNavigation>,
     dispatch_pending: bool,
     stop_requested: bool,
     proactive: Option<desk_lifecycle::ProactiveRun>,
@@ -130,6 +134,7 @@ impl Default for WorkspaceRuntime {
             updates: None,
             streaming_turn: None,
             new_thread_pending: false,
+            deferred_navigation: None,
             dispatch_pending: false,
             stop_requested: false,
             proactive: None,
@@ -754,8 +759,12 @@ fn handle_ui_message(delegate: &AppDelegate, msg: &Value) {
                 if !sid.is_empty() && !sid.contains('/') && !sid.contains("..") {
                     let state = ivars.state.borrow();
                     if let Some(ref root) = state.workspace {
-                        if state.streaming_turn.is_some() || state.new_thread_pending { return; }
-                        let _ = std::fs::remove_dir_all(protocol::desk::sessions(root).join(sid));
+                        if state.streaming_turn.is_some() || state.dispatch_pending || state.new_thread_pending || state.deferred_navigation.is_some() || state.auto.active || !session::list_sessions(root).iter().any(|id|id==sid) { return; }
+                        let session_path=protocol::desk::sessions(root).join(sid);
+                        // A conversation can contain the only exact retained
+                        // ownership checkpoint. Do not delete it as chat history.
+                        if !matches!(session_path.join("pending.json").symlink_metadata(),Err(e) if e.kind()==std::io::ErrorKind::NotFound){return;}
+                        let _ = std::fs::remove_dir_all(session_path);
                         if state.active_session.as_deref() == Some(sid) {
                             if let Some(handle) = state.agent.clone() {
                                 handle.new_session();
@@ -766,46 +775,29 @@ fn handle_ui_message(delegate: &AppDelegate, msg: &Value) {
             }
         }
         "draft_status" => {let mut state=ivars.state.borrow_mut();if state.workspace.as_deref().is_some_and(protocol::desk::is_desk){state.desk_draft=msg["editing"].as_bool().unwrap_or(false);}return;}
-        "send" => {
+        "send" | "send_with_images" => {
             let prompt = msg["prompt"].as_str().unwrap_or("").trim().to_string();
-            if prompt.is_empty() {
-                return;
-            }
+            let images: Vec<String> = msg["images"].as_array()
+                .map(|arr| arr.iter().filter_map(|v| v.as_str().map(str::to_string)).collect())
+                .unwrap_or_default();
+            if prompt.is_empty() && images.is_empty() { return; }
             let is_desk=ivars.state.borrow().workspace.as_deref().is_some_and(protocol::desk::is_desk);
             let active_work=if is_desk{desk_active_work(delegate)}else{vec![]};
             let prompt=if is_desk{desk_chat_prompt(delegate,&prompt)}else{prompt};
             let mut state = ivars.state.borrow_mut();
-            if state.new_thread_pending || state.streaming_turn.is_some() || state.dispatch_pending { return; }
+            if state.new_thread_pending || state.deferred_navigation.is_some() || state.streaming_turn.is_some() || state.dispatch_pending { return; }
             state.dismissed_decision_row = Some(state.transcript.rows().len());
             if let Some(handle) = state.agent.clone() {
                 if state.auto.objective.as_ref().is_some_and(|o|o.stage.active()){workflow::stop_objective(&mut state,protocol::action_history::ObjectiveStage::Paused,"Paused for your direct workspace message.");}
                 state.auto.active=false;
-                state.dispatch_pending=if state.workspace.as_deref().is_some_and(protocol::desk::is_desk) {{let id=format!("{}-{}",std::process::id(),protocol::evidence::timestamp());state.foreground_invocation=Some(id.clone());handle.start_desk_turn(&prompt,active_work,id,vec![])}} else {handle.start_turn(&prompt)};
+                state.dispatch_pending=if is_desk {
+                    let id=format!("{}-{}",std::process::id(),protocol::evidence::timestamp());
+                    state.foreground_invocation=Some(id.clone());
+                    handle.start_desk_turn(&prompt,active_work,id,images)
+                } else if images.is_empty(){handle.start_turn(&prompt)}
+                else {handle.start_turn_with_images(&prompt,images)};
             } else {
                 state.status = Some("agent-core is not running".to_string());
-            }
-        }
-        "send_with_images" => {
-            let prompt = msg["prompt"].as_str().unwrap_or("").trim().to_string();
-            let images: Vec<String> = msg["images"]
-                .as_array()
-                .map(|arr| arr.iter().filter_map(|v| v.as_str().map(str::to_string)).collect())
-                .unwrap_or_default();
-            if prompt.is_empty() && images.is_empty() {
-                return;
-            }
-            let active_work=desk_active_work(delegate);
-            let prompt = desk_chat_prompt(delegate, &prompt);
-            let mut state = ivars.state.borrow_mut();
-            if state.new_thread_pending || state.streaming_turn.is_some() { return; }
-            state.dismissed_decision_row = Some(state.transcript.rows().len());
-            if let Some(handle) = state.agent.clone() {
-                if state.auto.objective.as_ref().is_some_and(|o|o.stage.active()){workflow::stop_objective(&mut state,protocol::action_history::ObjectiveStage::Paused,"Paused for your direct workspace message.");}
-                state.auto.active=false;
-                state.dispatch_pending=if state.workspace.as_deref().is_some_and(protocol::desk::is_desk){
-                    let id=format!("{}-{}",std::process::id(),protocol::evidence::timestamp());state.foreground_invocation=Some(id.clone());
-                    handle.start_desk_turn(&prompt,active_work,id,images)
-                }else{handle.start_turn_with_images(&prompt,images)};
             }
         }
         "cancel" => {
@@ -823,30 +815,11 @@ fn handle_ui_message(delegate: &AppDelegate, msg: &Value) {
             state.status = Some("Auto paused.".to_string());
         }
         "new_session" => {
-            let mut state = ivars.state.borrow_mut();
-            if state.auto.objective.as_ref().is_some_and(|o|o.stage.active()){workflow::stop_objective(&mut state,protocol::action_history::ObjectiveStage::Paused,"Paused because you opened another workspace conversation.");}
-            state.auto.active = false;
-            if !state.new_thread_pending {
-                if state.agent.as_ref().is_some_and(agent::Agent::new_session) {
-                    state.new_thread_pending = true;
-                    state.status = Some(if state.streaming_turn.is_some() || state.dispatch_pending {
-                        "New thread will open when the current turn ends."
-                    } else { "Opening new thread…" }.into());
-                } else {
-                    state.status = Some("Agent is not running. Reopen this workspace to start a thread.".into());
-                }
-            }
+            request_session_navigation(&mut ivars.state.borrow_mut(),SessionNavigation::New);
         }
         "open_session" => {
             if let Some(sid) = msg["session_id"].as_str() {
-                let mut state = ivars.state.borrow_mut();
-                if state.new_thread_pending { return; }
-                if state.auto.objective.as_ref().is_some_and(|o|o.stage.active()){workflow::stop_objective(&mut state,protocol::action_history::ObjectiveStage::Paused,"Paused because you changed workspace conversation.");}
-                state.auto.active = false;
-                state.dismissed_decision_row = None;
-                if let Some(handle) = state.agent.clone() {
-                    handle.open_session(sid);
-                }
+                request_session_navigation(&mut ivars.state.borrow_mut(),SessionNavigation::Open(sid.into()));
             }
         }
         "open_direction" => {
@@ -1224,6 +1197,29 @@ fn drain_updates(delegate: &AppDelegate) {
     }
 }
 
+/// A worker's session is part of its exact active task identity. Navigation
+/// waits for that workflow to finish instead of silently stopping it or
+/// switching the worker journal underneath its next step.
+fn request_session_navigation(state:&mut WorkspaceRuntime,navigation:SessionNavigation){
+    if state.new_thread_pending||state.deferred_navigation.is_some(){return;}
+    state.deferred_navigation=Some(navigation);
+    if !dispatch_session_navigation(state){
+        state.status=Some("Thread will open after this work ends. You can keep working in Desk.".into());
+    }
+}
+fn dispatch_session_navigation(state:&mut WorkspaceRuntime)->bool{
+    if state.auto.active||state.streaming_turn.is_some()||state.dispatch_pending||state.new_thread_pending{return false;}
+    let Some(navigation)=state.deferred_navigation.take()else{return false;};
+    let sent=state.agent.as_ref().is_some_and(|agent|match &navigation{
+        SessionNavigation::New=>agent.new_session(),
+        SessionNavigation::Open(sid)=>agent.open_session(sid),
+    });
+    state.new_thread_pending=sent;
+    state.dismissed_decision_row=None;
+    state.status=Some(if sent{"Opening thread…"}else{"Agent is not running. Reopen this workspace to start a thread."}.into());
+    true
+}
+
 fn drain_runtime(state: &mut WorkspaceRuntime, background: bool, focused: bool,
                  notices: &mut Vec<(PathBuf, &'static str)>) -> bool {
     let mut dirty = false;
@@ -1254,6 +1250,7 @@ fn drain_runtime(state: &mut WorkspaceRuntime, background: bool, focused: bool,
         }
         dirty |= !background || running != state.streaming_turn.is_some() || pending != state.dispatch_pending;
     }
+    dirty|=dispatch_session_navigation(state);
     dirty
 }
 
@@ -1273,7 +1270,7 @@ fn apply_update(state: &mut WorkspaceRuntime, update: agent::Update) {
                     }
                     state.usage = None;
                     state.turn_started_at = Some(Instant::now());
-                    state.status = state.new_thread_pending.then(||"New thread will open when the current turn ends.".into());
+                    state.status = (state.new_thread_pending||state.deferred_navigation.is_some()).then(||"Thread will open after this work ends.".into());
                     state.plan_steps.clear();
                     state.live_activity = Some("Working…".to_string());
                 }
@@ -1334,6 +1331,10 @@ fn apply_update(state: &mut WorkspaceRuntime, update: agent::Update) {
                 }
                 Event::Direction { text } => {
                     state.direction = text;
+                }
+                Event::SessionOpenFailed { error,.. } => {
+                    state.new_thread_pending=false;
+                    state.status=Some(format!("Couldn't open that thread: {error}"));
                 }
                 Event::SessionStarted { session_id } => {
                     state.session_ack=Some(session_id.clone());
@@ -1922,7 +1923,7 @@ fn paint(delegate: &AppDelegate) {
             "milestones": milestone_json["milestones"],
             "streaming": state.streaming_turn.is_some() || state.dispatch_pending,
             "turn_running":state.streaming_turn.is_some(),
-            "new_thread_pending": state.new_thread_pending,
+            "new_thread_pending": state.new_thread_pending||state.deferred_navigation.is_some(),
             "auto_active": state.auto.active,
             "auto_label": state.auto.phase,
             "plan_steps": state.plan_steps,
@@ -2007,6 +2008,26 @@ Exit criteria: Checks run.
         })
     }
 
+    #[test]
+    fn workspace_navigation_does_not_pause_or_replace_active_work(){
+        let mut state=WorkspaceRuntime::default();
+        state.auto.active=true;
+        state.streaming_turn=Some(7);
+        state.active_session=Some("worker".into());
+        request_session_navigation(&mut state,SessionNavigation::Open("past".into()));
+        assert!(state.auto.active&&state.streaming_turn==Some(7));
+        assert_eq!(state.active_session.as_deref(),Some("worker"));
+        assert_eq!(state.deferred_navigation,Some(SessionNavigation::Open("past".into())));
+        request_session_navigation(&mut state,SessionNavigation::New);
+        assert_eq!(state.deferred_navigation,Some(SessionNavigation::Open("past".into())));
+        state.streaming_turn=None;
+        assert!(!dispatch_session_navigation(&mut state),"another objective step can still run");
+        state.auto.active=false;
+        assert!(dispatch_session_navigation(&mut state));
+        assert!(state.deferred_navigation.is_none());
+        assert_eq!(state.active_session.as_deref(),Some("worker"));
+        assert!(!state.new_thread_pending,"no agent, so navigation did not start");
+    }
     #[test]
     fn a_roadmap_payload_carries_the_active_milestone_and_the_ordered_roadmap() {
         let payload = payload_with_milestones(Some(&fixture_plan()));

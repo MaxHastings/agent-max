@@ -372,11 +372,11 @@ fn accept_linked_task(delegate:&AppDelegate,root:&Path,desk_session:&str,id:&str
     let target=PathBuf::from(&run.workspace);
     if target_busy(delegate,&target){return "No task started: workspace is busy.".into();}
     let Some(basis)=run.discovery_basis.as_ref()else{return "No task started: discovery basis unavailable.".into();};
-    let proposal=Proposal::Dispatch{workspace:run.workspace.clone(),action:DispatchAction::Task,prompt:Some(format!("{title}: {description}")),expected_direction:basis.direction.authoritative.clone(),expected_revision:Some(basis.revision.clone())};
-    if !foreground_proposal_allowed(&proposal){return "No task started: a trusted saved Verify Command is required.".into();}
+    let proposal=Proposal::Dispatch{workspace:run.workspace.clone(),action:DispatchAction::Complete,prompt:Some(format!("{title}: {description}")),expected_direction:basis.direction.authoritative.clone(),expected_revision:Some(basis.revision.clone())};
+    if !foreground_proposal_allowed(&proposal){return "No task started: linked workspace or exact basis changed.".into();}
     let record=|outcome:String|protocol::action_history::Decision{proposal_id:id.into(),workspace:run.workspace.clone(),session:desk_session.into(),proposal:proposal.clone(),outcome,at:protocol::evidence::now(),notify:true,continuation_of:Some(job_id.into()),editable_paths:vec![]};
     if protocol::action_history::record_decision(root,&record("Accepted exact linked task; dispatch not yet confirmed.".into())).is_err(){return "No task started: journal unavailable.".into();}
-    let outcome=execute(delegate,proposal.clone(),&target,id,Authority::Foreground{paths:vec![],create_objective:None,bounded_outcome:false,resume:None});
+    let outcome=execute(delegate,proposal.clone(),&target,id,Authority::Foreground{paths:vec![],create_objective:None,bounded_outcome:true,resume:None});
     let _=protocol::action_history::record_decision(root,&record(outcome.clone()));outcome
 }
 

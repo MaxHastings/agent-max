@@ -219,6 +219,7 @@ pub enum Event {
     /// A new session directory is being appended to, in answer to `Request::NewSession`:
     /// the window drops what it was showing and `session_id` names the fresh log.
     SessionStarted { session_id: String },
+    SessionOpenFailed { session_id: String, error: String },
     /// The provider settings one launch resolved at startup, before any turn: `base_url`
     /// and `model` name the endpoint and model the turns drive, so the window can show which
     /// provider it is talking to. The API key never travels on the wire, and an empty field

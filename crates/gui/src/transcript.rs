@@ -163,6 +163,7 @@ impl Transcript {
             // The terminal's events belong to the terminal pane, not the chat transcript:
             // the pane has none yet, so they are ignored here.
             Event::TerminalStarted
+            | Event::SessionOpenFailed { .. }
             | Event::TerminalOutput { .. }
             | Event::TerminalExited { .. }
             | Event::WorktreeChanges { .. }
