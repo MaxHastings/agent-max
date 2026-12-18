@@ -37,10 +37,10 @@ cargo build -p agent-core && cargo test --workspace && cargo clippy --workspace 
 - Connect prior decisions and outcomes to subsequent recommendations through durable evidence.
 - Exit criteria: restart, revoked permissions, historical checks and relevant findings remain traceable; unchanged work does not prompt repetitive suggestions.
 
-### Milestone 13 (CURRENT): Safe Self-Improvement
+### Milestone 13 (DONE): Safe Self-Improvement
 - Build and verify a candidate separately, approve a deterministic update handoff, relaunch with preserved Desk/pending-work state, retain a known-good rollback.
 - Exit criteria: real packaged health and restart test, successful candidate and failed startup both exercised in isolated profiles.
 
-### Milestone 14 (UPCOMING): Cohesive Native UX & Release
+### Milestone 14 (CURRENT): Cohesive Native UX & Release
 - Review packaged Desk, workspace and outcome/decision surfaces with screenshots and realistic workflows; remove avoidable friction, improve hierarchy, accessible responsive behavior and history continuity.
 - Exit criteria: real WKWebView gates for regressions, package and installed entry point verified, one v0.4.0 release after all milestones.

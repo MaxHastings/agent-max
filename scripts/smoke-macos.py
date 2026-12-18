@@ -237,7 +237,7 @@ with tempfile.TemporaryDirectory() as tmp, http.server.ThreadingHTTPServer(("127
     # These are the actual titles rendered by the WKWebView sidebar, reported over
     # the same bridge as the smoke result. The host checks every generated flow.
     assert set(expected_internal_titles).issubset(sidebar_titles), sidebar_titles
-    assert len(requests) == 23, f"Unexpected provider request count: {len(requests)}"
+    assert len(requests) == 23, f"Unexpected provider request count: {len(requests)}; proactive reviews: {proactive_reviews}"
     director_requests = [r for r in requests if r["model"] == "smoke-director"]
     assert director_requests and all(r["_server_port"] == director_server.server_port and r["_authorization"] == "Bearer director-test-key" for r in director_requests)
     assert all(r["_server_port"] == server.server_port and r["_authorization"] == "Bearer test" for r in requests if r["model"] == "smoke-builder")

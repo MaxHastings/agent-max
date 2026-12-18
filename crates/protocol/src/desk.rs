@@ -24,6 +24,14 @@ pub fn workspace_identity(path:&Path)->std::io::Result<PathBuf>{
     }
     Ok(root)
 }
+pub fn is_agent_max_workspace(path:&Path)->bool{
+    if !known_workspaces().contains(&path.to_owned()){return false;}
+    let remote=std::process::Command::new("git").args(["remote","get-url","origin"]).current_dir(path).output();
+    remote.ok().filter(|out|out.status.success()).and_then(|out|String::from_utf8(out.stdout).ok()).is_some_and(|url|{
+        matches!(url.trim(),"https://github.com/MaxHastings/agent-max.git"|"https://github.com/MaxHastings/agent-max"|"git@github.com:MaxHastings/agent-max.git") &&
+        path.join("scripts/bundle-macos.sh").is_file() && path.join("crates/gui/Cargo.toml").is_file()
+    })
+}
 pub fn known_workspaces() -> Vec<PathBuf> {
     let Some(home) = std::env::var_os("HOME") else { return Vec::new() };
     let path = PathBuf::from(home).join(".pi/workspaces.json");
@@ -51,12 +59,13 @@ impl DispatchAction {
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Proposal {
     Direction { workspace: String, content: String, summary: String, expected: Option<String>, #[serde(default)] expected_legacy:Option<String> },
+    SelfUpdate {workspace:String,expected_revision:crate::revision::Revision},
     Dispatch { workspace: String, action: DispatchAction, prompt: Option<String>, #[serde(default)] expected_direction:Option<String>, #[serde(default)] expected_revision:Option<crate::revision::Revision> },
 }
 
 impl Proposal {
     pub fn workspace(&self) -> &str {
-        match self { Self::Direction { workspace, .. } | Self::Dispatch { workspace, .. } => workspace }
+        match self { Self::Direction { workspace, .. } | Self::Dispatch { workspace, .. } | Self::SelfUpdate{workspace,..} => workspace }
     }
 
     /// Revalidate the exact canonical target when the human approves.
@@ -66,6 +75,7 @@ impl Proposal {
         else { Err("Workspace is no longer known to Desk. Review again.".into()) }
     }
     pub fn validate_dispatch(&self,path:&Path)->Result<(),String>{
+        if let Self::SelfUpdate{expected_revision,..}=self{if !is_agent_max_workspace(path)||crate::revision::capture(path).as_ref()!=Some(expected_revision){return Err("Source changed or is not the Agent Max workspace.".into());}}
         if let Self::Dispatch{action,expected_direction,expected_revision,..}=self{
             if matches!(action,DispatchAction::Task|DispatchAction::Auto) &&
                 (crate::direction::read_authoritative(path).map_err(|e|e.to_string())?!=*expected_direction || crate::revision::capture(path)!=*expected_revision){
@@ -79,6 +89,7 @@ impl Proposal {
 pub fn tool_specs() -> Vec<Value> {
     let workspace = json!({"type":"string","description":"Exact absolute workspace path from the observed status list."});
     vec![
+        json!({"type":"function","function":{"name":"propose_self_update","description":"Propose preparing a verified candidate of Agent Max from the known Agent Max source workspace. Does not build, replace or restart anything. The operator must approve the candidate build and explicitly install the verified result.","parameters":{"type":"object","properties":{"workspace":workspace},"required":["workspace"],"additionalProperties":false}}}),
         json!({"type":"function","function":{"name":"workspace_history","description":"Read observed historical Git/check outcomes and approved/rejected Desk decisions for a known workspace. Optional evidence_id fetches one full recorded observation.","parameters":{"type":"object","properties":{"workspace":workspace,"evidence_id":{"type":"integer"}},"required":["workspace"],"additionalProperties":false}}}),
         json!({"type":"function","function":{"name":"inspect_workspace","description":"Read only the current Git facts, direction and actual historical verification evidence of a known workspace. No source files, secrets, edits or commands.","parameters":{"type":"object","properties":{"workspace":workspace},"required":["workspace"],"additionalProperties":false}}}),
         json!({"type":"function","function":{"name":"propose_direction_update","description":"Propose replacement PROJECT_DIRECTION.md for a known workspace. Does not write it. Human approval comes first.","parameters":{"type":"object","properties":{"workspace":workspace,"content":{"type":"string","description":"Exact complete replacement document"},"summary":{"type":"string","description":"Why the direction should change"}},"required":["workspace","content","summary"],"additionalProperties":false}}}),
@@ -94,6 +105,7 @@ pub fn proposal_from_tool(name: &str, args: &Value) -> Result<Proposal, String> 
     if !known_workspaces().contains(&target) { return Err("Unknown workspace".into()); }
     let workspace = target.to_string_lossy().into_owned();
     match name {
+        "propose_self_update" if is_agent_max_workspace(&target)=>Ok(Proposal::SelfUpdate{workspace,expected_revision:crate::revision::capture(&target).ok_or("Cannot identify candidate source")?}),
         "propose_direction_update" => {
             let expected=crate::direction::snapshot(&target).map_err(|e|e.to_string())?;
             Ok(Proposal::Direction {workspace,content:field("content")?,summary:field("summary")?,expected:expected.authoritative,expected_legacy:expected.legacy})

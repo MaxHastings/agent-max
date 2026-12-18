@@ -35,7 +35,7 @@ fn desk_tools_propose_without_writing_or_dispatching() {
     assert!(events.iter().any(|e| matches!(e, Event::ToolResult{name,output,..} if name == "exec" && output.starts_with("error:"))));
     let request = request_from(&mut server);
     let names: Vec<_> = request["tools"].as_array().unwrap().iter().map(|t| t["function"]["name"].as_str().unwrap()).collect();
-    assert_eq!(names, ["workspace_history","inspect_workspace","propose_direction_update","propose_workspace_dispatch"]);
+    assert_eq!(names, ["propose_self_update","workspace_history","inspect_workspace","propose_direction_update","propose_workspace_dispatch"]);
     assert!(desk.join("sessions").is_dir());
     assert!(!desk.join(".pi/sessions").exists());
 }

@@ -403,6 +403,10 @@ fn render_row(idx: usize, row: &transcript::Row, strip_decision: bool) -> Option
         }
         transcript::Row::DeskProposal { proposal_id, proposal, outcome } => {
             let (title, detail) = match proposal {
+                protocol::desk::Proposal::SelfUpdate{..}=>(
+                    "Prepare a verified Agent Max update".to_string(),
+                    r#"<div class="dc-option-detail">Build, workspace tests, Clippy, release build and real packaged smoke. Installing requires separate approval.</div>"#.to_string(),
+                ),
                 protocol::desk::Proposal::Direction { summary, content, .. } => (
                     "Update project direction".to_string(),
                     format!("<div class=\"dc-option-detail\">{}</div><details><summary>Exact proposed direction</summary><pre class=\"tool-body\">{}</pre></details>", escape_html(summary), escape_html(content))

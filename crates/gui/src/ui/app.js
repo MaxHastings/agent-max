@@ -228,6 +228,9 @@
   }
   $("prompt-input").addEventListener("input",reportDeskDraft);
   // Composer & Image attachments
+  $("btn-install-update").addEventListener("click",()=>{
+    post({kind:"install_update",drafts:{text:$("prompt-input").value,images:state.pendingImages,other:[...drafts]}});
+  });
   $("btn-send").addEventListener("click", sendPrompt);
   $("btn-cancel").addEventListener("click", () => post({ kind: "cancel" }));
   $("btn-build").addEventListener("click", () => post({ kind: "build" }));
@@ -1104,6 +1107,13 @@
   }
 
   window.piApp = {
+    restoreUpdateDrafts(data) {
+      $("prompt-input").value=typeof data?.text==="string"?data.text:"";
+      state.pendingImages=Array.isArray(data?.images)?data.images:[];
+      if(Array.isArray(data?.other)){for(const [key,value] of data.other)drafts.set(key,value);}
+      renderAttachments();
+      post({kind:"update_drafts_restored",text:$("prompt-input").value,images:state.pendingImages.length});
+    },
     refreshWorkspace,
     quickFiles(paths) {
       files = paths;
@@ -1115,6 +1125,10 @@
     },
     applyState(p) {
       state.isDesk = Boolean(p.is_desk);
+      const update=p.self_update;
+      $("self-update").classList.toggle("hidden",!update?.message);
+      $("self-update-text").textContent=update?.message||"";
+      $("btn-install-update").classList.toggle("hidden",!update?.ready);
       $("btn-desk").classList.toggle("active", state.isDesk);
       $("btn-desk").querySelector(".desk-running").innerHTML = p.desk_running || (state.isDesk && p.streaming) ? dot : "";
       for (const id of ["tab-review","tab-files","btn-direction","btn-build","btn-maintain","btn-auto","branch","milestone-pill"]) {

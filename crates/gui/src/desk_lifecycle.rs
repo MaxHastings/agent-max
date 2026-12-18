@@ -38,7 +38,7 @@ pub(super) fn save_policy(delegate:&AppDelegate,value:&Value) {
         desk_policy::save(&root,"policy.json",&policy).map(|_|policy).map_err(|e|e.to_string())
     });
     match result {
-        Ok(policy)=>{ let mut control=ivars.desk_control.borrow_mut();control.load(&root);control.policy=policy;let mut poll=ivars.evidence.borrow_mut();poll.last=None;poll.latest.clear();active.status=Some("Desk review preferences saved.".into()); }
+        Ok(policy)=>{ let mut control=ivars.desk_control.borrow_mut();control.load(&root);control.policy=policy;let mut poll=ivars.evidence.borrow_mut();poll.last=None;poll.latest.clear();poll.discard_pending=poll.rx.is_some();active.status=Some("Desk review preferences saved.".into()); }
         Err(e)=>active.status=Some(format!("Desk preferences not saved: {e}")),
     }
 }
@@ -75,6 +75,7 @@ pub(super) fn update_desk_receipt(delegate:&AppDelegate,root:&Path,session_id:&s
 pub(super) fn execute(delegate:&AppDelegate,proposal:Proposal,target:&Path,id:&str,scope:Option<protocol::task_scope::Scope>)->String {
     if let Err(e)=proposal.validate_dispatch(target){return format!("Not dispatched: {e}");}
     match proposal {
+        Proposal::SelfUpdate{..}=>self_update::prepare(delegate,target),
         Proposal::Direction{content,expected,expected_legacy,..}=>match protocol::direction::write_snapshot(target,&protocol::direction::Snapshot{authoritative:expected,legacy:expected_legacy},&content){
             Ok(())=>{desk_runtime(delegate,target,|runtime|{
                 runtime.direction=content;

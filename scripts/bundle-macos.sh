@@ -5,7 +5,7 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 
 echo "Building release binaries (agent-core + gui)…"
-cargo build --release -p agent-core -p gui
+cargo build --release -p agent-core -p gui -p agent-max-updater
 
 APP="$ROOT/target/release/Agent Max.app"
 rm -rf "$APP"
@@ -13,7 +13,8 @@ mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 
 cp "$ROOT/target/release/gui" "$APP/Contents/MacOS/Agent Max"
 cp "$ROOT/target/release/agent-core" "$APP/Contents/MacOS/agent-core"
-chmod +x "$APP/Contents/MacOS/Agent Max" "$APP/Contents/MacOS/agent-core"
+cp "$ROOT/target/release/agent-max-updater" "$APP/Contents/MacOS/agent-max-updater"
+chmod +x "$APP/Contents/MacOS/Agent Max" "$APP/Contents/MacOS/agent-core" "$APP/Contents/MacOS/agent-max-updater"
 
 if [ -f "$ROOT/assets/AgentMax.icns" ]; then
   cp "$ROOT/assets/AgentMax.icns" "$APP/Contents/Resources/AgentMax.icns"
@@ -53,6 +54,7 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
 PLIST
 
 codesign --force --sign - "$APP/Contents/MacOS/agent-core"
+codesign --force --sign - "$APP/Contents/MacOS/agent-max-updater"
 codesign --force --sign - "$APP"
 codesign --verify --deep --strict "$APP"
 
@@ -62,6 +64,7 @@ du -sh "$APP"
 DIST="$ROOT/target/release/Agent-Max-macOS-arm64"
 test "$(lipo -archs "$APP/Contents/MacOS/Agent Max")" = arm64
 test "$(lipo -archs "$APP/Contents/MacOS/agent-core")" = arm64
+test "$(lipo -archs "$APP/Contents/MacOS/agent-max-updater")" = arm64
 STAGE="$(mktemp -d)"
 trap 'rm -rf "$STAGE"' EXIT
 export COPYFILE_DISABLE=1

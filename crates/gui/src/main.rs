@@ -62,6 +62,7 @@ fn main() {
 use workflow::{AutoState, advance_auto_loop, advance_card};
 mod workflow;
 mod desk_lifecycle;
+mod self_update;
 
 #[derive(Debug)]
 struct Bootstrap {
@@ -84,6 +85,9 @@ struct WorkspaceRuntime {
     turn_durations: HashMap<usize, u64>,
     notice: Option<&'static str>,
     web_loaded: bool,
+    config_received:bool,
+    session_ack:Option<String>,
+    update_drafts_restored:bool,
     base_url: String,
     model: String,
     has_api_key: bool,
@@ -137,6 +141,9 @@ impl Default for WorkspaceRuntime {
             turn_durations: HashMap::new(),
             notice: None,
             web_loaded: false,
+            config_received:false,
+            session_ack:None,
+            update_drafts_restored:false,
             base_url: String::new(),
             model: String::new(),
             has_api_key: false,
@@ -184,6 +191,7 @@ struct DelegateIvars {
     drain_timer: OnceCell<Retained<NSTimer>>,
     evidence: RefCell<EvidencePoll>,
     desk_control: RefCell<desk_lifecycle::Control>,
+    self_update:RefCell<self_update::Control>,
 }
 
 define_class!(
@@ -197,18 +205,19 @@ define_class!(
     unsafe impl NSApplicationDelegate for AppDelegate {
         #[unsafe(method(applicationDidFinishLaunching:))]
         fn did_finish_launching(&self, _notification: &NSNotification) {
-            let root = std::env::current_dir()
+            let root = self_update::startup_workspace(self).or_else(|| std::env::current_dir()
                 .ok()
                 .filter(|p| p != Path::new("/"))
-                .or_else(|| std::env::var_os("HOME").map(PathBuf::from));
+                .or_else(|| std::env::var_os("HOME").map(PathBuf::from)));
             let root=root.and_then(|path|protocol::desk::workspace_identity(&path).ok());
             {
                 let mut state = self.ivars().state.borrow_mut();
                 state.recent_workspaces = persistence::load_recent_workspaces();
                 if let Some(ref dir) = root {
                     persistence::record_recent_workspace(&mut state.recent_workspaces, dir);
-                    state.active_session = session::latest_session(dir);
-                    session::replay_latest(dir, &mut state.transcript);
+                    state.active_session = self_update::selected_session(self,dir).or_else(||session::latest_session(dir));
+                    if let Some(id)=state.active_session.clone(){session::replay_session(dir,&id,&mut state.transcript);}
+                    else{session::replay_latest(dir,&mut state.transcript);}
                     state.dir_items = persistence::list_dir_entries(dir, "");
                     state.dir_updated = true;
                 }
@@ -437,6 +446,11 @@ fn start_runtime(state: &mut WorkspaceRuntime) {
             Ok(handle) => {
                 handle.get_preferences();
                 if !workspace.as_deref().is_some_and(protocol::desk::is_desk) { handle.list_changes(); }
+                if let Some(root)=workspace.as_deref().filter(|p|protocol::desk::is_desk(p)){
+                    if let Some(id)=state.active_session.as_deref(){
+                        if session::latest_session(root).as_deref()!=Some(id){handle.open_session(id);}
+                    }
+                }
                 state.agent = Some(handle);
                 state.updates = Some(rx);
                 state.status = None;
@@ -572,7 +586,10 @@ fn handle_ui_message(delegate: &AppDelegate, msg: &Value) {
     let kind = msg["kind"].as_str().unwrap_or("");
     let ivars = delegate.ivars();
 
+    if self_update::blocked(delegate)&&!matches!(kind,"update_drafts_restored"|"draft_status"){return;}
     match kind {
+        "install_update"=>self_update::install(delegate,&msg["drafts"]),
+        "update_drafts_restored"=>{if self_update::draft_ack(delegate,msg){ivars.state.borrow_mut().update_drafts_restored=true;}},
         "attach_images" => attach_images(delegate),
         "smoke_titles" if std::env::var_os("AGENT_MAX_SMOKE").is_some() => {
             // The Python host owns the smoke fixture assertions. Keep the rendered
@@ -1075,13 +1092,18 @@ struct EvidencePoll {
     last: Option<Instant>,
     rx: Option<Receiver<EvidenceResult>>,
     latest: Vec<protocol::evidence::Observation>,
+    discard_pending:bool,
 }
 fn poll_evidence(delegate: &AppDelegate) {
     let mut poll = delegate.ivars().evidence.borrow_mut();
     if let Some(rx) = poll.rx.as_ref() {
         match rx.try_recv() {
-            Ok(result) => { poll.rx = None; if let Ok(items) = result { poll.latest = items; } },
-            Err(std::sync::mpsc::TryRecvError::Disconnected) => { poll.rx = None; },
+            Ok(result) => {
+                poll.rx = None;
+                if poll.discard_pending {poll.discard_pending=false;poll.last=None;}
+                else if let Ok(items)=result {poll.latest=items;}
+            },
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => { poll.rx = None; poll.discard_pending=false; },
             Err(std::sync::mpsc::TryRecvError::Empty) => {},
         }
         return;
@@ -1114,7 +1136,8 @@ fn drain_updates(delegate: &AppDelegate) {
     for runtime in ivars.background.borrow_mut().values_mut() {
         dirty |= drain_runtime(runtime, true, focused, &mut notices);
     }
-    dirty |= desk_lifecycle::tick(delegate, focused);
+    dirty |= self_update::tick(delegate);
+    if !self_update::blocked(delegate){dirty |= desk_lifecycle::tick(delegate, focused);}
     if dirty { paint(delegate); }
     for (workspace, notice) in notices {
         notifications::notify(delegate.mtm(), &workspace, notice);
@@ -1193,6 +1216,7 @@ fn apply_update(state: &mut WorkspaceRuntime, update: agent::Update) {
                     state.plan_steps = steps;
                 }
                 Event::Config { base_url, model } => {
+                    state.config_received=true;
                     if state.active_session.is_none() {
                         state.active_session = state.workspace.as_deref().and_then(session::latest_session);
                     }
@@ -1220,12 +1244,16 @@ fn apply_update(state: &mut WorkspaceRuntime, update: agent::Update) {
                     state.direction = text;
                 }
                 Event::SessionStarted { session_id } => {
+                    state.session_ack=Some(session_id.clone());
                     state.new_thread_pending = false;
                     state.status = None;
                     state.roadmap_at_start=None;
                     state.bootstrap = None;
                     state.usage=None;
                     state.active_session = Some(session_id.clone());
+                    if let Some(root)=state.workspace.as_deref().filter(|p|protocol::desk::is_desk(p)){
+                        let _=std::fs::write(root.join("last-session"),&session_id);
+                    }
                     state.transcript = transcript::Transcript::default();
                     state.turn_durations.clear();
                     state.plan_steps.clear();
@@ -1695,6 +1723,7 @@ fn paint(delegate: &AppDelegate) {
             "branch": state.workspace.as_deref().and_then(persistence::branch),
             "workspace_path": workspace_path,
             "is_desk": is_desk,
+            "self_update":if is_desk{self_update::payload(delegate)}else{Value::Null},
             "desk_policy": desk_policy,
             "desk_running": desk_running,
             "recent_workspaces": recent_workspaces,
