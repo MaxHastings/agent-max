@@ -39,6 +39,7 @@ use std::thread;
 
 mod context;
 mod direction;
+mod desk_intent;
 
 mod http;
 mod limits;
@@ -234,7 +235,7 @@ fn main() {
                     turn::Turn {
                         turn_id, prompt: &prompt, images: &[], messages: &mut fresh_context,
                         byte_budget, limits:&mut limits, client: &client, tools: &tools, cancel: &cancel,
-                        read_only: false, planning_mode:None, task: Some(&mut task), scope: scope.as_ref(), direct_guard:direct_guard.as_ref(), caller_settings:Some(&settings), interactive_desk,invocation_id:invocation_id.as_deref(),desk_active_work:&desk_active_work,
+                        read_only: false, planning_mode:None, task: Some(&mut task), scope: scope.as_ref(), direct_guard:direct_guard.as_ref(), caller_settings:Some(&settings), interactive_desk,invocation_id:invocation_id.as_deref(),desk_active_work:&desk_active_work,desk_dialogue:&desk_intent::Dialogue::default(),
                     },
                     &mut |event| {
                         if let Event::VerificationObserved{passed,revision,..}=&event {verified_revision=if *passed{revision.clone()}else{None};}
@@ -652,7 +653,7 @@ fn main() {
                     turn::Turn {
                         turn_id, prompt: &prompt, images: &[], messages: &mut history,
                         byte_budget, limits:active_limits, client: &client, tools: &tools, cancel: &cancel,
-                        read_only: true, planning_mode:Some(mode), task: None, scope: None, direct_guard:None, caller_settings:None, interactive_desk:false,invocation_id:invocation_id.as_deref(),desk_active_work:&[],
+                        read_only: true, planning_mode:Some(mode), task: None, scope: None, direct_guard:None, caller_settings:None, interactive_desk:false,invocation_id:invocation_id.as_deref(),desk_active_work:&[],desk_dialogue:&desk_intent::Dialogue::default(),
                     },
                     &mut |event| {
                         if !write_event(&mut stdout, &mut event_log, &event) {
@@ -680,9 +681,11 @@ fn main() {
 
             Request::StartDeskTurn { .. } | Request::StartTurn { .. } => unreachable!("normalized conversation turn"),
             Request::StartTurnWithImages { prompt,images } => {
+                let mut desk_dialogue=desk_intent::Dialogue::default();
                 if interactive_desk && std::env::current_dir().ok().is_some_and(|p|protocol::desk::is_desk(&p)) {
                     if let Some(dir)=sessions_dir(){
                         let lines=read_lines(&dir.join(&event_log.session_id).join("events.ndjson"));
+                        desk_dialogue=desk_intent::Dialogue::from_events(&lines);
                         let receipts=desk_receipts(&lines);
                         history.retain(|m| m["role"]!="assistant" || !m["content"].as_str().is_some_and(|s|s.starts_with("[Harness action receipt ")||s.starts_with("[Harness job outcome ")) || receipts.iter().any(|r|m["content"].as_str()==Some(r)));
                         for receipt in receipts {
@@ -720,7 +723,7 @@ fn main() {
                     turn::Turn {
                         turn_id, prompt: &prompt, images: &images, messages: &mut history,
                         byte_budget, limits:&mut limits, client: &client, tools: &tools, cancel: &cancel,
-                        read_only: false, planning_mode:None, task: None, scope: None, direct_guard:None, caller_settings:Some(&settings), interactive_desk,invocation_id:invocation_id.as_deref(),desk_active_work:&desk_active_work,
+                        read_only: false, planning_mode:None, task: None, scope: None, direct_guard:None, caller_settings:Some(&settings), interactive_desk,invocation_id:invocation_id.as_deref(),desk_active_work:&desk_active_work,desk_dialogue:&desk_dialogue,
                     },
                     &mut |event| {
                         if !write_event(&mut stdout, &mut event_log, &event) {

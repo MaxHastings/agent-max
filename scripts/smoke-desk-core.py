@@ -40,7 +40,9 @@ class Provider(http.server.BaseHTTPRequestHandler):
   messages=r['messages'];last=messages[-1];prompt=last.get('content','');system=messages[0].get('content','');workspace='Desk' if 'You are Agent Max' in system else 'LegacyJournal' if '/LegacyJournal' in system else 'LocalJournal' if '/LocalJournal' in system else 'AlphaKit' if '/AlphaKit' in system else 'BetaKit'
   delta={'content':'Okay.'}
   call=None
-  if workspace=='Desk':
+  if 'Independently decide whether the actual current human message' in system:
+   delta={'content':'{"decision":"allow"}'}
+  elif workspace=='Desk':
    if last['role']=='tool':delta={'content':'Understood.'}
    elif prompt=='hello':assert 'Observed Desk workspace status' not in prompt and str(home/'Documents/AlphaKit') not in str(messages);delta={'content':'Hi!'}
    elif prompt=='I want to create a new workspace':delta={'content':'What would you like to make?'}
@@ -120,7 +122,6 @@ class Provider(http.server.BaseHTTPRequestHandler):
   else:raise AssertionError('Wrong target BetaKit started')
   if call:
    name,args=call;
-   if name in ("create_workspace","work_on_project"):args["user_instruction"]=prompt
    id=('scaffold-' if fresh_scaffold and name=='exec' else 'auto-proposal-' if name=='propose_task' else 'call-')+str(len(requests))
    delta={'tool_calls':[{'index':0,'id':id,'type':'function','function':{'name':name,'arguments':json.dumps(args)}}]}
   self.send_response(200);self.send_header('Content-Type','text/event-stream');self.end_headers()

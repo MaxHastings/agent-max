@@ -12,6 +12,7 @@ dependencies = [
  "portable-pty",
  "protocol",
  "reqwest",
+ "serde",
  "serde_json",
  "similar",
  "tokio",
