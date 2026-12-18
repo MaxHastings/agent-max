@@ -74,7 +74,7 @@ class Provider(http.server.BaseHTTPRequestHandler):
   self.send_response(200);self.send_header('Content-Type','text/event-stream');self.end_headers()
   self.wfile.write(f'data: {json.dumps({"choices":[{"delta":delta,"finish_reason":"tool_calls" if call else "stop"}]})}\n\ndata: [DONE]\n\n'.encode());self.wfile.flush()
 with tempfile.TemporaryDirectory(prefix='desk-core-smoke-') as tmp,http.server.ThreadingHTTPServer(('127.0.0.1',0),Provider) as server:
- home=pathlib.Path(tmp);docs=home/'Documents';docs.mkdir();(home/'.pi').mkdir()
+ home=pathlib.Path(tmp).resolve();docs=home/'Documents';docs.mkdir();(home/'.pi').mkdir()
  names=['StickerTimer','PixelGarden'] if a.novice or a.sequence_file else ['AlphaKit','BetaKit']
  for name in names:
   root=docs/name; (root/'src').mkdir(parents=True)
