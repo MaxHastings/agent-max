@@ -31,16 +31,10 @@ pub fn load_recent_workspaces() -> Vec<PathBuf> {
 
 pub fn record_recent_workspace(list: &mut Vec<PathBuf>, dir: &Path) {
     if protocol::desk::is_desk(dir) { return; }
-    list.retain(|p| p != dir);
-    list.insert(0, dir.to_path_buf());
-    if let Some(path) = pi_home_file("workspaces.json") {
-        if let Some(parent) = path.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        let strings: Vec<String> = list.iter().map(|p| p.display().to_string()).collect();
-        if let Ok(json) = serde_json::to_string_pretty(&strings) {
-            let _ = std::fs::write(path, format!("{json}\n"));
-        }
+    if let Err(error)=register_new_workspace(list,dir){
+        // The open workspace remains usable even if its registry cannot be saved.
+        eprintln!("Could not persist workspace registry: {error}");
+        list.retain(|p|p!=dir);list.insert(0,dir.to_owned());
     }
 }
 
@@ -50,7 +44,9 @@ pub fn register_new_workspace(list:&mut Vec<PathBuf>, dir:&Path)->std::io::Resul
     use std::io::Write;
     let path=pi_home_file("workspaces.json").ok_or_else(||std::io::Error::other("No home directory"))?;
     let parent=path.parent().ok_or_else(||std::io::Error::other("Missing registry directory"))?;
-    std::fs::create_dir_all(parent)?;
+    let home=parent.parent().ok_or_else(||std::io::Error::other("Missing home directory"))?;
+    let _lease=protocol::lease::acquire_named(home,"workspace-registry.lock")?;
+    if path.symlink_metadata().is_ok_and(|m|!m.is_file()){return Err(std::io::Error::other("Workspace registry must be a regular file"));}
     let mut stored:Vec<String>=match std::fs::read_to_string(&path){Ok(text)=>serde_json::from_str(&text).map_err(std::io::Error::other)?,Err(e) if e.kind()==std::io::ErrorKind::NotFound=>vec![],Err(e)=>return Err(e)};
     stored.retain(|p|PathBuf::from(p).canonicalize().ok().as_deref()!=Some(dir));
     stored.insert(0,dir.display().to_string());
