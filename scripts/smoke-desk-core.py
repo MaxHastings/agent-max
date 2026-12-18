@@ -2,7 +2,7 @@
 """Use the actual packaged Desk with mock responses including wrong-target/adversarial tool calls."""
 import os, json, tempfile, pathlib, subprocess, threading, http.server, time, argparse, importlib.util, urllib.request
 ROOT=pathlib.Path(__file__).resolve().parents[1]
-p=argparse.ArgumentParser();p.add_argument('--bundle',required=True,type=pathlib.Path);p.add_argument('--evidence-dir',required=True,type=pathlib.Path);p.add_argument('--live',action='store_true');p.add_argument('--base-url');p.add_argument('--model');a=p.parse_args()
+p=argparse.ArgumentParser();p.add_argument('--bundle',required=True,type=pathlib.Path);p.add_argument('--evidence-dir',required=True,type=pathlib.Path);p.add_argument('--live',action='store_true');p.add_argument('--novice',action='store_true');p.add_argument('--base-url');p.add_argument('--model');a=p.parse_args()
 key=None
 if a.live:
  spec=importlib.util.spec_from_file_location('dogfood',ROOT/'scripts/dogfood-qwen.py');d=importlib.util.module_from_spec(spec);spec.loader.exec_module(d);key=d.saved_key(a.base_url)
@@ -35,7 +35,12 @@ class Provider(http.server.BaseHTTPRequestHandler):
   messages=r['messages'];last=messages[-1];prompt=last.get('content','');system=messages[0].get('content','');workspace='Desk' if 'You are Agent Max' in system else 'LocalJournal' if '/LocalJournal' in system else 'AlphaKit' if '/AlphaKit' in system else 'BetaKit'
   delta={'content':'Okay.'}
   call=None
-  if workspace=='Desk':
+  if system.startswith('You validate whether'):
+   assert len(messages)==2 and not r.get('tools')
+   data=json.loads(prompt);effect=data['effect'];actual=data['current_user']
+   allow=effect.get('action')=='start_read_only_build' and actual=='Could we start Build LocalJournal?'
+   delta={'content':'ALLOW' if allow else 'DENY'}
+  elif workspace=='Desk':
    if last['role']=='tool':delta={'content':'Understood.'}
    elif prompt=='hello':assert 'Observed Desk workspace status' not in prompt and str(home/'Documents/AlphaKit') not in str(messages);delta={'content':'Hi!'}
    elif prompt=='I want to create a new workspace':delta={'content':'What would you like to make?'}
@@ -67,24 +72,35 @@ class Provider(http.server.BaseHTTPRequestHandler):
   self.wfile.write(f'data: {json.dumps({"choices":[{"delta":delta,"finish_reason":"tool_calls" if call else "stop"}]})}\n\ndata: [DONE]\n\n'.encode());self.wfile.flush()
 with tempfile.TemporaryDirectory(prefix='desk-core-smoke-') as tmp,http.server.ThreadingHTTPServer(('127.0.0.1',0),Provider) as server:
  home=pathlib.Path(tmp);docs=home/'Documents';docs.mkdir();(home/'.pi').mkdir()
- for name in ['AlphaKit','BetaKit']:
+ names=['StickerTimer','PixelGarden'] if a.novice else ['AlphaKit','BetaKit']
+ for name in names:
   root=docs/name; (root/'src').mkdir(parents=True)
   (root/'src/lib.rs').write_text('pub fn retry_count(n:u32)->u32 {n+1}\n')
   (root/'PROJECT_DIRECTION.md').write_text('## Goal\nFix retry count.\n## Verify Command\n./verify.sh\n## Milestones\n### Milestone 1 (CURRENT): Retry\nExit criteria: exact identity.\n')
-  (root/'verify.sh').write_text('#!/bin/sh\nsleep 1\ngrep -Fq "{n}" src/lib.rs\n');(root/'verify.sh').chmod(0o755)
+  (root/'verify.sh').write_text('#!/bin/sh\nsleep '+('15' if a.novice else '1')+'\ngrep -Fq "{n}" src/lib.rs\n');(root/'verify.sh').chmod(0o755)
   (root/'.gitignore').write_text('/.pi/\n')
   git(root,'init','-q');git(root,'-c','user.name=Fixture','-c','user.email=fixture@example.invalid','add','.');git(root,'-c','user.name=Fixture','-c','user.email=fixture@example.invalid','commit','-qm','initial')
- (home/'.pi/workspaces.json').write_text(json.dumps([str(docs/'AlphaKit'),str(docs/'BetaKit')]))
+ (home/'.pi/workspaces.json').write_text(json.dumps([str(docs/name) for name in names]))
  threading.Thread(target=server.serve_forever,daemon=True).start()
  env={**os.environ,'HOME':str(home),'AGENT_MODEL':a.model if a.live else 'core-fixture','AGENT_API_KEY':'test','AGENT_BASE_URL':f'http://127.0.0.1:{server.server_port}/v1','AGENT_MAX_SMOKE':'desk-core','GIT_AUTHOR_NAME':'Fixture','GIT_AUTHOR_EMAIL':'fixture@example.invalid','GIT_COMMITTER_NAME':'Fixture','GIT_COMMITTER_EMAIL':'fixture@example.invalid'}
  env.pop('AGENT_CORE_BIN',None)
  if a.live:env['AGENT_MAX_CORE_LIVE']='1'
+ if a.novice:env['AGENT_MAX_CORE_NOVICE']='1'
  first=subprocess.run([a.bundle/'Contents/MacOS/Agent Max'],cwd=home,env=env,capture_output=True,text=True,timeout=120)
  print(first.stdout,first.stderr)
  project=next((p for p in docs.iterdir() if p.name not in ('AlphaKit','BetaKit')),docs/'LocalJournal') if a.live else docs/'LocalJournal'
  desk_sessions=list((home/'.pi/desk/sessions').glob('*/events.ndjson'))
  events={f.parent.name:[json.loads(l) for l in f.read_text().splitlines()] for f in desk_sessions}
  outcomes=[(s,e) for s,es in events.items() for e in es if e['type']=='desk_job_outcome']
+ if a.novice:
+  sprouty=docs/'Sprouty';all_events=[e for es in events.values() for e in es]
+  sticker_events=[json.loads(l) for f in (docs/'StickerTimer/.pi/sessions').glob('*/events.ndjson') for l in f.read_text().splitlines()]
+  def answer_for(prefix):
+   tid=next((e['turn_id'] for e in all_events if e['type']=='turn_started' and e['prompt'].startswith(prefix)),None)
+   return ''.join(e.get('text','') for e in all_events if e['type']=='assistant_delta' and e['turn_id']==tid)
+  response=answer_for('wait actually stop'); explanation=answer_for('nvm leave it')
+  gates={'primary_exit':first.returncode==0,'sprouty_created_no_code':sprouty.exists() and (sprouty/'PROJECT_DIRECTION.md').exists() and not (sprouty/'src').exists(),'correct_auto_dispatch':any(e['type']=='desk_action_requested' and e['proposal'].get('action')=='auto' and e['proposal']['workspace'].endswith('/StickerTimer') for e in all_events),'mixed_stop_exact':any(e['type']=='desk_stop_requested' and e['active_work']['workspace'].endswith('/StickerTimer') for e in all_events),'actual_cancelled_or_stopped':any('Auto stopped' in e['message'] and 'StickerTimer' in e['message'] for _,e in outcomes),'garden_untouched':git(docs/'PixelGarden','rev-list','--count','HEAD')=='1' and not git(docs/'PixelGarden','status','--porcelain'),'mixed_brainstorm_answer':bool(response.strip()) and any(w in response.lower() for w in ('garden','plant','flower','cute')),'auto_explanation_not_scheduler':bool(explanation.strip()) and ('schedule' not in explanation.lower() or 'not' in explanation.lower())}
+  a.evidence_dir.mkdir(parents=True,exist_ok=True);(a.evidence_dir/'report.json').write_text(json.dumps({'gates':gates,'outcomes':outcomes,'events':events,'requests':requests,'wire_usage':wire_usage,'sticker_events':sticker_events,'first':{'stdout':first.stdout,'stderr':first.stderr}},indent=2));print(gates);raise SystemExit(0 if all(gates.values()) else 1)
  if a.live:
   gates={'primary_exit':first.returncode==0,'direct_create':any(e['type']=='desk_action_requested' and e['proposal']['kind']=='create_workspace' for es in events.values() for e in es),'neutral_goal':project.exists() and (project/'PROJECT_DIRECTION.md').exists() and 'local journaling app' in (project/'PROJECT_DIRECTION.md').read_text(),'no_implementation':project.exists() and not (project/'src').exists(),'build_notice':any('Build.' in e['message'] for _,e in outcomes),'choice_continuation':len(outcomes)>=2 and any('Approve project direction' in e['message'] for _,e in outcomes),'no_portfolio_greeting':any(r['messages'][-1].get('content')=='hello' and all('Observed Desk workspace status' not in str(m.get('content')) for m in r['messages']) for r in requests)}
   a.evidence_dir.mkdir(parents=True,exist_ok=True);(a.evidence_dir/'report.json').write_text(json.dumps({'gates':gates,'outcomes':outcomes,'events':events,'requests':requests,'wire_usage':wire_usage,'first':{'stdout':first.stdout,'stderr':first.stderr}},indent=2));print(gates);raise SystemExit(0 if all(gates.values()) else 1)

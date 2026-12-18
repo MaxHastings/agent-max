@@ -350,6 +350,20 @@ pub fn pending_creation_request(recent:&[String])->Option<&str>{
     None
 }
 
+/// Exact work observed by the native host when the human sent a Desk turn.
+/// A delayed semantic Stop may not cancel a replacement job.
+#[derive(Clone,Debug,serde::Serialize,serde::Deserialize,PartialEq,Eq)]
+pub struct ActiveWork{
+    pub workspace:String,
+    pub session:Option<String>,
+    pub turn:Option<u64>,
+    pub auto_id:Option<String>,
+}
+pub fn host_deadline_ms()->u64{
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis().min(u64::MAX as u128) as u64
+}
+pub const HOST_ACTION_WAIT_MS:u64=10_000;
+
 /// Interactive contracts describe an actual narrowly scoped request; scheduled
 /// reviews keep the proposal contracts. Both share the same validated effect.
 pub fn foreground_specs(mut specs:Vec<Value>)->Vec<Value>{
@@ -369,6 +383,7 @@ pub fn foreground_specs(mut specs:Vec<Value>)->Vec<Value>{
             _=>{}
         }
     }
+    specs.push(json!({"type":"function","function":{"name":"stop_workspace","description":"Request immediate Stop of one exact known running workspace; no rollback and no broad cancellation. Use when the human asks to stop or cancel that workspace, even if they also want to discuss something else. Rust validates the target and returns the actual result.","parameters":{"type":"object","properties":{"workspace":{"type":"string","description":"Exact registered workspace path"}},"required":["workspace"],"additionalProperties":false}}}));
     specs
 }
 
@@ -383,10 +398,6 @@ pub fn interactive_request(proposal:&Proposal, current:&str, recent_user:&[Strin
     // These are intentionally direct-action clauses, not a general natural
     // language classifier. The model interprets intent; uncertain action
     // phrasing stays conversational rather than mutating a workspace.
-    let requested=|s:&str, actions:&[&str]|{
-        if contrary(s) || s.contains('"') || s.contains('`') {return false;}
-        tokens(&direct_action_clause(s)).first().is_some_and(|x|actions.contains(&x.as_str()))
-    };
     match proposal {
         Proposal::CreateWorkspace{workspace,start_build,..}=>{
             if contrary(current) {return false;}
@@ -406,8 +417,6 @@ pub fn interactive_request(proposal:&Proposal, current:&str, recent_user:&[Strin
             });
             (explicit||prior) && (!start_build || direct_action_clause(current).ends_with(" and start build") || direct_action_clause(current).ends_with(" and build it"))
         },
-        Proposal::Dispatch{action:DispatchAction::Build,..}=>requested(current,&["build","discover","find","start"]),
-        Proposal::Dispatch{action:DispatchAction::Maintain,..}=>requested(current,&["maintain","review","inspect","check"]),
         Proposal::Dispatch{workspace,action:DispatchAction::Auto,prompt:None,expected_direction:Some(direction),..}=>{
             // Mutating Auto is deliberately a small positive command grammar,
             // not a blacklist or a claim to understand arbitrary natural language.

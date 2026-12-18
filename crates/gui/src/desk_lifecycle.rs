@@ -6,6 +6,21 @@ use protocol::{
 };
 
 #[derive(Debug)]
+pub(super) enum ForegroundEffect{
+    Proposal(Box<Proposal>),
+    Stop(protocol::desk::ActiveWork),
+}
+#[derive(Debug)]
+pub(super) struct ForegroundRequest{
+    pub turn_id:u64,
+    pub id:String,
+    pub user_request:String,
+    pub semantic:bool,
+    pub deadline_ms:u64,
+    pub effect:ForegroundEffect,
+}
+
+#[derive(Debug)]
 pub(super) struct ProactiveRun {
     pub rows: usize,
     pub session: String,
@@ -214,6 +229,28 @@ fn route_build_choice(delegate:&AppDelegate,root:&Path,desk_session:&str,agent:&
     true
 }
 
+fn stop_workspace(delegate:&AppDelegate,root:&Path,target:&Path)->String{
+        let (outcome,identity,requested)=desk_runtime(delegate,target,|runtime|{
+            let identity=runtime.active_session.clone().zip(runtime.streaming_turn);
+            let outcome=request_stop(runtime);
+            (outcome,identity,runtime.stop_requested)
+        }).unwrap_or_else(||("No active work to stop.".into(),None,false));
+        // Update the same durable dispatch receipt if the exact linked run is
+        // known. The prior dispatch and Stop remain in the append-only history;
+        // the terminal worker event, not this receipt, proves cancellation.
+        if let (true,Some((worker_session,turn)))=(requested,identity) {
+            if let Some(run)=stoppable_linked_run(protocol::action_history::runs(root),target,&worker_session,turn) {
+                if let Some(mut decision)=protocol::action_history::decisions(root).into_iter().rev().find(|d|d.proposal_id==run.proposal_id) {
+                    decision.outcome=outcome.clone();decision.at=protocol::evidence::now();
+                    if let Err(error)=protocol::action_history::record_decision(root,&decision) {eprintln!("Stop receipt journal unavailable: {error}");}
+                }
+            }
+        }
+        let name=target.file_name().unwrap_or_default().to_string_lossy();
+        let message=format!("{name}: {outcome}");
+    message
+}
+
 pub(super) fn direct_request(delegate: &AppDelegate, prompt: &str) -> bool {
     let ivars = delegate.ivars();
     let state = ivars.state.borrow();
@@ -237,24 +274,7 @@ pub(super) fn direct_request(delegate: &AppDelegate, prompt: &str) -> bool {
     }
     if let Some(target)=protocol::desk::direct_stop(prompt,&known) {
         drop(state);
-        let (outcome,identity,requested)=desk_runtime(delegate,&target,|runtime|{
-            let identity=runtime.active_session.clone().zip(runtime.streaming_turn);
-            let outcome=request_stop(runtime);
-            (outcome,identity,runtime.stop_requested)
-        }).unwrap_or_else(||("No active work to stop.".into(),None,false));
-        // Update the same durable dispatch receipt if the exact linked run is
-        // known. The prior dispatch and Stop remain in the append-only history;
-        // the terminal worker event, not this receipt, proves cancellation.
-        if let (true,Some((worker_session,turn)))=(requested,identity) {
-            if let Some(run)=stoppable_linked_run(protocol::action_history::runs(&root),&target,&worker_session,turn) {
-                if let Some(mut decision)=protocol::action_history::decisions(&root).into_iter().rev().find(|d|d.proposal_id==run.proposal_id) {
-                    decision.outcome=outcome.clone();decision.at=protocol::evidence::now();
-                    if let Err(error)=protocol::action_history::record_decision(&root,&decision) {eprintln!("Stop receipt journal unavailable: {error}");}
-                }
-            }
-        }
-        let name=target.file_name().unwrap_or_default().to_string_lossy();
-        let message=format!("{name}: {outcome}");
+        let message=stop_workspace(delegate,&root,&target);
         let mut state=ivars.state.borrow_mut();
         state.dispatch_pending=agent.record_desk_receipt(prompt,message);
         if !state.dispatch_pending {state.status=Some("Desk worker unavailable; inspect workspace status.".into());}
@@ -800,61 +820,104 @@ fn deliver_job_outcomes(delegate:&AppDelegate,root:&Path)->bool{
 /// Consume a foreground model interpretation only after the actual human turn
 /// completes. The model does not execute side effects and its statement is not
 /// a receipt. Require exact last human request and a uniquely grounded target.
-fn apply_interactive_request(delegate:&AppDelegate, root:&Path)->bool {
-    let pending=desk_runtime(delegate,root,|r|{
-        if busy(r)||r.proactive.is_some(){return None;}
-        let (id,proposal,request)=r.pending_desk_action.take()?;
-        let session=r.active_session.clone()?;
-        let last=r.transcript.rows().iter().rev().find_map(|row|if let transcript::Row::Prompt(s)=row{Some(s)}else{None})?;
-        (last==&request).then_some((session,id,proposal,request))
-    }).flatten();
-    let Some((session,id,proposal,request))=pending else{return false;};
-    if protocol::action_history::decisions(root).iter().any(|d|d.proposal_id==id){return false;}
-    let target=proposal.target();
-    let grounded=match &proposal {
-        Proposal::CreateWorkspace{..}=>true,
-        _=>{
-            let text=request.to_ascii_lowercase();
-            let named:Vec<_>=protocol::desk::known_workspaces().into_iter().filter(|p|p.file_name().and_then(|n|n.to_str()).is_some_and(|n|{
-                let n=n.to_ascii_lowercase();
-                text.match_indices(&n).any(|(i,_)| {
-                    let left=text[..i].chars().next_back().is_none_or(|c|!c.is_alphanumeric());
-                    let right=text[i+n.len()..].chars().next().is_none_or(|c|!c.is_alphanumeric());
-                    left&&right
-                })
-            })).collect();
-            if named.len()==1 {named[0].as_path()==Path::new(proposal.workspace())}
-            else if named.is_empty(){
-                // Elliptical "it" may bind only to an actual job receipt in
-                // the immediately previous conversational turn, never an old
-                // project from the same long-lived thread.
-                let mut recent_ids=std::collections::BTreeSet::new();
-                let mut user_turns=0;
-                for e in session::session_events(root,&session).unwrap_or_default().iter().rev(){
-                    match e {
-                        Event::TurnStarted{..}=>{user_turns+=1;if user_turns>=2{break;}},
-                        Event::DeskDecision{proposal_id,outcome} if outcome.starts_with("Dispatched ")||outcome.starts_with("Created and registered ")=>{recent_ids.insert(proposal_id.clone());},
-                        _=>{}
-                    }
-                }
-                let targets:std::collections::BTreeSet<_>=protocol::action_history::decisions(root).into_iter().filter(|d|d.session==session&&recent_ids.contains(&d.proposal_id)).map(|d|d.workspace).collect();
-                targets.len()==1 && targets.contains(proposal.workspace())
-            }else{false}
-        }
-    };
-    let record=|outcome:String|protocol::action_history::Decision{proposal_id:id.clone(),workspace:proposal.workspace().into(),session:session.clone(),proposal:proposal.clone(),outcome,at:protocol::evidence::now(),notify:true};
-    let result=if !grounded{"Not dispatched: please identify the workspace you mean.".into()}
-        else if let Ok(target)=target {
-            if target_busy(delegate,&target) {"Workspace is already busy; no second action was started.".into()}
-            else if protocol::action_history::record_decision(root,&record("Foreground user request authorized this scoped action; execution not yet confirmed.".into())).is_ok(){
-                execute(delegate,proposal.clone(),&target,&id,None)
-            }else{"Could not record authorization; no action was started.".into()}
-        }else{"Not dispatched: workspace is unavailable.".into()};
-    let _=protocol::action_history::record_decision(root,&record(result.clone()));
-    let event=Event::DeskDecision{proposal_id:id,outcome:result};
-    if session::append_desk_event(root,&session,&event).is_ok(){
-        desk_runtime(delegate,root,|r|if r.active_session.as_deref()==Some(&session){r.transcript.apply(&event);});
+fn grounded_target(root:&Path,session:&str,request:&str,workspace:&str,semantic:bool)->bool{
+    let text=request.to_ascii_lowercase();
+    let named:Vec<_>=protocol::desk::known_workspaces().into_iter().filter(|p|p.file_name().and_then(|n|n.to_str()).is_some_and(|n|{
+        let n=n.to_ascii_lowercase();
+        text.match_indices(&n).any(|(i,_)| {
+            let left=text[..i].chars().next_back().is_none_or(|c|!c.is_alphanumeric());
+            let right=text[i+n.len()..].chars().next().is_none_or(|c|!c.is_alphanumeric());
+            left&&right
+        })
+    })).collect();
+    let known=protocol::desk::known_workspaces();
+    let target=Path::new(workspace);
+    let basename=target.file_name().and_then(|n|n.to_str()).unwrap_or_default();
+    if known.iter().filter(|p|p.file_name().and_then(|n|n.to_str()).is_some_and(|n|n.eq_ignore_ascii_case(basename))).count()>1 {
+        // The model's semantic verdict cannot distinguish two identical
+        // display names. Require one exact full registered path in human text.
+        let full:Vec<_>=known.iter().filter(|p|request.contains(p.to_string_lossy().as_ref())).collect();
+        return full.len()==1 && full[0].as_path()==target;
     }
+    if !named.is_empty(){
+        // Independent intent validation can distinguish an explicitly excluded
+        // project from the selected one. The selected target must still be a
+        // real registered name present in the actual human message.
+        return (semantic||named.len()==1)&&named.iter().any(|p|p.as_path()==Path::new(workspace));
+    }
+    // Elliptical target only from adjacent actual same-thread action receipt,
+    // never an unsolicited background outcome or an old unrelated project.
+    let mut recent_ids=std::collections::BTreeSet::new();
+    let mut user_turns=0;
+    for e in session::session_events(root,session).unwrap_or_default().iter().rev(){
+        match e {
+            Event::TurnStarted{..}=>{user_turns+=1;if user_turns>=2{break;}},
+            Event::DeskDecision{proposal_id,outcome} if outcome.starts_with("Dispatched ")||outcome.starts_with("Created and registered ")=>{recent_ids.insert(proposal_id.clone());},
+            _=>{}
+        }
+    }
+    let targets:std::collections::BTreeSet<_>=protocol::action_history::decisions(root).into_iter().filter(|d|d.session==session&&recent_ids.contains(&d.proposal_id)).map(|d|d.workspace).collect();
+    targets.len()==1 && targets.contains(workspace)
+}
+
+fn same_active_work(runtime:&WorkspaceRuntime,active:&protocol::desk::ActiveWork)->bool{
+    if let Some(id)=&active.auto_id{runtime.auto.desk_id.as_ref()==Some(id)&&runtime.auto.active}
+    else {active.session.is_some()&&active.turn.is_some()&&runtime.active_session==active.session&&runtime.streaming_turn==active.turn}
+}
+
+/// Resolve the real host action while the originating Desk worker waits for its
+/// exact typed result; no model predicts an effect which has not occurred.
+pub(super) fn apply_foreground_action(delegate:&AppDelegate)->bool{
+    let Some(root)=protocol::desk::root().and_then(|p|p.canonicalize().ok())else{return false;};
+    let pending=desk_runtime(delegate,&root,|r|{
+        let request=r.pending_desk_action.take()?;
+        let session=r.active_session.clone()?;
+        let agent=r.agent.clone()?;
+        let last=r.transcript.rows().iter().rev().find_map(|row|if let transcript::Row::Prompt(s)=row{Some(s)}else{None});
+        let valid=r.streaming_turn==Some(request.turn_id)&&!r.stop_requested&&r.proactive.is_none()&&last==Some(&request.user_request)&&protocol::desk::host_deadline_ms()<request.deadline_ms;
+        Some((session,agent,request,valid))
+    }).flatten();
+    let Some((session,agent,request,valid))=pending else{return false;};
+    let id=request.id;
+    let result=if !valid||self_update::blocked(delegate){"No action started: foreground request no longer active or update in progress.".into()}
+    else{match request.effect{
+        ForegroundEffect::Stop(active)=>{
+            let target=PathBuf::from(&active.workspace);
+            if !protocol::desk::known_workspaces().contains(&target)||!grounded_target(&root,&session,&request.user_request,&active.workspace,request.semantic){
+                "No Stop sent: the intended running workspace is not uniquely grounded.".into()
+            }else{
+                let same=desk_runtime(delegate,&target,|runtime|same_active_work(runtime,&active)).unwrap_or(false);
+                if same {stop_workspace(delegate,&root,&target)}
+                else{"No Stop sent: the originally observed work already ended or changed; no replacement task was cancelled.".into()}
+            }
+        },
+        ForegroundEffect::Proposal(proposal)=>{
+            let proposal=*proposal;
+            if protocol::action_history::decisions(&root).iter().any(|d|d.proposal_id==id){
+                "No second action started: this exact request already has a receipt.".into()
+            }else{
+                let target=proposal.target();
+                let grounded=matches!(proposal,Proposal::CreateWorkspace{..})||grounded_target(&root,&session,&request.user_request,proposal.workspace(),request.semantic);
+                let record=|outcome:String|protocol::action_history::Decision{proposal_id:id.clone(),workspace:proposal.workspace().into(),session:session.clone(),proposal:proposal.clone(),outcome,at:protocol::evidence::now(),notify:true};
+                let outcome=if !grounded{"Not dispatched: please identify the workspace you mean.".into()}
+                    else if let Ok(target)=target {
+                        if target_busy(delegate,&target) {"Workspace is already busy; no second action was started.".into()}
+                        else if protocol::action_history::record_decision(&root,&record("Foreground user request authorized this scoped action; execution not yet confirmed.".into())).is_ok(){
+                            execute(delegate,proposal.clone(),&target,&id,None)
+                        }else{"Could not record authorization; no action was started.".into()}
+                    }else{"Not dispatched: workspace is unavailable.".into()};
+                let _=protocol::action_history::record_decision(&root,&record(outcome.clone()));
+                outcome
+            }
+        },
+    }};
+    let event=Event::DeskDecision{proposal_id:id.clone(),outcome:result.clone()};
+    let persisted=session::append_desk_event(&root,&session,&event).is_ok();
+    if persisted {
+        desk_runtime(delegate,&root,|r|if r.active_session.as_deref()==Some(&session){r.transcript.apply(&event);});
+    }
+    let response=if persisted{result}else{format!("{result}; the conversation receipt could not be saved.")};
+    agent.respond_desk_action(&id,response);
     true
 }
 
@@ -863,7 +926,6 @@ pub(super) fn tick(delegate: &AppDelegate, focused: bool) -> bool {
         return false;
     };
     let outcome_changed=deliver_job_outcomes(delegate,&root);
-    let interactive_changed=apply_interactive_request(delegate,&root);
     let queued_changed = apply_queued_directions(delegate, &root);
     let ivars = delegate.ivars();
     // Complete a scheduled review even if the user has switched to another workspace.
@@ -890,7 +952,7 @@ pub(super) fn tick(delegate: &AppDelegate, focused: bool) -> bool {
         Some((run, proposals))
     })
     .flatten();
-    let mut dirty = queued_changed || interactive_changed || outcome_changed;
+    let mut dirty = queued_changed || outcome_changed;
     if let Some((run, proposals)) = completed {
         let rows = run.rows;
         let failed = run.failed;
@@ -1011,4 +1073,18 @@ fn actual_outcome_separates_discovery_verified_commit_and_blocked_commit(){
     assert!(!text.contains("changes were committed"));
     run.phase="cancelled".into();run.check=None;
     assert!(job_message(&run,&[],0).contains("Cancelled; existing edits are preserved"));
+}
+
+
+#[test]
+fn delayed_semantic_stop_cannot_cancel_replacement_worker(){
+    let mut runtime=WorkspaceRuntime{active_session:Some("worker".into()),streaming_turn:Some(7),..Default::default()};
+    let mut pin=protocol::desk::ActiveWork{workspace:"/Fixture".into(),session:Some("worker".into()),turn:Some(7),auto_id:None};
+    assert!(same_active_work(&runtime,&pin));
+    runtime.streaming_turn=Some(8);
+    assert!(!same_active_work(&runtime,&pin));
+    pin.auto_id=Some("original-auto".into());runtime.auto.active=true;runtime.auto.desk_id=Some("original-auto".into());
+    assert!(same_active_work(&runtime,&pin)); // same workflow, next internal turn
+    runtime.auto.desk_id=Some("replacement-auto".into());
+    assert!(!same_active_work(&runtime,&pin));
 }

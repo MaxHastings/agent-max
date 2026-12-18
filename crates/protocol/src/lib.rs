@@ -23,7 +23,7 @@ pub enum Request {
     /// Ask the agent to run one turn against a user prompt.
     StartTurn { prompt: String },
     /// A foreground human Desk message, never a background review.
-    StartDeskTurn { prompt: String },
+    StartDeskTurn { prompt: String, #[serde(default)] active_work:Vec<desk::ActiveWork> },
     RecordDeskDirect {prompt:String,proposal_id:String,proposal:desk::Proposal,outcome:String},
     RecordDeskReceipt {prompt:String,message:String},
     /// Ask the agent to run one turn with attached image data URLs (e.g. pasted screenshots).
@@ -49,6 +49,8 @@ pub enum Request {
     /// asked about and `approved` is the operator's choice: the agent runs the tool
     /// only when it is true, and treats a missing or mismatched answer as a denial.
     ApprovalResponse { call_id: String, approved: bool },
+    /// Host effect receipt for the exact foreground action currently awaiting it.
+    DeskActionResponse { proposal_id:String, outcome:String },
     /// Accept one task proposal: run `title` + `description` as a turn in a fresh
     /// context, without the session's conversation history.
     AcceptProposal { title: String, description: String },
@@ -162,7 +164,10 @@ pub enum Event {
     /// Durable receipt: recorded before effects, and again with the observed outcome.
     DeskDecision { proposal_id: String, outcome: String },
     /// A typed interactive action request; the GUI validates and records its effect.
-    DeskActionRequested { turn_id: u64, proposal_id: String, proposal: Box<desk::Proposal>, user_request: String },
+    DeskActionRequested { turn_id: u64, proposal_id: String, proposal: Box<desk::Proposal>, user_request: String, #[serde(default)] semantic:bool, deadline_ms:u64 },
+    DeskStopRequested {turn_id:u64,proposal_id:String,active_work:desk::ActiveWork,user_request:String,deadline_ms:u64},
+    /// Actual human foreground input, distinct from synthetic review prompts.
+    DeskForegroundUser {turn_id:u64,prompt:String},
     /// Durable background result delivered to the originating Desk conversation.
     DeskJobOutcome { proposal_id: String, message: String, #[serde(default)] model_receipt:String },
     /// One non-authorizing acknowledgement attached to this exact user turn.

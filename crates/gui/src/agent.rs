@@ -36,6 +36,10 @@ pub struct Agent {
 }
 
 impl Agent {
+    pub fn respond_desk_action(&self,id:&str,outcome:String)->bool{
+        self.requests.send(Request::DeskActionResponse{proposal_id:id.into(),outcome}).is_ok()
+    }
+
     pub fn record_desk_receipt(&self,prompt:&str,message:String)->bool{
         self.requests.send(Request::RecordDeskReceipt{prompt:prompt.into(),message}).is_ok()
     }
@@ -48,8 +52,8 @@ impl Agent {
     }
 
     /// Ask the agent to run one turn with attached image data URLs.
-    pub fn start_desk_turn(&self, prompt: &str) -> bool {
-        self.requests.send(Request::StartDeskTurn { prompt: prompt.to_owned() }).is_ok()
+    pub fn start_desk_turn(&self, prompt: &str,active_work:Vec<protocol::desk::ActiveWork>) -> bool {
+        self.requests.send(Request::StartDeskTurn { prompt: prompt.to_owned(),active_work }).is_ok()
     }
 
     pub fn start_turn_with_images(&self, prompt: &str, images: Vec<String>) -> bool {

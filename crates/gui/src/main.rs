@@ -82,7 +82,7 @@ struct WorkspaceRuntime {
     stop_requested: bool,
     proactive: Option<desk_lifecycle::ProactiveRun>,
     desk_draft: bool,
-    pending_desk_action: Option<(String,protocol::desk::Proposal,String)>,
+    pending_desk_action: Option<desk_lifecycle::ForegroundRequest>,
     outcome_ready: bool,
     turn_started_at: Option<Instant>,
     turn_durations: HashMap<usize, u64>,
@@ -303,7 +303,9 @@ define_class!(
                     },
                     Ok("first-launch")=>evaluate(self,include_str!("ui/smoke-first-launch.js")),
                     Ok("desk-core")=>{if std::env::var_os("AGENT_MAX_CORE_RESUME").is_some(){evaluate(self,"window.coreResume=true;");}
-                        if std::env::var_os("AGENT_MAX_CORE_LIVE").is_some(){evaluate(self,"window.coreLive=true;");}evaluate(self,include_str!("ui/smoke-desk-core.js"));},
+                        if std::env::var_os("AGENT_MAX_CORE_LIVE").is_some(){evaluate(self,"window.coreLive=true;");}
+                        if std::env::var_os("AGENT_MAX_CORE_NOVICE").is_some(){evaluate(self,"window.coreNovice=true;");}
+                        evaluate(self,include_str!("ui/smoke-desk-core.js"));},
                     Ok("first-session")=>{if std::env::var_os("AGENT_MAX_STATUS_ONLY").is_some(){evaluate(self,"window.statusOnly=true;");}evaluate(self,include_str!("ui/smoke-first-session.js"));},
                     Ok("desk-multitask")=>{if std::env::var_os("AGENT_MAX_MULTITASK_RESUME").is_some(){evaluate(self,"window.multitaskResume=true;");}evaluate(self,include_str!("ui/smoke-desk-multitask.js"));},
                     Ok("queued-direction")=>evaluate(self,include_str!("ui/smoke-queued-direction.js")),
@@ -747,13 +749,15 @@ fn handle_ui_message(delegate: &AppDelegate, msg: &Value) {
                 return;
             }
             if desk_confirmation(delegate,&prompt)||desk_lifecycle::direct_request(delegate,&prompt){paint(delegate);return;}
-            let prompt = if ivars.state.borrow().workspace.as_deref().is_some_and(protocol::desk::is_desk) { desk_chat_prompt(delegate, &prompt) } else {prompt};
+            let is_desk=ivars.state.borrow().workspace.as_deref().is_some_and(protocol::desk::is_desk);
+            let active_work=if is_desk{desk_active_work(delegate)}else{vec![]};
+            let prompt=if is_desk{desk_chat_prompt(delegate,&prompt)}else{prompt};
             let mut state = ivars.state.borrow_mut();
             if state.new_thread_pending || state.streaming_turn.is_some() || state.dispatch_pending { return; }
             state.dismissed_decision_row = Some(state.transcript.rows().len());
             if let Some(handle) = state.agent.clone() {
                 state.auto.active=false;
-                state.dispatch_pending=if state.workspace.as_deref().is_some_and(protocol::desk::is_desk) {handle.start_desk_turn(&prompt)} else {handle.start_turn(&prompt)};
+                state.dispatch_pending=if state.workspace.as_deref().is_some_and(protocol::desk::is_desk) {handle.start_desk_turn(&prompt,active_work)} else {handle.start_turn(&prompt)};
             } else {
                 state.status = Some("agent-core is not running".to_string());
             }
@@ -1217,6 +1221,7 @@ fn drain_updates(delegate: &AppDelegate) {
     for runtime in ivars.background.borrow_mut().values_mut() {
         dirty |= drain_runtime(runtime, true, focused, &mut notices);
     }
+    dirty |= desk_lifecycle::apply_foreground_action(delegate);
     dirty |= self_update::tick(delegate);
     if !self_update::blocked(delegate){dirty |= desk_lifecycle::tick(delegate, focused);}
     if dirty { paint(delegate); }
@@ -1400,9 +1405,14 @@ fn apply_update(state: &mut WorkspaceRuntime, update: agent::Update) {
                         }
                     }
                 }
-                Event::DeskActionRequested { proposal_id,proposal,user_request,.. } => {
-                    if state.workspace.as_deref().is_some_and(protocol::desk::is_desk) && state.proactive.is_none() {
-                        state.pending_desk_action=Some((proposal_id,*proposal,user_request));
+                Event::DeskActionRequested { turn_id,proposal_id,proposal,user_request,semantic,deadline_ms } => {
+                    if state.workspace.as_deref().is_some_and(protocol::desk::is_desk) {
+                        state.pending_desk_action=Some(desk_lifecycle::ForegroundRequest{turn_id,id:proposal_id,user_request,semantic,deadline_ms,effect:desk_lifecycle::ForegroundEffect::Proposal(proposal)});
+                    }
+                }
+                Event::DeskStopRequested { turn_id,proposal_id,active_work,user_request,deadline_ms }=>{
+                    if state.workspace.as_deref().is_some_and(protocol::desk::is_desk){
+                        state.pending_desk_action=Some(desk_lifecycle::ForegroundRequest{turn_id,id:proposal_id,user_request,semantic:true,deadline_ms,effect:desk_lifecycle::ForegroundEffect::Stop(active_work)});
                     }
                 }
                 Event::Proposal { turn_id, title, description } => {
@@ -1595,6 +1605,16 @@ fn compact_observation(r:&protocol::evidence::Observation)->String {
     format!("Evidence #{} at {} [{}; {}; HEAD {}; {}; {}; {}]",r.id,r.at,
         if s.coherent {"coherent"}else{"incoherent"},s.branch.as_deref().unwrap_or("branch unknown"),
         s.head.as_deref().map(short_head).unwrap_or("unknown"),match s.dirty {Some(true)=>"dirty",Some(false)=>"clean",None=>"dirty unknown"},check,current)
+}
+fn desk_active_work(delegate:&AppDelegate)->Vec<protocol::desk::ActiveWork>{
+    let active=delegate.ivars().state.borrow();
+    let background=delegate.ivars().background.borrow();
+    protocol::desk::known_workspaces().into_iter().filter_map(|path|{
+        let runtime=background.get(&path).or_else(||(active.workspace.as_deref()==Some(path.as_path())).then_some(&*active))?;
+        let auto_id=runtime.auto.active.then(||runtime.auto.desk_id.clone()).flatten();
+        if auto_id.is_none()&&runtime.streaming_turn.is_none(){return None;}
+        Some(protocol::desk::ActiveWork{workspace:path.display().to_string(),session:runtime.active_session.clone(),turn:runtime.streaming_turn,auto_id})
+    }).collect()
 }
 fn desk_chat_prompt(delegate: &AppDelegate, prompt: &str) -> String {
     let active = delegate.ivars().state.borrow();

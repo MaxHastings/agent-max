@@ -13,6 +13,21 @@
       if((text().match(/Auto stopped/g)||[]).length!==1)throw Error('duplicated Auto outcome on restart');
       post({kind:'smoke_result',error:''});return;
     }
+    if(window.coreNovice){
+      await send('omg a plant that grows when i finish homework!! can u make a folder for that i wanna call it Sprouty but dont start coding yet');
+      await wait('novice workspace created',()=>q('[data-ws-path$="/Sprouty"]')&&text().includes('Created and registered'));
+      if(!noCards())throw Error('novice create approval');
+      await send('ok got the direction thing fixed. can u start auto for StickerTimer now? still dont want the garden touched');
+      await wait('novice auto runs exact StickerTimer',()=>running('StickerTimer'));
+      if(running('PixelGarden')||!noCards())throw Error('wrong target or approval');
+      await send('wait actually stop StickerTimer for now lol i wanna think about PixelGarden instead. what would make the garden cute');
+      await wait('mixed request exact Stop receipt',()=>text().includes('StickerTimer: Stop requested'));
+      await wait('targeted Auto stopped',()=>!running('StickerTimer')&&text().includes('Auto stopped'));
+      if(running('PixelGarden')||!noCards())throw Error('garden changed or approval');
+      await send('nvm leave it for now. whats the auto thing even do? do u just decide stuff for me');
+      if(!noCards()||running('StickerTimer')||running('PixelGarden'))throw Error('explanation changed work');
+      post({kind:'smoke_result',error:''});return;
+    }
     await send('hello');
     if(text().includes('AlphaKit')||text().includes('recovery'))throw Error('greeting leaked portfolio');
     await send('I want to create a new workspace');
