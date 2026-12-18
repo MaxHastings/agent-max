@@ -296,7 +296,7 @@ define_class!(
                         } else { evaluate(self,"window.webkit.messageHandlers.pi.postMessage(JSON.stringify({kind:'smoke_result',error:'missing sidebar persistence fixture'}));"); }
                     },
                     Ok("first-launch")=>evaluate(self,include_str!("ui/smoke-first-launch.js")),
-                    Ok("first-session")=>evaluate(self,include_str!("ui/smoke-first-session.js")),
+                    Ok("first-session")=>{if std::env::var_os("AGENT_MAX_STATUS_ONLY").is_some(){evaluate(self,"window.statusOnly=true;");}evaluate(self,include_str!("ui/smoke-first-session.js"));},
                     Ok("queued-direction")=>evaluate(self,include_str!("ui/smoke-queued-direction.js")),
                     Ok("create-workspace")=>{if std::env::var("AGENT_MAX_CREATE_RESUME").as_deref()==Ok("yes"){evaluate(self,"window.createResume=true;");}evaluate(self,include_str!("ui/smoke-create.js"));},
                     Ok("dogfood")=>{if std::env::var("AGENT_MAX_DOGFOOD_PHASE").as_deref()==Ok("resume"){evaluate(self,"window.dogfoodResume=true");}evaluate(self,include_str!("ui/smoke-dogfood.js"));},

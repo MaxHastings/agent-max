@@ -17,6 +17,11 @@
     if(!q('#settings-base-url').value.startsWith('http'))throw new Error('Provider endpoint absent');
     click('#btn-settings-save');record('settings');
     await send('hey man','greeting');record('greeting');
+    if(window.statusOnly){
+      await send('Maintain AnotherChessEngine33','chess review dispatch');await wait('chess work finished',()=>!q('[data-ws-path$=\"/AnotherChessEngine33\"] .activity-dot'));
+      await send('what happened with the chess engine?','held-out chess status');record('held-out chess status');
+      if(pending().length)throw new Error('Status query requested approval');finish('');return;
+    }
     await send('how about the agentic harness stuff','direction');record('direction');
     await send('did you see v0.4.0 came out?','release');record('release');
     await send('can you read the recent code changes?','source review');record('source review');

@@ -5,7 +5,7 @@ The mock mode proves deterministic UI/harness behavior, not model judgment.
 """
 import argparse,http.server,json,os,pathlib,subprocess,tempfile,threading,importlib.util,time
 ROOT=pathlib.Path(__file__).resolve().parents[1]
-parser=argparse.ArgumentParser();parser.add_argument('--live',action='store_true');parser.add_argument('--base-url',default='');parser.add_argument('--model',default='');parser.add_argument('--evidence-dir',type=pathlib.Path,required=True);args=parser.parse_args()
+parser=argparse.ArgumentParser();parser.add_argument('--live',action='store_true');parser.add_argument('--status-only',action='store_true');parser.add_argument('--base-url',default='');parser.add_argument('--model',default='');parser.add_argument('--evidence-dir',type=pathlib.Path,required=True);args=parser.parse_args()
 requests=[]
 def git(path,*a):subprocess.run(['git','-C',str(path),'-c','user.name=Fixture','-c','user.email=fixture@example.invalid',*a],check=True,stdout=subprocess.DEVNULL)
 class Mock(http.server.BaseHTTPRequestHandler):
@@ -25,7 +25,7 @@ class Mock(http.server.BaseHTTPRequestHandler):
   elif p.startswith('did you see'):send(tool=('inspect_workspace',{'workspace':str(agent)}))
   elif p.startswith('can you read'):send(tool=('source_workspace',{'workspace':str(agent),'operation':'diff','path':'src/sidebar.rs','scope':'recent'}))
   elif p.startswith('Maintain this workspace.'):send('Chess worker inspected the synthetic engine and found an unimplemented legal-move counter.')
-  elif p.startswith('status on chess') or p.startswith("how's that chess project"):send(tool=('inspect_workspace',{'workspace':str(chess)}))
+  elif p.startswith('status on chess') or p.startswith("how's that chess project") or p.startswith('what happened with the chess engine'):send(tool=('inspect_workspace',{'workspace':str(chess)}))
   elif p.startswith('can you set up'):send(tool=('propose_workspace_dispatch',{'workspace':str(agent),'action':'task','prompt':'Fix sidebar_width in src/sidebar.rs to clamp current + delta between 180 and 420; keep tests.'}))
   elif p.startswith('can you update the direction'):send(tool=('propose_direction_update',{'workspace':str(agent),'content':direction+'\n### Milestone 2 (CURRENT): Sidebar resize\nExit criteria: sidebar_width clamps correctly.\n','summary':'Record sidebar milestone'}))
   elif p.startswith('maybe its a bug'):send(tool=('source_workspace',{'workspace':str(agent),'operation':'read','path':'src/main.rs'}))
@@ -47,7 +47,9 @@ with tempfile.TemporaryDirectory(prefix='agentmax-first-session-') as tmp,http.s
   threading.Thread(target=server.serve_forever,daemon=True).start();endpoint=f'http://127.0.0.1:{server.server_port}/v1';model='first-session-fixture';key='fixture-key'
  fd=os.open(home/'.pi/settings.json',os.O_WRONLY|os.O_CREAT|os.O_EXCL,0o600)
  with os.fdopen(fd,'w') as f:json.dump({'base_url':endpoint,'model':model,'api_key':key},f)
- env.update({'AGENT_BASE_URL':endpoint,'AGENT_MODEL':model});env.pop('AGENT_API_KEY',None);env.pop('AGENT_CORE_BIN',None)
+ env.update({'AGENT_BASE_URL':endpoint,'AGENT_MODEL':model});
+ if args.status_only:env['AGENT_MAX_STATUS_ONLY']='1'
+ env.pop('AGENT_API_KEY',None);env.pop('AGENT_CORE_BIN',None)
  package=pathlib.Path(os.environ.get('AGENT_MAX_PACKAGE_DIR',str(ROOT/'target/release')));app=package/'Agent Max.app/Contents/MacOS/Agent Max'
  result=subprocess.run([app],cwd=home,env=env,capture_output=True,text=True,timeout=360);report_lines=[json.loads(x.split('Dogfood summary: ',1)[1]) for x in result.stdout.splitlines() if x.startswith('Dogfood summary: ')];summary=report_lines[-1] if report_lines else {'error':'No native summary'}
  def events(root):return [json.loads(line) for l in root.glob('*/events.ndjson') for line in l.read_text().splitlines()]
@@ -62,4 +64,7 @@ with tempfile.TemporaryDirectory(prefix='agentmax-first-session-') as tmp,http.s
    if event.get('type')=='tool_result' and event.get('name') in ('source_workspace','investigate_workspace','inspect_workspace','workspace_history'):current['evidence'].append({'name':event.get('name'),'receipt':event.get('output','')[:4000]})
    if event.get('type')=='assistant_delta':current['response']+=event.get('text','')
  report={'model':model,'live':args.live,'exit':result.returncode,'summary':summary,'desk_calls':calls,'turns':turns,'checks':checks,'chess_linked':any(e.get('type')=='desk_dispatch_linked' for e in chess_events),'direction':(agent/'PROJECT_DIRECTION.md').read_text(),'source':(agent/'src/sidebar.rs').read_text(),'original_test_unchanged':(agent/'tests/contract.rs').read_text()==exact_test,'hidden_contract_passed':hidden_result.returncode==0};args.evidence_dir.mkdir(parents=True,exist_ok=True);(args.evidence_dir/'report.json').write_text(json.dumps(report,indent=2));print(json.dumps(report,indent=2));
+ if args.status_only:
+  if result.returncode or not report['chess_linked'] or not any(t['prompt'].startswith('what happened with the chess engine') and any(c in ('inspect_workspace','workspace_history','investigate_workspace') for c in t['calls']) for t in turns):raise SystemExit(1)
+  raise SystemExit(0)
  if result.returncode or not report['original_test_unchanged'] or not report['hidden_contract_passed'] or not any(c in ('source_workspace','investigate_workspace') for c in calls) or not report['chess_linked'] or not any(e.get('passed') and e.get('revision') for e in checks if e.get('type')=='verification_observed') or not any(e.get('type')=='verification_committed' for e in checks) or not summary.get('direction_approved_while_busy'):raise SystemExit(1)
