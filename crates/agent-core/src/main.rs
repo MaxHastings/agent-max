@@ -277,7 +277,7 @@ fn main() {
                     turn::Turn {
                         turn_id, prompt: &prompt, images: &[], messages: &mut fresh_context,
                         byte_budget, limits:&mut limits, client: &client, tools: &tools, cancel: &cancel,
-                        read_only: false, planning_mode:None, task: Some(&mut task), scope: scope.as_ref(), direct_guard:direct_guard.as_ref(), caller_settings:Some(&settings), interactive_desk,invocation_id:invocation_id.as_deref(),desk_active_work:&desk_active_work,desk_dialogue:&desk_intent::Dialogue::default(),
+                        read_only: false, planning_mode:None, task: Some(&mut task), scope: scope.as_ref(), direct_guard:direct_guard.as_ref(), caller_settings:Some(&settings), interactive_desk,invocation_id:invocation_id.as_deref(),desk_active_work:&desk_active_work,desk_dialogue:&desk_intent::Dialogue::default(),desk_session_id:None,
                     },
                     &mut |event| {
                         if let Event::VerificationObserved{passed,revision,..}=&event {verified_revision=if *passed{revision.clone()}else{None};}
@@ -708,7 +708,7 @@ fn main() {
                     turn::Turn {
                         turn_id, prompt: &prompt, images: &[], messages: &mut history,
                         byte_budget, limits:active_limits, client: &client, tools: &tools, cancel: &cancel,
-                        read_only: true, planning_mode:Some(mode), task: None, scope: None, direct_guard:None, caller_settings:None, interactive_desk:false,invocation_id:invocation_id.as_deref(),desk_active_work:&[],desk_dialogue:&desk_intent::Dialogue::default(),
+                        read_only: true, planning_mode:Some(mode), task: None, scope: None, direct_guard:None, caller_settings:None, interactive_desk:false,invocation_id:invocation_id.as_deref(),desk_active_work:&[],desk_dialogue:&desk_intent::Dialogue::default(),desk_session_id:None,
                     },
                     &mut |event| {
                         if !write_event(&mut stdout, &mut event_log, &event) {
@@ -774,11 +774,12 @@ fn main() {
                 // A stale cancellation must not abort the next turn.
                 let _active_turn = cancellation.start(turn_id);
 
+                let desk_session_id=event_log.session_id.clone();
                 let outcome = turn::run_turn(
                     turn::Turn {
                         turn_id, prompt: &prompt, images: &images, messages: &mut history,
                         byte_budget, limits:&mut limits, client: &client, tools: &tools, cancel: &cancel,
-                        read_only: false, planning_mode:None, task: None, scope: None, direct_guard:None, caller_settings:Some(&settings), interactive_desk,invocation_id:invocation_id.as_deref(),desk_active_work:&desk_active_work,desk_dialogue:&desk_dialogue,
+                        read_only: false, planning_mode:None, task: None, scope: None, direct_guard:None, caller_settings:Some(&settings), interactive_desk,invocation_id:invocation_id.as_deref(),desk_active_work:&desk_active_work,desk_dialogue:&desk_dialogue,desk_session_id:Some(&desk_session_id),
                     },
                     &mut |event| {
                         if !write_event(&mut stdout, &mut event_log, &event) {
@@ -960,7 +961,9 @@ fn write_event(out: &mut impl Write, event_log: &mut SessionLog, event: &Event) 
             return false;
         }
     };
-    event_log.record(&line);
+    if matches!(event,Event::DeskProjectLookup{..}){
+        if let Err(error)=event_log.record_durable(&line){eprintln!("Project lookup receipt could not be preserved: {error}");return false;}
+    }else{event_log.record(&line);}
     event_log.record_linked_run(event);
     if out.write_all(format!("{line}\n").as_bytes()).is_err() || out.flush().is_err() {
         eprintln!("agent-core: failed to write stdout");
@@ -1186,6 +1189,11 @@ impl SessionLog {
             eprintln!("agent-core: failed to append to the session event log; continuing without it");
             self.file = None;
         }
+    }
+
+    fn record_durable(&mut self,line:&str)->io::Result<()>{
+        let file=self.file.as_mut().ok_or_else(||io::Error::other("Session log unavailable"))?;
+        writeln!(file,"{line}")?;file.sync_data()
     }
 
     fn next_turn_id(&self)->u64{
@@ -1416,7 +1424,7 @@ fn rebuild_history(lines: &[String]) -> Vec<Value> {
 
             // A proposal question, a changed-files report, and a per-file diff carry no
             // conversation either: they belong to the window's review, not the chat history.
-            Event::MilestoneAdvanced{..} | Event::PlanningResult{..} | Event::Proposal { .. } | Event::DeskProposal { .. } | Event::DeskDecision { .. } | Event::DeskEffectRequested{..} | Event::DeskActionRequested { .. } | Event::DeskStopRequested{..} | Event::DeskAnswerRequested{..} | Event::DeskForegroundUser{..} | Event::DeskConversationAssessed{..} | Event::DeskJobOutcome { .. } | Event::FilesChanged { .. } | Event::FileDiff { .. } => {}
+            Event::MilestoneAdvanced{..} | Event::PlanningResult{..} | Event::Proposal { .. } | Event::DeskProposal { .. } | Event::DeskDecision { .. } | Event::DeskEffectRequested{..} | Event::DeskActionRequested { .. } | Event::DeskStopRequested{..} | Event::DeskAnswerRequested{..} | Event::DeskForegroundUser{..} | Event::DeskProjectLookup{..} | Event::DeskConversationAssessed{..} | Event::DeskJobOutcome { .. } | Event::FilesChanged { .. } | Event::FileDiff { .. } => {}
 
             // A session boundary carries no conversation: the log it opens is the one
             // being rebuilt, so replaying it adds nothing.

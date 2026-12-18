@@ -53,6 +53,7 @@ pub struct Turn<'a> {
     pub invocation_id: Option<&'a str>,
     pub desk_active_work:&'a [protocol::desk::ActiveWork],
     pub desk_dialogue:&'a crate::desk_intent::Dialogue,
+    pub desk_session_id:Option<&'a str>,
 }
 
 /// The single executor for saved verification, shared by task close-out and
@@ -87,8 +88,11 @@ pub fn run_turn(
     decide: &mut dyn FnMut(&str) -> bool,
     host_action:&mut dyn FnMut(&str,u64)->Result<String,HttpError>,
 ) -> Result<(), HttpError> {
-    let Turn { turn_id, prompt, images, messages, byte_budget, limits, client, tools, cancel, read_only, planning_mode, mut task, scope, direct_guard, caller_settings, interactive_desk,invocation_id,desk_active_work,desk_dialogue } = turn;
-    if tools.is_desk(){crate::research::redact_prior_source_results(messages);}
+    let Turn { turn_id, prompt, images, messages, byte_budget, limits, client, tools, cancel, read_only, planning_mode, mut task, scope, direct_guard, caller_settings, interactive_desk,invocation_id,desk_active_work,desk_dialogue,desk_session_id } = turn;
+    if tools.is_desk(){
+        crate::research::redact_prior_source_results(messages);
+        for message in messages.iter_mut(){desk_dialogue.redact_lookup_paths(message);}
+    }
     let approved = task.is_some();
     let mut direction_at_start=(!tools.is_desk()).then(||protocol::direction::snapshot(tools.root()).ok()).flatten();
     let verify_spec=direction_at_start.as_ref().and_then(|snapshot|snapshot.authoritative.as_deref().or(snapshot.legacy.as_deref())).and_then(protocol::task_scope::verify_spec);
@@ -165,8 +169,7 @@ pub fn run_turn(
     let mut desk_proposal_index = 0u64;
     let mut untrusted_read=false;
     let mut desk_seen = std::collections::HashSet::new();
-    let mut found_projects:Vec<protocol::desk::ExistingWorkspace>=vec![];
-    let mut lookup_truncated=false;
+    let mut current_lookups:Vec<protocol::desk::ProjectLookupReceipt>=vec![];
     let mut desk_attempts = std::collections::HashSet::new();
     let mut conversation_assessment:Option<Option<protocol::desk::ConversationAssessment>>=None;
     let mut semantic_denied=false;
@@ -421,6 +424,7 @@ pub fn run_turn(
                 let seen_key=if foreground_action {
                     match call.name.as_str() {
                         "create_workspace"=>format!("{}",args["name"]),
+                        "register_workspace"=>format!("{}",args.get("candidate_id").or_else(||args.get("workspace")).unwrap_or(&Value::Null)),
                         "work_on_project"|"plan_project"|"verify_workspace"=>format!("{}",args["workspace"]),
                         "answer_decision"|"accept_roadmap"|"accept_task"|"accept_advance"=>format!("{}",args["job_id"]),
                         "append_milestone"=>format!("{}:{}",args["workspace"],args["title"]),
@@ -433,20 +437,19 @@ pub fn run_turn(
                 // Source is evidence, not authority. Independent assessments
                 // never receive the current raw source/tool output.
                 let eligible=foreground_action&&interactive_desk&&invocation_id.is_some()&&!repeat;
+                let registration=if eligible&&call.name=="register_workspace"{
+                    Some(crate::desk_intent::registration_selection(desk_dialogue,&current_lookups,args["workspace"].as_str(),args["candidate_id"].as_str(),visible_prompt))
+                }else{None};
                 let proposal=if eligible&&matches!(call.name.as_str(),"create_workspace"|"register_workspace"|"work_on_project"|"plan_project"|"verify_workspace"|"append_milestone"|"revise_direction"){
-                    if call.name=="register_workspace"{
-                        let raw=args["workspace"].as_str().unwrap_or_default();
-                        let candidate=found_projects.iter().find(|p|p.path==raw);
-                        if raw.is_empty()||candidate.is_none()&&!visible_prompt.contains(raw){
-                            Some(Err("Find the exact existing project first, or use the absolute path the human explicitly supplied.".into()))
-                        }else{
-                            Some(protocol::desk::proposal_from_tool(&call.name,&args).and_then(|p|{
+                    if let Some(selection)=&registration{
+                        Some(selection.as_ref().map_err(Clone::clone).and_then(|selection|{
+                            protocol::desk::proposal_from_tool(&call.name,&json!({"workspace":selection.path})).and_then(|p|{
                                 if let protocol::desk::Proposal::RegisterWorkspace{identity,..}=&p{
-                                    if candidate.is_some_and(|c|c!=identity){return Err("Existing project changed after lookup.".into());}
+                                    if selection.identity.as_ref().is_some_and(|original|original!=identity){return Err("The original selected project folder changed after lookup. No registration performed; confirm a new exact selection.".into());}
                                 }
                                 Ok(p)
-                            }))
-                        }
+                            })
+                        }))
                     }else{Some(protocol::desk::proposal_from_tool(&call.name,&args))}
                 }else{None};
                 let valid_candidate=match call.name.as_str(){
@@ -509,15 +512,24 @@ pub fn run_turn(
                             "work_on_project"=>&["workspace","outcome","editable_paths","whole_roadmap"],
                             "append_milestone"=>&["workspace","title","exit_criteria"],
                             "revise_direction"=>&["workspace","goal","remaining_roadmap"],
-                            "verify_workspace"|"stop_workspace"|"register_workspace"=>&["workspace"],
+                            "verify_workspace"|"stop_workspace"=>&["workspace"],
+                            "register_workspace"=>&["candidate_id","workspace"],
                             "answer_decision"=>&["job_id","answers"],
                             _=>&["job_id"],
                         };
                         let mut action=Value::Object(keys.iter().filter_map(|key|args.get(*key).map(|value|((*key).to_owned(),value.clone()))).collect());
-                        if call.name=="register_workspace"{action["observed_candidate_paths"]=json!(found_projects.iter().map(|p|&p.path).collect::<Vec<_>>());action["lookup_truncated"]=json!(lookup_truncated);}
+                        if let Some(Ok(selection))=&registration{
+                            // The judge sees the exact local candidate ID and
+                            // minimal identifying labels, not an old raw path.
+                            let label=|p:&protocol::desk::ExistingWorkspace,id:String|json!({"candidate_id":id,"name":std::path::Path::new(&p.path).file_name(),"root":if std::path::Path::new(&p.path).components().any(|c|c.as_os_str()=="Desktop"){"Desktop"}else if std::path::Path::new(&p.path).components().any(|c|c.as_os_str()=="Documents"){"Documents"}else{"other"}});
+                            let receipt=selection.candidate_id.as_deref().and_then(|id|current_lookups.iter().find(|r|r.candidate(id).is_some()).or_else(||desk_dialogue.project_receipt_for(id)));
+                            let candidates:Vec<_>=receipt.into_iter().flat_map(|r|r.lookup.candidates.iter().enumerate().map(|(i,p)|label(p,r.candidate_id(i)))).collect();
+                            action=json!({"candidate_id":selection.candidate_id,"selected_name":std::path::Path::new(&selection.path).file_name(),"candidate_options":candidates,"lookup_incomplete":receipt.is_some_and(|r|r.lookup.truncated)});
+                            if selection.explicit_path{action["workspace"]=json!(selection.path);}
+                        }
                         if let Some(candidate)=&continuation{action["retained_interrupted_work"]=json!(candidate);}
                         if let Some(job)=&observed_active_job{action["observed_active_job"]=json!(job);}
-                        let target_key=action[keys[0]].to_string();
+                        let target_key=registration.as_ref().and_then(|r|r.as_ref().ok()).map_or_else(||action[keys[0]].to_string(),|r|r.path.clone());
                         let prior=semantic_revision.take();
                         let revised=prior.is_some();
                         if prior.as_ref().is_some_and(|(name,target,old)|name!=&call.name||target!=&target_key||old==&action||old["retained_interrupted_work"]!=action["retained_interrupted_work"]||!crate::desk_intent::structural_narrowing(old,&action)){
@@ -600,13 +612,22 @@ pub fn run_turn(
                         Err(error)=>format!("No action performed: {error}")
                     }
                 } else if call.name=="find_project" {
-                    if !interactive_desk||invocation_id.is_none(){"No project lookup: an active human conversation is required.".into()}
+                    if !interactive_desk||invocation_id.is_none()||desk_session_id.is_none(){"No project lookup: an active human conversation with a durable session is required.".into()}
+                    else if current_lookups.len()>=8{"Lookup limit for this turn reached; narrow the project name or choose an observed candidate.".into()}
                     else{match args["name"].as_str().ok_or("Project name required".to_string()).and_then(protocol::desk::find_projects){
                         Ok(result)=>{
-                            let candidates:Vec<_>=result.candidates.iter().map(|p|json!({"path":p.path,"already_registered":protocol::desk::registered_workspace(std::path::Path::new(&p.path))})).collect();
-                            lookup_truncated|=result.truncated;
-                            for p in result.candidates{if !found_projects.iter().any(|prior|prior.path==p.path){if found_projects.len()>=80{lookup_truncated=true;break;}found_projects.push(p);}}
-                            json!({"candidates":candidates,"truncated":result.truncated,"searched":"Documents and Desktop, bounded visible directory metadata only; no registration or project work performed."}).to_string()
+                            let id=format!("lookup-{}-{turn_id}-{}",desk_session_id.unwrap_or("unavailable"),current_lookups.len()+1);
+                            let mut receipt=protocol::desk::ProjectLookupReceipt{id,lookup:result,changed:vec![]};
+                            for (i,p) in receipt.lookup.candidates.iter().enumerate(){
+                                if desk_dialogue.previous_lookup(&p.path).is_some_and(|prior|prior!=p)||current_lookups.iter().flat_map(|r|&r.lookup.candidates).any(|prior|prior.path==p.path&&prior!=p){receipt.changed.push(receipt.candidate_id(i));}
+                            }
+                            let candidates:Vec<_>=receipt.lookup.candidates.iter().enumerate().map(|(i,p)|json!({"candidate_id":receipt.candidate_id(i),"path":p.path,"already_registered":protocol::desk::registered_workspace(std::path::Path::new(&p.path))})).collect();
+                            // The exact local event is persisted before any
+                            // candidate can be presented or authorized.
+                            emit(Event::DeskProjectLookup{turn_id,receipt:receipt.clone()});
+                            let result=json!({"lookup_id":receipt.id,"candidates":candidates,"changed_candidates":receipt.changed,"truncated":receipt.lookup.truncated,"checked_roots":receipt.lookup.checked_roots,"max_depth":receipt.lookup.max_depth,"searched":"Bounded visible folder metadata only, not a complete filesystem inventory. A changed candidate needs a fresh human selection. No project registration or work performed."}).to_string();
+                            current_lookups.push(receipt);
+                            result
                         },
                         Err(error)=>format!("Project lookup unavailable: {error}")
                     }}
@@ -1056,7 +1077,7 @@ mod usage_tests {
             tools: &tools,
             cancel: &cancel,
             read_only: false, planning_mode:None,
-            task: None, scope: None, direct_guard:None, caller_settings:None, interactive_desk:false,invocation_id:None,desk_active_work:&[],desk_dialogue:&crate::desk_intent::Dialogue::default(),
+            task: None, scope: None, direct_guard:None, caller_settings:None, interactive_desk:false,invocation_id:None,desk_active_work:&[],desk_dialogue:&crate::desk_intent::Dialogue::default(),desk_session_id:None,
         }, &mut |event| events.push(event), &mut |_| false, &mut |_,_|Err(HttpError::Policy("No native host in unit test".into())));
         assert!(result.is_ok());
         let usage = events.iter().find_map(|event| match event {

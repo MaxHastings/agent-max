@@ -129,7 +129,16 @@ fn existing_workspace_metadata(home:&Path,path:&Path)->Result<ExistingWorkspace,
     #[cfg(not(unix))] {let _=meta;Err("Existing workspace identity unavailable on this platform".into())}
 }
 #[derive(Debug,Clone,PartialEq,Eq,Serialize,Deserialize)]
-pub struct ProjectLookup {pub candidates:Vec<ExistingWorkspace>,pub truncated:bool}
+pub struct ProjectLookup {pub candidates:Vec<ExistingWorkspace>,pub truncated:bool,#[serde(default)] pub checked_roots:Vec<String>,#[serde(default)] pub max_depth:usize}
+/// Local session receipt, never replayed as raw provider context.
+#[derive(Debug,Clone,PartialEq,Eq,Serialize,Deserialize)]
+pub struct ProjectLookupReceipt {pub id:String,pub lookup:ProjectLookup,#[serde(default)] pub changed:Vec<String>}
+impl ProjectLookupReceipt{
+    pub fn candidate_id(&self,index:usize)->String{format!("{}:{}",self.id,index+1)}
+    pub fn candidate(&self,id:&str)->Option<&ExistingWorkspace>{
+        self.lookup.candidates.iter().enumerate().find_map(|(i,c)|(self.candidate_id(i)==id).then_some(c))
+    }
+}
 /// Search only visible directory names under the ordinary user project roots.
 /// No file contents, remote URLs, Git config or arbitrary path search is exposed.
 pub fn find_projects(query:&str)->Result<ProjectLookup,String>{
@@ -140,35 +149,48 @@ fn find_projects_in(home:&Path,query:&str)->Result<ProjectLookup,String>{
     let query=query.trim().to_lowercase();
     if query.is_empty()||query.len()>120||query.chars().any(|c|c=='/'||c as u32==92||c.is_control()){return Err("Search for a project name, not a path or glob.".into());}
     let mut candidates=vec![];let mut scanned=0usize;let mut truncated=false;
-    let mut pending:Vec<(PathBuf,usize)>=["Documents","Desktop"].iter().map(|n|(home.join(n),0)).filter(|(p,_)|p.symlink_metadata().is_ok_and(|m|m.is_dir())).collect();
+    let mut checked_roots=vec![];let mut pending=vec![];
+    for name in ["Documents","Desktop"]{
+        let root=home.join(name);
+        match root.symlink_metadata(){Ok(m) if m.is_dir()=>{checked_roots.push(name.to_owned());pending.push((root,0));},Err(e) if e.kind()==std::io::ErrorKind::NotFound=>(),_=>truncated=true}
+    }
     while let Some((folder,depth))=pending.pop(){
-        let Ok(entries)=std::fs::read_dir(&folder)else{continue;};
+        if !folder.symlink_metadata().is_ok_and(|m|m.is_dir())||folder.canonicalize().ok().as_ref()!=Some(&folder){truncated=true;continue;}
+        let Ok(entries)=std::fs::read_dir(&folder)else{truncated=true;continue;};
         let mut dirs=vec![];
         for entry in entries{
             scanned+=1;
             if scanned>4000{truncated=true;break;}
-            let Ok(entry)=entry else{continue;};
-            let Ok(kind)=entry.file_type()else{continue;};
+            let Ok(entry)=entry else{truncated=true;continue;};
+            let Ok(kind)=entry.file_type()else{truncated=true;continue;};
             if !kind.is_dir(){continue;}
-            let Some(name)=entry.file_name().to_str().map(str::to_owned)else{continue;};
+            let Some(name)=entry.file_name().to_str().map(str::to_owned)else{truncated=true;continue;};
             if name.starts_with('.')||matches!(name.as_str(),"target"|"node_modules"|"vendor"|"build"|"dist"|"Library"|"Applications"|"DerivedData"|"Pods"){continue;}
             let path=entry.path();
+            if !path.symlink_metadata().is_ok_and(|m|m.is_dir())||path.canonicalize().ok().as_ref()!=Some(&path){truncated=true;continue;}
             if name.to_lowercase().contains(&query){
                 if let Ok(candidate)=existing_workspace_metadata(home,&path){
                     if candidates.len()>=20{truncated=true;break;}
                     candidates.push(candidate);
-                }
+                }else{truncated=true;}
             }
             // A project root can contain nested projects, but do not enumerate
             // its potentially huge source tree during a name lookup.
-            if depth<3&&path.join(".git").symlink_metadata().is_err(){dirs.push((path,depth+1));}
+            match path.join(".git").symlink_metadata(){
+                Ok(_)=>(), // exact repo root is a deliberate bounded leaf
+                Err(e) if e.kind()==std::io::ErrorKind::NotFound=>{
+                    if depth<3{dirs.push((path,depth+1));}
+                    else{match std::fs::read_dir(&path){Ok(mut children)=>if children.next().is_some(){truncated=true;},Err(_)=>truncated=true}}
+                },
+                Err(_)=>truncated=true,
+            }
         }
-        if truncated{break;}
+        if scanned>4000||candidates.len()>=20{truncated=true;break;}
         dirs.sort_by(|a,b|b.0.cmp(&a.0));pending.extend(dirs);
     }
     candidates.sort_by_key(|p|(!Path::new(&p.path).file_name().is_some_and(|n|n.to_string_lossy().to_lowercase()==query),p.path.clone()));
     candidates.dedup_by(|a,b|a.path==b.path);
-    Ok(ProjectLookup{candidates,truncated})
+    Ok(ProjectLookup{candidates,truncated,checked_roots,max_depth:4})
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -461,7 +483,7 @@ pub fn foreground_specs(mut specs:Vec<Value>)->Vec<Value>{
     }
     specs.push(json!({"type":"function","function":{"name":"plan_project","description":"Prepare a read-only plan for a workspace ONLY when the human requests planning before implementation. Choose roadmap for project direction and review for assessing existing work or maintenance, even if no roadmap exists. For requested concrete work use work_on_project instead.","parameters":{"type":"object","properties":{"workspace":{"type":"string"},"focus":{"type":"string"},"purpose":{"type":"string","enum":["roadmap","review"]}},"required":["workspace"],"additionalProperties":false}}}));
     specs.push(json!({"type":"function","function":{"name":"find_project","description":"Find an existing project folder by name under the user's Documents and Desktop using bounded local directory metadata only. No file contents, registration or project work. Use when the human asks to locate or add an existing project; return exact candidates and clarify ambiguous matches.","parameters":{"type":"object","properties":{"name":{"type":"string"}},"required":["name"],"additionalProperties":false}}}));
-    specs.push(json!({"type":"function","function":{"name":"register_workspace","description":"Register one exact existing project folder selected by the human (from find_project, or an explicit absolute path they provided). Do not create, initialize Git, change Direction, open a worker or start work. If multiple candidates exist, first resolve which the human means.","parameters":{"type":"object","properties":{"workspace":{"type":"string"}},"required":["workspace"],"additionalProperties":false}}}));
+    specs.push(json!({"type":"function","function":{"name":"register_workspace","description":"Register one exact existing project folder selected by the human. Use its native lookup candidate_id (including from an earlier turn) or exact absolute path explicitly provided by the human. A replaced folder needs a fresh human selection, never relookup automatically to override old consent. No project edits, init or work.","parameters":{"type":"object","properties":{"workspace":{"type":"string"},"candidate_id":{"type":"string"}},"additionalProperties":false}}}));
     specs.push(json!({"type":"function","function":{"name":"verify_workspace","description":"Run the existing saved verification check when specifically asked to check/test without edits. No model edits or commit.","parameters":{"type":"object","properties":{"workspace":{"type":"string"}},"required":["workspace"],"additionalProperties":false}}}));
     specs.push(json!({"type":"function","function":{"name":"stop_workspace","description":"Request immediate Stop of one exact known running workspace; no rollback and no broad cancellation. Use when the human asks to stop or cancel that workspace, even if they also want to discuss something else. Rust validates the target and returns the actual result.","parameters":{"type":"object","properties":{"workspace":{"type":"string","description":"Exact registered workspace path"}},"required":["workspace"],"additionalProperties":false}}}));
     specs.push(json!({"type":"function","function":{"name":"answer_decision","description":"Continue the exact pending linked Build after the human has chosen each product option. Use the job ID and question/option numbers from its outcome. Do not guess choices.","parameters":{"type":"object","properties":{"job_id":{"type":"string"},"answers":{"type":"array","items":{"type":"object","properties":{"question":{"type":"integer","minimum":1},"option":{"type":"integer","minimum":1}},"required":["question","option"],"additionalProperties":false}}},"required":["job_id","answers"],"additionalProperties":false}}}));
@@ -782,12 +804,23 @@ fn find_existing_projects_is_bounded_metadata_and_does_not_follow_aliases(){
     let lookup=find_projects_in(&home,"BookBox").unwrap();
     assert_eq!(lookup.candidates.len(),2);
     assert!(lookup.candidates.iter().all(|candidate|!candidate.path.contains(".private")&&!candidate.path.contains("Library")&&!candidate.path.contains("target")));
-    assert!(!lookup.truncated);
+    assert!(!lookup.truncated);assert_eq!(lookup.checked_roots,vec!["Documents","Desktop"]);assert_eq!(lookup.max_depth,4);
     assert!(find_projects_in(&home,"/BookBox").is_err());
     assert!(existing_workspace_metadata(&home,&home.join("Desktop/BookBox Alias")).is_err());
     let path=home.join("Desktop/BookBox");
     let old=existing_workspace_metadata(&home,&path).unwrap();
     std::fs::rename(&path,home.join("Desktop/Retired")).unwrap();std::fs::create_dir(&path).unwrap();
     assert_ne!(existing_workspace_metadata(&home,&path).unwrap(),old);
+    std::fs::remove_dir_all(temp).unwrap();
+}
+
+#[test]
+fn lookup_cannot_claim_complete_coverage_past_depth_limit(){
+    let temp=std::env::temp_dir().join(format!("desk-lookup-depth-{}-{}",std::process::id(),crate::evidence::timestamp()));
+    std::fs::create_dir_all(temp.join("Documents/a/b/c/d/BookBox")).unwrap();
+    let home=temp.canonicalize().unwrap();
+    let lookup=find_projects_in(&home,"BookBox").unwrap();
+    assert!(lookup.candidates.is_empty());assert!(lookup.truncated);
+    assert_eq!(lookup.checked_roots,vec!["Documents"]);assert_eq!(lookup.max_depth,4);
     std::fs::remove_dir_all(temp).unwrap();
 }

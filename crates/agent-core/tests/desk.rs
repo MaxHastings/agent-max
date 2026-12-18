@@ -765,3 +765,42 @@ fn post_read_plan_is_independently_judged_and_review_does_not_bootstrap(){
     assert!(req[2].get("tools").is_none()&&!req[2]["messages"].to_string().contains("SOURCE_ONLY_PLAN_INJECTION"));
     assert!(req[2]["messages"].to_string().contains("Review maintenance"));
 }
+
+#[test]
+fn existing_project_confirmation_after_restart_preserves_original_lookup_and_redacts_history(){
+    let home=TempWorkspace::new("desk-lookup-restart");
+    let desk=home.path().join(".pi/desk");let project=home.path().join("Documents/BookBox");
+    std::fs::create_dir_all(&desk).unwrap();std::fs::create_dir_all(&project).unwrap();
+    let project=project.canonicalize().unwrap();
+    let path=project.to_string_lossy().into_owned();
+    let response=Box::leak(format!("Found {path}. Register it?").into_boxed_str());
+    let server=MockServer::start(vec![
+        Reply{text:None,tool_call:Some(("find_project",r#"{"name":"BookBox"}"#))},
+        Reply{text:Some(response),tool_call:None}
+    ],false);
+    let turn=|prompt:&str|serde_json::to_string(&Request::StartDeskTurn{prompt:prompt.into(),invocation_id:"human".into(),active_work:vec![],images:vec![]}).unwrap();
+    let (events,code,_)=run_stdin_with_env(&desk,&server.base_url,&[turn("Find BookBox"),r#"{"type":"shutdown"}"#.into()],&[("HOME",home.path().display().to_string())]);
+    assert_eq!(code,Some(0));
+    let receipt=events.iter().find_map(|e|if let Event::DeskProjectLookup{receipt,..}=e{Some(receipt.clone())}else{None}).unwrap();
+    assert_eq!(receipt.lookup.candidates[0].path,path);
+    assert!(events.iter().any(|e|matches!(e,Event::ToolResult{name,output,..}if name=="find_project"&&!output.contains(&path)&&output.contains(&receipt.candidate_id(0)))));
+    std::fs::rename(&project,project.with_file_name("Retired")).unwrap();std::fs::create_dir(&project).unwrap();
+    let args=Box::leak(serde_json::json!({"workspace":path}).to_string().into_boxed_str());
+    let mut server=MockServer::start(vec![
+        Reply{text:None,tool_call:Some(("find_project",r#"{"name":"BookBox"}"#))},
+        Reply{text:None,tool_call:Some(("register_workspace",args))},
+        Reply{text:Some("The folder changed; I need a fresh selection."),tool_call:None}
+    ],false);
+    // This is a different provider endpoint and a freshly launched process.
+    let (events,code,_)=run_stdin_with_env(&desk,&server.base_url,&[turn("yes register that"),r#"{"type":"shutdown"}"#.into()],&[("HOME",home.path().display().to_string())]);
+    assert_eq!(code,Some(0));
+    let current=events.iter().find_map(|e|if let Event::DeskProjectLookup{receipt,..}=e{Some(receipt)}else{None}).unwrap();
+    assert_ne!(receipt.lookup.candidates[0].inode,current.lookup.candidates[0].inode);
+    assert!(current.changed.contains(&current.candidate_id(0)));
+    assert!(!events.iter().any(|e|matches!(e,Event::DeskEffectRequested{..})));
+    assert!(events.iter().any(|e|matches!(e,Event::ToolResult{name,output,..}if name=="register_workspace"&&output.contains("changed since the prior lookup"))));
+    let next_provider=request_from(&mut server);
+    assert!(!next_provider["messages"].to_string().contains(&path));
+    assert!(next_provider["messages"].to_string().contains(&receipt.candidate_id(0)));
+    assert!(!home.path().join(".pi/workspaces.json").exists());
+}

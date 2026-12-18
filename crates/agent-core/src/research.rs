@@ -628,6 +628,10 @@ pub fn source_receipt(output: &str) -> String {
     let Ok(mut result) = serde_json::from_str::<Value>(output) else {
         return output.to_owned();
     };
+    if result.get("candidates").is_some()&&result.get("searched").is_some(){
+        let candidates:Vec<_>=result["candidates"].as_array().into_iter().flatten().filter_map(|c|c["candidate_id"].as_str().map(|id|json!({"candidate_id":id,"already_registered":c["already_registered"]}))).collect();
+        return json!({"project_lookup_receipt":result["lookup_id"],"candidate_ids":candidates,"incomplete":result["truncated"],"note":"Existing folders inspected locally in an earlier turn; raw unregistered paths omitted. Use the exact candidate_id for a human-selected registration."}).to_string();
+    }
     if result.get("workspace_status").is_some(){result["workspace_status"]=json!("Runtime snapshot inspected in an earlier turn; call workspace_status again for current state.");}
     if result.get("data").is_some() {
         result["data"] = json!("Source inspected this turn; re-read to inspect current contents.");
@@ -666,18 +670,20 @@ pub fn source_receipt(output: &str) -> String {
 }
 pub fn redact_prior_source_results(messages: &mut [Value]) {
     let mut ids = BTreeSet::new();
+    let mut lookup_ids=BTreeSet::new();
     for message in messages {
         match message["role"].as_str() {
             Some("assistant") => {
-                ids.clear();
+                ids.clear();lookup_ids.clear();
                 if let Some(calls) = message["tool_calls"].as_array() {
                     for call in calls {
                         if matches!(
                             call["function"]["name"].as_str(),
-                            Some("source_workspace" | "investigate_workspace" | "workspace_history" | "inspect_workspace" | "workspace_status")
+                            Some("find_project" | "source_workspace" | "investigate_workspace" | "workspace_history" | "inspect_workspace" | "workspace_status")
                         ) {
                             if let Some(id) = call["id"].as_str() {
                                 ids.insert(id.to_owned());
+                                if call["function"]["name"]=="find_project"{lookup_ids.insert(id.to_owned());}
                             }
                         }
                     }
@@ -689,12 +695,33 @@ pub fn redact_prior_source_results(messages: &mut [Value]) {
                     .is_some_and(|id| ids.contains(id))
                 {
                     if let Some(output) = message["content"].as_str() {
-                        message["content"] = json!(source_receipt(output));
+                        let receipt=source_receipt(output);
+                        if message["tool_call_id"].as_str().is_some_and(|id|lookup_ids.contains(id))&&!serde_json::from_str::<Value>(&receipt).is_ok_and(|v|v.get("project_lookup_receipt").is_some()){
+                            message["content"]=json!("Prior project lookup omitted; exact local receipt required for registration.");
+                        }else{message["content"] = json!(receipt);}
                     }
                 }
             }
-            _ => ids.clear(),
+            _ => {ids.clear();lookup_ids.clear();},
         }
+    }
+}
+
+/// Replace locally observed raw project paths in historical provider context.
+/// The stable native candidate identifier is sufficient for a later exact
+/// registration; the local receipt (including inode and device) is not replayed.
+pub fn redact_project_paths(value:&mut Value,paths:&[(&str,String)]){
+    match value{
+        Value::String(text)=>{
+            for (path,id) in paths{
+                let replacement=format!("[project candidate {id}]");
+                *text=text.replace(path,&replacement);
+                if let Ok(quoted)=serde_json::to_string(path){let escaped=&quoted[1..quoted.len()-1];if escaped!=*path{*text=text.replace(escaped,&replacement);}}
+            }
+        },
+        Value::Array(items)=>for item in items{redact_project_paths(item,paths);},
+        Value::Object(items)=>for value in items.values_mut(){redact_project_paths(value,paths);},
+        _=>(),
     }
 }
 
