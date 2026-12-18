@@ -43,7 +43,9 @@ class Provider(http.server.BaseHTTPRequestHandler):
    # Test-only provider: the same fixture action is returned as visible JSON
    # in the actual structured selection protocol. Keep the original raw wire
    # in requests; no normalization in production or in live mode.
+   assert len(messages)==2 and not r.get('tools') and 'tool_choice' not in r
    data=json.loads(messages[-1]['content'])
+   assert not any(spec['name']=='accept_verification' for spec in data['capabilities'])
    messages=[{'role':'system','content':'You are Agent Max'}]
    for turn in data['prior_dialogue']:
     messages.append({'role':'user','content':turn['text']})
