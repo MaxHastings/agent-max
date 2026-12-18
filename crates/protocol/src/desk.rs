@@ -397,7 +397,7 @@ pub fn interactive_request(proposal:&Proposal, current:&str, recent_user:&[Strin
             let prior=args["prior_request"].as_str().is_some_and(|prior| {
                 pending_creation_request(recent_user)==Some(prior)
                 && !current.contains('?') && tokens(current).len()>=2
-                && !tokens(current).iter().any(|w|matches!(w.as_str(),"or"|"maybe"))
+                && !tokens(current).iter().any(|w|matches!(w.as_str(),"or"|"maybe"|"can"|"could"|"would"|"will"|"should"|"wait"|"until"|"later"|"tomorrow"))
                 // A bare selected project idea is a narrow noun-phrase form,
                 // or an explicit positive "make/build/create ..." clause.
                 // General unrelated chat is not automatic creation authority.
@@ -889,7 +889,7 @@ fn foreground_scoped_actions_require_current_affirmative_request_and_creation_pr
     assert!(interactive_request(&create,idea,&["idk lets brain storm".into(),prior.into()],&args));
     assert!(!interactive_request(&create,idea,&[],&args));
     assert!(!interactive_request(&create,"idk lets brain storm",&[prior.into()],&json!({"user_request":"idk lets brain storm","prior_request":prior})));
-    for unrelated in ["thank you very much","Good morning","I need coffee","hello there","My PC is loud","No thanks","sounds good","an offline calendar or a journaling app","a local journaling app, or maybe a budget app"]{
+    for unrelated in ["thank you very much","Good morning","I need coffee","hello there","My PC is loud","No thanks","sounds good","an offline calendar or a journaling app","a local journaling app, or maybe a budget app","a local app can wait until tomorrow"]{
         assert!(!interactive_request(&create,unrelated,&[prior.into()],&json!({"user_request":unrelated,"prior_request":prior})));
     }
     for pivot in ["nevermind","I changed my mind","instead let's discuss my PC","cancel.","Good morning"]{

@@ -743,7 +743,11 @@ fn deliver_job_outcomes(delegate:&AppDelegate,root:&Path)->bool{
         let mut matching=Vec::new();let mut inside=false;
         for e in events{
             if let Event::TurnStarted{turn_id,..}=&e{inside=*turn_id==run.turn;}
-            if inside{matching.push(e);}
+            if inside {
+                let terminal=matches!(&e,Event::TurnCompleted{turn_id}|Event::TurnFailed{turn_id,..}|Event::TurnCancelled{turn_id}if *turn_id==run.turn);
+                matching.push(e);
+                if terminal{break;}
+            }
         }
         let mut verified=std::collections::BTreeSet::new();
         for r in &linked{
