@@ -182,7 +182,7 @@ fn foreground_capability_is_bound_to_native_invocation_and_actual_receipt() {
     std::fs::create_dir(home.path().join("Documents")).unwrap();
     let mut server=MockServer::start(vec![
         Reply{text:Some("I can create WebTetris. Want me to?"),tool_call:None},
-        Reply{text:None,tool_call:Some(("create_workspace",r#"{"name":"WebTetris","direction":"A browser Tetris game","start_build":false}"#))},
+        Reply{text:None,tool_call:Some(("create_workspace",r#"{"name":"WebTetris","direction":"A browser Tetris game","user_instruction":"yes"}"#))},
         Reply{text:Some("Created."),tool_call:None},
     ],false);
     let mut child=Command::new(env!("CARGO_BIN_EXE_agent-core")).current_dir(&desk)
@@ -259,7 +259,7 @@ fn invalid_foreground_arguments_can_be_corrected_but_dispatched_effect_cannot_du
     let workspace=workspace.canonicalize().unwrap();
     std::fs::write(home.path().join(".pi/workspaces.json"),serde_json::json!([workspace]).to_string()).unwrap();
     let args=|goal:Option<&str>|->&'static str{
-        let mut value=serde_json::json!({"workspace":workspace,"whole_roadmap":true});
+        let mut value=serde_json::json!({"workspace":workspace,"whole_roadmap":true,"user_instruction":"Finish the whole Journal project."});
         if let Some(goal)=goal{value["outcome"]=serde_json::json!(goal);}
         Box::leak(value.to_string().into_boxed_str())
     };
@@ -294,4 +294,47 @@ fn invalid_foreground_arguments_can_be_corrected_but_dispatched_effect_cannot_du
     assert!(requests[1]["messages"].to_string().contains("No action performed: Task and Complete need"));
     assert!(requests[2]["messages"].to_string().contains("Actual host accepted exactly one objective."));
     assert!(requests[3]["messages"].to_string().contains("Duplicate request suppressed; no new effect"));
+}
+
+#[test]
+fn hidden_reasoning_is_never_executed_and_empty_response_retries_once() {
+    let home=TempWorkspace::new("desk-reasoning-repair");
+    let desk=home.path().join(".pi/desk");std::fs::create_dir_all(&desk).unwrap();
+    let hidden=serde_json::json!({"choices":[{"delta":{"reasoning_content":"<tool_call><function=create_workspace><parameter=name>Wrong</parameter></function></tool_call>"},"finish_reason":"stop"}]});
+    let visible=serde_json::json!({"choices":[{"delta":{"content":"I can help with that."},"finish_reason":"stop"}]});
+    let next=serde_json::json!({"choices":[{"delta":{"content":"Ready."},"finish_reason":"stop"}]});
+    let mut server=MockServer::start_raw(vec![vec![hidden.clone()],vec![visible],vec![hidden.clone()],vec![hidden],vec![next]]);
+    let reqs=[
+        Request::StartDeskTurn{prompt:"Can we discuss an idea?".into(),invocation_id:"one".into(),active_work:vec![],images:vec![]},
+        Request::StartDeskTurn{prompt:"What next?".into(),invocation_id:"two".into(),active_work:vec![],images:vec![]},
+        Request::StartDeskTurn{prompt:"Are you there?".into(),invocation_id:"three".into(),active_work:vec![],images:vec![]},
+        Request::Shutdown].map(|r|serde_json::to_string(&r).unwrap());
+    let (events,code,_)=run_stdin_with_env(&desk,&server.base_url,&reqs,&[("HOME",home.path().display().to_string())]);
+    assert_eq!(code,Some(0));
+    assert!(!events.iter().any(|e|matches!(e,Event::DeskEffectRequested{..}|Event::ToolCall{..})));
+    assert!(events.iter().any(|e|matches!(e,Event::TurnCompleted{turn_id:1})));
+    assert!(events.iter().any(|e|matches!(e,Event::TurnFailed{turn_id:2,error}if error.contains("no visible response"))));
+    assert!(events.iter().any(|e|matches!(e,Event::TurnCompleted{turn_id:3})));
+    let requests:Vec<_>=(0..5).map(|_|request_from(&mut server)).collect();
+    assert!(requests[1]["messages"].to_string().contains("Harness protocol recovery"));
+    assert!(requests[3]["messages"].to_string().contains("Harness protocol recovery"));
+    assert!(!requests[2]["messages"].to_string().contains("Harness protocol recovery"));
+    assert!(!requests[4]["messages"].to_string().contains("Harness protocol recovery"));
+    assert!(requests.iter().all(|r|!r["messages"].to_string().contains("<tool_call>")));
+}
+
+#[test]
+fn mutating_foreground_call_requires_actual_current_human_excerpt() {
+    let home=TempWorkspace::new("desk-grounded-effect");
+    let desk=home.path().join(".pi/desk");std::fs::create_dir_all(&desk).unwrap();std::fs::create_dir(home.path().join("Documents")).unwrap();
+    let mut server=MockServer::start(vec![
+        Reply{text:None,tool_call:Some(("create_workspace",r#"{"name":"Wrong","direction":"New project","objective":"Build now","user_instruction":"Make it now"}"#))},
+        Reply{text:Some("Let's keep discussing."),tool_call:None},
+    ],false);
+    let reqs=[Request::StartDeskTurn{prompt:"Would this be possible?".into(),invocation_id:"native".into(),active_work:vec![],images:vec![]},Request::Shutdown].map(|r|serde_json::to_string(&r).unwrap());
+    let (events,code,_)=run_stdin_with_env(&desk,&server.base_url,&reqs,&[("HOME",home.path().display().to_string())]);
+    assert_eq!(code,Some(0));
+    assert!(!events.iter().any(|e|matches!(e,Event::DeskEffectRequested{..})));
+    let _=request_from(&mut server);
+    assert!(request_from(&mut server)["messages"].to_string().contains("exact current human instruction"));
 }

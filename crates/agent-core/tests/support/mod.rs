@@ -68,6 +68,22 @@ impl MockServer {
         MockServer { base_url, requests, handle: Some(handle) }
     }
 
+    pub fn start_raw(replies:Vec<Vec<serde_json::Value>>)->Self{
+        let listener=TcpListener::bind("127.0.0.1:0").unwrap();
+        let base_url=format!("http://{}",listener.local_addr().unwrap());
+        let (sender,requests)=mpsc::channel();
+        let handle=thread::spawn(move||{
+            for reply in replies {
+                let Ok((mut stream,_))=listener.accept()else{return;};
+                let Ok(body)=read_request(&mut stream)else{return;};let _=sender.send(body);
+                let mut payload=reply.iter().map(event).collect::<String>();payload.push_str("data: [DONE]\n\n");
+                let _=write!(stream,"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\n\r\n{}",payload.len(),payload);
+                let _=stream.flush();
+            }
+        });
+        Self{base_url,requests,handle:Some(handle)}
+    }
+
     /// Bind an ephemeral port and answer the next request with a plain HTTP error
     /// status instead of a streamed completion. The server thread returns after that
     /// one response, so [`MockServer::stop`] still joins it.
