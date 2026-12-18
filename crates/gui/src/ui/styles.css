@@ -657,6 +657,16 @@ html, body {
 .row.prompt {
   align-self: flex-end;
   max-width: 82%;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+}
+
+.prompt-bubble {
+  max-width: 100%;
+  min-width: 0;
+  overflow-wrap: anywhere;
   background: var(--bg-elevated);
   border: 1px solid var(--border-strong);
   border-radius: 12px;
@@ -1551,6 +1561,25 @@ html, body {
 .desk-action details { margin-top: 4px; }
 .desk-action pre { max-height: 220px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; }
 
-.desk-reaction { display:inline-block; margin-left:8px; padding:1px 5px; border-radius:10px; background:var(--bg-elevated); font-size:14px; vertical-align:middle; }
+/* A reaction belongs to the message, but is not the user's text. Give it
+   a separate silhouette anchored just below the bubble; flex layout reserves
+   its height so adjacent rows and the composer never overlap the badge. */
+.desk-reaction {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  min-width: 27px;
+  min-height: 24px;
+  margin: -3px 7px 0 0;
+  padding: 2px 6px;
+  border: 1px solid var(--border-strong);
+  border-radius: 999px;
+  background: var(--bg);
+  font-size: 14px;
+  line-height: 1;
+  white-space: nowrap;
+  user-select: none;
+}
 
 .row.desk-outcome {color:var(--text-muted);font-size:13px;padding:5px 0;}

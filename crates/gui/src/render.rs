@@ -112,16 +112,24 @@ pub fn render_rows(
     };
 
     let mut i = 0;
+    let mut reaction_turn_end = 0;
     while i < rows.len() {
         if matches!(&rows[i],transcript::Row::Prompt(_)) {
             let end=rows[i+1..].iter().position(|r|matches!(r,transcript::Row::Prompt(_))).map_or(rows.len(),|next|i+1+next);
             if let Some(emoji)=rows[i+1..end].iter().find_map(|r|if let transcript::Row::DeskReaction(emoji)=r{Some(emoji)}else{None}) {
                 flush_group(&mut group,group_start_idx,false,&mut out);
                 if let Some(mut row)=render_row(i,&rows[i],false){
-                    row["html"]=json!(format!("{}<span class=\"desk-reaction\" title=\"Agent Max reacted\">{}</span>",row["html"].as_str().unwrap_or(""),escape_html(emoji)));
-                    row["sig"]=json!(format!("reaction:{i}:{emoji}"));out.push(row);
+                    // The user bubble is its own text element. The reaction is
+                    // an attributed sibling, never part of the user's content.
+                    let label=reaction_accessible_label(emoji);
+                    row["html"]=json!(format!("{}<span class=\"desk-reaction\" role=\"img\" aria-label=\"{}\" title=\"{}\">{}</span>",row["html"].as_str().unwrap_or(""),escape_html(&label),escape_html(&label),escape_html(emoji)));
+                    row["sig"]=json!(format!("reaction:{}:{emoji}",row["sig"].as_str().unwrap_or("")));
+                    out.push(row);
                 }
-                i=end;continue;
+                // Suppress reaction-only reasoning, not unrelated asynchronous
+                // job receipts that may arrive between this prompt and the next.
+                reaction_turn_end=end;
+                i+=1;continue;
             }
         }
         if matches!(&rows[i],transcript::Row::Prompt(text)if text.starts_with("Desk review ·")){
@@ -131,6 +139,9 @@ pub fn render_rows(
                 i=end;
                 continue;
             }
+        }
+        if i<reaction_turn_end&&matches!(&rows[i],transcript::Row::Reasoning(_)|transcript::Row::DeskReaction(_)){
+            i+=1;continue;
         }
         match &rows[i] {
             transcript::Row::ToolCall { name, .. } | transcript::Row::ToolResult { name, .. }
@@ -295,6 +306,13 @@ fn turn_divider_row(after_idx: usize, secs: u64) -> Value {
     })
 }
 
+fn reaction_accessible_label(emoji:&str)->String{
+    let meaning=match emoji{
+        "👍"=>"thumbs up","❤️"=>"heart","😂"=>"laugh","🎉"=>"celebration","🙌"=>"raised hands","🙂"=>"smile",_=>emoji
+    };
+    format!("Agent Max reacted with {meaning}")
+}
+
 fn render_row(idx: usize, row: &transcript::Row, strip_decision: bool) -> Option<Value> {
     Some(match row {
         transcript::Row::Prompt(text) => {
@@ -314,7 +332,7 @@ fn render_row(idx: usize, row: &transcript::Row, strip_decision: bool) -> Option
             json!({
                 "kind": "prompt",
                 "sig": format!("p:{idx}:{}", display.len()),
-                "html": escape_html(display),
+                "html": format!("<div class=\"prompt-bubble\">{}</div>",escape_html(display)),
             })
         }
         transcript::Row::Assistant(text) => {
@@ -650,6 +668,30 @@ fn render_inline_code(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reaction_is_attributed_outside_user_content_and_preserves_async_outcomes(){
+        use protocol::Event;
+        let mut t=transcript::Transcript::default();
+        t.apply(&Event::TurnStarted{turn_id:1,prompt:"thanks <3".into()});
+        t.apply(&Event::ReasoningDelta{turn_id:1,text:"Choose a reaction".into()});
+        t.apply(&Event::DeskJobOutcome{proposal_id:"before".into(),message:"Worker finished before reaction".into(),model_receipt:String::new()});
+        t.apply(&Event::DeskReaction{turn_id:1,emoji:"🙂".into()});
+        t.apply(&Event::DeskReaction{turn_id:1,emoji:"❤️".into()}); // terminal duplicate ignored
+        t.apply(&Event::DeskJobOutcome{proposal_id:"after".into(),message:"Worker finished after reaction".into(),model_receipt:String::new()});
+        t.apply(&Event::TurnCompleted{turn_id:1});
+        t.apply(&Event::TurnStarted{turn_id:2,prompt:"Next 🙂".into()});
+        t.apply(&Event::DeskReaction{turn_id:1,emoji:"👍".into()}); // stale turn ignored
+        let rows=render_rows(t.rows(),&HashMap::new(),false,None);
+        assert_eq!(rows.len(),4);
+        let html=rows[0]["html"].as_str().unwrap();
+        assert!(html.starts_with("<div class=\"prompt-bubble\">thanks &lt;3</div><span class=\"desk-reaction\""));
+        assert!(html.contains("aria-label=\"Agent Max reacted with smile\"")&&html.contains("🙂")&&!html.contains("❤️"));
+        assert_eq!(rows[1]["kind"],"desk-outcome");assert!(rows[1]["html"].as_str().unwrap().contains("before reaction"));
+        assert_eq!(rows[2]["kind"],"desk-outcome");assert!(rows[2]["html"].as_str().unwrap().contains("after reaction"));
+        assert_eq!(rows[3]["html"],"<div class=\"prompt-bubble\">Next 🙂</div>");
+        assert!(matches!(&t.rows()[0],transcript::Row::Prompt(p)if p=="thanks <3"));
+    }
 
     #[test]
     fn collapses_consecutive_tool_burst_into_activity_group() {
