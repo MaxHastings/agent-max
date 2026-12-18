@@ -427,7 +427,7 @@ pub fn run_turn(
             if call.name=="local_check"{
                 let args=call.arguments_value();
                 let parsed=args["command"].as_str().zip(args["purpose"].as_str()).and_then(|(command,purpose)|{let scratch_outputs=if args.get("scratch_outputs").is_some(){serde_json::from_value(args["scratch_outputs"].clone()).ok()?}else{vec![]};Some(protocol::planning::Result::Verification{command:command.into(),purpose:purpose.into(),scratch_outputs,requires_trusted:false})});
-                let output=if dynamic_check{
+                let output=if dynamic_check&&attempt>0{"The attempted local check is pinned. Fix the implementation to satisfy it; it cannot be replaced after a failed check.".into()}else if dynamic_check{
                     if let Some(protocol::planning::Result::Verification{command,scratch_outputs,..})=parsed.filter(|p|p.allowed(protocol::planning::Mode::Verification)){
                         // The command is data, never a standing Verify grant.
                         verify_scratch=scratch_for(Some(&protocol::task_scope::VerifySpec{command:command.clone(),mode:protocol::task_scope::VerifyMode::Sandboxed,scratch_outputs}));verify=Some(command);verify_sandboxed=true;

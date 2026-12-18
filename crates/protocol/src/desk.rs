@@ -546,12 +546,15 @@ impl DirectTaskGuard {
         }){return None;}
         Some(Self{workspace:workspace.clone(),direction:expected_direction.clone(),revision:revision.clone(),named_paths})
     }
+    fn direction_matches(&self,root:&Path)->bool{
+        crate::direction::snapshot(root).is_ok_and(|s|s.authoritative==self.direction&&(s.authoritative.is_some()||s.legacy.is_none()))
+    }
     pub fn validate_authority(&self,root:&Path)->Result<(),String>{
-        if root!=Path::new(&self.workspace)||!registered_workspace(root)||crate::direction::read_authoritative(root).ok()!=Some(self.direction.clone()){return Err("Workspace or Direction authority changed; no further task action is allowed.".into());}
+        if root!=Path::new(&self.workspace)||!registered_workspace(root)||!self.direction_matches(root){return Err("Workspace or Direction authority changed; no further task action is allowed.".into());}
         Ok(())
     }
     pub fn validate(&self,root:&Path)->Result<(),String>{
-        if root!=Path::new(&self.workspace)||crate::direction::read_authoritative(root).ok()!=Some(self.direction.clone())||crate::revision::capture(root).as_ref()!=Some(&self.revision){
+        if root!=Path::new(&self.workspace)||!self.direction_matches(root)||crate::revision::capture(root).as_ref()!=Some(&self.revision){
             return Err("Direct task state changed before the worker started; ask again against current state.".into());
         }
         Ok(())

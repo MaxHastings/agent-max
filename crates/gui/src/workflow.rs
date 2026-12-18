@@ -220,7 +220,7 @@ fn plan_objective(state:&mut WorkspaceRuntime,previous:Option<&protocol::action_
     state.dispatch_pending=queued;queued
 }
 fn pinned_initial_basis(root:&Path,expected_direction:Option<&str>,expected_revision:Option<&protocol::revision::Revision>)->Option<DiscoveryBasis>{
-    DiscoveryBasis::capture(root).filter(|basis|basis.direction.authoritative.as_deref()==expected_direction&&Some(&basis.revision)==expected_revision)
+    DiscoveryBasis::capture(root).filter(|basis|basis.direction.authoritative.as_deref()==expected_direction&&Some(&basis.revision)==expected_revision&&(basis.direction.authoritative.is_some()||basis.direction.legacy.is_none()))
 }
 #[test]
 fn initial_outcome_does_not_rebase_accepted_revision(){

@@ -57,7 +57,6 @@ fn a_build_turn_proposes_against_the_saved_direction_and_writes_no_files() {
     //   the accepted turn 2 builds it, then closes.
     let server = mock_server::MockServer::start_scripted(vec![
         mock_server::ScriptedReply { text: None, tool_call: Some(("call_propose_1", "propose_task", PROPOSE_INPUT)) },
-        mock_server::ScriptedReply { text: Some("one step proposed"), tool_call: None },
         mock_server::ScriptedReply { text: None, tool_call: Some(("call_step_1", "write", WRITE_INPUT)) },
         mock_server::ScriptedReply { text: Some("built the step"), tool_call: None },
     ]);

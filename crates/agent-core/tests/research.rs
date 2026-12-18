@@ -400,3 +400,25 @@ fn direct_outcome_can_verify_new_work_without_saved_project_check() {
     assert!(!root.join("PROJECT_DIRECTION.md").exists());
     assert!(!events.iter().any(|e|matches!(e,Event::ApprovalRequest{..})));
 }
+
+#[test]
+fn failed_task_local_check_cannot_be_replaced_to_manufacture_commit() {
+    let (home,_workspace,_desk,root)=fixture("direct-local-check-pin");
+    let guard=protocol::desk::DirectTaskGuard{workspace:root.display().to_string(),direction:None,revision:protocol::revision::capture(&root).unwrap(),named_paths:vec!["src/lib.rs".into()]};
+    let mut server=MockServer::start(vec![
+        Reply{text:None,tool_call:Some(("write",r#"{"path":"src/lib.rs","content":"pub fn retry_count(n:u32)->u32 {n}"}"#))},
+        Reply{text:None,tool_call:Some(("local_check",r#"{"command":"false","purpose":"An exact failing check"}"#))},
+        Reply{text:Some("Done."),tool_call:None},
+        Reply{text:None,tool_call:Some(("local_check",r#"{"command":"true","purpose":"Make gate green"}"#))},
+        Reply{text:Some("Done."),tool_call:None},
+    ],false);
+    let request=Request::RunDeskTask{proposal_id:"direct-check-pin".into(),action:protocol::desk::DispatchAction::Complete,title:"Requested outcome".into(),description:"Fix identity.".into(),authority:protocol::desk::TaskAuthority::Foreground{guard}};
+    let (events,code,_)=run_stdin_with_env(&root,&server.base_url,&[serde_json::to_string(&request).unwrap(),r#"{"type":"shutdown"}"#.into()],&[("HOME",home.path().display().to_string())]);
+    assert_eq!(code,Some(0));
+    assert!(request_from(&mut server)["tools"].to_string().contains("local_check"));
+    let verifies:Vec<_>=events.iter().filter_map(|e|if let Event::VerificationObserved{command,passed,..}=e{Some((command.as_str(),*passed))}else{None}).collect();
+    assert_eq!(verifies,vec![("false",false),("false",false)]);
+    assert!(events.iter().any(|e|matches!(e,Event::ToolResult{name,output,..}if name=="local_check"&&output.contains("pinned"))));
+    assert!(!events.iter().any(|e|matches!(e,Event::VerificationCommitted{..})));
+    assert!(protocol::recovery::has_unresolved(&root));
+}

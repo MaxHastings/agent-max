@@ -2,7 +2,7 @@
 (async()=>{
   const q=s=>document.querySelector(s),post=m=>window.webkit.messageHandlers.pi.postMessage(JSON.stringify(m));
   const text=()=>q('#transcript').innerText, idle=()=>q('#btn-cancel').classList.contains('hidden')&&!q('#btn-send').disabled;
-  const wait=async(label,ready)=>{const end=Date.now()+45000;while(!ready()){if(Date.now()>end)throw Error(label+': '+text().slice(-500));await new Promise(r=>setTimeout(r,50));}};
+  const wait=async(label,ready)=>{const end=Date.now()+(window.coreLive?180000:45000);while(!ready()){if(Date.now()>end)throw Error(label+': '+text().slice(-500));await new Promise(r=>setTimeout(r,50));}};
   const send=async p=>{q('#prompt-input').value=p;q('#btn-send').click();await wait('prompt '+p,()=>text().includes(p));await wait('idle '+p,idle);};
   const noCards=()=>!q('[data-action="desk-approve"]');
   const running=n=>q('[data-ws-path$="/'+n+'"] .activity-dot');
