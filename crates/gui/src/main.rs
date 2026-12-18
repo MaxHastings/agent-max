@@ -769,6 +769,7 @@ fn handle_ui_message(delegate: &AppDelegate, msg: &Value) {
             if state.new_thread_pending || state.streaming_turn.is_some() || state.dispatch_pending { return; }
             state.dismissed_decision_row = Some(state.transcript.rows().len());
             if let Some(handle) = state.agent.clone() {
+                if state.auto.objective.as_ref().is_some_and(|o|o.stage.active()){workflow::stop_objective(&mut state,protocol::action_history::ObjectiveStage::Paused,"Paused for your direct workspace message.");}
                 state.auto.active=false;
                 state.dispatch_pending=if state.workspace.as_deref().is_some_and(protocol::desk::is_desk) {{let id=format!("{}-{}",std::process::id(),protocol::evidence::timestamp());state.foreground_invocation=Some(id.clone());handle.start_desk_turn(&prompt,active_work,id,vec![])}} else {handle.start_turn(&prompt)};
             } else {
@@ -790,6 +791,7 @@ fn handle_ui_message(delegate: &AppDelegate, msg: &Value) {
             if state.new_thread_pending || state.streaming_turn.is_some() { return; }
             state.dismissed_decision_row = Some(state.transcript.rows().len());
             if let Some(handle) = state.agent.clone() {
+                if state.auto.objective.as_ref().is_some_and(|o|o.stage.active()){workflow::stop_objective(&mut state,protocol::action_history::ObjectiveStage::Paused,"Paused for your direct workspace message.");}
                 state.auto.active=false;
                 state.dispatch_pending=if state.workspace.as_deref().is_some_and(protocol::desk::is_desk){
                     let id=format!("{}-{}",std::process::id(),protocol::evidence::timestamp());state.foreground_invocation=Some(id.clone());
@@ -807,11 +809,13 @@ fn handle_ui_message(delegate: &AppDelegate, msg: &Value) {
         "auto" => { begin_auto(&mut ivars.state.borrow_mut()); }
         "pause_auto" => {
             let mut state = ivars.state.borrow_mut();
+            if state.auto.objective.as_ref().is_some_and(|o|o.stage.active()){workflow::stop_objective(&mut state,protocol::action_history::ObjectiveStage::Cancelled,"Paused at your request.");}
             state.auto.active = false;
             state.status = Some("Auto paused.".to_string());
         }
         "new_session" => {
             let mut state = ivars.state.borrow_mut();
+            if state.auto.objective.as_ref().is_some_and(|o|o.stage.active()){workflow::stop_objective(&mut state,protocol::action_history::ObjectiveStage::Paused,"Paused because you opened another workspace conversation.");}
             state.auto.active = false;
             if !state.new_thread_pending {
                 if state.agent.as_ref().is_some_and(agent::Agent::new_session) {
@@ -828,6 +832,7 @@ fn handle_ui_message(delegate: &AppDelegate, msg: &Value) {
             if let Some(sid) = msg["session_id"].as_str() {
                 let mut state = ivars.state.borrow_mut();
                 if state.new_thread_pending { return; }
+                if state.auto.objective.as_ref().is_some_and(|o|o.stage.active()){workflow::stop_objective(&mut state,protocol::action_history::ObjectiveStage::Paused,"Paused because you changed workspace conversation.");}
                 state.auto.active = false;
                 state.dismissed_decision_row = None;
                 if let Some(handle) = state.agent.clone() {
@@ -1227,6 +1232,7 @@ fn drain_runtime(state: &mut WorkspaceRuntime, background: bool, focused: bool,
         if terminal.is_some() || worker_exited {
             state.outcome_ready=true;
             if !state.auto.active && state.auto.desk_id.is_some(){
+                if state.auto.objective.as_ref().is_some_and(|o|o.stage.active()){let reason=state.status.clone().unwrap_or_else(||"Interrupted; existing work preserved.".into());workflow::stop_objective(state,protocol::action_history::ObjectiveStage::Paused,&reason);}
                 desk_lifecycle::finish_auto_outcome(state,terminal);
             }
         }
@@ -1387,8 +1393,9 @@ fn apply_update(state: &mut WorkspaceRuntime, update: agent::Update) {
                         state.pending_desk_action=Some(desk_lifecycle::ForegroundRequest{turn_id,id:proposal_id,invocation_id,deadline_ms,effect});
                     }
                 }
-                Event::PlanningResult{turn_id,result:protocol::planning::Result::Work{title,description}}=>{
-                    if state.auto.active&&!state.auto.running{state.auto.pending_proposal=Some((turn_id,title,description));}
+                Event::PlanningResult{turn_id,result}=>{
+                    if state.auto.active&&state.auto.objective.is_some(){state.auto.pending_result=Some((turn_id,result));}
+                    else if state.auto.active&&!state.auto.running{if let protocol::planning::Result::Work{title,description}=result{state.auto.pending_proposal=Some((turn_id,title,description));}}
                 }
                 Event::TurnCompleted { .. } => {
                     state.pending_desk_action=None;state.foreground_invocation=None;
@@ -1511,6 +1518,7 @@ fn begin_discovery(state:&mut WorkspaceRuntime,is_build:bool,focus:Option<&str>)
 }
 fn begin_discovery_linked(state: &mut WorkspaceRuntime, is_build: bool, focus: Option<&str>,link:Option<&str>) -> bool {
     if state.streaming_turn.is_some() || state.new_thread_pending || state.dispatch_pending || state.workspace.as_deref().is_some_and(protocol::desk::is_desk) { return false; }
+    if state.auto.objective.as_ref().is_some_and(|o|o.stage.active()){workflow::stop_objective(state,protocol::action_history::ObjectiveStage::Paused,"Paused for your manual planning request.");}
     state.auto.active = false;
     state.dismissed_decision_row = Some(state.transcript.rows().len());
     let (Some(handle), Some(root)) = (state.agent.clone(), state.workspace.as_deref()) else { return false; };
@@ -1563,7 +1571,7 @@ fn compact_linked_run(r:&protocol::action_history::Run, historical:bool)->String
     });
     format!("{}linked {} {} [proposal {}, session {}, turn {}, at {}; {}; commit {}]",
         if historical {"Historical "}else{"Latest "},r.action.label(),r.phase,r.proposal_id,r.session,r.turn,r.at,check,
-        r.commit.as_deref().map(short_head).unwrap_or("none"))
+        r.commit.as_deref().map(short_head).unwrap_or("none"))+if r.commit_error.is_some(){"; commit blocked; recovery review required"}else{""}
 }
 #[cfg(test)]
 fn compact_observation(r:&protocol::evidence::Observation)->String {
@@ -1592,8 +1600,10 @@ fn desk_chat_prompt(delegate: &AppDelegate, prompt: &str) -> String {
         .or_else(||background.values().find(|r|r.workspace.as_deref().is_some_and(protocol::desk::is_desk))) else {return prompt.to_string();};
 
     let mut runs=HashMap::new();
+    let mut objectives=HashMap::new();
     if let Some(root)=protocol::desk::root(){
         for run in protocol::action_history::runs(&root){runs.insert(run.workspace.clone(),run);}
+        for o in protocol::action_history::objectives(&root){objectives.insert(o.workspace.clone(),o);}
     }
     let known=protocol::desk::known_workspaces();
     let statuses: Vec<_> = known.iter().map(|path| {
@@ -1614,7 +1624,7 @@ fn desk_chat_prompt(delegate: &AppDelegate, prompt: &str) -> String {
         let path=path.display().to_string();
         let run=runs.get(path.as_str());
         let linked_current=run.is_some_and(|r|identity.is_some_and(|(session,turn)|r.session==session&&r.turn==turn));
-        json!({"workspace":path,"runtime":status,"direction_state":if readable{plan.label()}else{"unreadable"},"active_milestone":plan.active().map(|m|m.number),"verify_configured":protocol::task_scope::verify_command(&direction).is_some(),"current_session":identity.map(|(session,_)|session),"current_turn":identity.map(|(_,turn)|turn),"latest_linked_run":run.map(|r|compact_linked_run(r,running&&!linked_current))})
+        json!({"workspace":path,"runtime":status,"direction_state":if readable{plan.label()}else{"unreadable"},"active_milestone":plan.active().map(|m|m.number),"objective":objectives.get(path.as_str()).map(|o|json!({"id":o.id,"stage":o.stage,"step":o.step})),"verify_configured":protocol::task_scope::verify_command(&direction).is_some(),"current_session":identity.map(|(session,_)|session),"current_turn":identity.map(|(_,turn)|turn),"latest_linked_run":run.map(|r|compact_linked_run(r,running&&!linked_current))})
 
     }).collect();
     format!("{prompt}{}{}",protocol::desk::CONTEXT_MARKER,json!({"app_version":running_bundle_version(),"registered":known.len(),"workspaces":statuses,"note":"Runtime state is observed; historical linked outcomes are not current actions. Use inspect_workspace for Git evidence."}))
@@ -2100,7 +2110,7 @@ Exit criteria: Checks run.
     fn compact_desk_facts_keep_terminal_and_evidence_provenance() {
         use protocol::{action_history::{Run,Check},desk::DispatchAction,evidence::{Observation,Snapshot,Verification},revision::Revision};
         let revision=Revision{head:"0123456789abcdef".into(),branch:Some("main".into()),fingerprint:"EXACT_FINGERPRINT".into(),content_fingerprint:Some("EXACT_CONTENT".into())};
-        let mut run=Run{proposal_id:"p1".into(),workspace:"fixture".into(),session:"worker".into(),turn:2,action:DispatchAction::Task,phase:protocol::action_history::RunPhase::Finished,at:17,check:Some(Check{command:Some("cargo test".into()),passed:Some(true),revision:Some(revision.clone()),committed_revision:Some(revision.clone())}),commit:Some(revision.head.clone()),workflow_end:None,discovery_basis:None,discovery_mode:None};
+        let mut run=Run{proposal_id:"p1".into(),workspace:"fixture".into(),session:"worker".into(),turn:2,action:DispatchAction::Task,phase:protocol::action_history::RunPhase::Finished,at:17,check:Some(Check{command:Some("cargo test".into()),passed:Some(true),revision:Some(revision.clone()),committed_revision:Some(revision.clone())}),commit:Some(revision.head.clone()),commit_error:None,workflow_end:None,discovery_basis:None,discovery_mode:None};
         let finished=compact_linked_run(&run,true);
         assert!(finished.contains("Historical linked Task finished")&&finished.contains("check passed")&&finished.contains("verified commit 0123456789ab")&&finished.contains("proposal p1, session worker, turn 2"));
         assert!(!finished.contains("EXACT_")&&!finished.contains("0123456789abcdef"));

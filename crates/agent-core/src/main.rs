@@ -1045,20 +1045,20 @@ impl SessionLog {
         match event{
             Event::DeskDispatchLinked{proposal_id,action,turn_id,session_id,mode}=>{
                 let Some(workspace)=std::env::current_dir().ok().map(|p|p.display().to_string())else{return};
-                self.linked=Some(Run{proposal_id:proposal_id.clone(),workspace:workspace.clone(),session:session_id.clone(),turn:*turn_id,action:*action,phase:RunPhase::Requested,at:protocol::evidence::now(),check:None,commit:None,workflow_end:None,discovery_mode:*mode,discovery_basis:(mode.is_some()||*action==protocol::desk::DispatchAction::Verify).then(||protocol::action_history::DiscoveryBasis::capture(std::path::Path::new(&workspace))).flatten()});
+                self.linked=Some(Run{proposal_id:proposal_id.clone(),workspace:workspace.clone(),session:session_id.clone(),turn:*turn_id,action:*action,phase:RunPhase::Requested,at:protocol::evidence::now(),check:None,commit:None,commit_error:None,workflow_end:None,discovery_mode:*mode,discovery_basis:(mode.is_some()||*action==protocol::desk::DispatchAction::Verify).then(||protocol::action_history::DiscoveryBasis::capture(std::path::Path::new(&workspace))).flatten()});
                 write=true;
             }
             Event::TurnStarted{turn_id,..}=>if let Some(run)=self.linked.as_mut().filter(|r|r.turn==*turn_id){run.phase=RunPhase::Started;write=true;},
             Event::PlanningResult{turn_id,result:protocol::planning::Result::Work{..}} if self.linked.is_none()=>{
                 let Some(path)=std::env::current_dir().ok().filter(|p|!protocol::desk::is_desk(p))else{return;};
                 let Some(basis)=protocol::action_history::DiscoveryBasis::capture(&path)else{return;};
-                self.linked=Some(Run{proposal_id:format!("local-proposal-{}-{turn_id}",self.session_id),workspace:path.to_string_lossy().into_owned(),session:self.session_id.clone(),turn:*turn_id,action:protocol::desk::DispatchAction::Task,phase:RunPhase::Started,at:protocol::evidence::now(),check:None,commit:None,workflow_end:None,discovery_mode:Some(protocol::planning::Mode::Work),discovery_basis:Some(basis)});
+                self.linked=Some(Run{proposal_id:format!("local-proposal-{}-{turn_id}",self.session_id),workspace:path.to_string_lossy().into_owned(),session:self.session_id.clone(),turn:*turn_id,action:protocol::desk::DispatchAction::Task,phase:RunPhase::Started,at:protocol::evidence::now(),check:None,commit:None,commit_error:None,workflow_end:None,discovery_mode:Some(protocol::planning::Mode::Work),discovery_basis:Some(basis)});
                 write=true;
             },
 
             Event::VerificationObserved{turn_id,command,passed,revision,..}=>if let Some(run)=self.linked.as_mut().filter(|r|r.turn==*turn_id){run.check=Some(Check{command:Some(command.clone()),passed:Some(*passed),revision:revision.clone(),committed_revision:None});write=true;},
             Event::VerificationSkipped{turn_id,..}=>if let Some(run)=self.linked.as_mut().filter(|r|r.turn==*turn_id){run.check=Some(Check{command:None,passed:None,revision:None,committed_revision:None});write=true;},
-            Event::CommitResult{hash,..}=>if let Some(run)=self.linked.as_mut(){run.commit=hash.clone();write=true;},
+            Event::CommitResult{hash,error,..}=>if let Some(run)=self.linked.as_mut(){run.commit=hash.clone();run.commit_error=error.clone();write=true;},
             Event::VerificationCommitted{turn_id,tested,committed}=>if let Some(run)=self.linked.as_mut().filter(|r|r.turn==*turn_id){
                 if let Some(check)=run.check.as_mut().filter(|c|c.revision.as_ref()==Some(tested)){check.committed_revision=Some(committed.clone());write=true;}
             },

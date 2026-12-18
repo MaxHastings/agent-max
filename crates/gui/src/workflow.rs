@@ -4,6 +4,8 @@ use std::collections::HashSet;
 #[derive(Debug, Default)]
 pub(super) struct AutoState {
     pub active: bool,
+    pub objective: Option<protocol::action_history::Objective>,
+    pub pending_result:Option<(u64,protocol::planning::Result)>,
     pub step: usize,
     pub phase: String,
     pub scope: Option<String>,
@@ -54,6 +56,7 @@ pub(super) fn advance_auto_loop(state: &mut WorkspaceRuntime) {
     if !state.auto.active {
         return;
     }
+    if state.auto.objective.is_some(){advance_objective(state);return;}
     let Some(handle) = state.agent.clone() else {
         state.auto.active = false;
         return;
@@ -165,4 +168,123 @@ fn prose_cannot_authorize_milestone_transition(){
     let mut state=WorkspaceRuntime{workspace:Some(PathBuf::from(".")),..Default::default()};
     state.transcript.apply(&Event::AssistantDelta{turn_id:1,text:"Decision: Advance to the next milestone?".into()});
     assert!(advance_card(&state).is_none());
+}
+
+
+use protocol::action_history::{Objective,ObjectiveStage,DiscoveryBasis,RunPhase};
+
+fn objective_checkpoint(objective:&Objective)->bool{
+    protocol::desk::root().is_some_and(|root|protocol::action_history::record_objective(&root,objective).is_ok())
+}
+pub(super) fn stop_objective(state:&mut WorkspaceRuntime,stage:ObjectiveStage,detail:&str){
+    if let Some(o)=state.auto.objective.as_mut(){
+        o.stage=stage;o.detail=detail.into();let saved=objective_checkpoint(o);
+        state.status=Some(if saved{format!("Project objective: {detail}")}else{format!("Project objective halted locally, but durable stop could not be saved: {detail}. Do not resume until journal is repaired.")});
+    }
+    state.auto.active=false;
+}
+pub(super) fn latest_objective_run(o:&Objective)->Option<protocol::action_history::Run>{
+    protocol::action_history::runs(&protocol::desk::root()?).into_iter().rev().find(|r|r.proposal_id==o.id&&r.workspace==o.workspace).filter(|r| !(o.previous_session.as_deref()==Some(&r.session)&&o.previous_turn==Some(r.turn)) && match o.stage {ObjectiveStage::Advancing=>r.action==protocol::desk::DispatchAction::Verify,ObjectiveStage::Planning=>r.action==protocol::desk::DispatchAction::Complete&&r.discovery_mode.is_some(),ObjectiveStage::Implementing=>r.action==protocol::desk::DispatchAction::Complete&&r.discovery_mode.is_none(),_=>false})
+}
+fn plan_objective(state:&mut WorkspaceRuntime,previous:Option<&protocol::action_history::Run>)->bool{
+    let Some(o)=state.auto.objective.as_ref() else{return false};
+    let root=Path::new(&o.workspace);
+    let Some(basis)=DiscoveryBasis::capture(root)else{return false;};
+    let Some(handle)=state.agent.as_ref()else{return false;};
+    let direction=basis.direction.authoritative.as_deref().or(basis.direction.legacy.as_deref()).unwrap_or("");
+    let (mode,prompt)=match protocol::milestones::state(direction){
+        protocol::milestones::State::Unstructured=>(protocol::planning::Mode::Roadmap,build::roadmap_prompt(direction)),
+        protocol::milestones::State::Ready(_)=>(protocol::planning::Mode::Work,build::work_prompt(protocol::desk::DispatchAction::Complete,active_milestone_summary(state).as_deref())),
+        protocol::milestones::State::Exhausted(_)=>{let initial=previous.is_none();stop_objective(state,if initial{ObjectiveStage::Paused}else{ObjectiveStage::Completed},if initial{"The existing roadmap is already completed; agree on a new objective or milestone before expanding scope."}else{"Completed all agreed milestones."});return true;},
+        protocol::milestones::State::Invalid=>{stop_objective(state,ObjectiveStage::Paused,"Direction is invalid. Repair it before continuing.");return true;},
+    };
+    let prompt=format!("User-started objective: {}\n{prompt}",o.goal);
+    let o=state.auto.objective.as_mut().unwrap();
+    o.basis=basis;o.stage=ObjectiveStage::Planning;o.detail="Discovering the next verified step".into();
+    o.previous_session=previous.map(|r|r.session.clone());o.previous_turn=previous.map(|r|r.turn);
+    if !objective_checkpoint(o){return false;}
+    state.auto.phase=o.detail.clone();
+    let queued=handle.start_linked_planning(&o.id,protocol::desk::DispatchAction::Complete,&prompt,mode);
+    state.dispatch_pending=queued;queued
+}
+pub(super) fn begin_objective(state:&mut WorkspaceRuntime,id:&str,goal:&str,editable_paths:Vec<String>)->bool{
+    let Some(root)=state.workspace.as_ref()else{return false};
+    if protocol::desk::root().is_some_and(|desk|protocol::action_history::objectives(&desk).iter().any(|o|o.stage.active()&&Path::new(&o.workspace)==root))||protocol::recovery::has_unresolved(root)||(!editable_paths.is_empty()&&protocol::task_scope::validate_paths(root,&editable_paths).is_err()){return false;}
+    let Some(basis)=DiscoveryBasis::capture(root)else{return false};
+    state.auto=AutoState{active:true,step:1,foreground:true,desk_id:Some(id.into()),objective:Some(Objective{id:id.into(),workspace:root.to_string_lossy().into_owned(),goal:goal.into(),editable_paths,basis,stage:ObjectiveStage::Planning,step:1,detail:"Starting project objective".into(),previous_turn:None,previous_session:None,verified_milestone:None,seen_work:vec![]}),..Default::default()};
+    if !plan_objective(state,None){stop_objective(state,ObjectiveStage::Paused,"Worker or journal unavailable.");return false;}
+    true
+}
+pub(super) fn advance_objective(state:&mut WorkspaceRuntime){
+    let Some(o)=state.auto.objective.clone()else{return;};
+    let Some(run)=latest_objective_run(&o).filter(|r|r.phase==RunPhase::Finished)else{stop_objective(state,ObjectiveStage::Paused,"Previous step has no confirmed successful terminal result.");return;};
+    let root=Path::new(&o.workspace);
+    if protocol::recovery::has_unresolved(root){stop_objective(state,ObjectiveStage::Paused,"Existing edits need recovery review before continuing.");return;}
+    let Some(handle)=state.agent.clone()else{stop_objective(state,ObjectiveStage::Paused,"Worker unavailable.");return;};
+    if o.stage==ObjectiveStage::Implementing {
+        if !run.verified_commit()||run.check.as_ref().and_then(|c|c.committed_revision.as_ref())!=protocol::revision::capture(root).as_ref()||protocol::direction::snapshot(root).ok().as_ref()!=Some(&o.basis.direction){stop_objective(state,ObjectiveStage::Paused,"No exact verified committed progress; existing work is preserved.");return;}
+        if let Some(obj)=state.auto.objective.as_mut(){obj.step+=1;obj.verified_milestone=o.basis.direction.authoritative.as_deref().and_then(|d|protocol::milestones::state(d).active().map(|m|m.number));}
+        if !plan_objective(state,Some(&run)){stop_objective(state,ObjectiveStage::Paused,"Could not queue next step.");}
+        return;
+    }
+    if o.stage==ObjectiveStage::Advancing{
+        let expected=o.basis.direction.authoritative.as_deref().and_then(protocol::milestones::advance);
+        let changed=run.check.as_ref().is_some_and(|c|c.passed==Some(true)&&c.revision.as_ref()==Some(&o.basis.revision))&&expected.is_some()&&protocol::direction::read_authoritative(root).ok().flatten()==expected;
+        if !changed{stop_objective(state,ObjectiveStage::Paused,"Milestone verification or advance was not confirmed.");return;}
+        if let Some(obj)=state.auto.objective.as_mut(){obj.verified_milestone=None;obj.seen_work.clear();}
+        if !plan_objective(state,Some(&run)){stop_objective(state,ObjectiveStage::Paused,"Could not queue next milestone.");}
+        return;
+    }
+    if !o.basis.current(root)||run.discovery_basis.as_ref()!=Some(&o.basis){stop_objective(state,ObjectiveStage::Paused,"Workspace changed during discovery; review before continuing.");return;}
+    let result=state.auto.pending_result.take().filter(|(turn,_)|*turn==run.turn).map(|(_,r)|r).or_else(||session::session_events(root,&run.session)?.into_iter().rev().find_map(|e|match e{Event::PlanningResult{turn_id,result} if turn_id==run.turn=>Some(result),_=>None}));
+    match result{
+        Some(protocol::planning::Result::Roadmap{draft})=>{
+            let Some(section)=draft.render()else{stop_objective(state,ObjectiveStage::Paused,"Roadmap was invalid.");return;};
+            if let Err(error)=desk_lifecycle::save_roadmap(root,&o.basis,&section){stop_objective(state,ObjectiveStage::Paused,&error);return;}
+            if protocol::direction::read_authoritative(root).ok().flatten().as_deref().and_then(protocol::task_scope::verify_command).is_none(){stop_objective(state,ObjectiveStage::Paused,"Roadmap saved. A trusted Verify command is needed before implementation.");return;}
+            if !plan_objective(state,Some(&run)){stop_objective(state,ObjectiveStage::Paused,"Could not queue next step.");}
+        }
+        Some(protocol::planning::Result::Work{title,description})=>{
+            let key=description.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase();
+            if o.seen_work.contains(&key)||o.seen_work.len()>=32{stop_objective(state,ObjectiveStage::Paused,"Repeated work or a long-running milestone needs a fresh progress review.");return;}
+            let Some(direction)=o.basis.direction.authoritative.clone()else{stop_objective(state,ObjectiveStage::Paused,"No authoritative Direction.");return;};
+            if protocol::task_scope::verify_command(&direction).is_none(){stop_objective(state,ObjectiveStage::Paused,"A trusted saved Verify command is needed before implementation.");return;}
+            let guard=protocol::desk::DirectTaskGuard{workspace:o.workspace.clone(),direction:Some(direction),revision:o.basis.revision.clone(),named_paths:o.editable_paths.clone()};
+            let obj=state.auto.objective.as_mut().unwrap();obj.seen_work.push(key);obj.stage=ObjectiveStage::Implementing;obj.previous_session=Some(run.session);obj.previous_turn=Some(run.turn);obj.detail=title.clone();
+            if !objective_checkpoint(obj)||!handle.run_desk_task(&o.id,protocol::desk::DispatchAction::Complete,&title,&description,protocol::desk::TaskAuthority::Foreground{guard}){stop_objective(state,ObjectiveStage::Paused,"Could not queue scoped implementation.");return;}
+            state.dispatch_pending=true;
+        }
+        Some(protocol::planning::Result::Advance{..})=>{
+            let number=o.basis.direction.authoritative.as_deref().and_then(|d|protocol::milestones::state(d).active().map(|m|m.number));
+            if number.is_none()||o.verified_milestone!=number{stop_objective(state,ObjectiveStage::Paused,"The model believes this existing milestone is complete. No implementation was needed; review its acceptance evidence before moving on.");return;}
+            let obj=state.auto.objective.as_mut().unwrap();obj.stage=ObjectiveStage::Advancing;obj.previous_session=Some(run.session);obj.previous_turn=Some(run.turn);obj.detail="Verifying the milestone before advancing".into();
+            if !objective_checkpoint(obj)||!handle.run_verification(&o.id,o.basis,true){stop_objective(state,ObjectiveStage::Paused,"Could not queue milestone verification.");return;}
+            state.dispatch_pending=true;
+        }
+        Some(protocol::planning::Result::Choice{..})=>stop_objective(state,ObjectiveStage::Paused,"A product decision needs your input."),
+        _=>stop_objective(state,ObjectiveStage::Paused,"No justified next step was found."),
+    }
+}
+
+pub(super) fn continue_objective(state:&mut WorkspaceRuntime,mut objective:Objective,id:&str,run:&protocol::action_history::Run,prompt:&str,mode:protocol::planning::Mode)->bool{
+    let Some(handle)=state.agent.clone()else{return false;};
+    let Some(basis)=run.discovery_basis.clone()else{return false;};
+    if !basis.current(Path::new(&objective.workspace)){return false;}
+    objective.id=id.into();objective.basis=basis;objective.stage=ObjectiveStage::Planning;objective.previous_session=None;objective.previous_turn=None;objective.detail="Continuing selected product decisions".into();
+    if !objective_checkpoint(&objective){return false;}
+    state.auto=AutoState{active:true,foreground:true,desk_id:Some(id.into()),objective:Some(objective.clone()),phase:objective.detail,..Default::default()};
+    state.dispatch_pending=handle.start_linked_planning(id,protocol::desk::DispatchAction::Complete,&format!("User-started objective: {}\n{prompt}",objective.goal),mode);
+    if !state.dispatch_pending{stop_objective(state,ObjectiveStage::Paused,"Could not continue the selected choices.");}
+    state.dispatch_pending
+}
+
+pub(super) fn continue_advance_objective(state:&mut WorkspaceRuntime,mut objective:Objective,id:&str,basis:DiscoveryBasis)->bool{
+    let Some(handle)=state.agent.clone()else{return false;};
+    if !basis.current(Path::new(&objective.workspace)){return false;}
+    objective.id=id.into();objective.basis=basis.clone();objective.stage=ObjectiveStage::Advancing;objective.previous_session=None;objective.previous_turn=None;objective.detail="Verifying the accepted milestone before continuing the project".into();
+    if !objective_checkpoint(&objective){return false;}
+    state.auto=AutoState{active:true,foreground:true,desk_id:Some(id.into()),objective:Some(objective.clone()),phase:objective.detail,..Default::default()};
+    state.dispatch_pending=handle.run_verification(id,basis,true);
+    if !state.dispatch_pending{stop_objective(state,ObjectiveStage::Paused,"Could not verify the accepted milestone.");}
+    state.dispatch_pending
 }

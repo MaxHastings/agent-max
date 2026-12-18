@@ -108,6 +108,7 @@ pub enum DispatchAction {
     Task,
     Auto,
     Verify,
+    Complete,
 }
 
 impl DispatchAction {
@@ -118,6 +119,7 @@ impl DispatchAction {
             Self::Task => "Task",
             Self::Auto => "Auto",
             Self::Verify => "Verify",
+            Self::Complete => "Complete project",
         }
     }
 }
@@ -200,7 +202,7 @@ impl Proposal {
             ..
         } = self
         {
-            if matches!(action, DispatchAction::Task | DispatchAction::Auto | DispatchAction::Verify)
+            if matches!(action, DispatchAction::Task | DispatchAction::Auto | DispatchAction::Verify | DispatchAction::Complete)
                 && (crate::direction::read_authoritative(path).map_err(|e| e.to_string())?
                     != *expected_direction
                     || crate::revision::capture(path) != *expected_revision)
@@ -356,9 +358,9 @@ pub fn foreground_specs(mut specs:Vec<Value>)->Vec<Value>{
             },
             Some("propose_workspace_dispatch")=>{
                 function["name"]=json!("dispatch_workspace");
-                function["parameters"]["properties"]["action"]["enum"]=json!(["build","maintain","task","auto","verify"]);
+                function["parameters"]["properties"]["action"]["enum"]=json!(["build","maintain","task","auto","verify","complete"]);
                 function["parameters"]["properties"]["editable_paths"]=json!({"type":"array","description":"Optional exact workspace-relative files for Task. Omit for project-local discovery/editing; never absolute paths.","items":{"type":"string"}});
-                function["description"]=json!("Route an actually requested workspace Build, Maintain, or existing milestone Auto; Build/Maintain are read-only discovery; Verify runs the existing saved check without model edits or commit. The host enforces workspace scope and current state. Auto must have an agreed current milestone and no prompt. Do not call for status or brainstorming. Rust validates target, authority and scope.");
+                function["description"]=json!("Route an actually requested workspace Build, Maintain, or existing milestone Auto; Build/Maintain are read-only discovery; Verify runs the existing saved check without model edits or commit. The host enforces workspace scope and current state. Auto runs one agreed current milestone. Complete owns the requested project outcome across the whole roadmap, including planning an unstructured Direction, until finished, stopped, or blocked. Use Complete up front when the user asks you to finish a project end to end; its worker investigates and acts in the bound workspace. Do not inspect raw source first for this request. Do not call for status or brainstorming. Rust validates target, authority and scope.");
             },
             _=>{}
         }
@@ -427,14 +429,14 @@ pub fn proposal_from_tool(name: &str, args: &Value) -> Result<Proposal, String> 
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(str::to_owned);
-            if action == DispatchAction::Task && prompt.is_none() {
+            if matches!(action,DispatchAction::Task|DispatchAction::Complete) && prompt.is_none() {
                 return Err("A task needs its exact prompt".into());
             }
             if matches!(action,DispatchAction::Auto|DispatchAction::Verify) && prompt.is_some() {
                 return Err("Auto and Verify take no arbitrary prompt".into());
             }
-            if action==DispatchAction::Verify&&name!="dispatch_workspace"{return Err("Verify requires a foreground request".into());}
-            let mutating = matches!(action, DispatchAction::Task | DispatchAction::Auto | DispatchAction::Verify);
+            if matches!(action,DispatchAction::Verify|DispatchAction::Complete)&&name!="dispatch_workspace"{return Err("Verify requires a foreground request".into());}
+            let mutating = matches!(action, DispatchAction::Task | DispatchAction::Auto | DispatchAction::Verify | DispatchAction::Complete);
             let expected_direction = if mutating {
                 crate::direction::read_authoritative(&target).map_err(|e| e.to_string())?
             } else {
@@ -445,7 +447,7 @@ pub fn proposal_from_tool(name: &str, args: &Value) -> Result<Proposal, String> 
             } else {
                 None
             };
-            if name=="dispatch_workspace" && mutating {
+            if name=="dispatch_workspace" && mutating && action!=DispatchAction::Complete {
                 let direction=expected_direction.as_deref().ok_or("Set project Direction before editing")?;
                 if expected_revision.is_none() || crate::task_scope::verify_command(direction).is_none(){return Err("A trusted saved Verify Command and Git revision are required before scoped work.".into());}
                 if action==DispatchAction::Auto && crate::milestones::state(direction).active().is_none(){return Err(format!("Auto needs a valid CURRENT milestone (Direction: {}). If unstructured, Build can propose a roadmap; append_milestone can initialize an agreed milestone.",crate::milestones::state(direction).label()));}

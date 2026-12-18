@@ -13,7 +13,7 @@ pub fn work_prompt(action:DispatchAction,active:Option<&str>)->String{
     let policy=match action{
         DispatchAction::Build=>"Build the next step for this workspace. Seek the highest-value concrete implementation toward the agreed goal.",
         DispatchAction::Maintain=>"Maintain this workspace. Inspect existing code for one concrete defect, broken check, dead code, bottleneck or structural friction; missing features belong to Build.",
-        DispatchAction::Auto=>"Run the auto direction loop for this workspace. Each accepted step runs in a fresh context, scoped to the agreed milestone; the loop pauses for a decision, failed verification or lack of verified committed progress.",
+        DispatchAction::Auto|DispatchAction::Complete=>"Run the auto direction loop for this workspace. Each accepted step runs in a fresh context, scoped to the agreed milestone; the loop pauses for a decision, failed verification or lack of verified committed progress.",
         DispatchAction::Task=>"Plan the requested work for this workspace.",
         DispatchAction::Verify=>"Verification is host-owned, never planned by a model.",
     };

@@ -43,6 +43,7 @@ pub struct Run {
     pub at: u64,
     pub check: Option<Check>,
     pub commit: Option<String>,
+    #[serde(default)] pub commit_error:Option<String>,
     #[serde(default)]
     pub workflow_end: Option<String>,
     #[serde(default)] pub discovery_basis:Option<DiscoveryBasis>,
@@ -187,7 +188,7 @@ pub fn workspace_history(
     let runs:Vec<_>=all_runs.into_iter().skip(offset).take(HISTORY_PAGE_SIZE).map(|r|{
         if proposal_id.is_some(){serde_json::to_value(r).unwrap_or_default()}else{json!({
             "proposal_id":r.proposal_id,"session":r.session,"turn":r.turn,"action":r.action,"phase":r.phase,"at":r.at,"commit":r.commit,
-            "check":r.check.map(|c|json!({"command":c.command,"passed":c.passed,"tested_head":c.revision.map(|v|v.head),"committed_head":c.committed_revision.map(|v|v.head)})),
+            "commit_blocked":r.commit_error.is_some(),"check":r.check.map(|c|json!({"command":c.command,"passed":c.passed,"tested_head":c.revision.map(|v|v.head),"committed_head":c.committed_revision.map(|v|v.head)})),
         })}
     }).collect();
     json!({"workspace":workspace,"observations":evidence,"human_or_standing_decisions":decisions,"actual_linked_runs":runs,
@@ -266,7 +267,7 @@ fn history_pages_distinct_actions_and_retrieves_exact_originals_without_mutating
         let mut d=Decision{proposal_id:format!("p{i}"),workspace:workspace_name.clone(),session:"desk".into(),proposal:Proposal::Direction{workspace:workspace_name.clone(),content:full_direction.clone(),summary:format!("direction {i}"),expected:None,expected_legacy:None},outcome:"approved".into(),at:i,notify:false,continuation_of:None,editable_paths:vec![]};
         record_decision(&root,&d).unwrap();
         d.outcome="Stop requested; waiting for worker".into();record_decision(&root,&d).unwrap();
-        let mut r=Run{proposal_id:format!("p{i}"),workspace:workspace_name.clone(),session:"worker".into(),turn:i,action:DispatchAction::Task,phase:RunPhase::Started,at:i,check:None,commit:None,workflow_end:None,discovery_basis:None,discovery_mode:None};
+        let mut r=Run{proposal_id:format!("p{i}"),workspace:workspace_name.clone(),session:"worker".into(),turn:i,action:DispatchAction::Task,phase:RunPhase::Started,at:i,check:None,commit:None,commit_error:None,workflow_end:None,discovery_basis:None,discovery_mode:None};
         record_run(&root,&r).unwrap();r.phase=RunPhase::Cancelled;record_run(&root,&r).unwrap();
     }
     let before=["evidence.ndjson","decisions.ndjson","runs.ndjson"].map(|name|fs::read(root.join(name)).unwrap());
@@ -291,4 +292,33 @@ fn history_pages_distinct_actions_and_retrieves_exact_originals_without_mutating
     assert_eq!(workspace_history(&root,&root.join("other"),None,Some("p0"),0)["history_page"]["total_runs"],0);
     assert_eq!(before,["evidence.ndjson","decisions.ndjson","runs.ndjson"].map(|name|fs::read(root.join(name)).unwrap()));
     fs::remove_dir_all(root).unwrap();
+}
+
+/// The durable checkpoint for an explicitly started whole-project objective.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Objective {
+    pub id:String,
+    pub workspace:String,
+    pub goal:String,
+    pub editable_paths:Vec<String>,
+    pub basis:DiscoveryBasis,
+    pub stage:ObjectiveStage,
+    pub step:usize,
+    pub detail:String,
+    pub previous_turn:Option<u64>,
+    pub previous_session:Option<String>,
+    #[serde(default)] pub verified_milestone:Option<u32>,
+    #[serde(default)] pub seen_work:Vec<String>,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all="snake_case")]
+pub enum ObjectiveStage { Planning, Implementing, Advancing, Paused, Completed, Cancelled }
+impl ObjectiveStage {
+    pub fn active(self)->bool{matches!(self,Self::Planning|Self::Implementing|Self::Advancing)}
+}
+pub fn record_objective(root:&Path,item:&Objective)->std::io::Result<()>{append(root,"objectives.ndjson",item)}
+pub fn objectives(root:&Path)->Vec<Objective>{
+    let mut latest=std::collections::BTreeMap::new();
+    for item in read::<Objective>(root,"objectives.ndjson"){latest.insert(item.id.clone(),item);}
+    latest.into_values().collect()
 }
