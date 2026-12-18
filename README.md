@@ -18,7 +18,7 @@
 
 ## Meet Desk
 
-Desk is your ongoing conversation across projects. Brainstorm an app, ask what to improve, or tell Agent Max to investigate a problem in a workspace. It can set up a new project, organize a roadmap, and delegate work while you keep talking. Ask Desk to finish an agreed project end to end and it can keep a durable scoped objective moving across the roadmap, pausing for real choices or blockers.
+Desk is your ongoing conversation across projects. Brainstorm an app, ask what to improve, or tell Agent Max to investigate a problem in a workspace. It can set up a new project, organize a roadmap, and delegate work while you keep talking. Ask Desk to make or fix something and it can delegate the requested outcome directly, including a local check when one is missing. A follow-up can wait behind current work without a second writer. Explicit whole-roadmap requests continue the agreed milestones; real choices or blockers pause work.
 
 The goal is to make developing software feel like **directing an evolving project**, rather than managing an AI agent one prompt at a time.
 
