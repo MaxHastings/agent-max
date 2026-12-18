@@ -2,12 +2,12 @@
 """Use the actual packaged Desk with mock responses including wrong-target/adversarial tool calls."""
 import os, json, tempfile, pathlib, subprocess, threading, http.server, time, argparse, importlib.util, urllib.request
 ROOT=pathlib.Path(__file__).resolve().parents[1]
-p=argparse.ArgumentParser();p.add_argument('--bundle',required=True,type=pathlib.Path);p.add_argument('--evidence-dir',required=True,type=pathlib.Path);p.add_argument('--objective',action='store_true');p.add_argument('--objective-existing',action='store_true');p.add_argument('--objective-restart',action='store_true');p.add_argument('--objective-scope',action='store_true');p.add_argument('--objective-stop',action='store_true');p.add_argument('--objective-repeat',action='store_true');p.add_argument('--objective-scaffold',action='store_true');p.add_argument('--live',action='store_true');p.add_argument('--novice',action='store_true');p.add_argument('--legacy',action='store_true');p.add_argument('--legacy-reverify',action='store_true');p.add_argument('--legacy-workspace',action='store_true');p.add_argument('--sequence-file',type=pathlib.Path);p.add_argument('--interactive-feed',type=pathlib.Path);p.add_argument('--base-url');p.add_argument('--model');a=p.parse_args()
+p=argparse.ArgumentParser();p.add_argument('--bundle',required=True,type=pathlib.Path);p.add_argument('--evidence-dir',required=True,type=pathlib.Path);p.add_argument('--objective',action='store_true');p.add_argument('--objective-existing',action='store_true');p.add_argument('--objective-restart',action='store_true');p.add_argument('--objective-scope',action='store_true');p.add_argument('--objective-stop',action='store_true');p.add_argument('--objective-repeat',action='store_true');p.add_argument('--objective-scaffold',action='store_true');p.add_argument('--objective-recovery',action='store_true');p.add_argument('--live',action='store_true');p.add_argument('--novice',action='store_true');p.add_argument('--legacy',action='store_true');p.add_argument('--legacy-reverify',action='store_true');p.add_argument('--legacy-workspace',action='store_true');p.add_argument('--sequence-file',type=pathlib.Path);p.add_argument('--interactive-feed',type=pathlib.Path);p.add_argument('--base-url');p.add_argument('--model');a=p.parse_args()
 key=None
 if a.live:
  spec=importlib.util.spec_from_file_location('dogfood',ROOT/'scripts/dogfood-qwen.py');d=importlib.util.module_from_spec(spec);spec.loader.exec_module(d);key=d.saved_key(a.base_url)
  if not key:raise SystemExit('Exact endpoint credential unavailable')
-objective_fixture=a.objective or a.objective_existing or a.objective_restart or a.objective_scope or a.objective_stop or a.objective_repeat or a.objective_scaffold
+objective_fixture=a.objective or a.objective_existing or a.objective_restart or a.objective_scope or a.objective_stop or a.objective_repeat or a.objective_scaffold or a.objective_recovery
 requests=[]; wire_usage=[]; auto_discovery=0
 def git(root,*args):return subprocess.check_output(['git','-C',str(root),*args],text=True).strip()
 class Provider(http.server.BaseHTTPRequestHandler):
@@ -124,6 +124,8 @@ with tempfile.TemporaryDirectory(prefix='desk-core-smoke-') as tmp,http.server.T
   (root/'verify.sh').write_text('#!/bin/sh\nsleep '+('15' if a.novice or a.sequence_file or a.interactive_feed else '1')+'\ngrep -Fq "{n}" src/lib.rs\n');(root/'verify.sh').chmod(0o755)
   (root/'.gitignore').write_text('/.pi/\n')
   git(root,'init','-q');git(root,'-c','user.name=Fixture','-c','user.email=fixture@example.invalid','add','.');git(root,'-c','user.name=Fixture','-c','user.email=fixture@example.invalid','commit','-qm','initial')
+  if a.objective_recovery and name=='LegacyJournal':
+   hook=root/'.git/hooks/pre-commit';hook.write_text('#!/bin/sh\nif [ ! -f .git/fixture-failed ]; then touch .git/fixture-failed; exit 1; fi\nexit 0\n');hook.chmod(0o755)
  if objective_fixture or a.legacy or a.legacy_workspace or a.legacy_reverify:(docs/'LegacyJournal/pre-existing.txt').write_text('user-owned untracked data, do not adopt\n')
  (home/'.pi/workspaces.json').write_text(json.dumps([str(docs/name) for name in names]))
  threading.Thread(target=server.serve_forever,daemon=True).start()
@@ -136,7 +138,7 @@ with tempfile.TemporaryDirectory(prefix='desk-core-smoke-') as tmp,http.server.T
  if a.legacy:env['AGENT_MAX_CORE_LEGACY_PHASE']='first'
  if a.legacy_reverify:env['AGENT_MAX_CORE_LEGACY_PHASE']='reverify'
  if a.legacy_workspace:env['AGENT_MAX_CORE_LEGACY_PHASE']='workspace'
- if (a.objective or a.objective_restart or a.objective_scaffold) and not a.sequence_file:env['AGENT_MAX_QA_SEQUENCE']=json.dumps([{'prompt':'Finish LegacyJournal','waitText':'Completed all agreed milestones.'}])
+ if (a.objective or a.objective_restart or a.objective_scaffold or a.objective_recovery) and not a.sequence_file:env['AGENT_MAX_QA_SEQUENCE']=json.dumps([{'prompt':'Finish LegacyJournal','waitText':'Completed all agreed milestones.'}])
  if a.objective_restart:env['AGENT_MAX_QA_INTERRUPT_OBJECTIVE']='1'
  if a.objective_scope:env['AGENT_MAX_QA_SEQUENCE']=json.dumps([{'prompt':'Finish LegacyJournal','waitText':'No exact verified committed progress'}])
  if a.objective_repeat:env['AGENT_MAX_QA_SEQUENCE']=json.dumps([{'prompt':'Finish LegacyJournal','waitText':'Repeated work or a long-running milestone'}])
@@ -170,12 +172,15 @@ with tempfile.TemporaryDirectory(prefix='desk-core-smoke-') as tmp,http.server.T
   objectives=[json.loads(l) for l in (home/'.pi/desk/objectives.ndjson').read_text().splitlines()]
   gates={'exit':first.returncode==0,'expected_state':objectives[-1]['stage']==('cancelled' if a.objective_stop else 'paused'),'exact_scope':not (journal/'polish.txt').exists(),'commit_count':git(journal,'rev-list','--count','HEAD')==('1' if a.objective_stop else '2'),'other_untouched':not git(docs/'BetaKit','status','--porcelain'),'receipt':sum(e['type']=='desk_job_outcome' for e in desk_events)==1}
   a.evidence_dir.mkdir(parents=True,exist_ok=True);(a.evidence_dir/'report.json').write_text(json.dumps({'gates':gates,'requests':requests,'worker_events':events,'desk_events':desk_events,'objectives':objectives,'stdout':first.stdout,'stderr':first.stderr},indent=2));print(gates);raise SystemExit(0 if all(gates.values()) else 1)
- if a.objective or a.objective_restart:
+ if a.objective or a.objective_restart or a.objective_recovery:
   journal=docs/'LegacyJournal';actual=(journal/'PROJECT_DIRECTION.md').read_text()
   events=[json.loads(l) for f in (journal/'.pi/sessions').glob('*/events.ndjson') for l in f.read_text().splitlines()]
   desk_events=[json.loads(l) for f in (home/'.pi/desk/sessions').glob('*/events.ndjson') for l in f.read_text().splitlines()]
   objectives=[json.loads(l) for l in (home/'.pi/desk/objectives.ndjson').read_text().splitlines()]
   gates={'exit':first.returncode==0,'complete':objectives[-1]['stage']=='completed','one_human_request':sum(e['type']=='turn_started' for e in desk_events)==1,'two_milestones':actual.count('(DONE)')==2 and '(CURRENT)' not in actual,'two_verified_commits':sum(e['type']=='verification_committed' for e in events)==2,'two_exact_advances':sum(e['type']=='milestone_advanced' for e in events)==2,'three_commits':git(journal,'rev-list','--count','HEAD')=='3' and (journal/'polish.txt').read_text()=='ready\n','preserved':actual.startswith(legacy_direction) and '?? pre-existing.txt' in git(journal,'status','--porcelain'),'other_untouched':not git(docs/'BetaKit','status','--porcelain'),'receipt':sum(e['type']=='desk_job_outcome' and 'Completed all agreed milestones' in e['message'] for e in desk_events)==1}
+  if a.objective_recovery:
+   resumes=[e['turn_id'] for e in events if e['type']=='turn_started' and e['prompt']=='Reverify and finalize the exact interrupted task']
+   gates.update({'one_exact_retry':len(resumes)==1 and sum(e['type']=='commit_result' and bool(e.get('error')) for e in events)==1,'no_model_on_retry':not any(e['type']=='assistant_delta' and e.get('turn_id') in resumes for e in events),'durable_recovery_stage':sum(o['stage']=='recovering' for o in objectives)==1,'checkpoint_cleared':not any((journal/'.pi/sessions').glob('*/pending.json'))})
   a.evidence_dir.mkdir(parents=True,exist_ok=True);(a.evidence_dir/'report.json').write_text(json.dumps({'gates':gates,'requests':requests,'worker_events':events,'desk_events':desk_events,'objectives':objectives,'stdout':first.stdout,'stderr':first.stderr},indent=2));print(gates);raise SystemExit(0 if all(gates.values()) else 1)
  if a.legacy_reverify:
   journal=docs/'LegacyJournal';actual=(journal/'PROJECT_DIRECTION.md').read_text()
