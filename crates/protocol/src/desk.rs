@@ -287,10 +287,14 @@ fn bootstrap_new_workspace(target: &Path, direction: &str) -> Result<(), String>
             target.display()
         )
     })?;
-    let ignore = target.join(".gitignore");
+    // Agent Max metadata is local to this checkout, not a project-owned file.
+    // New scaffolds therefore start with no preexisting .gitignore to adopt.
+    let info=target.join(".git/info");
+    std::fs::create_dir(&info).map_err(|e|format!("Git workspace created, but local metadata directory failed: {e}"))?;
+    let ignore = info.join("exclude");
     use std::io::Write;
     std::fs::OpenOptions::new().write(true).create_new(true).open(ignore).and_then(|mut f|f.write_all(b"/.pi/\n"))
-        .map_err(|e|format!("Workspace and Direction created at {}; could not save the initial ignore file: {e}. Open it manually to recover.",target.display()))?;
+        .map_err(|e|format!("Workspace and Direction created at {}; could not save the local Git exclusion: {e}. Open it manually to recover.",target.display()))?;
     Ok(())
 }
 
@@ -595,9 +599,11 @@ fn workspace_creation_is_exclusive_and_never_follows_existing_paths() {
         dir
     );
     assert_eq!(
-        std::fs::read_to_string(target.join(".gitignore")).unwrap(),
+        std::fs::read_to_string(target.join(".git/info/exclude")).unwrap(),
         "/.pi/\n"
     );
+    assert!(!target.join(".gitignore").exists());
+    assert!(std::process::Command::new("git").current_dir(&target).args(["check-ignore","-q",".pi/settings.json"]).status().unwrap().success());
     assert!(new_workspace_target_in(&home, "A new project").is_err());
     assert!(bootstrap_new_workspace(&target, "Not allowed").is_err());
     assert_eq!(
