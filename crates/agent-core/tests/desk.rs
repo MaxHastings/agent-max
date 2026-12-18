@@ -803,4 +803,67 @@ fn existing_project_confirmation_after_restart_preserves_original_lookup_and_red
     assert!(!next_provider["messages"].to_string().contains(&path));
     assert!(next_provider["messages"].to_string().contains(&receipt.candidate_id(0)));
     assert!(!home.path().join(".pi/workspaces.json").exists());
+
+    // A new actual human selection can deliberately choose the new receipt.
+    // Retrieve the exact native compact receipt, not another filesystem scan.
+    use std::{io::{BufRead,BufReader,Write},process::{Command,Stdio}};
+    let selected_id=current.candidate_id(0);
+    let selected=Box::leak(serde_json::json!({"candidate_id":selected_id}).to_string().into_boxed_str());
+    let mut server=MockServer::start(vec![
+        Reply{text:None,tool_call:Some(("find_project","{}"))},
+        Reply{text:None,tool_call:Some(("register_workspace",selected))},
+        ACT,Reply{text:Some(r#"{"decision":"allow"}"#),tool_call:None},
+        Reply{text:Some("Registered the newly selected folder."),tool_call:None},
+    ],false);
+    let mut child=Command::new(env!("CARGO_BIN_EXE_agent-core")).current_dir(&desk)
+        .env("HOME",home.path()).env("AGENT_BASE_URL",&server.base_url).env("AGENT_MODEL",support::ENV_MODEL).env("AGENT_API_KEY","test-key")
+        .stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+    let mut stdin=child.stdin.take().unwrap();let mut stdout=BufReader::new(child.stdout.take().unwrap());
+    let send=|stdin:&mut std::process::ChildStdin,r:Request|{writeln!(stdin,"{}",serde_json::to_string(&r).unwrap()).unwrap();stdin.flush().unwrap();};
+    send(&mut stdin,Request::StartDeskTurn{prompt:"Yes, register the newly found folder you just warned me had replaced the original.".into(),invocation_id:"fresh-human".into(),active_work:vec![],images:vec![]});
+    let mut output=String::new();let mut effects=0;
+    loop {output.clear();assert_ne!(stdout.read_line(&mut output).unwrap(),0);match serde_json::from_str::<Event>(&output).unwrap(){
+        Event::DeskProjectLookup{..}=>panic!("receipt retrieval must not perform a fresh lookup"),
+        Event::DeskEffectRequested{proposal_id,effect,..}=>{
+            let protocol::desk::ForegroundEffect::Proposal{proposal,..}=effect else{panic!("wrong effect")};
+            let Proposal::RegisterWorkspace{identity,..}=proposal.as_ref() else{panic!("wrong proposal")};
+            assert_eq!(identity,&current.lookup.candidates[0]);effects+=1;
+            send(&mut stdin,Request::DeskActionResponse{proposal_id,outcome:"Native fixture: exact replacement identity accepted.".into()});
+        },
+        Event::TurnCompleted{..}=>break,
+        Event::TurnFailed{error,..}=>panic!("new selection failed: {error}"),
+        _=>()
+    }}
+    assert_eq!(effects,1);
+    send(&mut stdin,Request::Shutdown);assert!(child.wait().unwrap().success());
+    // The current and independent assessment/provider requests see compact
+    // labels and exact local tokens, not the previous raw unregistered paths.
+    for _ in 0..4{let request=request_from(&mut server);assert!(!request["messages"].to_string().contains(&path));}
+}
+
+#[test]
+fn two_observations_of_replaced_folder_in_one_human_turn_cannot_dispatch(){
+    let home=TempWorkspace::new("desk-lookup-same-turn");
+    let desk=home.path().join(".pi/desk");let project=home.path().join("Documents/BookBox");
+    std::fs::create_dir_all(&desk).unwrap();std::fs::create_dir_all(&project).unwrap();
+    let project=project.canonicalize().unwrap();
+    let path=project.to_string_lossy().into_owned();
+    let args=Box::leak(serde_json::json!({"workspace":path}).to_string().into_boxed_str());
+    let server=MockServer::start_with_hook(vec![
+        Reply{text:None,tool_call:Some(("find_project",r#"{"name":"BookBox"}"#))},
+        Reply{text:None,tool_call:Some(("find_project",r#"{"name":"Book"}"#))},
+        Reply{text:None,tool_call:Some(("register_workspace",args))},
+        Reply{text:Some("Need a fresh selection."),tool_call:None},
+    ],false,move|i|if i==1{
+        std::fs::rename(&project,project.with_file_name("Retired")).unwrap();std::fs::create_dir(&project).unwrap();
+    });
+    let request=Request::StartDeskTurn{prompt:format!("Register {path}"),invocation_id:"human".into(),active_work:vec![],images:vec![]};
+    let (events,code,_)=run_stdin_with_env(&desk,&server.base_url,&[serde_json::to_string(&request).unwrap(),r#"{"type":"shutdown"}"#.into()],&[("HOME",home.path().display().to_string())]);
+    assert_eq!(code,Some(0));
+    let receipts:Vec<_>=events.iter().filter_map(|e|if let Event::DeskProjectLookup{receipt,..}=e{Some(receipt)}else{None}).collect();
+    assert_eq!(receipts.len(),2);assert_ne!(receipts[0].lookup.candidates[0].inode,receipts[1].lookup.candidates[0].inode);
+    assert_eq!(receipts[1].changed,vec![receipts[1].candidate_id(0)]);
+    assert!(!events.iter().any(|e|matches!(e,Event::DeskEffectRequested{..})));
+    assert!(events.iter().any(|e|matches!(e,Event::ToolResult{name,output,..}if name=="register_workspace"&&output.contains("changed during this very lookup turn"))));
+    assert!(!home.path().join(".pi/workspaces.json").exists());
 }

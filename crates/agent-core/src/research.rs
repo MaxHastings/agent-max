@@ -629,7 +629,7 @@ pub fn source_receipt(output: &str) -> String {
         return output.to_owned();
     };
     if result.get("candidates").is_some()&&result.get("searched").is_some(){
-        let candidates:Vec<_>=result["candidates"].as_array().into_iter().flatten().filter_map(|c|c["candidate_id"].as_str().map(|id|json!({"candidate_id":id,"already_registered":c["already_registered"]}))).collect();
+        let candidates:Vec<_>=result["candidates"].as_array().into_iter().flatten().filter_map(|c|c["candidate_id"].as_str().map(|id|{let mut label=protocol::desk::compact_project_candidate(c["path"].as_str().unwrap_or_default(),id);label["already_registered"]=c["already_registered"].clone();label})).collect();
         return json!({"project_lookup_receipt":result["lookup_id"],"candidate_ids":candidates,"incomplete":result["truncated"],"note":"Existing folders inspected locally in an earlier turn; raw unregistered paths omitted. Use the exact candidate_id for a human-selected registration."}).to_string();
     }
     if result.get("workspace_status").is_some(){result["workspace_status"]=json!("Runtime snapshot inspected in an earlier turn; call workspace_status again for current state.");}
@@ -696,7 +696,7 @@ pub fn redact_prior_source_results(messages: &mut [Value]) {
                 {
                     if let Some(output) = message["content"].as_str() {
                         let receipt=source_receipt(output);
-                        if message["tool_call_id"].as_str().is_some_and(|id|lookup_ids.contains(id))&&!serde_json::from_str::<Value>(&receipt).is_ok_and(|v|v.get("project_lookup_receipt").is_some()){
+                        if message["tool_call_id"].as_str().is_some_and(|id|lookup_ids.contains(id))&&!serde_json::from_str::<Value>(&receipt).is_ok_and(|v|v.get("project_lookup_receipt").is_some()||v.get("project_lookup_receipts").is_some()){
                             message["content"]=json!("Prior project lookup omitted; exact local receipt required for registration.");
                         }else{message["content"] = json!(receipt);}
                     }

@@ -138,6 +138,16 @@ impl ProjectLookupReceipt{
     pub fn candidate(&self,id:&str)->Option<&ExistingWorkspace>{
         self.lookup.candidates.iter().enumerate().find_map(|(i,c)|(self.candidate_id(i)==id).then_some(c))
     }
+    pub fn compact(&self)->Value{
+        json!({"lookup_id":self.id,"candidates":self.lookup.candidates.iter().enumerate().map(|(i,c)|compact_project_candidate(&c.path,&self.candidate_id(i))).collect::<Vec<_>>(),
+            "changed_candidates":self.changed,"incomplete":self.lookup.truncated,"checked_roots":self.lookup.checked_roots,"max_depth":self.lookup.max_depth})
+    }
+}
+/// Minimal labels disambiguate ordinary projects without replaying raw paths.
+pub fn compact_project_candidate(path:&str,id:&str)->Value{
+    let path=Path::new(path);
+    let root=if path.components().any(|c|c.as_os_str()=="Desktop"){"Desktop"}else if path.components().any(|c|c.as_os_str()=="Documents"){"Documents"}else{"other"};
+    json!({"candidate_id":id,"name":path.file_name().and_then(|name|name.to_str()),"root":root})
 }
 /// Search only visible directory names under the ordinary user project roots.
 /// No file contents, remote URLs, Git config or arbitrary path search is exposed.
@@ -482,7 +492,7 @@ pub fn foreground_specs(mut specs:Vec<Value>)->Vec<Value>{
         }
     }
     specs.push(json!({"type":"function","function":{"name":"plan_project","description":"Prepare a read-only plan for a workspace ONLY when the human requests planning before implementation. Choose roadmap for project direction and review for assessing existing work or maintenance, even if no roadmap exists. For requested concrete work use work_on_project instead.","parameters":{"type":"object","properties":{"workspace":{"type":"string"},"focus":{"type":"string"},"purpose":{"type":"string","enum":["roadmap","review"]}},"required":["workspace"],"additionalProperties":false}}}));
-    specs.push(json!({"type":"function","function":{"name":"find_project","description":"Find an existing project folder by name under the user's Documents and Desktop using bounded local directory metadata only. No file contents, registration or project work. Use when the human asks to locate or add an existing project; return exact candidates and clarify ambiguous matches.","parameters":{"type":"object","properties":{"name":{"type":"string"}},"required":["name"],"additionalProperties":false}}}));
+    specs.push(json!({"type":"function","function":{"name":"find_project","description":"Find an existing project folder by name under Documents/Desktop using bounded local directory metadata only. If name is omitted, retrieve the compact exact candidates already observed in this conversation (no new search or raw paths); use that for a confirmation after older context was compacted. No file contents, registration or project work.","parameters":{"type":"object","properties":{"name":{"type":"string"}},"additionalProperties":false}}}));
     specs.push(json!({"type":"function","function":{"name":"register_workspace","description":"Register one exact existing project folder selected by the human. Use its native lookup candidate_id (including from an earlier turn) or exact absolute path explicitly provided by the human. A replaced folder needs a fresh human selection, never relookup automatically to override old consent. No project edits, init or work.","parameters":{"type":"object","properties":{"workspace":{"type":"string"},"candidate_id":{"type":"string"}},"additionalProperties":false}}}));
     specs.push(json!({"type":"function","function":{"name":"verify_workspace","description":"Run the existing saved verification check when specifically asked to check/test without edits. No model edits or commit.","parameters":{"type":"object","properties":{"workspace":{"type":"string"}},"required":["workspace"],"additionalProperties":false}}}));
     specs.push(json!({"type":"function","function":{"name":"stop_workspace","description":"Request immediate Stop of one exact known running workspace; no rollback and no broad cancellation. Use when the human asks to stop or cancel that workspace, even if they also want to discuss something else. Rust validates the target and returns the actual result.","parameters":{"type":"object","properties":{"workspace":{"type":"string","description":"Exact registered workspace path"}},"required":["workspace"],"additionalProperties":false}}}));
@@ -689,13 +699,19 @@ pub fn direction_draft_from_args(args:&Value)->Result<crate::direction::Revision
     Ok(crate::direction::RevisionDraft{goal,remaining_roadmap})
 }
 pub fn revise_direction(target:&Path,draft:&crate::direction::RevisionDraft)->Option<Proposal>{
-    let expected=crate::direction::snapshot(target).ok()?;
+    revise_direction_from_snapshot(target,crate::direction::snapshot(target).ok()?,draft)
+}
+/// Pure construction from the already authorized snapshot. Never recapture
+/// current Direction between checking authority and preparing the CAS.
+pub fn revise_direction_from_snapshot(target:&Path,expected:crate::direction::Snapshot,draft:&crate::direction::RevisionDraft)->Option<Proposal>{
     let old=expected.authoritative.as_deref().or(expected.legacy.as_deref()).unwrap_or("");
     let content=crate::direction::revise(old,draft)?;
     Some(Proposal::Direction{workspace:target.to_string_lossy().into(),content,summary:"Revise agreed direction; preserve completed work and verification authority".into(),expected:expected.authoritative,expected_legacy:expected.legacy})
 }
 pub fn append_milestone(target:&Path,title:&str,criteria:&str) -> Option<Proposal> {
-    let state=crate::direction::snapshot(target).ok()?;
+    append_milestone_from_snapshot(target,crate::direction::snapshot(target).ok()?,title,criteria)
+}
+pub fn append_milestone_from_snapshot(target:&Path,state:crate::direction::Snapshot,title:&str,criteria:&str)->Option<Proposal>{
     let original=state.authoritative.as_deref().or(state.legacy.as_deref()).unwrap_or("");
     let content=crate::milestones::append(original,title,criteria)?;
     Some(Proposal::Direction{workspace:target.to_string_lossy().into(),content,summary:"Record agreed milestone".into(),expected:state.authoritative,expected_legacy:state.legacy})
@@ -822,5 +838,29 @@ fn lookup_cannot_claim_complete_coverage_past_depth_limit(){
     let lookup=find_projects_in(&home,"BookBox").unwrap();
     assert!(lookup.candidates.is_empty());assert!(lookup.truncated);
     assert_eq!(lookup.checked_roots,vec!["Documents"]);assert_eq!(lookup.max_depth,4);
+    std::fs::remove_dir_all(temp).unwrap();
+}
+
+#[test]
+fn carried_direction_snapshot_is_never_rebased_for_pivot_or_append(){
+    let temp=std::env::temp_dir().join(format!("desk-direction-stale-{}-{}",std::process::id(),crate::evidence::timestamp()));
+    std::fs::create_dir_all(&temp).unwrap();
+    let path=temp.join(crate::direction::AUTHORITATIVE_FILE);
+    let original="## Goal\nOriginal\n\n## Verify Command\ntrue\n";
+    std::fs::write(&path,original).unwrap();
+    let expected=crate::direction::snapshot(&temp).unwrap();
+    // Simulate an external edit in precisely the former host double-read gap.
+    let changed="## Goal\nExternal edit\n\n## Verify Command\ntrue\n";
+    std::fs::write(&path,changed).unwrap();
+    let proposals=[
+        revise_direction_from_snapshot(&temp,expected.clone(),&crate::direction::RevisionDraft{goal:Some("Agreed pivot".into()),remaining_roadmap:None}).unwrap(),
+        append_milestone_from_snapshot(&temp,expected.clone(),"New milestone","New result").unwrap()
+    ];
+    for proposal in proposals{
+        let Proposal::Direction{content,expected:carried,expected_legacy,..}=proposal else{panic!("expected Direction")};
+        assert_eq!(carried.as_deref(),Some(original));
+        assert!(crate::direction::write_snapshot(&temp,&crate::direction::Snapshot{authoritative:carried,legacy:expected_legacy},&content).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(),changed);
+    }
     std::fs::remove_dir_all(temp).unwrap();
 }

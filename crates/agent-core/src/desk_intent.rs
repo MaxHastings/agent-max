@@ -76,8 +76,20 @@ impl Dialogue {
     pub fn project_receipt_for(&self,id:&str)->Option<&protocol::desk::ProjectLookupReceipt>{
         self.lookups.iter().rev().filter(|(turn,_)|self.turns.get(turn).is_some_and(|t|t.actual&&t.complete)).find_map(|(_,r)|r.candidate(id).is_some().then_some(r))
     }
+    pub fn compact_lookup_receipts(&self)->Value{
+        json!({"project_lookup_receipts":self.lookups.iter().rev().filter(|(turn,_)|self.turns.get(turn).is_some_and(|t|t.actual&&t.complete)).take(8).map(|(_,r)|r.compact()).collect::<Vec<_>>(),
+            "note":"Exact historical local candidates, no new filesystem search or raw paths. A candidate must still match its original identity and human selection."})
+    }
     pub fn redact_lookup_paths(&self,value:&mut Value){
-        let mut paths:Vec<_>=self.lookups.iter().rev().flat_map(|(_,r)|r.lookup.candidates.iter().enumerate().map(move|(i,c)|(c.path.as_str(),r.candidate_id(i)))).collect();
+        // A historical textual path has no inode/receipt provenance. If the
+        // path was ever replaced, don't relabel old prose as the latest ID.
+        let mut identities=BTreeMap::<&str,Vec<(&protocol::desk::ExistingWorkspace,String)>>::new();
+        for (_,r) in &self.lookups{for (i,c) in r.lookup.candidates.iter().enumerate(){identities.entry(&c.path).or_default().push((c,r.candidate_id(i)));}}
+        let mut paths:Vec<_>=identities.into_iter().map(|(path,items)|{
+            let first=items.first().unwrap();
+            let label=if items.iter().any(|(candidate,_)|*candidate!=first.0){"changed path; use exact lookup receipt, not this prose".into()}else{first.1.clone()};
+            (path,label)
+        }).collect();
         paths.extend(self.legacy_lookup_paths.iter().map(|(path,id)|(path.as_str(),id.clone())));
         paths.sort_by_key(|(path,_)|std::cmp::Reverse(path.len()));
         crate::research::redact_project_paths(value,&paths);
@@ -167,6 +179,11 @@ pub fn registration_selection(dialogue:&Dialogue,current:&[protocol::desk::Proje
             &&after.is_none_or(|c|c.is_whitespace()||matches!(c,'"'|'\''|'`'|')'|']')||matches!(c,','|'.'|'!'|'?')&&rest.next().is_none_or(char::is_whitespace))
     });
     let current_for_path=current.iter().find_map(|r|r.lookup.candidates.iter().enumerate().find_map(|(i,c)|(c.path==path).then(||(r.candidate_id(i),c))));
+    if let Some((_,first))=&current_for_path{
+        if current.iter().flat_map(|r|&r.lookup.candidates).any(|candidate|candidate.path==path&&candidate!=*first){
+            return Err("This folder changed during this very lookup turn. No earlier human instruction selected the replacement; confirm the newly displayed candidate in a later turn.".into());
+        }
+    }
     let previous=dialogue.previous_selection(path);
     if !explicit_path{
         if let (Some(old),Some(fresh))=(dialogue.previous_lookup(path),current_by_id.or(current_for_path.as_ref().map(|(_,c)|*c))){
@@ -340,6 +357,30 @@ mod lookup_tests{
         assert_eq!(confirmed.identity.unwrap().inode,22);
         assert_eq!(registration_selection(&reopened,&[],None,Some("lookup-1-1:1"),"yes register original").unwrap().identity.unwrap().inode,11);
     }
+    #[test]
+    fn same_turn_replacements_never_inherit_human_selection_and_old_prose_is_not_relabelled(){
+        let path="/Users/private/Documents/BookBox";
+        let old=receipt("lookup-1-1",path,11,false);
+        let new=receipt("lookup-1-2",path,22,true);
+        let dialog=Dialogue::default();
+        let current=[old.clone(),new.clone()];
+        assert!(registration_selection(&dialog,&current,None,Some("lookup-1-2:1"),"register BookBox").is_err());
+        assert!(registration_selection(&dialog,&current,Some(path),None,&format!("register {path}")).is_err());
+        assert!(registration_selection(&dialog,&current,None,Some("lookup-1-1:1"),"register BookBox").is_err());
+        // The new receipt can be consciously selected by a subsequent human.
+        let mut log=lines(1,old);let mut new_lines=lines(1,new);
+        log.append(&mut new_lines);
+        let reopened=Dialogue::from_events(&log);
+        let selection=registration_selection(&reopened,&[],None,Some("lookup-1-2:1"),"yes register the new folder").unwrap();
+        assert_eq!(selection.identity.unwrap().inode,22);
+        let mut old_prose=json!({"role":"assistant","content":format!("Originally found {path}")});
+        reopened.redact_lookup_paths(&mut old_prose);
+        let old_prose=old_prose.to_string();
+        assert!(!old_prose.contains(path)&&!old_prose.contains("lookup-1-2:1")&&old_prose.contains("changed path"));
+        let receipts=reopened.compact_lookup_receipts().to_string();
+        assert!(!receipts.contains(path)&&receipts.contains("lookup-1-1:1")&&receipts.contains("lookup-1-2:1")&&receipts.contains("BookBox")&&receipts.contains("Documents"));
+    }
+
     #[test]
     fn prior_raw_paths_are_removed_from_provider_history_and_intent_context(){
         let path="/Users/private/Documents/BookBox";

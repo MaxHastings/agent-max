@@ -1109,7 +1109,7 @@ pub(super) fn apply_foreground_action(delegate:&AppDelegate)->bool{
             let target=PathBuf::from(&workspace);
             if !protocol::desk::known_workspaces().contains(&target)||protocol::direction::snapshot(&target).ok().as_ref()!=Some(&expected){
                 "Direction not saved: the original project or Direction changed.".into()
-            }else if let Some(proposal)=protocol::desk::revise_direction(&target,&draft){
+            }else if let Some(proposal)=protocol::desk::revise_direction_from_snapshot(&target,expected,&draft){
                 execute_foreground_proposal(delegate,&root,&session,&id,proposal,Authority::Foreground{paths:vec![],create_objective:None,bounded_outcome:false,resume:None},None)
             }else{"Direction not saved: invalid, unchanged or protected sections could not be preserved.".into()}
         },
@@ -1117,7 +1117,7 @@ pub(super) fn apply_foreground_action(delegate:&AppDelegate)->bool{
             let target=PathBuf::from(&workspace);
             if !protocol::desk::known_workspaces().contains(&target)||protocol::direction::snapshot(&target).ok().as_ref()!=Some(&expected)||protocol::recovery::has_unresolved(&target){
                 "Milestone not saved: workspace or Direction changed or needs recovery.".into()
-            }else if let Some(proposal)=protocol::desk::append_milestone(&target,&title,&exit_criteria){
+            }else if let Some(proposal)=protocol::desk::append_milestone_from_snapshot(&target,expected,&title,&exit_criteria){
                 execute_foreground_proposal(delegate,&root,&session,&id,proposal,Authority::Foreground{paths:vec![],create_objective:None,bounded_outcome:false,resume:None},None)
             }else{"Milestone not saved: invalid or duplicate milestone.".into()}
         },
