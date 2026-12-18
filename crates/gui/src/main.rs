@@ -307,6 +307,7 @@ define_class!(
                     Ok("desk-core")=>{if std::env::var_os("AGENT_MAX_CORE_RESUME").is_some(){evaluate(self,"window.coreResume=true;");}
                         if std::env::var_os("AGENT_MAX_CORE_LIVE").is_some(){evaluate(self,"window.coreLive=true;");}
                         if std::env::var_os("AGENT_MAX_CORE_NOVICE").is_some(){evaluate(self,"window.coreNovice=true;");}
+                        if let Ok(sequence)=std::env::var("AGENT_MAX_QA_SEQUENCE"){if let Ok(value)=serde_json::from_str::<Value>(&sequence){evaluate(self,&format!("window.coreSequence={};",value));}}
                         evaluate(self,include_str!("ui/smoke-desk-core.js"));},
                     Ok("first-session")=>{if std::env::var_os("AGENT_MAX_STATUS_ONLY").is_some(){evaluate(self,"window.statusOnly=true;");}evaluate(self,include_str!("ui/smoke-first-session.js"));},
                     Ok("desk-multitask")=>{if std::env::var_os("AGENT_MAX_MULTITASK_RESUME").is_some(){evaluate(self,"window.multitaskResume=true;");}evaluate(self,include_str!("ui/smoke-desk-multitask.js"));},

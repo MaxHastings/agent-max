@@ -8,6 +8,16 @@
   const running=n=>q('[data-ws-path$="/'+n+'"] .activity-dot');
   try {
     await wait('Desk ready',()=>q('#workspace-name').textContent==='Desk'&&(window.coreLive?q('#config-pill').textContent.length>0:q('#config-pill').textContent==='core-fixture'));
+    if(Array.isArray(window.coreSequence)){
+      for(const step of window.coreSequence){
+        await send(typeof step==='string'?step:step.prompt);
+        if(step.waitText)await wait('observation '+step.waitText,()=>text().includes(step.waitText));
+        if(step.waitRunning)await wait('running '+step.waitRunning,()=>running(step.waitRunning));
+        if(step.waitStopped)await wait('stopped '+step.waitStopped,()=>!running(step.waitStopped));
+        if(!noCards())throw Error('unexpected routine approval card');
+      }
+      post({kind:'smoke_result',error:''});return;
+    }
     if(window.coreResume){
       await wait('replayed outcome',()=>text().includes('Auto stopped'));
       if((text().match(/Auto stopped/g)||[]).length!==1)throw Error('duplicated Auto outcome on restart');
