@@ -506,6 +506,23 @@ pub fn direct_task(prompt: &str, known: &[PathBuf]) -> Option<Proposal> {
         expected_revision:Some(crate::revision::capture(target)?) })
 }
 
+/// A named Stop/Cancel is a human control, not a model interpretation. It never
+/// authorizes edits or another workspace and refuses ambiguous registered names.
+pub fn direct_stop(prompt: &str, known: &[PathBuf]) -> Option<PathBuf> {
+    let prompt = prompt.trim();
+    let lower = prompt.to_ascii_lowercase();
+    let polite = ["can you ", "could you ", "please "].iter()
+        .find(|p| lower.starts_with(**p)).map_or(0, |p| p.len());
+    let prompt = &prompt[polite..];
+    let lower = prompt.to_ascii_lowercase();
+    let prefix = ["stop task for ", "cancel task for ", "stop work on ", "cancel work on ", "stop ", "cancel "]
+        .iter().find(|p| lower.starts_with(**p))?;
+    let name=prompt[prefix.len()..].trim().trim_end_matches(['.','!','?']).trim();
+    let matches:Vec<_>=known.iter().filter(|p| p.file_name().and_then(|n|n.to_str()).is_some_and(|n|n.eq_ignore_ascii_case(name))
+        || (name.eq_ignore_ascii_case("Agent Max") && is_agent_max_workspace(p))).collect();
+    (matches.len()==1).then(||matches[0].clone())
+}
+
 /// Explicit follow-up means add the just-dispatched task to its existing roadmap,
 /// not general authority to rewrite the project's goal or verification command.
 pub fn is_direction_followup(prompt: &str) -> bool {
@@ -729,4 +746,15 @@ fn direct_direction_followup_preserves_goal_verify_and_existing_milestones() {
     std::fs::write(root.join("PROJECT_DIRECTION.md"),content).unwrap();
     assert!(direction_for_task(&task).is_none());
     std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn direct_stop_requires_one_explicit_named_target() {
+    let known=vec![PathBuf::from("/one/AlphaKit"),PathBuf::from("/two/BetaKit")];
+    assert_eq!(direct_stop("Stop task for BetaKit",&known),Some(known[1].clone()));
+    assert_eq!(direct_stop("Could you cancel work on AlphaKit?",&known),Some(known[0].clone()));
+    assert!(direct_stop("What would happen if we stop BetaKit?",&known).is_none());
+    assert!(direct_stop("Stop AlphaKit and BetaKit",&known).is_none());
+    assert!(direct_stop("Stop unknown",&known).is_none());
+    assert!(direct_stop("Stop BetaKit",&[known[1].clone(),PathBuf::from("/other/BetaKit")]).is_none());
 }

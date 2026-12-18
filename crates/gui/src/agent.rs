@@ -90,8 +90,8 @@ impl Agent {
 
     /// Abandon the turn the agent is streaming: the agent stops reading the
     /// endpoint and reports it back as `turn_cancelled`.
-    pub fn cancel(&self, turn_id: u64) {
-        let _ = self.requests.send(Request::Cancel { turn_id });
+    pub fn cancel(&self, turn_id: u64) -> bool {
+        self.requests.send(Request::Cancel { turn_id }).is_ok()
     }
 
     /// Answer one `approval_request`: the agent is blocked on `call_id` and runs the

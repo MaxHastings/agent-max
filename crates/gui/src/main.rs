@@ -79,6 +79,7 @@ struct WorkspaceRuntime {
     streaming_turn: Option<u64>,
     new_thread_pending: bool,
     dispatch_pending: bool,
+    stop_requested: bool,
     proactive: Option<desk_lifecycle::ProactiveRun>,
     desk_draft: bool,
     turn_started_at: Option<Instant>,
@@ -135,6 +136,7 @@ impl Default for WorkspaceRuntime {
             streaming_turn: None,
             new_thread_pending: false,
             dispatch_pending: false,
+            stop_requested: false,
             proactive: None,
             desk_draft: false,
             turn_started_at: None,
@@ -297,6 +299,7 @@ define_class!(
                     },
                     Ok("first-launch")=>evaluate(self,include_str!("ui/smoke-first-launch.js")),
                     Ok("first-session")=>{if std::env::var_os("AGENT_MAX_STATUS_ONLY").is_some(){evaluate(self,"window.statusOnly=true;");}evaluate(self,include_str!("ui/smoke-first-session.js"));},
+                    Ok("desk-multitask")=>{if std::env::var_os("AGENT_MAX_MULTITASK_RESUME").is_some(){evaluate(self,"window.multitaskResume=true;");}evaluate(self,include_str!("ui/smoke-desk-multitask.js"));},
                     Ok("queued-direction")=>evaluate(self,include_str!("ui/smoke-queued-direction.js")),
                     Ok("create-workspace")=>{if std::env::var("AGENT_MAX_CREATE_RESUME").as_deref()==Ok("yes"){evaluate(self,"window.createResume=true;");}evaluate(self,include_str!("ui/smoke-create.js"));},
                     Ok("dogfood")=>{if std::env::var("AGENT_MAX_DOGFOOD_PHASE").as_deref()==Ok("resume"){evaluate(self,"window.dogfoodResume=true");}evaluate(self,include_str!("ui/smoke-dogfood.js"));},
@@ -619,7 +622,7 @@ fn handle_ui_message(delegate: &AppDelegate, msg: &Value) {
         "install_update"=>self_update::install(delegate,&msg["drafts"]),
         "update_drafts_restored"=>{if self_update::draft_ack(delegate,msg){ivars.state.borrow_mut().update_drafts_restored=true;}},
         "attach_images" => attach_images(delegate),
-        "dogfood_summary" if matches!(std::env::var("AGENT_MAX_SMOKE").as_deref(),Ok("dogfood"|"first-session")) => {println!("Dogfood summary: {}",msg["summary"]);},
+        "dogfood_summary" if matches!(std::env::var("AGENT_MAX_SMOKE").as_deref(),Ok("dogfood"|"first-session"|"desk-multitask")) => {println!("Dogfood summary: {}",msg["summary"]);},
         "smoke_resize" if std::env::var_os("AGENT_MAX_SMOKE").is_some() => {
             if let Some(window)=ivars.window.get(){window.setContentSize(if msg["wide"]==true{NSSize::new(1180.0,780.0)}else{NSSize::new(760.0,620.0)});}
         }
@@ -769,10 +772,8 @@ fn handle_ui_message(delegate: &AppDelegate, msg: &Value) {
         }
         "cancel" => {
             let mut state = ivars.state.borrow_mut();
-            state.auto.active = false;
-            if let (Some(handle), Some(turn_id)) = (state.agent.clone(), state.streaming_turn) {
-                handle.cancel(turn_id);
-            }
+            let outcome = desk_lifecycle::request_stop(&mut state);
+            state.status = Some(outcome);
         }
         "build" => { begin_discovery(&mut ivars.state.borrow_mut(), true, None); }
         "maintain" => { begin_discovery(&mut ivars.state.borrow_mut(), false, None); }
@@ -1253,6 +1254,9 @@ fn apply_update(state: &mut WorkspaceRuntime, update: agent::Update) {
                     state.notice = None;
                     state.dispatch_pending = false;
                     state.streaming_turn = Some(turn_id);
+                    if state.stop_requested && !state.agent.as_ref().is_some_and(|h|h.cancel(turn_id)) {
+                        state.stop_requested=false;
+                    }
                     state.usage = None;
                     state.turn_started_at = Some(Instant::now());
                     state.status = state.new_thread_pending.then(||"New thread will open when the current turn ends.".into());
@@ -1381,6 +1385,7 @@ fn apply_update(state: &mut WorkspaceRuntime, update: agent::Update) {
                     }
                 }
                 Event::TurnCompleted { .. } => {
+                    state.stop_requested = false;
                     state.streaming_turn = None;
                     state.live_activity = None;
                     if let Some(started) = state.turn_started_at.take() {
@@ -1393,6 +1398,7 @@ fn apply_update(state: &mut WorkspaceRuntime, update: agent::Update) {
                     advance_auto_loop(state);
                 }
                 Event::TurnFailed { error, .. } => {
+                    state.stop_requested = false;
                     if let Some(run) = state.proactive.as_mut() { run.failed = true; }
                     state.dispatch_pending = false;
                     state.streaming_turn = None;
@@ -1403,6 +1409,9 @@ fn apply_update(state: &mut WorkspaceRuntime, update: agent::Update) {
                     }
                 }
                 Event::TurnCancelled { .. } => {
+                    state.stop_requested = false;
+                    state.dispatch_pending = false;
+                    state.notice = Some("Cancelled");
                     if let Some(run) = state.proactive.as_mut() { run.failed = true; }
                     state.streaming_turn = None;
                     state.live_activity = None;
@@ -1416,6 +1425,7 @@ fn apply_update(state: &mut WorkspaceRuntime, update: agent::Update) {
             if reload {workflow::load_pending(state);}
         }
         agent::Update::Failed(msg) => {
+            state.stop_requested = false;
                     if let Some(run) = state.proactive.as_mut() { run.failed = true; }
             workflow::load_pending(state);
             state.streaming_turn = None;
@@ -1426,6 +1436,7 @@ fn apply_update(state: &mut WorkspaceRuntime, update: agent::Update) {
             state.status = Some(msg);
         }
         agent::Update::Exited(status) => {
+            state.stop_requested = false;
                     if let Some(run) = state.proactive.as_mut() { run.failed = true; }
             workflow::load_pending(state);
             state.streaming_turn = None;
@@ -1550,7 +1561,8 @@ fn desk_chat_prompt(delegate: &AppDelegate, prompt: &str) -> String {
     let statuses: Vec<_> = protocol::desk::known_workspaces().iter().map(|path| {
         let runtime = background.get(path).or_else(|| (active.workspace.as_deref()==Some(path)).then_some(&*active));
         let status = runtime.map_or(if protocol::recovery::has_unresolved(path){"Needs recovery review"}else{"Idle (worker not started)"}, |r| {
-            if r.dispatch_pending { "Dispatch queued" }
+            if r.stop_requested { "Stop requested; waiting for worker" }
+            else if r.dispatch_pending { "Dispatch queued" }
             else if r.streaming_turn.is_some() || r.auto.active { "Running" }
             else if r.pending.is_some() || protocol::recovery::has_unresolved(path) { "Needs recovery review" }
             else { r.notice.unwrap_or("Idle") }

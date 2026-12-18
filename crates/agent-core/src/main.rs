@@ -34,7 +34,7 @@ use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread;
 
 mod context;
@@ -106,11 +106,12 @@ fn main() {
 
     // Cancellation never queues behind a running turn: the stdin reader raises
     // this flag and the streaming reader re-checks it between socket reads.
-    let cancel = Arc::new(AtomicBool::new(false));
+    let cancellation = Arc::new(TurnCancellation::default());
+    let cancel = Arc::clone(&cancellation.flag);
     let (requests, received) = mpsc::channel::<Request>();
     let (approvals, answers) = mpsc::channel::<Request>();
     let (tty, terminal_worker) = terminal::worker();
-    spawn_request_reader(requests, tty, approvals, Arc::clone(&cancel));
+    spawn_request_reader(requests, tty, approvals, Arc::clone(&cancellation));
 
     while let Ok(request) = received.recv() {
         let direct_guard=match &request{Request::RunDeskTask{direct_guard,..}=>direct_guard.clone(),_=>None};
@@ -188,7 +189,7 @@ fn main() {
                 let tools = ToolRegistry::new();
 
                 // A stale cancellation must not abort the accepted turn.
-                cancel.store(false, Ordering::SeqCst);
+                let _active_turn = cancellation.start(turn_id);
 
                 let prompt = format!("{title}: {description}");
                 let mut fresh_context: Vec<Value> = Vec::new();
@@ -256,6 +257,16 @@ fn main() {
                         }
                     }
                     Ok(()) => {
+                        // Linearize Stop against the commit/close-out boundary. A Stop
+                        // accepted before this point preserves the recovery checkpoint;
+                        // one arriving once close-out started cannot cancel a later turn
+                        // or pretend a completed commit was undone.
+                        if !cancellation.begin_finalize(turn_id) {
+                            pending.stage="Stopped before task close-out. Review current edits and verification before resuming.".into();
+                            checkpoint(&pending);
+                            if !write_event(&mut stdout,&mut event_log,&Event::TurnCancelled{turn_id}) {std::process::exit(1);}
+                            continue;
+                        }
                         pending.stage="Task returned. Check Review and Git history before continuing.".into();
                         checkpoint(&pending);
                         if settings.auto_commit() && verified_revision.is_some() && verified_revision==protocol::revision::capture(tools.root()) && !cancel.load(Ordering::SeqCst) && scope.as_ref().is_none_or(|s|s.validate_authorization(tools.root()).is_ok()) {
@@ -551,7 +562,7 @@ fn main() {
                     }
                 };
                 let tools = ToolRegistry::new();
-                cancel.store(false, Ordering::SeqCst);
+                let _active_turn = cancellation.start(turn_id);
 
                 if fresh_context {
                     history.clear();
@@ -615,7 +626,7 @@ fn main() {
                     }
                 };
                 let tools = ToolRegistry::new();
-                cancel.store(false, Ordering::SeqCst);
+                let _active_turn = cancellation.start(turn_id);
 
                 let outcome = turn::run_turn(
                     turn::Turn {
@@ -669,7 +680,7 @@ fn main() {
                 let tools = ToolRegistry::new();
 
                 // A stale cancellation must not abort the next turn.
-                cancel.store(false, Ordering::SeqCst);
+                let _active_turn = cancellation.start(turn_id);
 
                 let outcome = turn::run_turn(
                     turn::Turn {
@@ -710,13 +721,48 @@ fn main() {
     let _ = terminal_worker.join();
 }
 
+/// Cancel only the exact active turn. Reset, publish, and cancel under one lock:
+/// a late cancellation for a completed turn cannot race the next turn's reset.
+#[derive(Default)]
+struct TurnCancellation {
+    active: Mutex<Option<u64>>,
+    flag: Arc<AtomicBool>,
+}
+struct ActiveTurn<'a> { cancellation: &'a TurnCancellation, id: u64 }
+impl TurnCancellation {
+    fn start(&self, id: u64) -> ActiveTurn<'_> {
+        let mut active = self.active.lock().expect("active turn lock");
+        self.flag.store(false, Ordering::SeqCst);
+        *active = Some(id);
+        ActiveTurn { cancellation: self, id }
+    }
+    fn begin_finalize(&self, id: u64) -> bool {
+        let mut active = self.active.lock().expect("active turn lock");
+        if *active != Some(id) || self.flag.load(Ordering::SeqCst) { return false; }
+        *active = None;
+        true
+    }
+    fn request(&self, id: u64) -> bool {
+        let active = self.active.lock().expect("active turn lock");
+        if *active != Some(id) { return false; }
+        self.flag.store(true, Ordering::SeqCst);
+        true
+    }
+}
+impl Drop for ActiveTurn<'_> {
+    fn drop(&mut self) {
+        let mut active = self.cancellation.active.lock().expect("active turn lock");
+        if *active == Some(self.id) { *active = None; }
+    }
+}
+
 /// Read NDJSON requests from stdin on its own thread so a turn in flight cannot
 /// block the next request: `Cancel` raises `cancel`, an `ApprovalResponse` goes to
 /// `approvals` for the turn that is waiting on it, and every other request is
 /// forwarded over the channel. Closing stdin ends the thread, which drops both
 /// senders, and reports `StdinClosed` so the receive loop finishes once any terminal
 /// it started has exited; a tool still waiting for its answer is denied.
-fn spawn_request_reader(requests: mpsc::Sender<Request>, tty: mpsc::Sender<terminal::TerminalEvent>, approvals: mpsc::Sender<Request>, cancel: Arc<AtomicBool>) {
+fn spawn_request_reader(requests: mpsc::Sender<Request>, tty: mpsc::Sender<terminal::TerminalEvent>, approvals: mpsc::Sender<Request>, cancellation: Arc<TurnCancellation>) {
     thread::spawn(move || {
         let stdin = io::stdin();
         let mut refresh = None;
@@ -736,8 +782,11 @@ fn spawn_request_reader(requests: mpsc::Sender<Request>, tty: mpsc::Sender<termi
 
             match Request::from_line(line) {
                 Ok(Request::Cancel { turn_id }) => {
-                    eprintln!("agent-core: cancelling turn {turn_id}");
-                    cancel.store(true, Ordering::SeqCst);
+                    if cancellation.request(turn_id) {
+                        eprintln!("agent-core: cancelling turn {turn_id}");
+                    } else {
+                        eprintln!("agent-core: ignoring cancellation for inactive turn {turn_id}");
+                    }
                 }
                 Ok(Request::RefreshChanges) => {
                     // Keep the stdin reader available for Stop. At most one pending
@@ -1395,4 +1444,11 @@ mod tests {
 
         assert!(!await_approval(&answers, "call_write_1"), "no answer means no run");
     }
+}
+
+#[test]
+fn cancellation_and_task_closeout_have_one_ordered_boundary() {
+    let c=TurnCancellation::default();
+    {let _active=c.start(1);assert!(c.request(1));assert!(!c.begin_finalize(1));}
+    {let _active=c.start(2);assert!(!c.request(1));assert!(c.begin_finalize(2));assert!(!c.request(2));assert!(!c.flag.load(Ordering::SeqCst));}
 }

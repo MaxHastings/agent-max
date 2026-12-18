@@ -111,6 +111,34 @@ fn ensure_desk(delegate: &AppDelegate, root: &Path) {
 fn busy(r: &WorkspaceRuntime) -> bool {
     r.streaming_turn.is_some() || r.dispatch_pending || r.new_thread_pending || r.auto.active
 }
+/// Request a stop against the current runtime. No speculative rollback or claim
+/// of completion: the worker's terminal event is authoritative. A queued dispatch
+/// that hasn't emitted its ID receives Stop as soon as TurnStarted arrives.
+pub(super) fn request_stop(runtime: &mut WorkspaceRuntime) -> String {
+    let was_auto = runtime.auto.active;
+    runtime.auto.active = false;
+    if runtime.stop_requested { return "Stop already requested; waiting for the worker.".into(); }
+    if let (Some(handle), Some(turn_id)) = (runtime.agent.as_ref(), runtime.streaming_turn) {
+        if handle.cancel(turn_id) {
+            runtime.stop_requested=true;
+            return "Stop requested; waiting for the worker. Any existing edits are preserved for review.".into();
+        }
+        return "Could not send Stop; the worker is unavailable.".into();
+    }
+    if runtime.dispatch_pending && runtime.agent.is_some() {
+        runtime.stop_requested=true;
+        return "Stop requested for the queued dispatch; waiting for the worker to start.".into();
+    }
+    if was_auto { "Auto paused.".into() } else { "No active work to stop.".into() }
+}
+
+fn stoppable_linked_run(runs: Vec<protocol::action_history::Run>, target: &Path, worker_session: &str, turn: u64) -> Option<protocol::action_history::Run> {
+    // Do not skip a newer terminal receipt and accidentally revive an older
+    // requested/started row whose event is still waiting in the GUI channel.
+    runs.into_iter().rev().find(|r|Path::new(&r.workspace)==target&&r.session==worker_session&&r.turn==turn)
+        .filter(|r|matches!(r.phase.as_str(),"requested"|"started"))
+}
+
 pub(super) fn direct_request(delegate: &AppDelegate, prompt: &str) -> bool {
     let ivars = delegate.ivars();
     let state = ivars.state.borrow();
@@ -125,6 +153,31 @@ pub(super) fn direct_request(delegate: &AppDelegate, prompt: &str) -> bool {
         return false;
     }
     let known = protocol::desk::known_workspaces();
+    if let Some(target)=protocol::desk::direct_stop(prompt,&known) {
+        drop(state);
+        let (outcome,identity,requested)=desk_runtime(delegate,&target,|runtime|{
+            let identity=runtime.active_session.clone().zip(runtime.streaming_turn);
+            let outcome=request_stop(runtime);
+            (outcome,identity,runtime.stop_requested)
+        }).unwrap_or_else(||("No active work to stop.".into(),None,false));
+        // Update the same durable dispatch receipt if the exact linked run is
+        // known. The prior dispatch and Stop remain in the append-only history;
+        // the terminal worker event, not this receipt, proves cancellation.
+        if let (true,Some((worker_session,turn)))=(requested,identity) {
+            if let Some(run)=stoppable_linked_run(protocol::action_history::runs(&root),&target,&worker_session,turn) {
+                if let Some(mut decision)=protocol::action_history::decisions(&root).into_iter().rev().find(|d|d.proposal_id==run.proposal_id) {
+                    decision.outcome=outcome.clone();decision.at=protocol::evidence::now();
+                    if let Err(error)=protocol::action_history::record_decision(&root,&decision) {eprintln!("Stop receipt journal unavailable: {error}");}
+                }
+            }
+        }
+        let name=target.file_name().unwrap_or_default().to_string_lossy();
+        let message=format!("{name}: {outcome}");
+        let mut state=ivars.state.borrow_mut();
+        state.dispatch_pending=agent.record_desk_receipt(prompt,message);
+        if !state.dispatch_pending {state.status=Some("Desk worker unavailable; inspect workspace status.".into());}
+        return true;
+    }
     let followup = if protocol::desk::is_direction_followup(prompt) {
         // Only the immediately preceding conversation action can supply authority.
         let rows = state.transcript.rows();
@@ -648,4 +701,13 @@ pub(super) fn tick(delegate: &AppDelegate, focused: bool) -> bool {
     })
     .unwrap_or(false);
     dirty || queued
+}
+
+#[test]
+fn terminal_linked_receipt_cannot_be_reopened_by_a_stale_stop() {
+    let target=Path::new("/fixture/AlphaKit");
+    let mut run=protocol::action_history::Run{proposal_id:"dispatch".into(),workspace:target.display().to_string(),session:"worker".into(),turn:1,action:DispatchAction::Task,phase:"started".into(),at:1,check:None,commit:None};
+    assert!(stoppable_linked_run(vec![run.clone()],target,"worker",1).is_some());
+    let started=run.clone();run.phase="finished".into();run.at=2;
+    assert!(stoppable_linked_run(vec![started,run],target,"worker",1).is_none());
 }

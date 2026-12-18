@@ -142,11 +142,11 @@ pub fn post_stream(
         request = request.bearer_auth(api_key);
     }
 
-    let response = block_on(request.send())?;
+    let response = wait_cancellable(request.send(), cancel)??;
 
     if !response.status().is_success() {
         let code = response.status().as_u16();
-        let body = block_on(response.text())?;
+        let body = wait_cancellable(response.text(), cancel)??;
         return Err(HttpError::Status { code, body: body.trim().to_string() });
     }
 
@@ -163,6 +163,7 @@ impl SseStream {
     /// Next body line without its newline, or `None` once the body is drained.
     pub fn next_line(&mut self) -> Result<Option<String>, HttpError> {
         loop {
+            self.check_cancelled()?;
             if let Some(offset) = find_byte(&self.data[self.data_start..], b'\n') {
                 let end = self.data_start + offset;
                 let mut line = String::from_utf8_lossy(&self.data[self.data_start..end]).into_owned();
@@ -272,6 +273,20 @@ fn client() -> &'static Client {
             .pool_max_idle_per_host(0)
             .build()
             .expect("agent-core: failed to build the HTTP client")
+    })
+}
+
+/// Keep polling the same pinned transport future, including before headers.
+/// Do not impose a request timeout on a slow model or restart its request.
+fn wait_cancellable<F: Future>(future: F, cancel: &CancelFlag) -> Result<F::Output, HttpError> {
+    block_on(async {
+        let mut future = std::pin::pin!(future);
+        loop {
+            if cancel.load(Ordering::SeqCst) { return Err(HttpError::Cancelled); }
+            if let Ok(result) = timeout(READ_TIMEOUT, future.as_mut()).await {
+                return if cancel.load(Ordering::SeqCst) { Err(HttpError::Cancelled) } else { Ok(result) };
+            }
+        }
     })
 }
 
