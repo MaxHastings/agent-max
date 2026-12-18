@@ -150,8 +150,9 @@ pub fn run_turn(
     let mut untrusted_read=false;
     let mut desk_seen = std::collections::HashSet::new();
     let mut desk_attempts = std::collections::HashSet::new();
-    let mut visible_or_action=false;
+    let mut any_tool_call=false;
     let mut empty_retry=false;
+    let mut repair:Option<bool>=None; // Some(true) is a text-only retry after prior tool use.
     let mut submitted_plan=false;
     // The permitted tool set belongs to this turn's actual authority/phase.
     // An executing task is not a discovery round and cannot propose another task.
@@ -174,15 +175,16 @@ pub fn run_turn(
         // The provider only reads a window of the history: whole oldest turns fall away
         // until the serialized messages fit the budget. The history itself stays whole.
         let mut window = crate::context::window_with_current(messages, budget, current_context);
-        if empty_retry&&!visible_or_action{
-            // Wire-only protocol recovery. No reasoning is parsed or replayed
-            // as an action, and no synthetic human message becomes history.
-            window.push(json!({"role":"user","content":"[Harness protocol recovery, not a new human request] Your previous response contained no visible answer and no structured tool call. Continue the same actual user request: send a visible answer or use the normal structured tool API. Do not put an action only in hidden reasoning."}));
+        if let Some(text_only)=repair{
+            // Wire-only recovery. No hidden reasoning is parsed/replayed, and
+            // no synthetic human message is written to conversation history.
+            let instruction=if text_only{"Finish the same request with a visible answer based on actual tool results. No more tools or actions."}else{"Continue the same actual user request: send a visible answer or use the normal structured tool API. Do not put an action only in hidden reasoning."};
+            window.push(json!({"role":"user","content":format!("[Harness protocol recovery, not a new human request] Your previous response contained no visible final answer or actual effect. {instruction}")}));
         }
         let mut streamed = false;
         let result = client.stream_events(
             &window,
-            &specs,
+            if repair==Some(true){&[]}else{&specs},
             cancel,
             &mut |chunk| {
                 streamed = true;
@@ -233,11 +235,16 @@ pub fn run_turn(
         } else {
             usage_rounds = None;
         }
-        visible_or_action|=!completion.content.trim().is_empty()||!completion.tool_calls.is_empty();
-        if !visible_or_action{
-            if empty_retry{return Err(HttpError::Policy("The model returned no visible response or structured action after one retry. Nothing new was performed.".into()));}
-            empty_retry=true;continue;
+        let repaired_text_only=repair.take()==Some(true);
+        if repaired_text_only&&!completion.tool_calls.is_empty(){
+            return Err(HttpError::Policy("The model returned a tool call during text-only response recovery; no new action was performed.".into()));
         }
+        if completion.content.trim().is_empty()&&completion.tool_calls.is_empty()
+            && (if tools.is_desk()&&interactive_desk{desk_proposal_index==0}else{!any_tool_call}){
+            if empty_retry{return Err(HttpError::Policy("The model returned no visible response or structured action after one retry. Nothing new was performed.".into()));}
+            empty_retry=true;repair=Some(any_tool_call);continue;
+        }
+        any_tool_call|=!completion.tool_calls.is_empty();
         if completion.tool_calls.is_empty() {
             if !completion.content.is_empty() {
                 messages.push(json!({ "role": "assistant", "content": completion.content }));

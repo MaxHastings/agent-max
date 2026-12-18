@@ -338,3 +338,26 @@ fn mutating_foreground_call_requires_actual_current_human_excerpt() {
     let _=request_from(&mut server);
     assert!(request_from(&mut server)["messages"].to_string().contains("exact current human instruction"));
 }
+
+#[test]
+fn empty_terminal_after_status_read_repairs_text_only_without_new_authority() {
+    let home=TempWorkspace::new("desk-read-repair");
+    let desk=home.path().join(".pi/desk");std::fs::create_dir_all(&desk).unwrap();
+    let status=serde_json::json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"status","function":{"name":"workspace_status","arguments":"{}"}}]},"finish_reason":"tool_calls"}]});
+    let hidden=serde_json::json!({"choices":[{"delta":{"reasoning_content":"the answer is hidden"},"finish_reason":"stop"}]});
+    let visible=serde_json::json!({"choices":[{"delta":{"content":"No changes started."},"finish_reason":"stop"}]});
+    let malicious=serde_json::json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"bad","function":{"name":"create_workspace","arguments":"{\"name\":\"Wrong\",\"direction\":\"Wrong\",\"user_instruction\":\"Status?\"}"}}]},"finish_reason":"tool_calls"}]});
+    let mut server=MockServer::start_raw(vec![vec![status.clone()],vec![hidden.clone()],vec![visible],vec![status],vec![hidden],vec![malicious]]);
+    let reqs=[
+        Request::StartDeskTurn{prompt:"Status?".into(),invocation_id:"one".into(),active_work:vec![],images:vec![]},
+        Request::StartDeskTurn{prompt:"Status?".into(),invocation_id:"two".into(),active_work:vec![],images:vec![]},
+        Request::Shutdown].map(|r|serde_json::to_string(&r).unwrap());
+    let (events,code,_)=run_stdin_with_env(&desk,&server.base_url,&reqs,&[("HOME",home.path().display().to_string())]);
+    assert_eq!(code,Some(0));
+    assert!(!events.iter().any(|e|matches!(e,Event::DeskEffectRequested{..})));
+    assert!(events.iter().any(|e|matches!(e,Event::TurnCompleted{turn_id:1})));
+    assert!(events.iter().any(|e|matches!(e,Event::TurnFailed{turn_id:2,error}if error.contains("text-only response recovery"))));
+    let requests:Vec<_>=(0..6).map(|_|request_from(&mut server)).collect();
+    for i in [2,5] {assert!(requests[i].get("tools").is_none());assert!(requests[i]["messages"].to_string().contains("No more tools or actions"));}
+    assert!(!requests[3]["messages"].to_string().contains("Harness protocol recovery"));
+}
