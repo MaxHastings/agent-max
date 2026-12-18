@@ -8,6 +8,60 @@ fn pi_home_file(name: &str) -> Option<PathBuf> {
     std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".pi").join(name))
 }
 
+pub const DEFAULT_SIDEBAR_WIDTH: u32 = 248;
+pub const MIN_SIDEBAR_WIDTH: u32 = 180;
+pub const MAX_SIDEBAR_WIDTH: u32 = 480;
+
+/// Sidebar geometry is application-wide rather than workspace-specific. Clamp values read from
+/// disk before they reach CSS so a corrupt preference cannot hide the workbench controls.
+pub fn load_sidebar_layout() -> (u32, bool) {
+    pi_home_file("sidebar.json")
+        .map(|path| load_sidebar_layout_at(&path))
+        .unwrap_or((DEFAULT_SIDEBAR_WIDTH, false))
+}
+
+fn load_sidebar_layout_at(path: &Path) -> (u32, bool) {
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return (DEFAULT_SIDEBAR_WIDTH, false);
+    };
+    let Ok(value) = serde_json::from_str::<Value>(&text) else {
+        return (DEFAULT_SIDEBAR_WIDTH, false);
+    };
+    let width = value["width"].as_u64().unwrap_or(u64::from(DEFAULT_SIDEBAR_WIDTH));
+    let width = width.clamp(u64::from(MIN_SIDEBAR_WIDTH), u64::from(MAX_SIDEBAR_WIDTH)) as u32;
+    (width, value["collapsed"].as_bool().unwrap_or(false))
+}
+
+/// Save only the completed gesture or explicit collapse/expand action. Intermediate drag frames
+/// stay in the web view, so streaming repaints cannot reset an in-progress resize.
+pub fn save_sidebar_layout(width: u32, collapsed: bool) -> std::io::Result<()> {
+    let path = pi_home_file("sidebar.json").ok_or_else(|| std::io::Error::other("No home directory"))?;
+    save_sidebar_layout_at(&path, width, collapsed)
+}
+
+fn save_sidebar_layout_at(path: &Path, width: u32, collapsed: bool) -> std::io::Result<()> {
+    if path.symlink_metadata().is_ok_and(|metadata| !metadata.is_file()) {
+        return Err(std::io::Error::other("Sidebar preference must be a regular file"));
+    }
+    let width = width.clamp(MIN_SIDEBAR_WIDTH, MAX_SIDEBAR_WIDTH);
+    let parent = path.parent().ok_or_else(|| std::io::Error::other("Missing preference directory"))?;
+    std::fs::create_dir_all(parent)?;
+    let temp = parent.join(format!(".sidebar-{}-{}.tmp", std::process::id(), protocol::evidence::timestamp()));
+    let body = serde_json::to_string_pretty(&json!({"width": width, "collapsed": collapsed}))
+        .map_err(std::io::Error::other)? + "\n";
+    let result = (|| {
+        use std::io::Write;
+        let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(&temp)?;
+        file.write_all(body.as_bytes())?;
+        file.sync_all()?;
+        std::fs::rename(&temp, path)
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&temp);
+    }
+    result
+}
+
 pub fn load_recent_workspaces() -> Vec<PathBuf> {
     let Some(path) = pi_home_file("workspaces.json") else {
         return Vec::new();
@@ -305,6 +359,40 @@ mod tests {
         register_workspace_at(&path,&mut first,&root.join("first")).unwrap();
         let entries:Vec<String>=serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(entries,vec![root.join("first").display().to_string(),root.join("second").display().to_string(),missing.display().to_string()]);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn sidebar_layout_round_trips_and_clamps_invalid_widths() {
+        let root = std::env::temp_dir().join(format!(
+            "gui-sidebar-{}-{}",
+            std::process::id(),
+            protocol::evidence::timestamp()
+        ));
+        let path = root.join(".pi/sidebar.json");
+        assert_eq!(load_sidebar_layout_at(&path), (DEFAULT_SIDEBAR_WIDTH, false));
+
+        save_sidebar_layout_at(&path, 320, true).unwrap();
+        assert_eq!(load_sidebar_layout_at(&path), (320, true));
+        save_sidebar_layout_at(&path, 1, false).unwrap();
+        assert_eq!(load_sidebar_layout_at(&path), (MIN_SIDEBAR_WIDTH, false));
+        save_sidebar_layout_at(&path, MAX_SIDEBAR_WIDTH + 1, true).unwrap();
+        assert_eq!(load_sidebar_layout_at(&path), (MAX_SIDEBAR_WIDTH, true));
+
+        std::fs::write(&path, "not json").unwrap();
+        assert_eq!(load_sidebar_layout_at(&path), (DEFAULT_SIDEBAR_WIDTH, false));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn sidebar_layout_rejects_a_non_file_preference_path() {
+        let root = std::env::temp_dir().join(format!(
+            "gui-sidebar-directory-{}-{}",
+            std::process::id(),
+            protocol::evidence::timestamp()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        assert!(save_sidebar_layout_at(&root, 248, false).is_err());
         std::fs::remove_dir_all(root).unwrap();
     }
 

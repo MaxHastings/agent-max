@@ -7,9 +7,15 @@
 </head>
 <body>
 <div id="app">
-  <aside id="sidebar">
+  <aside id="sidebar" aria-label="Workspaces and threads">
+    <button id="sidebar-strip-toggle" class="sidebar-strip-toggle hidden" title="Expand sidebar" aria-label="Expand sidebar">›</button>
     <div class="sidebar-header">
-      <div class="workspace-name" id="workspace-name">Agent Max</div>
+      <div class="workspace-name-row">
+        <div class="workspace-name" id="workspace-name">Agent Max</div>
+        <button class="sidebar-action sidebar-collapse" id="btn-sidebar-collapse" title="Collapse sidebar" aria-label="Collapse sidebar" aria-expanded="true">
+          <span class="icon">‹</span>
+        </button>
+      </div>
       <div class="sidebar-actions">
         <button class="sidebar-action" id="btn-new-session" title="Start a new thread (⌘N)">
           <span class="icon">+</span><span>New thread</span>
@@ -41,6 +47,7 @@
       </button>
     </div>
   </aside>
+  <div id="sidebar-divider" role="separator" aria-label="Resize sidebar" aria-orientation="vertical" aria-valuemin="180" aria-valuemax="480" aria-valuenow="248" tabindex="0"></div>
 
   <main id="main">
     <header id="topbar">

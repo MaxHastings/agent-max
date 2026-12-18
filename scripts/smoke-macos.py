@@ -213,6 +213,13 @@ with tempfile.TemporaryDirectory() as tmp, http.server.ThreadingHTTPServer(("127
     print("Image fixture", work / "sample.png", flush=True)
     try:
         run = subprocess.run([APP], cwd=work, env=env, check=True, stdout=subprocess.PIPE, timeout=240)
+        sidebar_preference = json.loads((home / ".pi/sidebar.json").read_text())
+        assert sidebar_preference == {"width": 320, "collapsed": True}, sidebar_preference
+        # A new process, not a web reload, must restore both parts of the layout.
+        resumed_env = dict(env, AGENT_MAX_SMOKE="sidebar-persistence", AGENT_MAX_SIDEBAR_EXPECTED=json.dumps(sidebar_preference))
+        resumed = subprocess.run([APP], cwd=work, env=resumed_env, check=True, stdout=subprocess.PIPE, timeout=60)
+        assert b"WKWebView checks completed" in resumed.stdout, resumed.stdout
+        assert b"Smoke sidebar persistence: width=320 collapsed=true" in resumed.stdout, resumed.stdout
     except (subprocess.CalledProcessError,subprocess.TimeoutExpired):
         # Only synthetic fixture data; helps distinguish real stale-evidence refusal from UI failures.
         for name in ["policy.json","review.json","decisions.ndjson","runs.ndjson","evidence.ndjson"]:
@@ -235,6 +242,7 @@ with tempfile.TemporaryDirectory() as tmp, http.server.ThreadingHTTPServer(("127
     for name in [b"alpha", b"beta"]:
         # An unfocused smoke run can also notify on the final alpha recovery Decision.
         assert run.stdout.count(b"Notification: " + name + b" Decision") >= 1, run.stdout
+    assert json.loads((home / ".pi/sidebar.json").read_text()) == {"width": 320, "collapsed": True}
     assert any(request["model"] == "smoke-director" and "Inspect this interrupted task" in request["messages"][-1]["content"] for request in requests)
     assert not pending.exists()
     advanced = original.replace("CURRENT","DONE", 1).replace("UPCOMING","CURRENT", 1)

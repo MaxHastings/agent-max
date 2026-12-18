@@ -183,7 +183,15 @@ impl Default for WorkspaceRuntime {
 }
 
 #[derive(Default)]
+struct SidebarLayout {
+    width: u32,
+    collapsed: bool,
+    revision: u64,
+}
+
+#[derive(Default)]
 struct DelegateIvars {
+    sidebar: RefCell<SidebarLayout>,
     state: RefCell<WorkspaceRuntime>,
     background: RefCell<HashMap<PathBuf, WorkspaceRuntime>>,
     window: OnceCell<Retained<NSWindow>>,
@@ -282,6 +290,11 @@ define_class!(
                     evaluate(self, "window.manualImages = true;");
                 }
                 match std::env::var("AGENT_MAX_SMOKE").as_deref(){
+                    Ok("sidebar-persistence")=>{
+                        if let Ok(expected)=std::env::var("AGENT_MAX_SIDEBAR_EXPECTED") {
+                            evaluate(self,&format!("window.sidebarPersistenceExpected={};{}",json!(expected),include_str!("ui/smoke-sidebar.js")));
+                        } else { evaluate(self,"window.webkit.messageHandlers.pi.postMessage(JSON.stringify({kind:'smoke_result',error:'missing sidebar persistence fixture'}));"); }
+                    },
                     Ok("first-launch")=>evaluate(self,include_str!("ui/smoke-first-launch.js")),
                     Ok("create-workspace")=>{if std::env::var("AGENT_MAX_CREATE_RESUME").as_deref()==Ok("yes"){evaluate(self,"window.createResume=true;");}evaluate(self,include_str!("ui/smoke-create.js"));},
                     Ok("dogfood")=>{if std::env::var("AGENT_MAX_DOGFOOD_PHASE").as_deref()==Ok("resume"){evaluate(self,"window.dogfoodResume=true");}evaluate(self,include_str!("ui/smoke-dogfood.js"));},
@@ -319,7 +332,11 @@ define_class!(
 
 impl AppDelegate {
     fn new(mtm: MainThreadMarker) -> Retained<Self> {
-        let this = Self::alloc(mtm).set_ivars(DelegateIvars::default());
+        let (width, collapsed) = persistence::load_sidebar_layout();
+        let this = Self::alloc(mtm).set_ivars(DelegateIvars {
+            sidebar: RefCell::new(SidebarLayout { width, collapsed, revision: 0 }),
+            ..Default::default()
+        });
         unsafe { msg_send![super(this), init] }
     }
 }
@@ -619,6 +636,9 @@ fn handle_ui_message(delegate: &AppDelegate, msg: &Value) {
                 }
             }
         }
+        "sidebar_persistence_result" if std::env::var_os("AGENT_MAX_SMOKE").is_some() => {
+            println!("Smoke sidebar persistence: width={} collapsed={}", msg["width"], msg["collapsed"]);
+        }
         "smoke_titles" if std::env::var_os("AGENT_MAX_SMOKE").is_some() => {
             // The Python host owns the smoke fixture assertions. Keep the rendered
             // titles available to it without putting test-only state in the UI.
@@ -809,6 +829,25 @@ fn handle_ui_message(delegate: &AppDelegate, msg: &Value) {
                 handle.update_preferences(api_key, auto_commit, msg["verify_command"].as_str().map(String::from),
                     msg["director_preset"].as_str().map(String::from));
                 state.status = Some("Settings saved.".to_string());
+            }
+        }
+        "save_sidebar_layout" => {
+            let width = msg["width"].as_u64().unwrap_or(u64::from(persistence::DEFAULT_SIDEBAR_WIDTH));
+            let width = width.clamp(
+                u64::from(persistence::MIN_SIDEBAR_WIDTH),
+                u64::from(persistence::MAX_SIDEBAR_WIDTH),
+            ) as u32;
+            let collapsed = msg["collapsed"].as_bool().unwrap_or(false);
+            let revision = msg["revision"].as_u64().unwrap_or(0);
+            let mut sidebar = ivars.sidebar.borrow_mut();
+            if revision > sidebar.revision {
+                match persistence::save_sidebar_layout(width, collapsed) {
+                    Ok(()) => *sidebar = SidebarLayout { width, collapsed, revision },
+                    Err(error) => {
+                        eprintln!("Could not persist sidebar layout: {error}");
+                        ivars.state.borrow_mut().status = Some("Could not save sidebar layout.".into());
+                    }
+                }
             }
         }
         "save_preset" => {
@@ -1767,7 +1806,9 @@ fn paint(delegate: &AppDelegate) {
             .unwrap_or_default();
         state.direction = direction.clone();
 
+        let sidebar = ivars.sidebar.borrow();
         let payload = json!({
+            "sidebar": { "width": sidebar.width, "collapsed": sidebar.collapsed, "revision": sidebar.revision },
             "workspace_name": if is_desk { "Desk".into() } else { workspace_name },
             "branch": state.workspace.as_deref().and_then(persistence::branch),
             "workspace_path": workspace_path,
@@ -2043,6 +2084,9 @@ Exit criteria: Build stays focused on the active milestone.
     fn embedded_shell_document_inlines_css_and_js() {
         let doc = shell_document();
         assert!(doc.contains("id=\"sidebar\""));
+        assert!(doc.contains("id=\"sidebar-divider\""));
+        assert!(doc.contains("id=\"btn-sidebar-collapse\""));
+        assert!(doc.contains("id=\"sidebar-strip-toggle\""));
         assert!(doc.contains("id=\"config-pill\""));
         assert!(doc.contains("id=\"review-view\""));
         assert!(doc.contains("id=\"files-view\""));

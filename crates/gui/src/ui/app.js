@@ -38,6 +38,12 @@
     decisionAddToDir: false,
     lastDecisionKey: "",
     forks: [],
+    sidebarWidth: 248,
+    sidebarCollapsed: false,
+    sidebarDragging: false,
+    sidebarDragStartX: 0,
+    sidebarDragStartWidth: 248,
+    sidebarRevision: 0,
   };
 
   const drafts = new Map();
@@ -113,6 +119,81 @@
       finish(e.key === "Enter");
     };
   }
+
+  // Sidebar geometry stays local during a drag. Native persistence happens only on pointerup,
+  // so an agent streaming repaint cannot pull an active resize back to its saved width.
+  const sidebarMin = 180;
+  const sidebarMax = 480;
+  const sidebarClamp = width => Math.max(sidebarMin, Math.min(sidebarMax, Math.round(width)));
+
+  function renderSidebar() {
+    const app = $("app");
+    app.classList.toggle("sidebar-collapsed", state.sidebarCollapsed);
+    app.classList.toggle("sidebar-resizing", state.sidebarDragging);
+    $("sidebar").style.setProperty("--sidebar-width", `${state.sidebarWidth}px`);
+    $("sidebar-divider").setAttribute("aria-valuenow", String(state.sidebarWidth));
+    $("btn-sidebar-collapse").setAttribute("aria-expanded", String(!state.sidebarCollapsed));
+    $("btn-sidebar-collapse").title = state.sidebarCollapsed ? "Expand sidebar" : "Collapse sidebar";
+    $("sidebar-strip-toggle").title = state.sidebarCollapsed ? "Expand sidebar" : "Collapse sidebar";
+    $("sidebar-strip-toggle").classList.toggle("hidden", !state.sidebarCollapsed);
+  }
+
+  function saveSidebar() {
+    post({ kind: "save_sidebar_layout", width: state.sidebarWidth, collapsed: state.sidebarCollapsed, revision: ++state.sidebarRevision });
+  }
+
+  function toggleSidebar() {
+    state.sidebarCollapsed = !state.sidebarCollapsed;
+    renderSidebar();
+    saveSidebar();
+  }
+
+  $("btn-sidebar-collapse").addEventListener("click", toggleSidebar);
+  $("sidebar-strip-toggle").addEventListener("click", toggleSidebar);
+
+  const divider = $("sidebar-divider");
+  divider.addEventListener("pointerdown", event => {
+    if (event.button !== 0 || state.sidebarCollapsed) return;
+    event.preventDefault();
+    state.sidebarDragging = true;
+    state.sidebarDragStartX = event.clientX;
+    state.sidebarDragStartWidth = state.sidebarWidth;
+    if (divider.setPointerCapture) divider.setPointerCapture(event.pointerId);
+    renderSidebar();
+  });
+  divider.addEventListener("pointermove", event => {
+    if (!state.sidebarDragging) return;
+    event.preventDefault();
+    state.sidebarWidth = sidebarClamp(state.sidebarDragStartWidth + event.clientX - state.sidebarDragStartX);
+    renderSidebar();
+  });
+  const finishSidebarDrag = event => {
+    if (!state.sidebarDragging) return;
+    event.preventDefault();
+    state.sidebarWidth = sidebarClamp(state.sidebarDragStartWidth + event.clientX - state.sidebarDragStartX);
+    state.sidebarDragging = false;
+    if (divider.hasPointerCapture?.(event.pointerId)) divider.releasePointerCapture(event.pointerId);
+    renderSidebar();
+    saveSidebar();
+  };
+  divider.addEventListener("pointerup", finishSidebarDrag);
+  divider.addEventListener("pointercancel", finishSidebarDrag);
+  divider.addEventListener("lostpointercapture", () => {
+    if (!state.sidebarDragging) return;
+    state.sidebarDragging = false;
+    renderSidebar();
+    saveSidebar();
+  });
+  divider.addEventListener("keydown", event => {
+    if (state.sidebarCollapsed || !["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) return;
+    event.preventDefault();
+    if (event.key === "Home") state.sidebarWidth = sidebarMin;
+    else if (event.key === "End") state.sidebarWidth = sidebarMax;
+    else state.sidebarWidth = sidebarClamp(state.sidebarWidth + (event.key === "ArrowRight" ? 16 : -16));
+    renderSidebar();
+    saveSidebar();
+  });
+  renderSidebar();
 
   // Sidebar & Settings
   $("btn-desk").addEventListener("click", () => { setTab("chat"); post({ kind: "open_desk" }); });
@@ -1123,6 +1204,20 @@
       renderAttachments();
     },
     applyState(p) {
+      if (p.sidebar) {
+        const nativeRevision = Number(p.sidebar.revision || 0);
+        const width = sidebarClamp(p.sidebar.width || 248);
+        const collapsed = Boolean(p.sidebar.collapsed);
+        if (nativeRevision >= state.sidebarRevision && !state.sidebarDragging) {
+          // The bridge has accepted this layout; an older paint must not undo it.
+          state.sidebarRevision = nativeRevision;
+          if (width !== state.sidebarWidth || collapsed !== state.sidebarCollapsed) {
+            state.sidebarWidth = width;
+            state.sidebarCollapsed = collapsed;
+            renderSidebar();
+          }
+        }
+      }
       state.isDesk = Boolean(p.is_desk);
       const update=p.self_update;
       $("self-update").classList.toggle("hidden",!update?.message);

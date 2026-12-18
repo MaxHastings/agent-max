@@ -20,6 +20,40 @@
     JSON.stringify({ kind: "smoke_result", error }));
   try {
     await wait("provider", () => find("#config-pill").textContent === "smoke-builder");
+
+    // Exercise the actual sidebar separator with pointer events in the WKWebView. The
+    // host verifies the persisted JSON after a fresh process launch below.
+    const sidebar = find("#sidebar");
+    const divider = find("#sidebar-divider");
+    const pointer = (type, x) => divider.dispatchEvent(new PointerEvent(type, {
+      bubbles: true, cancelable: true, pointerId: 41, pointerType: "mouse", button: 0,
+      buttons: type === "pointerup" ? 0 : 1, clientX: x, clientY: divider.getBoundingClientRect().top + 100,
+    }));
+    const drag = async (delta) => {
+      const start = divider.getBoundingClientRect().left + divider.getBoundingClientRect().width / 2;
+      pointer("pointerdown", start);
+      pointer("pointermove", start + delta);
+      pointer("pointerup", start + delta);
+      await new Promise(resolve => setTimeout(resolve, 100));
+    };
+    const sidebarWidth = () => sidebar.getBoundingClientRect().width;
+    const initialSidebarWidth = sidebarWidth();
+    await drag(72);
+    await wait("sidebar drag resize", () => Math.abs(sidebarWidth() - initialSidebarWidth - 72) < 2);
+    if (find("#app").classList.contains("sidebar-resizing")) throw new Error("sidebar remained in drag state");
+    await drag(-10000);
+    await wait("sidebar minimum width", () => Math.abs(sidebarWidth() - 180) < 2);
+    await drag(10000);
+    await wait("sidebar maximum width", () => Math.abs(sidebarWidth() - 480) < 2);
+    await drag(-160);
+    await wait("sidebar chosen width", () => Math.abs(sidebarWidth() - 320) < 2);
+    const chosenSidebarWidth = sidebarWidth();
+    click("#btn-sidebar-collapse");
+    await wait("sidebar collapse", () => find("#app").classList.contains("sidebar-collapsed") && Math.abs(sidebarWidth() - 44) < 2);
+    if (getComputedStyle(find("#thread-list")).display !== "none" || getComputedStyle(find("#sidebar-strip-toggle")).display === "none") throw new Error("collapsed sidebar strip");
+    click("#sidebar-strip-toggle");
+    await wait("sidebar expand", () => !find("#app").classList.contains("sidebar-collapsed") && Math.abs(sidebarWidth() - chosenSidebarWidth) < 2);
+
     click("#btn-settings");
     if (find("#settings-model").value !== "smoke-builder") throw new Error("settings");
     await capture("settings");
@@ -138,6 +172,7 @@
     const readingPosition = scroll.scrollTop;
     await wait("scrolled streaming delta", () => find("#transcript").innerText.includes("scroll-delta-20"));
     await new Promise(resolve => setTimeout(resolve, 150));
+    if (Math.abs(sidebarWidth() - chosenSidebarWidth) > 2 || find("#app").classList.contains("sidebar-collapsed")) throw new Error("streaming repaint changed sidebar layout");
     if (Math.abs(scroll.scrollTop - readingPosition) > 2) throw new Error("stream snapped scrolled transcript to bottom");
     scroll.scrollTop = scroll.scrollHeight;
     scroll.dispatchEvent(new Event("scroll"));
@@ -361,6 +396,10 @@
     const sendRect=find("#btn-send").getBoundingClientRect();
     if(sendRect.right>window.innerWidth||sendRect.left<0||document.body.scrollWidth>window.innerWidth)throw new Error("narrow composition overflows");
     await capture("narrow");
+    // Keep the chosen expanded width for the persistence fixture; collapse only after all
+    // other smoke interactions have finished.
+    click("#btn-sidebar-collapse");
+    await wait("sidebar collapsed for persistence", () => find("#app").classList.contains("sidebar-collapsed") && Math.abs(sidebarWidth() - 44) < 2);
     report("");
   } catch (error) {
     report(String(error) + " " + error.stack);
