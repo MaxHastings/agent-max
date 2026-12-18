@@ -649,7 +649,7 @@ pub fn system_prompt_for(tools: &ToolRegistry, direction: Option<&str>, read_onl
     } else {
         "\nUse update_plan when a genuinely multi-step task benefits from visible progress; skip plans for small changes."
     };
-    let work_hint=if read_only {"Use the available tools to inspect the workspace without editing, instead of guessing."}else{"Use the available tools to inspect and change the workspace instead of guessing. Create project source and manifests with typed write/edit, not shell scaffolding commands: only exact typed edits are attributable and auto-committable."};
+    let work_hint=if read_only {"Use the available tools to inspect the workspace without editing, instead of guessing."}else{"Use the available tools to inspect and change the workspace instead of guessing. During tracked tasks, exact typed edits and successful confined shell outputs can be attributed. Generate required project manifests and lockfiles before the saved verification check."};
     let base = format!(
         "You are a coding agent working in the workspace at {}.\n\n{work_hint}{plan_hint}\n\nWhen the work is done, reply with a short final message and no further tool calls.",
         tools.root().display(),
