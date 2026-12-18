@@ -9,6 +9,7 @@ pub enum Mode {
     Work,
     Roadmap,
     DecisionOnly,
+    Verification,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -36,6 +37,7 @@ pub enum Result {
     Roadmap { draft: RoadmapDraft },
     Choice { questions: Vec<Choice> },
     Advance { evidence: String },
+    Verification { command:String, purpose:String },
     NoWork { summary: String },
 }
 impl Result {
@@ -72,6 +74,7 @@ impl Result {
                     })
             }
             Self::Advance { evidence } => mode == Mode::Work && nonempty(evidence),
+            Self::Verification{command,purpose}=>mode==Mode::Verification&&crate::task_scope::valid_planned_check(command)&&nonempty(purpose),
             Self::NoWork { summary } => nonempty(summary),
         }
     }

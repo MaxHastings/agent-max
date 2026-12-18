@@ -194,7 +194,12 @@ fn plan_objective(state:&mut WorkspaceRuntime,previous:Option<&protocol::action_
     let direction=basis.direction.authoritative.as_deref().or(basis.direction.legacy.as_deref()).unwrap_or("");
     let (mode,prompt)=match protocol::milestones::state(direction){
         protocol::milestones::State::Unstructured=>(protocol::planning::Mode::Roadmap,build::roadmap_prompt(direction)),
-        protocol::milestones::State::Ready(_)=>(protocol::planning::Mode::Work,build::work_prompt(protocol::desk::DispatchAction::Complete,active_milestone_summary(state).as_deref())),
+        protocol::milestones::State::Ready(_)=>{
+            if protocol::task_scope::verify_spec(direction).is_some(){(protocol::planning::Mode::Work,build::work_prompt(protocol::desk::DispatchAction::Complete,active_milestone_summary(state).as_deref()))}
+            else if matches!(protocol::milestones::named_section_bounds(direction,"## Verify Command"),Ok(None)){
+                (protocol::planning::Mode::Verification,format!("Plan the local verification check for the agreed project. Inspect Direction and actual source read-only. Return propose_verification with one exact command and a plain purpose matching the agreed criteria. The check is confined to a disposable source snapshot (no external writes or network), and cannot grant trusted shell authority. If an actually consequential product choice or broader dependency is required, use ask_choices. Do not implement anything yet.\nDirection:\n{direction}"))
+            }else{stop_objective(state,ObjectiveStage::Paused,"The existing verification section needs repair; it was not overwritten.");return true;}
+        },
         protocol::milestones::State::Exhausted(_)=>{let initial=previous.is_none();stop_objective(state,if initial{ObjectiveStage::Paused}else{ObjectiveStage::Completed},if initial{"The existing roadmap is already completed; agree on a new objective or milestone before expanding scope."}else{"All agreed milestones are marked done after verified work and model-reviewed readiness."});return true;},
         protocol::milestones::State::Invalid=>{stop_objective(state,ObjectiveStage::Paused,"Direction is invalid. Repair it before continuing.");return true;},
     };
@@ -261,8 +266,13 @@ pub(super) fn advance_objective(state:&mut WorkspaceRuntime){
         Some(protocol::planning::Result::Roadmap{draft})=>{
             let Some(section)=draft.render()else{stop_objective(state,ObjectiveStage::Paused,"Roadmap was invalid.");return;};
             if let Err(error)=desk_lifecycle::save_roadmap(root,&o.basis,&section){stop_objective(state,ObjectiveStage::Paused,&error);return;}
-            if protocol::direction::read_authoritative(root).ok().flatten().as_deref().and_then(protocol::task_scope::verify_command).is_none(){stop_objective(state,ObjectiveStage::Paused,"Roadmap saved. A trusted Verify command is needed before implementation.");return;}
             if !plan_objective(state,Some(&run)){stop_objective(state,ObjectiveStage::Paused,"Could not queue next step.");}
+        }
+        Some(protocol::planning::Result::Verification{command,purpose:_})=>{
+            let old=o.basis.direction.authoritative.as_deref().or(o.basis.direction.legacy.as_deref()).unwrap_or("");
+            let Some(content)=protocol::task_scope::append_sandboxed_verify(old,&command)else{stop_objective(state,ObjectiveStage::Paused,"A valid local check could not be saved safely; existing Direction was preserved.");return;};
+            if protocol::direction::write_snapshot(root,&o.basis.direction,&content).is_err(){stop_objective(state,ObjectiveStage::Paused,"Direction changed before the local check could be saved.");return;}
+            if !plan_objective(state,Some(&run)){stop_objective(state,ObjectiveStage::Paused,"Could not queue implementation after saving the local check.");}
         }
         Some(protocol::planning::Result::Work{title,description})=>{
             let key=description.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase();

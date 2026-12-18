@@ -12,10 +12,19 @@ pub struct Scope {
     pub direction: String,
     pub editable_paths: Vec<String>,
 }
-pub fn verify_command(document: &str) -> Option<String> {
+/// Existing human-authored checks keep their trusted execution environment.
+/// New model-planned checks carry an explicit confined policy in the same
+/// authoritative Direction document; no separate mutable permission state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VerifyMode { Trusted, Sandboxed }
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VerifySpec { pub command:String, pub mode:VerifyMode }
+const SANDBOXED_VERIFY_MARKER:&str="<!-- agent-max: verify-sandboxed-v1 -->";
+pub fn verify_spec(document:&str)->Option<VerifySpec> {
     let (start,end)=crate::milestones::named_section_bounds(document,"## Verify Command").ok()??;
     let mut lines = document[start..end].lines().skip(1).map(str::trim);
     let first = lines.find(|line| !line.is_empty())?;
+    let (mode,first)=if first==SANDBOXED_VERIFY_MARKER{(VerifyMode::Sandboxed,lines.find(|line|!line.is_empty())?)}else if first.starts_with("<!-- agent-max: verify-"){return None;}else{(VerifyMode::Trusted,first)};
     let command = if first.starts_with("```") {
         let mut command = Vec::new();
         loop {
@@ -40,7 +49,21 @@ pub fn verify_command(document: &str) -> Option<String> {
     } else {
         first.to_owned()
     };
-    (!command.is_empty()).then_some(command)
+    (!command.is_empty()).then_some(VerifySpec{command,mode})
+}
+pub fn verify_command(document:&str)->Option<String>{verify_spec(document).map(|spec|spec.command)}
+pub fn valid_planned_check(command:&str)->bool{
+    !command.trim().is_empty()&&command==command.trim()&&!command.contains(['\n','\r','\0','`'])&&!command.starts_with('#')
+}
+/// Only initialize an absent section. A malformed or existing policy is not
+/// overwritten by a model plan, and the exact old document is preserved.
+pub fn append_sandboxed_verify(document:&str,command:&str)->Option<String>{
+    if !valid_planned_check(command)||!matches!(crate::milestones::named_section_bounds(document,"## Verify Command"),Ok(None)){return None;}
+    let mut out=document.to_owned();
+    if !out.is_empty()&&!out.ends_with('\n'){out.push('\n');}
+    if !out.is_empty(){out.push('\n');}
+    out.push_str(&format!("## Verify Command\n{SANDBOXED_VERIFY_MARKER}\n{command}\n"));
+    (verify_spec(&out)==Some(VerifySpec{command:command.into(),mode:VerifyMode::Sandboxed})).then_some(out)
 }
 fn safe_relative(raw: &str) -> Result<PathBuf, String> {
     let path = Path::new(raw);

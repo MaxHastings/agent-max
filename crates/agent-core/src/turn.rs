@@ -408,7 +408,7 @@ pub fn run_turn(
                 continue;
             }
 
-            if matches!(call.name.as_str(),"propose_task"|"propose_roadmap"|"ask_choices"|"propose_advance"|"finish_discovery"){
+            if matches!(call.name.as_str(),"propose_task"|"propose_roadmap"|"ask_choices"|"propose_advance"|"propose_verification"|"finish_discovery"){
                 let args=call.arguments_value();
                 use protocol::planning::{Mode,Result as Plan};
                 let result=match call.name.as_str(){
@@ -416,6 +416,7 @@ pub fn run_turn(
                     "propose_roadmap"=>serde_json::from_value(args.clone()).ok().map(|draft|Plan::Roadmap{draft}),
                     "ask_choices"=>serde_json::from_value(args["questions"].clone()).ok().map(|questions|Plan::Choice{questions}),
                     "propose_advance"=>args["evidence"].as_str().map(|s|Plan::Advance{evidence:s.into()}),
+                    "propose_verification"=>args["command"].as_str().zip(args["purpose"].as_str()).map(|(command,purpose)|Plan::Verification{command:command.into(),purpose:purpose.into()}),
                     "finish_discovery"=>args["summary"].as_str().map(|s|Plan::NoWork{summary:s.into()}),
                     _=>None,
                 };
@@ -570,6 +571,7 @@ fn planning_specs(mode:protocol::planning::Mode)->Vec<Value>{
     let mut specs=vec![json!({"type":"function","function":{"name":"ask_choices","description":"Ask only unresolved consequential product choices; no work is performed.","parameters":{"type":"object","properties":{"questions":{"type":"array","items":{"type":"object","properties":{"question":{"type":"string"},"evidence":{"type":"string"},"options":{"type":"array","items":{"type":"object","properties":{"label":{"type":"string"},"detail":{"type":"string"},"recommended":{"type":"boolean"}},"required":["label","detail"]}},"rule":{"type":"string"}},"required":["question","options"]}}},"required":["questions"]}}}),
     json!({"type":"function","function":{"name":"finish_discovery","description":"Record that no work is proposed and why.","parameters":{"type":"object","properties":{"summary":{"type":"string"}},"required":["summary"]}}})];
     if mode==Mode::Roadmap{specs.push(json!({"type":"function","function":{"name":"propose_roadmap","description":"Propose a complete plan based on agreed scope. Rust owns milestone numbering and status. No Verify command or file writes. Include agreed product decisions in context.","parameters":{"type":"object","properties":{"context":{"type":"string"},"milestones":{"type":"array","items":{"type":"object","properties":{"title":{"type":"string"},"detail":{"type":"string"},"exit_criteria":{"type":"string"}},"required":["title","exit_criteria"]}}},"required":["milestones"]}}}));}
+    else if mode==Mode::Verification{specs.push(json!({"type":"function","function":{"name":"propose_verification","description":"Plan a local executable check of the agreed project criteria. This is confined to a disposable exact source snapshot without network/external writes. Do not choose a new product direction. Command is saved only with sandboxed authority, never trusted live execution. Purpose explains what the check tests.","parameters":{"type":"object","properties":{"command":{"type":"string","description":"One exact shell command for the local check"},"purpose":{"type":"string","description":"Plain explanation of the criteria exercised"}},"required":["command","purpose"],"additionalProperties":false}}}));}
     else if mode==Mode::Work{specs.push(json!({"type":"function","function":{"name":"propose_advance","description":"If actual evidence shows the CURRENT milestone is satisfied, request human review before advancing.","parameters":{"type":"object","properties":{"evidence":{"type":"string"}},"required":["evidence"]}}}));}
     specs
 }
