@@ -1,0 +1,90 @@
+# Desk release lifecycle audit
+
+A novice conversation A/B is the **last**, not the first, line of defense. Use
+the following order for every release:
+
+1. **Design and code contract.** Trace actual human turn → capability and
+   authority → exact native dispatch → worker → verification/ownership →
+   durable terminal receipt → later status or continuation. One owner per
+   transition; delete obsolete or contradictory paths. Identify what is
+   deterministic Rust evidence versus model judgment. Review authority and
+   state changes without relying on prompt examples or model narration.
+2. **Independent code audit and deterministic integration.** A second reviewer
+   traces all applicable rows below, including alternate entry points and
+   failure/crash intervals, and checks actual files, commands, revisions,
+   event journals and UI output. Reproduce discovered contradictions in
+   synthetic native or subprocess fixtures. Run the existing tests, add a
+   regression at the responsible boundary, then run the exact packaged native
+   app. Do not mark a row covered merely because a function name resembles it.
+3. **Packaged real-model release gate.** Only after the above, run the
+   [independent Desk workflow gate](desk-release-gate.md) with actual unchanged
+   provider settings, frozen scenarios and unseen chaotic novice turns.
+   Periodically compare the same model, tasks and initial state against
+   OpenCode. Inspect objective behavior with an independent browser/CLI
+   checker; don't tune the product to scenario words or treat tests written by
+   the implementation model as independent acceptance proof.
+
+## Lifecycle invariant matrix
+
+Source links identify current deterministic coverage, not a claim that every
+possible interleaving or model output has been tested. Audit the corresponding
+Rust and native entry points for changes every release.
+
+| Transition / boundary | Invariant to check | Existing evidence |
+| --- | --- | --- |
+| Chat, source, standing review → foreground authority | A greeting, status, read-only hold or source instruction does not authorize mutations; only actual marked human dialogue, supported exact effect, active invocation and native identity can reach host. A genuine inspect-and-fix can continue after source. Narrowing cannot widen scope. | [Desk subprocess tests](../crates/agent-core/tests/desk.rs): source_read_and_background_turn_cannot_open_foreground_effects, foreground_inspection_can_lead_to_exact_judged_work_without_source_authority, durable_thread_hold_requires_exact_current_lift_even_if_later_assessment_omits_it, narrower_retry_cannot_remove_exact_path_scope_or_call_second_judge, revoking_a_standing_grant_stops_the_next_worker_action. |
+| Action admission → actual receipt | Supported action only; exact scope/target, current invocation and basis; malformed arguments may be corrected, duplicates cannot dispatch twice. Hidden/empty responses never execute. Receipt after actual host result, not model promises. Exact linked decisions single use, retry only when definitive no effect and same basis; malformed journal fails closed. | [Desk tests](../crates/agent-core/tests/desk.rs): foreground_capability_is_bound_to_native_invocation_and_actual_receipt, invalid_foreground_arguments_can_be_corrected_but_dispatched_effect_cannot_duplicate, hidden_reasoning_is_never_executed_and_empty_response_retries_once, actual_multi_effect_receipts_end_round_and_speculative_prose_is_never_shown; [native lifecycle tests](../crates/gui/src/desk_lifecycle.rs): linked_task_retry_requires_no_durable_objective_or_worker_run. |
+| New or existing project → bounded implementation | New Documents child created exclusively, no overwrite or invented stack. Normal requested outcome starts a bounded task, not roadmap; review/plan stays read-only. Existing satisfied code gets an actual check without busywork or forced commit. | Native `--bounded-work`, `--legacy`, `--legacy-workspace`, default; [research subprocess](../crates/agent-core/tests/research.rs): already_satisfied_bounded_outcome_must_verify_without_forcing_a_commit; post_read_plan_is_independently_judged_and_review_does_not_bootstrap. |
+| Clean/dirty worktree, edit scope → owned outputs | Exact file or explicit subtree; no prefix-sibling, symlink/alias, protected Direction or unauthorized exports. Pre-existing unrelated dirty/staged/sentinel files remain untouched. Shell stage disposable, declared outputs only, no silent import of transient artifacts or old dirty bytes. | [Task ownership and isolation tests](../crates/agent-core/src/git/task.rs), [research subprocess](../crates/agent-core/tests/research.rs): direct_isolated_task_cannot_import_shell_or_typed_writes_outside_named_paths, explicit_directory_scope_allows_children_but_not_prefix_sibling_or_private_paths; native `--objective-scope`, `--objective-scaffold`. |
+| Missing/saved Verify → exact check evidence | Task-local confined check can be supplied without new standing authority; check-only evidence is tied to exact tested inputs. New broader trusted check requires actual native control. Scratch rejected before execution does not pin invalid scope; attempted predicate cannot be replaced with a weaker check; identical failed basis pauses. | [research tests](../crates/agent-core/tests/research.rs): direct_outcome_can_verify_new_work_without_saved_project_check, failed_task_local_check_cannot_be_replaced_to_manufacture_commit, rejected_initial_scratch_can_correct_same_predicate_without_pinning_invalid_scope, rejected_scratch_addition_preserves_previously_admitted_check_scope; [verification tests](../crates/agent-core/tests/verification.rs); native `--objective-no-verify`, `--objective-repeat`, `--objective-trusted-check`, `--objective-trusted-decline`. |
+| Check → commit / no commit | A test pass is not a commit or full semantic correctness. Exact owned bytes only and exact verified basis; failure/unknown is never green. Auto-commit disabled retains verified-uncommitted checkpoint, bounded outcome may complete without a commit, whole roadmap pauses. | [research tests](../crates/agent-core/tests/research.rs): auto_commit_disabled_preserves_exact_verified_owned_edits_across_new_task, already_satisfied_bounded_outcome_must_verify_without_forcing_a_commit; native `--objective-recovery`, `--objective-existing`, `--bounded-work`; [verification tests](../crates/agent-core/tests/verification.rs). |
+| Running → correction / Stop / navigation | One writer, queued correction bound to observed active job then exact confirmed predecessor final basis, never transient dirty hash or external silent rebase. Stop requested is distinct from actual worker cancellation; late commit can win finalization. No next step after requested Stop. Workspace conversation navigation does not cancel work. | Native `--bounded-queue`, `--bounded-resume`, `--objective-stop`; [workflow](../crates/gui/src/workflow.rs), [native tests](../crates/gui/src/main.rs): workspace_navigation_does_not_pause_or_replace_active_work; desk exact_stop_keeps_mixed_brainstorm_text_only_and_does_not_wait_for_intent_judge. |
+| Partial edits / failed check / crash → reopen and continue | Sole exact manifest/session/authority, current hashes and scope; previous attempted check pinned; stale or unknown files cannot be adopted. Under workspace lease reconcile dead exact linked run from strict recorded terminal or interrupted, no fictitious success. Review attaches to sole workspace checkpoint, not open conversation. | [recovery protocol](../crates/protocol/src/recovery.rs), [linked action journal](../crates/protocol/src/action_history.rs), [research tests](../crates/agent-core/tests/research.rs): retained_foreground_task_can_amend_after_restart_but_cannot_replace_check_or_adopt_dirt, interrupted_precheck_draft_is_verified_even_without_new_edits_in_new_session; native `--bounded-resume`, `--objective-restart`, `--objective-recovery`. |
+| Plan/advance → persisted Direction | Existing legacy prose preserved; exact typed canonical plan and saved command; current passing revision before authorized advancement, CAS interruption reconciles actual persisted state. Direction change cannot invalidate retained or active task. | [milestone codec](../crates/protocol/src/milestones.rs), [verification tests](../crates/agent-core/tests/verification.rs): host_only_verification_advances_only_exact_passing_revision_without_model_or_commit, cancelling_host_only_verification_cannot_advance; native `--legacy`, `--legacy-reverify`, `--legacy-workspace`. |
+| Terminal → status/restart | Exact originating Desk receipt once, latest actual run + current dirty/verification state (not older green commit or filtered catalog as truth); incomplete/malformed evidence explicit unknown. Active linked job/choice cannot be orphaned by deleting its Desk thread. | [Desk tests](../crates/agent-core/tests/desk.rs): reopened_status_distinguishes_failed_pending_work_from_old_verified_commit; [research tests](../crates/agent-core/tests/research.rs): nested_research_distinguishes_git_filename_metadata_dirty_truth_and_filtered_content; native default, `--objective-restart`, `--bounded-resume`. |
+
+## Run the deterministic release floor
+
+Use a clean authorized checkout, Rust toolchain and macOS. Serialize heavy
+build/test work so process timeouts measure actual behavior rather than
+competing compilation. Then build the signed package and uniquely identified
+nonactivating QA copy; independently compare executable content and signatures.
+
+    cargo test --workspace -- --test-threads=1
+    cargo clippy --workspace --all-targets -- -D warnings
+
+Native smoke runs one at a time with fresh isolated synthetic homes and
+unique evidence directories, no real model or production app:
+
+    export AGENT_MAX_QA_BACKGROUND=1
+    for mode in bounded-work bounded-queue bounded-resume objective objective-restart objective-scope objective-stop objective-repeat objective-existing objective-scaffold objective-no-verify objective-trusted-check objective-trusted-decline objective-recovery legacy-reverify legacy-workspace legacy; do
+      python3 scripts/smoke-desk-core.py --bundle "$QA_BUNDLE" --evidence-dir "$SCRATCH/$mode" --"$mode" || exit 1
+    done
+    python3 scripts/smoke-desk-core.py --bundle "$QA_BUNDLE" --evidence-dir "$SCRATCH/default"
+
+Review actual gate reports and terminal/verification/commit artifacts, not only
+process exit. A failure holds release until understood. Re-run materially
+changed paths after fixes, then exact artifact/signature equivalence. Retain
+small synthetic evidence and hashes; no production state, credentials, raw
+private conversation, or orphaned build trees.
+
+## Known limits to retest honestly
+
+- Semantic checks use the selected model independently; they are not proof of
+  natural-language intent. The immediate pre-read exact Stop shortcut depends
+  on the conversational model selecting Stop and target; native identity guard
+  still prevents cancelling a replacement run. A mixed asynchronous action
+  and unrelated question can produce only the factual action receipt first.
+- Model-created task checks may miss requirements: a pass establishes the
+  tested predicate, not all possible behavior. Use externally defined CLI or
+  browser acceptance in real rehearsals. Ordinary clean no-op completion
+  still requires successful source observation and actual passing check.
+- Whole-roadmap automation pauses when verified changes intentionally remain
+  uncommitted; no silent commit. Legacy interrupted checkpoints with unknown
+  ownership/check history require review, not automatic adoption.
+- Next capability tranche: conversational find/register of existing projects,
+  scoped Direction revision without losing existing intent or Verify,
+  check-only temporary confined verification for fresh or interrupted work,
+  and staged self-update through existing explicit replacement boundary.
+  These are not covered by pretending the currently available tools implement
+  the missing capability.

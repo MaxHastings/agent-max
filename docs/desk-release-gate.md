@@ -1,5 +1,7 @@
 # Independent Desk workflow gate
 
+This real-model A/B is the last release layer. First complete the design/ownership review and deterministic integration/native matrix in [Desk lifecycle audit](desk-lifecycle-audit.md).
+
 Run on the exact signed native QA package with an isolated synthetic HOME. QA bundle must have a unique identifier and support nonactivating native test bridge. Compare stripped candidate executables with the release package. Never launch production. Start only when inference service is idle; coordinate users and tests; arms serial, same model and endpoint.
 
 The test runner forwards synthetic requests through a local proxy, captures synthetic request bodies, token/timing usage, each turn's Git-visible hashes and Documents directory inventory. Set AGENT_GATE_API_KEY securely in the environment; never supply credentials on command line or persist them. The app receives a dummy loopback key; only proxy forwards actual credential to the selected endpoint.
