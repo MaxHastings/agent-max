@@ -504,6 +504,15 @@ pub(super) fn execute(
     let direct_guard=if let Authority::Foreground{paths,..}=&authority{protocol::desk::DirectTaskGuard::from_proposal(&proposal,paths.clone())}else{None};
     if foreground&&matches!(proposal,Proposal::Dispatch{action:DispatchAction::Task,..})&&direct_guard.is_none(){return "Direct task state unavailable; no edit started.".into();}
     match proposal {
+        Proposal::RegisterWorkspace{identity,..}=>{
+            if !foreground{return "Not registered: an explicit foreground project registration is required.".into();}
+            if protocol::desk::registered_workspace(target){return format!("{} is already registered; no project files changed.",target.display());}
+            let mut state=delegate.ivars().state.borrow_mut();
+            match persistence::register_existing_workspace(&mut state.recent_workspaces,&identity){
+                Ok(())=>format!("Registered existing project {}. No project files changed and no work started.",target.display()),
+                Err(error)=>format!("Not registered: {error}"),
+            }
+        },
         Proposal::CreateWorkspace {
             ref workspace,
             start_build,
@@ -993,6 +1002,7 @@ fn same_active_work(runtime:&WorkspaceRuntime,active:&protocol::desk::ActiveWork
 /// exact typed result; no model predicts an effect which has not occurred.
 fn foreground_proposal_allowed(proposal:&Proposal)->bool{
     match proposal {
+        Proposal::RegisterWorkspace{workspace,identity}=>workspace==&identity.path,
         Proposal::CreateWorkspace{direction,..}=>direction.strip_prefix("## Goal\n").and_then(|d|d.strip_suffix('\n')).is_some_and(|goal|!goal.trim().is_empty()&&!goal.contains('\n')),
         Proposal::Dispatch{action:DispatchAction::Build|DispatchAction::Maintain,..}=>true,
         Proposal::Dispatch{action:DispatchAction::Complete,expected_revision:Some(_),prompt:Some(goal),..}=>!goal.trim().is_empty(),
@@ -1020,10 +1030,14 @@ fn execute_foreground_proposal(delegate:&AppDelegate,root:&Path,session:&str,id:
     let continuation_of=resume.as_ref().map(|r|r.task_id.clone());
     let record=|outcome:String|protocol::action_history::Decision{proposal_id:id.into(),workspace:proposal.workspace().into(),session:session.into(),proposal:proposal.clone(),outcome,at:protocol::evidence::now(),notify:true,continuation_of:continuation_of.clone(),editable_paths:editable_paths.clone(),known_no_effect:false};
     let outcome=if let Ok(target)=target {
-        let _lease=if matches!(proposal,Proposal::Direction{..}) && !desk_runtime(delegate,&target,|r|r.agent.is_some()).unwrap_or(false){
-            match protocol::lease::acquire(&target){Ok(lease)=>Some(lease),Err(_)=>return "Workspace is owned by another app; no change was written.".into()}
+        let mut defer_direction=matches!(&proposal,Proposal::Direction{..})&&(target_busy(delegate,&target)||protocol::recovery::has_unresolved(&target));
+        let _lease=if matches!(proposal,Proposal::Direction{..})&&!defer_direction&&!desk_runtime(delegate,&target,|r|r.agent.is_some()).unwrap_or(false){
+            match protocol::lease::acquire(&target){Ok(lease)=>Some(lease),Err(_)=>{defer_direction=true;None}}
         }else{None};
-        if target_busy(delegate,&target)||protocol::action_history::objectives(root).iter().any(|o|o.workspace==proposal.workspace()&&o.stage==protocol::action_history::ObjectiveStage::Queued){
+        if defer_direction{
+            if protocol::action_history::record_decision(root,&record(protocol::desk::QUEUED_DIRECTION.into())).is_ok(){protocol::desk::QUEUED_DIRECTION.into()}
+            else{"Direction not queued: the authority journal could not be saved.".into()}
+        }else if target_busy(delegate,&target)||protocol::action_history::objectives(root).iter().any(|o|o.workspace==proposal.workspace()&&o.stage==protocol::action_history::ObjectiveStage::Queued){
             if let Proposal::Dispatch{action:DispatchAction::Complete,prompt:Some(goal),..}=&proposal{
                 let Ok(objectives)=protocol::action_history::read_objectives(root)else{return "No follow-up queued: the authority journal is unreadable.".into();};
                 let active=desk_runtime(delegate,&target,|r|r.auto.objective.as_ref().filter(|o|o.stage.active()).map(|o|o.id.clone())).flatten();
@@ -1090,6 +1104,14 @@ pub(super) fn apply_foreground_action(delegate:&AppDelegate)->bool{
                 if same {stop_workspace(delegate,&root,&target)}
                 else{"No Stop sent: the originally observed work already ended or changed; no replacement task was cancelled.".into()}
             }
+        },
+        ForegroundEffect::ReviseDirection{workspace,draft,expected}=>{
+            let target=PathBuf::from(&workspace);
+            if !protocol::desk::known_workspaces().contains(&target)||protocol::direction::snapshot(&target).ok().as_ref()!=Some(&expected){
+                "Direction not saved: the original project or Direction changed.".into()
+            }else if let Some(proposal)=protocol::desk::revise_direction(&target,&draft){
+                execute_foreground_proposal(delegate,&root,&session,&id,proposal,Authority::Foreground{paths:vec![],create_objective:None,bounded_outcome:false,resume:None},None)
+            }else{"Direction not saved: invalid, unchanged or protected sections could not be preserved.".into()}
         },
         ForegroundEffect::AppendMilestone{workspace,title,exit_criteria,expected}=>{
             let target=PathBuf::from(&workspace);

@@ -102,6 +102,37 @@ pub fn write_snapshot(root:&Path,expected:&Snapshot,text:&str)->std::io::Result<
     result
 }
 
+/// Foreground pivot data is intentionally not a full arbitrary document.
+#[derive(Debug,Clone,PartialEq,Eq,serde::Serialize,serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RevisionDraft{
+    #[serde(default)] pub goal:Option<String>,
+    #[serde(default)] pub remaining_roadmap:Option<crate::milestones::RoadmapDraft>,
+}
+pub fn revise(document:&str,draft:&RevisionDraft)->Option<String>{
+    let verify_bytes=|doc:&str|->Option<Option<String>>{
+        Some(crate::milestones::named_section_bounds(doc,"## Verify Command").ok()?.map(|(start,end)|doc[start..end].to_owned()))
+    };
+    let before_verify=verify_bytes(document)?;
+    let before_spec=crate::task_scope::verify_spec(document);
+    crate::milestones::named_section_bounds(document,"## Goal").ok()?;
+    if before_verify.is_some()&&before_spec.is_none(){return None;}
+    if draft.goal.is_none()&&draft.remaining_roadmap.is_none(){return None;}
+    if crate::milestones::state(document)==crate::milestones::State::Invalid{return None;}
+    let mut out=document.to_owned();
+    if let Some(goal)=&draft.goal{
+        let goal=goal.split_whitespace().collect::<Vec<_>>().join(" ");
+        if goal.is_empty()||goal.len()>12000||goal.starts_with(['#','`','~','<']){return None;}
+        let section=format!("## Goal\n{goal}\n");
+        out=if let Some((a,b))=crate::milestones::named_section_bounds(&out,"## Goal").ok()?{
+            format!("{}{section}{}",&out[..a],&out[b..])
+        }else{format!("{section}\n{out}")};
+    }
+    if let Some(roadmap)=&draft.remaining_roadmap{out=crate::milestones::replace_remaining(&out,roadmap)?;}
+    if out==document||verify_bytes(&out)?!=before_verify||crate::task_scope::verify_spec(&out)!=before_spec||crate::milestones::state(&out)==crate::milestones::State::Invalid{return None;}
+    Some(out)
+}
+
 /// Unstructured Direction has no canonical roadmap, regardless of prose length.
 pub fn needs_bootstrap(text:&str)->bool{matches!(crate::milestones::state(text),crate::milestones::State::Unstructured)}
 
@@ -215,4 +246,27 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 
+}
+
+#[test]
+fn explicit_pivot_preserves_done_details_verify_bytes_and_unrelated_sections(){
+    use crate::milestones::{RoadmapDraft,RoadmapItem,MilestoneStatus};
+    let old="## Goal\nOld goal\n\n## Notes\nKeep this exact.\n\n## Milestones\n<!-- agent-max roadmap:v1 -->\n\n### Milestone 1 (DONE): Existing\nDetail: exact historical detail\nExit criteria: old check\n\n### Milestone 2 (CURRENT): Old next\nExit criteria: old\n\n### Milestone 3 (UPCOMING): Old future\nExit criteria: old\n\n## Verify Command\n<!-- agent-max: verify-sandboxed-v1 -->\n<!-- agent-max: verify-outputs-v1 [{\"path\":\"target\",\"kind\":\"directory\"}] -->\ncargo test";
+    let draft=RevisionDraft{goal:Some("New agreed goal".into()),remaining_roadmap:Some(RoadmapDraft{context:"Pivot".into(),milestones:vec![RoadmapItem{title:"New outcome".into(),detail:"Actual user-visible result".into(),exit_criteria:"New result passes".into()}]})};
+    let next=revise(old,&draft).unwrap();
+    assert!(next.contains("## Goal\nNew agreed goal\n"));
+    assert!(next.contains("## Notes\nKeep this exact.\n\n"));
+    assert!(next.contains("### Milestone 1 (DONE): Existing\nDetail: exact historical detail\nExit criteria: old check\n\n"));
+    assert!(!next.contains("Old next")&&!next.contains("Old future"));
+    assert_eq!(next.split_once("## Verify Command").unwrap().1,old.split_once("## Verify Command").unwrap().1);
+    assert_eq!(crate::task_scope::verify_spec(&next),crate::task_scope::verify_spec(old));
+    let plan=crate::milestones::parse(&next);
+    assert_eq!(plan.active().unwrap().number,2);
+    assert_eq!(plan.milestones[0].status,MilestoneStatus::Done);
+    let retired=revise(&next,&RevisionDraft{goal:None,remaining_roadmap:Some(RoadmapDraft{context:String::new(),milestones:vec![]})}).unwrap();
+    assert!(matches!(crate::milestones::state(&retired),crate::milestones::State::Exhausted(_)));
+    assert!(retired.contains("Detail: exact historical detail"));
+    assert_eq!(crate::task_scope::verify_spec(&retired),crate::task_scope::verify_spec(old));
+    assert!(revise(old,&RevisionDraft{goal:Some("## Verify Command\nmalicious".into()),remaining_roadmap:None}).is_none());
+    assert!(revise(&format!("{old}\n## Verify Command\ntrue"),&draft).is_none());
 }

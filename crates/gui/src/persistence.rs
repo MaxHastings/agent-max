@@ -98,17 +98,26 @@ pub fn register_new_workspace(list:&mut Vec<PathBuf>, dir:&Path)->std::io::Resul
     let path=pi_home_file("workspaces.json").ok_or_else(||std::io::Error::other("No home directory"))?;
     register_workspace_at(&path,list,dir)
 }
+pub fn register_existing_workspace(list:&mut Vec<PathBuf>,identity:&protocol::desk::ExistingWorkspace)->std::io::Result<()>{
+    let path=pi_home_file("workspaces.json").ok_or_else(||std::io::Error::other("No home directory"))?;
+    register_workspace_at_checked(&path,list,Path::new(&identity.path),Some(identity))
+}
 fn register_workspace_at(path:&Path,list:&mut Vec<PathBuf>,dir:&Path)->std::io::Result<()> {
+    register_workspace_at_checked(path,list,dir,None)
+}
+fn register_workspace_at_checked(path:&Path,list:&mut Vec<PathBuf>,dir:&Path,identity:Option<&protocol::desk::ExistingWorkspace>)->std::io::Result<()> {
     use std::io::Write;
     let parent=path.parent().ok_or_else(||std::io::Error::other("Missing registry directory"))?;
     let home=parent.parent().ok_or_else(||std::io::Error::other("Missing home directory"))?;
     let _lease=protocol::lease::acquire_named(home,"workspace-registry.lock")?;
+    let validate=||if identity.is_some_and(|expected|protocol::desk::existing_workspace_for_home(home,dir).as_ref()!=Ok(expected)){Err(std::io::Error::other("Existing project identity changed"))}else{Ok(())};
+    validate()?;
     if path.symlink_metadata().is_ok_and(|m|!m.is_file()){return Err(std::io::Error::other("Workspace registry must be a regular file"));}
     let mut stored:Vec<String>=match std::fs::read_to_string(path){Ok(text)=>serde_json::from_str(&text).map_err(std::io::Error::other)?,Err(e) if e.kind()==std::io::ErrorKind::NotFound=>vec![],Err(e)=>return Err(e)};
     stored.retain(|p|PathBuf::from(p).canonicalize().ok().as_deref()!=Some(dir));
     stored.insert(0,dir.display().to_string());
     let temp=parent.join(format!(".workspaces-{}-{}.tmp",std::process::id(),protocol::evidence::timestamp()));
-    let result=(||{let mut file=std::fs::OpenOptions::new().write(true).create_new(true).open(&temp)?;file.write_all(serde_json::to_string_pretty(&stored).map_err(std::io::Error::other)?.as_bytes())?;file.sync_all()?;std::fs::rename(&temp,path)})();
+    let result=(||{let mut file=std::fs::OpenOptions::new().write(true).create_new(true).open(&temp)?;file.write_all(serde_json::to_string_pretty(&stored).map_err(std::io::Error::other)?.as_bytes())?;file.sync_all()?;validate()?;std::fs::rename(&temp,path)})();
     if result.is_err(){let _=std::fs::remove_file(&temp);return result;}
     list.retain(|p|p!=dir);list.insert(0,dir.to_owned());Ok(())
 }
@@ -342,6 +351,27 @@ pub fn repo_snapshot(root: &Path, milestone: Option<&str>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn existing_registration_is_metadata_only_and_rejects_a_replaced_folder(){
+        let home=std::env::temp_dir().join(format!("gui-existing-{}-{}",std::process::id(),protocol::evidence::timestamp()));
+        std::fs::create_dir_all(home.join(".pi")).unwrap();
+        std::fs::create_dir_all(home.join("Documents/BookBox")).unwrap();
+        let home=home.canonicalize().unwrap();let project=home.join("Documents/BookBox");let path=home.join(".pi/workspaces.json");
+        std::fs::write(project.join("sentinel.txt"),"exact original").unwrap();
+        std::fs::write(&path,serde_json::to_string(&vec![home.join("offline").display().to_string()]).unwrap()).unwrap();
+        let identity=protocol::desk::existing_workspace_for_home(&home,&project).unwrap();
+        let mut list=vec![];
+        register_workspace_at_checked(&path,&mut list,&project,Some(&identity)).unwrap();
+        assert_eq!(std::fs::read_to_string(project.join("sentinel.txt")).unwrap(),"exact original");
+        assert_eq!(std::fs::read_dir(&project).unwrap().count(),1);
+        let saved=std::fs::read(&path).unwrap();
+        std::fs::rename(&project,home.join("Documents/Retired")).unwrap();std::fs::create_dir(&project).unwrap();
+        assert!(register_workspace_at_checked(&path,&mut list,&project,Some(&identity)).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(),saved);
+        assert_eq!(std::fs::read_dir(&project).unwrap().count(),0);
+        std::fs::remove_dir_all(home).unwrap();
+    }
 
     #[test]
     fn registry_merges_stale_writers_and_preserves_unavailable_entries() {

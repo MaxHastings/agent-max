@@ -234,6 +234,7 @@ pub fn workspace_history(
                 Proposal::Dispatch{action,prompt,..}=>("dispatch",Some(*action),prompt.as_deref()),
                 Proposal::Direction{summary,..}=>("direction",None,Some(summary.as_str())),
                 Proposal::CreateWorkspace{..}=>("create_workspace",None,None),
+                Proposal::RegisterWorkspace{..}=>("register_workspace",None,None),
                 Proposal::SelfUpdate{..}=>("self_update",None,None),
             };
             json!({"proposal_id":d.proposal_id,"session":d.session,"at":d.at,"kind":kind,"action":action,
