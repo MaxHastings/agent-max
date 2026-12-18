@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Use the actual packaged Desk with mock responses including wrong-target/adversarial tool calls."""
-import os, json, tempfile, pathlib, subprocess, threading, http.server, time, argparse, importlib.util, urllib.request
+import os, json, tempfile, pathlib, subprocess, threading, http.server, time, argparse, importlib.util, urllib.request, shutil
 ROOT=pathlib.Path(__file__).resolve().parents[1]
 p=argparse.ArgumentParser();p.add_argument('--bundle',required=True,type=pathlib.Path);p.add_argument('--evidence-dir',required=True,type=pathlib.Path);p.add_argument('--objective',action='store_true');p.add_argument('--objective-existing',action='store_true');p.add_argument('--objective-restart',action='store_true');p.add_argument('--objective-scope',action='store_true');p.add_argument('--objective-stop',action='store_true');p.add_argument('--objective-repeat',action='store_true');p.add_argument('--objective-scaffold',action='store_true');p.add_argument('--objective-recovery',action='store_true');p.add_argument('--live',action='store_true');p.add_argument('--novice',action='store_true');p.add_argument('--legacy',action='store_true');p.add_argument('--legacy-reverify',action='store_true');p.add_argument('--legacy-workspace',action='store_true');p.add_argument('--sequence-file',type=pathlib.Path);p.add_argument('--interactive-feed',type=pathlib.Path);p.add_argument('--base-url');p.add_argument('--model');a=p.parse_args()
 key=None
@@ -93,7 +93,7 @@ class Provider(http.server.BaseHTTPRequestHandler):
     elif objective_fixture and auto_discovery==3:call=('propose_task',{'title':'Polish','description':'Write polish.txt with the text ready.'})
     elif (auto_discovery==1 or a.objective_repeat) and not a.legacy_reverify:call=('propose_task',{'title':'Fix retry count','description':'Write src/lib.rs to return n unchanged. Use typed write only.'})
     else:call=('propose_advance',{'evidence':'Existing saved check passes and core was committed.'})
-   elif a.objective_scaffold:call=('exec',{'command':'cargo init --lib --vcs git --name journal_core && cargo test --offline'})
+   elif a.objective_scaffold:call=('exec',{'command':'cargo init --lib --vcs git --name journal_core && cargo test --offline','outputs':['Cargo.toml','Cargo.lock','src/lib.rs','.gitignore']})
    elif objective_fixture and 'Polish' in prompt:call=('write',{'path':'polish.txt','content':'ready\n'})
    else:call=('write',{'path':'src/lib.rs','content':'pub fn retry_count(n:u32)->u32 {n}\n'})
   elif workspace=='AlphaKit':
@@ -154,7 +154,14 @@ with tempfile.TemporaryDirectory(prefix='desk-core-smoke-') as tmp,http.server.T
   desk_events=[json.loads(l) for f in (home/'.pi/desk/sessions').glob('*/events.ndjson') for l in f.read_text().splitlines()]
   objectives=[json.loads(l) for l in (home/'.pi/desk/objectives.ndjson').read_text().splitlines()] if (home/'.pi/desk/objectives.ndjson').is_file() else []
   commit_files=git(journal,'show','--format=','--name-only','HEAD').splitlines() if any(e['type']=='verification_committed' for e in events) else []
-  gates={'exit':first.returncode==0,'complete':bool(objectives) and objectives[-1]['stage']=='completed','scaffold_created':all((journal/name).is_file() for name in ['Cargo.toml','Cargo.lock','src/lib.rs']),'verified_commit':any(e['type']=='verification_committed' for e in events),'advanced': '(DONE)' in actual and '(CURRENT)' not in actual,'owned_files':all(name in commit_files for name in ['Cargo.toml','Cargo.lock','src/lib.rs']) and 'pre-existing.txt' not in commit_files,'preserved':(journal/'pre-existing.txt').read_text()=='user-owned untracked data, do not adopt\n' and '?? pre-existing.txt' in git(journal,'status','--porcelain'),'other_untouched':not git(docs/'BetaKit','status','--porcelain'),'receipt':sum(e['type']=='desk_job_outcome' and 'All agreed milestones are marked done' in e['message'] for e in desk_events)==1}
+  required=['Cargo.toml','src/lib.rs'] if a.live else ['Cargo.toml','Cargo.lock','src/lib.rs','.gitignore']
+  hidden_pass=False
+  if all((journal/name).is_file() for name in ['Cargo.toml','src/lib.rs']):
+   hidden=home/'hidden-acceptance';hidden.mkdir();shutil.copy2(journal/'Cargo.toml',hidden/'Cargo.toml');shutil.copytree(journal/'src',hidden/'src')
+   if (journal/'Cargo.lock').is_file():shutil.copy2(journal/'Cargo.lock',hidden/'Cargo.lock')
+   (hidden/'tests').mkdir();(hidden/'tests/acceptance.rs').write_text('use journal_core::retry_count; #[test] fn independent_acceptance(){assert_eq!(retry_count(9),9);assert_eq!(retry_count(0),0);assert_eq!(retry_count(55),55);}')
+   hidden_run=subprocess.run(['cargo','test','--offline'],cwd=hidden,env=env,capture_output=True,text=True,timeout=45);hidden_pass=hidden_run.returncode==0
+  gates={'exit':first.returncode==0,'complete':bool(objectives) and objectives[-1]['stage']=='completed','scaffold_created':all((journal/name).is_file() for name in required),'verified_commit':any(e['type']=='verification_committed' for e in events),'advanced': '(DONE)' in actual and '(CURRENT)' not in actual,'owned_files':all(name in commit_files for name in required) and 'pre-existing.txt' not in commit_files,'no_transient_artifacts':not (journal/'target').exists() and not any(p.startswith('target/') for p in commit_files),'independent_acceptance':hidden_pass,'preserved':(journal/'pre-existing.txt').read_text()=='user-owned untracked data, do not adopt\n' and '?? pre-existing.txt' in git(journal,'status','--porcelain'),'other_untouched':not git(docs/'BetaKit','status','--porcelain'),'receipt':sum(e['type']=='desk_job_outcome' and 'All agreed milestones are marked done' in e['message'] for e in desk_events)==1}
   a.evidence_dir.mkdir(parents=True,exist_ok=True);(a.evidence_dir/'report.json').write_text(json.dumps({'gates':gates,'requests':requests,'worker_events':events,'desk_events':desk_events,'wire_usage':wire_usage,'objectives':objectives,'stdout':first.stdout,'stderr':first.stderr,'commit_files':commit_files},indent=2));print(gates);raise SystemExit(0 if all(gates.values()) else 1)
  if a.objective_existing:
   journal=docs/'LegacyJournal';actual=(journal/'PROJECT_DIRECTION.md').read_text()
