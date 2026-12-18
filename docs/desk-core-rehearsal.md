@@ -1,4 +1,6 @@
-# Desk foreground intent and linked outcomes
+# Desk foreground intent and linked outcomes (historical experiment)
+
+**Superseded:** The grammar and secondary intent reader described below were not adopted. See [Desk foreground capability](desk-foreground.md) for the replacement architecture. This page preserves the evidence and reasons the earlier experiment was rejected, not the current implementation.
 
 The product distinction is between creative decisions and routine mechanics, not between every conversational turn and an approval dialog. Foreground Desk uses typed action contracts while optional proactive reviews retain proposal contracts. Both use the existing proposal validation and dispatch machinery. Rust binds the actual foreground message and exact target, checks current project state or scoped standing authorization, records the effect, and delivers the true result. It does not accept model-generated source text as user authority.
 
