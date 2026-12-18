@@ -58,14 +58,8 @@ fn capture_paths(root: &Path, omit_direction: bool) -> Option<Revision> {
     if omit_direction { paths.push(":(exclude)PROJECT_DIRECTION.md"); }
     let status = git(
         root,
-        &[
-            "status",
-            "--porcelain=v2",
-            "--branch",
-            "--no-renames",
-            "-z",
-            "-uall",
-        ].into_iter().chain(paths.iter().copied()).collect::<Vec<_>>().as_slice(),
+        &["status", "--porcelain=v2", "--branch", "--no-renames", "-z", "-uall"]
+            .into_iter().chain(paths.iter().copied()).collect::<Vec<_>>(),
     )?;
     let text = std::str::from_utf8(&status).ok()?;
     let mut head = None;
