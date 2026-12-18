@@ -29,6 +29,7 @@ struct FileSettings {
     base_url: Option<String>,
     model: Option<String>,
     api_key: Option<String>,
+    no_api_key: bool,
     auto_commit: Option<bool>,
 }
 
@@ -65,8 +66,9 @@ impl Settings {
                 .or(global.base_url),
             model: pick(workspace.model.as_deref(), "AGENT_MODEL")
                 .or(global.model),
-            api_key: pick(workspace.api_key.as_deref(), "AGENT_API_KEY")
-                .or(global.api_key),
+            api_key: if workspace.no_api_key { None } else {
+                pick(workspace.api_key.as_deref(), "AGENT_API_KEY").or(global.api_key)
+            },
             auto_commit: workspace.auto_commit.or(global.auto_commit).unwrap_or(true),
         }
     }
@@ -127,7 +129,7 @@ pub fn save(base_url: &str, model: &str) -> std::io::Result<()> {
 
 /// Persist workspace provider settings including optional `api_key` and `auto_commit`.
 ///
-/// Leaving `api_key` as `None` or blank preserves any existing `api_key` in `.pi/settings.json`.
+/// Leaving `api_key` as `None` preserves the saved key; an explicit empty string records no key.
 pub fn save_all(
     base_url: &str,
     model: &str,
@@ -141,8 +143,8 @@ pub fn save_all(
     let mut settings = existing_object(&path);
     set_field(&mut settings, "base_url", Some(base_url));
     set_field(&mut settings, "model", Some(model));
-    if let Some(key) = api_key.map(str::trim).filter(|k| !k.is_empty()) {
-        settings.insert("api_key".to_string(), Value::String(key.to_string()));
+    if let Some(key) = api_key.map(str::trim) {
+        settings.insert("api_key".to_string(), if key.is_empty() { Value::Null } else { Value::String(key.to_string()) });
     }
     if director_preset.is_some() {
         set_field(&mut settings, "director_preset", director_preset);
@@ -245,6 +247,7 @@ fn parse(contents: &str, path: &Path) -> FileSettings {
         base_url: string_field(&value, "base_url"),
         model: string_field(&value, "model"),
         api_key: string_field(&value, "api_key"),
+        no_api_key: value.get("api_key").is_some_and(Value::is_null),
         auto_commit: value["auto_commit"].as_bool(),
     }
 }
@@ -299,6 +302,7 @@ mod tests {
             base_url: Some("http://127.0.0.1:8080/v1".to_string()),
             model: Some("strata-local".to_string()),
             api_key: Some("sk-1".to_string()),
+            no_api_key: false,
             auto_commit: None,
         });
     }

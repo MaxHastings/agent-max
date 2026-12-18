@@ -39,6 +39,8 @@ impl ToolRegistry {
         &self.root
     }
 
+    pub fn is_desk(&self) -> bool { protocol::desk::is_desk(&self.root) }
+
     /// OpenAI `tools` array for the chat-completions request.
     #[allow(dead_code)]
     pub fn specs(&self) -> Vec<Value> {
@@ -47,6 +49,7 @@ impl ToolRegistry {
 
     /// OpenAI `tools` array, optionally restricted to read-only inspection + `propose_task`.
     pub fn specs_for(&self, read_only: bool) -> Vec<Value> {
+        if self.is_desk() { return protocol::desk::tool_specs(); }
         let mut specs = vec![
             json!({
                 "type": "function",
@@ -219,6 +222,7 @@ impl ToolRegistry {
         arguments: &Value,
         cancel: &CancelFlag,
     ) -> Result<ToolOutcome, String> {
+        if self.is_desk() { return Err("Desk tools are proposals only; no direct execution".into()); }
         match name {
             "ls" => {
                 let path = arguments.get("path").and_then(Value::as_str).unwrap_or(".");

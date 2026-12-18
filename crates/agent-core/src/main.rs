@@ -740,11 +740,11 @@ fn write_event(out: &mut impl Write, event_log: &mut SessionLog, event: &Event) 
             return false;
         }
     };
+    event_log.record(&line);
     if out.write_all(format!("{line}\n").as_bytes()).is_err() || out.flush().is_err() {
         eprintln!("agent-core: failed to write stdout");
         return false;
     }
-    event_log.record(&line);
     true
 }
 
@@ -949,7 +949,7 @@ impl SessionLog {
 /// `None` when there is no working directory to hang it under.
 fn sessions_dir() -> Option<PathBuf> {
     match std::env::current_dir() {
-        Ok(root) => Some(root.join(".pi").join("sessions")),
+        Ok(root) => Some(protocol::desk::sessions(&root)),
         Err(err) => {
             eprintln!("agent-core: session event log unavailable: no working directory ({err})");
             None
@@ -1008,7 +1008,7 @@ fn mint(sessions_dir: &Path) -> SessionLog {
     }
 
     let dir = sessions_dir.join(&session_id);
-    let file = match std::fs::create_dir_all(&dir).and_then(|_| std::fs::File::create(dir.join("events.ndjson"))) {
+    let file = match std::fs::create_dir_all(&dir).and_then(|_| std::fs::OpenOptions::new().append(true).create_new(true).open(dir.join("events.ndjson"))) {
         Ok(file) => Some(file),
         Err(err) => {
             eprintln!("agent-core: session {session_id} event log unavailable: {err}");
@@ -1131,7 +1131,7 @@ fn rebuild_history(lines: &[String]) -> Vec<Value> {
 
             // A proposal question, a changed-files report, and a per-file diff carry no
             // conversation either: they belong to the window's review, not the chat history.
-            Event::Proposal { .. } | Event::FilesChanged { .. } | Event::FileDiff { .. } => {}
+            Event::Proposal { .. } | Event::DeskProposal { .. } | Event::DeskDecision { .. } | Event::FilesChanged { .. } | Event::FileDiff { .. } => {}
 
             // A session boundary carries no conversation: the log it opens is the one
             // being rebuilt, so replaying it adds nothing.

@@ -401,6 +401,26 @@ fn render_row(idx: usize, row: &transcript::Row, strip_decision: bool) -> Option
                 ),
             })
         }
+        transcript::Row::DeskProposal { proposal_id, proposal, outcome } => {
+            let (title, detail) = match proposal {
+                protocol::desk::Proposal::Direction { summary, content, .. } => (
+                    "Update project direction".to_string(),
+                    format!("<div class=\"dc-option-detail\">{}</div><details><summary>Exact proposed direction</summary><pre class=\"tool-body\">{}</pre></details>", escape_html(summary), escape_html(content))
+                ),
+                protocol::desk::Proposal::Dispatch { action, prompt, .. } => (
+                    format!("Dispatch {}", action.label()),
+                    format!("<div class=\"dc-option-detail\">{}</div>", escape_html(prompt.as_deref().unwrap_or("Use the workspace’s current saved direction.")))
+                ),
+            };
+            let footer = match outcome {
+                Some(outcome) => format!("<div class=\"dc-resolved\">{}</div>", escape_html(outcome)),
+                None => format!("<div class=\"dc-actions\"><button class=\"btn-primary btn-sm\" data-action=\"desk-approve\" data-proposal-id=\"{}\">Approve</button><button class=\"btn-ghost btn-sm\" data-action=\"desk-decline\" data-proposal-id=\"{}\">Decline</button></div>", escape_html(proposal_id), escape_html(proposal_id)),
+            };
+            json!({"kind":"desk-proposal","sig":format!("desk:{proposal_id}:{outcome:?}"),"html":format!(
+                "<div class=\"decision-card\"><div class=\"dc-kicker\">Desk proposal · {}</div><div class=\"dc-question\">{}</div>{detail}{footer}</div>",
+                escape_html(proposal.workspace()), escape_html(&title))
+            })
+        },
         transcript::Row::Failure { error } => json!({
             "kind": "failure",
             "sig": format!("f:{idx}:{}", error.len()),

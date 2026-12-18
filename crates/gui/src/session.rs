@@ -43,7 +43,7 @@ pub fn rename_session(root: &Path, id: &str, title: &str) -> std::io::Result<()>
     {
         return Err(Error::new(ErrorKind::InvalidInput, "Invalid thread or title"));
     }
-    let dir = root.join(".pi/sessions").join(id);
+    let dir = protocol::desk::sessions(root).join(id);
     if !dir.canonicalize()?.starts_with(root.canonicalize()?) {
         return Err(Error::new(ErrorKind::InvalidInput, "Invalid session path"));
     }
@@ -145,8 +145,26 @@ fn short_session_label(session_id: &str) -> String {
 
 /// `.pi/sessions/` beneath `root`, or `None` when there is no such directory.
 fn sessions_dir(root: &Path) -> Option<PathBuf> {
-    let dir = root.join(".pi").join("sessions");
+    let dir = protocol::desk::sessions(root);
     dir.is_dir().then_some(dir)
+}
+
+/// Append a receipt to the current Desk session. Approval is durably recorded
+/// before any effect, so a crash never silently replays an already accepted card.
+pub fn append_desk_event(root: &Path, session_id: &str, event: &Event) -> std::io::Result<()> {
+    use std::io::{Error, Write};
+    if !protocol::desk::is_desk(root) || !list_sessions(root).iter().any(|id| id == session_id) {
+        return Err(Error::other("Invalid Desk session"));
+    }
+    let dir = protocol::desk::sessions(root).join(session_id).canonicalize()?;
+    if !dir.starts_with(protocol::desk::sessions(root).canonicalize()?) {
+        return Err(Error::other("Desk session escaped its root"));
+    }
+    let path = dir.join("events.ndjson");
+    if !path.symlink_metadata()?.is_file() { return Err(Error::other("Invalid Desk session log")); }
+    let mut file = fs::OpenOptions::new().append(true).open(path)?;
+    file.write_all(format!("{}\n", event.to_line().map_err(Error::other)?).as_bytes())?;
+    file.sync_data()
 }
 
 /// The name of the most recent session directory under `.pi/sessions/`.

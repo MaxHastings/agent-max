@@ -50,19 +50,13 @@ impl Agent {
     }
 
     /// Run a read-only discovery turn (Build/Maintain/Auto/Decision follow-up).
-    pub fn start_discovery(&self, prompt: &str, fresh_context: bool) {
-        let _ = self.requests.send(Request::StartDiscovery {
-            prompt: prompt.to_string(),
-            fresh_context,
-        });
+    pub fn start_discovery(&self, prompt: &str, fresh_context: bool) -> bool {
+        self.requests.send(Request::StartDiscovery { prompt: prompt.to_string(), fresh_context }).is_ok()
     }
 
     /// Run an operator-approved task autonomously in a fresh context.
-    pub fn run_approved_task(&self, title: &str, description: &str) {
-        let _ = self.requests.send(Request::RunApprovedTask {
-            title: title.to_string(),
-            description: description.to_string(),
-        });
+    pub fn run_approved_task(&self, title: &str, description: &str) -> bool {
+        self.requests.send(Request::RunApprovedTask { title: title.to_string(), description: description.to_string() }).is_ok()
     }
 
     /// Close the session the agent is appending to and start a new one: the agent

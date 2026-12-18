@@ -34,6 +34,7 @@ pub enum Row {
     Approval { turn_id: u64, call_id: String, name: String, input: String, decision: Option<Decision> },
     /// A task the model proposed, shown as an Accept/Decline Decision Card.
     Proposal { turn_id: u64, title: String, description: String, decision: Option<Decision> },
+    DeskProposal { proposal_id: String, proposal: protocol::desk::Proposal, outcome: Option<String> },
     /// The workspace's saved direction, reported by the agent at launch and after
     /// the operator sets a new one.
     Direction(String),
@@ -77,10 +78,12 @@ impl Transcript {
             },
 
             Event::ToolCall { name, input, .. } => {
+                if matches!(name.as_str(), "propose_direction_update" | "propose_workspace_dispatch") { return; }
                 self.rows.push(Row::ToolCall { name: name.clone(), input: input.clone() });
             }
 
             Event::ToolResult { name, output, .. } => {
+                if matches!(name.as_str(), "propose_direction_update" | "propose_workspace_dispatch") { return; }
                 self.rows.push(Row::ToolResult { name: name.clone(), output: output.clone() });
             }
 
@@ -108,6 +111,17 @@ impl Transcript {
                 description: description.clone(),
                 decision: None,
             }),
+
+            Event::DeskProposal { proposal_id, proposal, .. } => self.rows.push(Row::DeskProposal {
+                proposal_id: proposal_id.clone(), proposal: proposal.clone(), outcome: None,
+            }),
+            Event::DeskDecision { proposal_id, outcome } => {
+                for row in &mut self.rows {
+                    if let Row::DeskProposal { proposal_id: id, outcome: result, .. } = row {
+                        if id == proposal_id { *result = Some(outcome.clone()); }
+                    }
+                }
+            }
 
             // The saved direction gets its own row so the window shows the direction
             // every turn works under.

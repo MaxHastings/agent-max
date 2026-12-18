@@ -114,6 +114,7 @@
   }
 
   // Sidebar & Settings
+  $("btn-desk").addEventListener("click", () => { setTab("chat"); post({ kind: "open_desk" }); });
   $("btn-new-session").addEventListener("click", () => post({ kind: "new_session" }));
   $("btn-open-workspace").addEventListener("click", () => post({ kind: "open_workspace" }));
   $("btn-settings").addEventListener("click", openSettings);
@@ -303,6 +304,7 @@
   // Both AppKit key-window and WebKit focus events can arrive on activation.
   let refreshTimer;
   function refreshWorkspace() {
+    if (state.isDesk) return;
     clearTimeout(refreshTimer);
     refreshTimer = setTimeout(() => {
       if (!state.root) return;
@@ -409,9 +411,10 @@
   document.addEventListener("keydown", (e) => {
     if (quick.open) return;
     if (e.metaKey && $("settings-modal").classList.contains("hidden")) {
-      const action = {n: "btn-new-session", k: "btn-quick", 1: "tab-chat", 2: "tab-review", 3: "tab-files"}[e.key.toLowerCase()];
+      const action = {n: "btn-new-session", k: "btn-quick", 0: "btn-desk", 1: "tab-chat", 2: "tab-review", 3: "tab-files"}[e.key.toLowerCase()];
       if (action) {
         e.preventDefault();
+        if (state.isDesk && (action === "tab-review" || action === "tab-files")) return;
         if (action === "btn-new-session") setTab("chat");
         $(action).click();
         return;
@@ -443,6 +446,7 @@
   }
 
   function setTab(tab) {
+    if (state.isDesk && tab !== "chat") return;
     state.activeTab = tab;
     $("tab-chat").classList.toggle("active", tab === "chat");
     $("tab-review").classList.toggle("active", tab === "review");
@@ -489,6 +493,8 @@
       post({ kind: "approval", call_id: btn.dataset.callId, approved: action === "allow" });
     } else if (action === "accept" || action === "decline") {
       post({ kind: "proposal", row_index: Number(btn.dataset.rowIndex), accepted: action === "accept" });
+    } else if (action === "desk-approve" || action === "desk-decline") {
+      if (!state.streaming) post({kind:"desk_decision", proposal_id:btn.dataset.proposalId, approved:action === "desk-approve"});
     } else if (action === "another") {
       post({ kind: "another_suggestion" });
     } else if (action === "copy-msg") {
@@ -1043,6 +1049,17 @@
       renderAttachments();
     },
     applyState(p) {
+      state.isDesk = Boolean(p.is_desk);
+      $("btn-desk").classList.toggle("active", state.isDesk);
+      $("btn-desk").querySelector(".desk-running").innerHTML = p.desk_running || (state.isDesk && p.streaming) ? dot : "";
+      for (const id of ["tab-review","tab-files","btn-direction","btn-build","btn-maintain","btn-auto","branch","milestone-pill"]) {
+        $(id).classList.toggle("desk-hidden", state.isDesk);
+      }
+      $("settings-auto-commit").closest("label").classList.toggle("hidden", state.isDesk);
+      $("settings-director").closest("label").classList.toggle("hidden", state.isDesk);
+      $("settings-verify").closest("label").classList.toggle("hidden", state.isDesk);
+      $("prompt-input").placeholder = state.isDesk ? "What should we work on next?" : "Ask anything…";
+      if (state.isDesk) setTab("chat");
       state.usage = p.usage;
       updateTokens();
       if (state.root !== p.workspace_path) {
@@ -1074,11 +1091,11 @@
 
       // Multi-workspace switcher (memoized so streaming never causes flicker)
       const wsList = p.recent_workspaces || [];
-      const wsKey = JSON.stringify([p.workspace_path, wsList]);
+      const wsKey = JSON.stringify([p.workspace_path, wsList, state.isDesk]);
       if (wsKey !== state.lastWorkspacesKey) {
         state.lastWorkspacesKey = wsKey;
         const wsSec = $("workspaces-section");
-        if (wsList.length > 1) {
+        if (wsList.length > 1 || (state.isDesk && wsList.length > 0)) {
           wsSec.classList.remove("hidden");
           $("workspace-list").innerHTML = wsList
             .map(

@@ -18,10 +18,11 @@ pub fn load_recent_workspaces() -> Vec<PathBuf> {
     let Ok(list) = serde_json::from_str::<Vec<String>>(&text) else {
         return Vec::new();
     };
-    list.into_iter().map(PathBuf::from).filter(|p| p.is_dir()).take(20).collect()
+    list.into_iter().filter_map(|p| PathBuf::from(p).canonicalize().ok()).filter(|p| p.is_dir() && !protocol::desk::is_desk(p)).take(20).collect()
 }
 
 pub fn record_recent_workspace(list: &mut Vec<PathBuf>, dir: &Path) {
+    if protocol::desk::is_desk(dir) { return; }
     list.retain(|p| p != dir);
     list.insert(0, dir.to_path_buf());
     list.truncate(20);
@@ -200,6 +201,35 @@ pub fn quick_files(root: &Path) -> Vec<String> {
         }
     }
     files
+}
+
+/// Seed Desk once from the active workspace's Director (or Builder if unset).
+/// No keys are exposed to the web view; the child resolves its own saved settings.
+pub fn prepare_desk(source: Option<&Path>, director: &str, builder_url: &str, builder_model: &str) -> Result<PathBuf, String> {
+    let root = protocol::desk::root().ok_or("No home directory for Desk")?;
+    std::fs::create_dir_all(root.join(".pi")).map_err(|e| e.to_string())?;
+    let path = root.join(".pi/settings.json");
+    if !path.exists() {
+        let mut settings = if director.is_empty() {
+            let mut settings = json!({"base_url":builder_url,"model":builder_model});
+            if let Some(source) = source {
+                if let Ok(text) = std::fs::read_to_string(source.join(".pi/settings.json")) {
+                    if let Ok(value) = serde_json::from_str::<Value>(&text) {
+                        if let Some(key) = value.get("api_key") { settings["api_key"] = key.clone(); }
+                    }
+                }
+            }
+            settings
+        } else {
+            let (url, model, key) = find_provider_preset(director).ok_or("Director preset no longer exists")?;
+            json!({"base_url":url,"model":model,"api_key":key})
+        };
+        settings["auto_commit"] = json!(false);
+        use std::io::Write;
+        let mut file = std::fs::File::create_new(&path).map_err(|e| e.to_string())?;
+        file.write_all(serde_json::to_string_pretty(&settings).map_err(|e| e.to_string())?.as_bytes()).map_err(|e| e.to_string())?;
+    }
+    root.canonicalize().map_err(|e| e.to_string())
 }
 
 /// Compact observed repository facts for discovery, with no model/tool calls.

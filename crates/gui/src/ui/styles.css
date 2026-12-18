@@ -1398,3 +1398,10 @@ html, body {
 .syntax-comment { color: #92a0af; font-style: italic; }
 
 #settings-director { width: 100%; background: var(--bg-elevated); color: inherit; border: 1px solid var(--border); border-radius: 6px; padding: 8px; font: inherit; }
+
+.desk-section { margin-bottom: 6px; }
+.desk-item { display:flex; align-items:center; gap:8px; width:100%; }
+.desk-icon { color:var(--accent); font-size:15px; }
+.desk-running { margin-left:auto; }
+
+.desk-hidden { display:none !important; }

@@ -185,6 +185,7 @@ fn row_kind(row: &Row) -> &'static str {
         Row::Cancelled => "cancelled",
         Row::Approval { .. } => "approval",
         Row::Proposal { .. } => "proposal",
+        Row::DeskProposal { .. } => "desk-proposal",
         Row::Direction(_) => "direction",
     }
 }
@@ -228,6 +229,7 @@ pub fn row_html(row: &Row) -> String {
             }),
             decision.map(answer_label)
         ),
+        Row::DeskProposal { proposal, outcome, .. } => format!("<p class=\"proposal\">Desk proposal for {}: {}</p>", escaped(proposal.workspace()), escaped(outcome.as_deref().unwrap_or("Pending approval"))),
         Row::Direction(text) => format!("<p class=\"direction\">direction {}</p>", escaped(text)),
     }
 }
@@ -379,6 +381,7 @@ pub fn row_text(row: &Row) -> String {
             Some(decision) => format!("proposal: {title} — {description} ({})", answer_label(decision)),
             None => format!("proposal: {title} — {description}"),
         },
+        Row::DeskProposal { proposal, outcome, .. } => format!("Desk proposal for {}: {}", proposal.workspace(), outcome.as_deref().unwrap_or("Pending approval")),
         Row::Direction(text) => format!("direction {text}"),
     }
 }

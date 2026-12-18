@@ -269,6 +269,31 @@
     click("#btn-maintain");
     await wait("maintain after bootstrap", () => !find("#btn-cancel").classList.contains("hidden"));
     await wait("maintain completes", () => find("#btn-cancel").classList.contains("hidden"));
+    shortcut("0");
+    await wait("Desk pinned", () => find("#btn-desk.active") && find("#workspace-name").textContent === "Desk" && find("#config-pill").textContent === "smoke-director");
+    for (const id of ["tab-review","tab-files","btn-direction","btn-build","btn-maintain","btn-auto"]) {
+      if (getComputedStyle(find("#" + id)).display !== "none") throw new Error("Desk repo chrome visible: " + id);
+    }
+    if (getComputedStyle(find("#btn-attach")).display === "none" || getComputedStyle(find("#btn-terminal")).display === "none") throw new Error("Desk lost attachments or Terminal");
+    find("#prompt-input").value = "Recommend beta direction";
+    click("#btn-send");
+    await wait("Desk direction proposal", () => find(".desk-proposal .dc-question")?.textContent.includes("Update project direction"));
+    await wait("Desk proposal completes", () => find("#btn-cancel").classList.contains("hidden"));
+    if (find("#transcript").textContent.includes("Observed Desk workspace status")) throw new Error("Desk leaked context into user transcript");
+    click('.desk-proposal [data-action="desk-approve"]');
+    await wait("Desk direction approved", () => find(".desk-proposal .dc-resolved")?.textContent.includes("Direction saved"));
+    find("#prompt-input").value = "Dispatch beta Maintain";
+    click("#btn-send");
+    await wait("Desk dispatch proposal", () => document.querySelectorAll(".desk-proposal").length === 2 && find('.desk-proposal [data-action="desk-approve"]'));
+    await wait("Desk dispatch proposal completes", () => find("#btn-cancel").classList.contains("hidden"));
+    click('.desk-proposal [data-action="desk-approve"]');
+    await wait("background dispatch while in Desk", () => find("#workspace-name").textContent === "Desk" && find('[data-ws-path$="/beta"] .activity-dot'));
+    await wait("dispatch receipt", () => [...document.querySelectorAll(".desk-proposal .dc-resolved")].some(el => el.textContent.includes("Dispatched Maintain")));
+    await wait("dispatched worker completes", () => !find('[data-ws-path$="/beta"] .activity-dot'));
+    click('[data-ws-path$="/beta"]');
+    await wait("dispatched worker visible", () => find("#workspace-name").textContent === "beta" && find("#transcript").textContent.includes("Maintain"));
+    shortcut("0");
+    await wait("Desk persisted transcript", () => find("#workspace-name").textContent === "Desk" && document.querySelectorAll(".desk-proposal .dc-resolved").length === 2);
     report("");
   } catch (error) {
     report(String(error) + " " + error.stack);

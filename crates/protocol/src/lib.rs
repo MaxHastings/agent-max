@@ -6,6 +6,7 @@
 use serde::{Deserialize, Serialize};
 
 pub mod direction;
+pub mod desk;
 pub mod milestones;
 pub mod recovery;
 
@@ -143,6 +144,10 @@ pub enum Event {
     /// The model proposed a task to the operator: the GUI asks Accept/Decline, and
     /// [`Request::AcceptProposal`] runs the task in a fresh context.
     Proposal { turn_id: u64, title: String, description: String },
+    /// A typed, no-op Desk proposal. Only an explicit GUI approval can take effect.
+    DeskProposal { turn_id: u64, proposal_id: String, proposal: desk::Proposal },
+    /// Durable receipt: recorded before effects, and again with the observed outcome.
+    DeskDecision { proposal_id: String, outcome: String },
     /// Files one turn changed in the workspace (successful `write` calls), so the
     /// GUI can report them once the turn is over.
     FilesChanged { turn_id: u64, files: Vec<String> },

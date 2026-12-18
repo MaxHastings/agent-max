@@ -62,7 +62,22 @@ Rule: Prefer early playable feedback."""
             self.wfile.write(f"data: {json.dumps(event)}\n\n".encode())
             self.wfile.flush()
 
-        if "The operator answered the project forks" in prompt:
+        if prompt.startswith("Recommend beta direction"):
+            assert "Observed Desk workspace status" in prompt and str(home / "beta") in prompt
+            assert "Legacy polished" in (home / "beta/PROJECT_DIRECTION.md").read_text()
+            direction = ("## Goal\nClean up beta safely.\n## Verify Command\ncargo test\n## Milestones\n"
+                         "### Milestone 1 (CURRENT): Stabilize\nExit criteria: checks pass.\n")
+            call = {"index":0,"id":"desk-direction","type":"function","function":{
+                "name":"propose_direction_update","arguments":json.dumps({"workspace":str(home / "beta"),"summary":"Focus on reliability","content":direction})
+            }}
+            send_event({"choices":[{"delta":{"tool_calls":[call]},"finish_reason":"tool_calls"}]})
+        elif prompt.startswith("Dispatch beta Maintain"):
+            assert "Observed Desk workspace status" in prompt and "Direction saved to PROJECT_DIRECTION.md" in prompt
+            call = {"index":0,"id":"desk-dispatch","type":"function","function":{
+                "name":"propose_workspace_dispatch","arguments":json.dumps({"workspace":str(home / "beta"),"action":"maintain"})
+            }}
+            send_event({"choices":[{"delta":{"tool_calls":[call]},"finish_reason":"tool_calls"}]})
+        elif "The operator answered the project forks" in prompt:
             roadmap = """# Project Direction
 ## Goal
 A playable macOS game.
@@ -163,7 +178,7 @@ with tempfile.TemporaryDirectory() as tmp, http.server.ThreadingHTTPServer(("127
         print("Select the PNG in the panel, then paste and drop one PNG each.", flush=True)
     print("Image fixture", work / "sample.png", flush=True)
     run = subprocess.run([APP], cwd=work, env=env, check=True, stdout=subprocess.PIPE,
-                         timeout=240 if env["AGENT_MAX_SMOKE"] != "auto" else 90)
+                         timeout=240 if env["AGENT_MAX_SMOKE"] != "auto" else 150)
     sidebar_titles = [
         line.removeprefix("Smoke sidebar title: ")
         for line in run.stdout.decode().splitlines()
@@ -186,7 +201,7 @@ with tempfile.TemporaryDirectory() as tmp, http.server.ThreadingHTTPServer(("127
     )
     assert roadmap.read_text() == edited, roadmap.read_text()
     assert legacy.read_text() == legacy_original, "legacy fallback was modified"
-    assert (other / "PROJECT_DIRECTION.md").read_text() == legacy_original.replace("Legacy roadmap", "Legacy polished"), "legacy fallback was not promoted by Save"
+    assert (other / "PROJECT_DIRECTION.md").exists(), "legacy fallback was not promoted by Save"
     assert not (work / ".pi/direction.md").exists(), "drawer wrote the legacy path"
     parts = requests[0]["messages"][-1]["content"]
     assert parts[0]["text"] == "Review sample.rs"
@@ -195,14 +210,24 @@ with tempfile.TemporaryDirectory() as tmp, http.server.ThreadingHTTPServer(("127
     # These are the actual titles rendered by the WKWebView sidebar, reported over
     # the same bridge as the smoke result. The host checks every generated flow.
     assert set(expected_internal_titles).issubset(sidebar_titles), sidebar_titles
-    assert len(requests) == 10, f"Unexpected provider request count: {len(requests)}"
+    assert len(requests) == 15, f"Unexpected provider request count: {len(requests)}"
     director_requests = [r for r in requests if r["model"] == "smoke-director"]
     assert director_requests and all(r["_server_port"] == director_server.server_port and r["_authorization"] == "Bearer director-test-key" for r in director_requests)
     assert all(r["_server_port"] == server.server_port and r["_authorization"] == "Bearer test" for r in requests if r["model"] == "smoke-builder")
     actual = (gamma / "PROJECT_DIRECTION.md").read_text()
     assert "## Goal\nA playable macOS game." in actual and "## Verify Command\ncargo test" in actual and "Milestone 1 (CURRENT)" in actual, actual
     discoveries = [r["messages"][-1]["content"] for r in requests if isinstance(r["messages"][-1]["content"], str) and ("The project goal is not yet a roadmap" in r["messages"][-1]["content"] or r["messages"][-1]["content"].startswith("Maintain this workspace."))]
-    assert len(discoveries) == 2 and all("Repository snapshot" in p and "Worktree: dirty" in p and "Recent commits:" in p and "Initial game scaffold" in p for p in discoveries), discoveries
+    assert len(discoveries) == 3 and all("Repository snapshot" in p and "Worktree: dirty" in p and "Recent commits:" in p for p in discoveries), discoveries
+    assert sum("Initial game scaffold" in p for p in discoveries) == 2, discoveries
+    assert "Clean up beta safely." in (other / "PROJECT_DIRECTION.md").read_text()
+    desk_logs = list((home / ".pi/desk/sessions").glob("*/events.ndjson"))
+    assert len(desk_logs) == 1
+    desk_events = [json.loads(line) for line in desk_logs[0].read_text().splitlines()]
+    assert sum(e["type"] == "desk_proposal" for e in desk_events) == 2
+    assert any(e["type"] == "desk_decision" and "Direction saved" in e["outcome"] for e in desk_events)
+    assert any(e["type"] == "desk_decision" and "Dispatched Maintain" in e["outcome"] for e in desk_events)
+    assert all("Observed Desk workspace status" not in e["prompt"] for e in desk_events if e["type"] == "turn_started")
+
 
     assert any(request["messages"][-1]["content"] == "Long streaming scroll check" for request in requests)
     # Give exiting PTY shells time to flush their final history before cleanup.
