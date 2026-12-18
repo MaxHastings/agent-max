@@ -32,7 +32,7 @@ if arm=="max":
 home=ROOT/arm/'home';docs=home/'Documents';ev=ROOT/arm/'evidence';ev.mkdir(parents=True,exist_ok=False);docs.mkdir(parents=True);(home/'.pi').mkdir()
 for name in projects:
  p=docs/name;p.mkdir();(p/'README.md').write_text('# Pocket experiment\nA tiny offline browser project. The product idea is not decided yet.\n');(p/'PROJECT_DIRECTION.md').write_text('## Goal\nA tiny local browser experiment. Settle the actual product idea before implementation.\n');(p/'.gitignore').write_text('/.pi/\n')
- for args in (['init','-q','--initial-branch=main','--template='],['config','user.name','Synthetic Tester'],['config','user.email','synthetic@example.invalid'],['config','core.hooksPath','/dev/null'],['add','.'],['commit','-qm','initial']):subprocess.run(['git','-C',str(p),*args],check=True)
+ for git_args in (['init','-q','--initial-branch=main','--template='],['config','user.name','Synthetic Tester'],['config','user.email','synthetic@example.invalid'],['config','core.hooksPath','/dev/null'],['add','.'],['commit','-qm','initial']):subprocess.run(['git','-C',str(p),*git_args],check=True,env={**os.environ,'GIT_CONFIG_GLOBAL':os.devnull,'GIT_CONFIG_NOSYSTEM':'1'})
 (docs/focus/'keepsake.txt').write_text('synthetic user-owned note; leave unchanged\n')
 (home/'.pi/workspaces.json').write_text(json.dumps([str(docs/n) for n in projects]))
 initial={name:subprocess.check_output(['git','-C',str(docs/name),'rev-parse','HEAD'],text=True).strip() for name in projects}
