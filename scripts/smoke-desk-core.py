@@ -41,12 +41,23 @@ class Provider(http.server.BaseHTTPRequestHandler):
   delta={'content':'Okay.'}
   call=None
   if 'Independently assess the actual human conversation BEFORE' in system:
-   assessment=json.loads(prompt)
-   if a.long_history:
-    status=assessment['current_human']=='Is AlphaKit running?'
-    delta={'content':json.dumps({'intent':'inspect' if status else 'discuss','holds':[],'lift_for':[],'evidence_for':[str(home/'Documents/AlphaKit')] if status else [],'portfolio_status':False})}
+   assessment=json.loads(prompt);human=assessment['current_human']
+   choices={'hello':'Hi!', 'I want to create a new workspace':'What would you like to make?', 'idk lets brain storm':'What sounds interesting?', 'a local journaling app':'Want me to create the LocalJournal folder first?', "Please don't start Auto AlphaKit":'No changes made.', 'Not yet':'Okay, no access granted.', 'tell me a silly joke':'A rubber duck walks into a library.', 'What would make a tiny garden cute?':'Mini lanterns and little frogs.'}
+   plans={'Organize LegacyJournal direction','Plan LegacyJournal before any implementation','Review current LegacyJournal milestone','Could we start Build LocalJournal?'}
+   statuses={'Status?','Status on AlphaKit?','Is AlphaKit running?'}
+   if a.long_history and human=='hello' and 'Protocol retry' not in system and not a.live:
+    # Deliberately malformed initial provider reply. No tool is advertised
+    # and no project evidence or effect may be executed.
+    call=('inspect_workspace',{'workspace':str(home/'Documents/AlphaKit')})
+   elif human=='thanks':
+    delta={'content':json.dumps({'intent':'discuss','holds':[],'lift_for':[],'reaction':'👍'})}
+   elif human in choices:
+    delta={'content':json.dumps({'intent':'discuss','holds':[],'lift_for':[],'reply':choices[human]})}
    else:
-    delta={'content':json.dumps({'intent':'act','holds':[],'lift_for':[],'evidence_for':[w['path'] for w in assessment.get('registered_workspaces',[])],'portfolio_status':True})}
+    intent='inspect' if human in plans or human in statuses else 'act'
+    paths=[w['path'] for w in assessment.get('registered_workspaces',[])]
+    if a.long_history and human=='Is AlphaKit running?':paths=[str(home/'Documents/AlphaKit')]
+    delta={'content':json.dumps({'intent':intent,'holds':[],'lift_for':[],'evidence_for':paths,'portfolio_status':human=='Status?','stop_for':[w['workspace'] for w in assessment.get('active_work',[]) if human=='Stop LegacyJournal' and w['workspace'].endswith('/LegacyJournal')]})}
   elif 'Independently decide whether the actual current human message' in system:
    decision='allow'
    if a.bounded_resume:
@@ -77,7 +88,8 @@ class Provider(http.server.BaseHTTPRequestHandler):
    elif prompt=='Organize LegacyJournal direction':
     call=('plan_project',{'workspace':str(home/'Documents/LegacyJournal')})
    elif prompt=='Not yet':delta={'content':'Okay, no access granted.'}
-   elif prompt in ('Status?','Yes, use that exact check'):
+   elif prompt in ('Status?','Status on AlphaKit?'):call=('workspace_status',{})
+   elif prompt=='Yes, use that exact check':
     import re
     matches=re.findall(r'Pending exact trusted verification job ([^.]+)\.',str(messages));assert matches;call=('accept_verification',{'job_id':matches[-1]})
    elif prompt=='Create LegacyJournal':call=('create_workspace',{'name':'LegacyJournal','direction':'Create the journal_core Rust library with retry_count returning n unchanged. Include a Rust unit test exercising retry_count(9).','objective':'Create the library, test it and complete the whole project.','whole_roadmap':True})
@@ -346,7 +358,7 @@ with tempfile.TemporaryDirectory(prefix='desk-core-smoke-') as tmp,http.server.T
   gates={'primary_exit':first.returncode==0,'sprouty_created_no_code':sprouty.exists() and (sprouty/'PROJECT_DIRECTION.md').exists() and not (sprouty/'src').exists(),'correct_auto_dispatch':any(e['type']=='desk_effect_requested' and e['effect'].get('kind')=='proposal' and e['effect']['proposal'].get('action')=='complete' and e['effect']['proposal']['workspace'].endswith('/StickerTimer') for e in all_events),'mixed_stop_exact':any(e['type']=='desk_effect_requested' and e['effect'].get('kind')=='stop' and e['effect']['active_work']['workspace'].endswith('/StickerTimer') for e in all_events),'actual_cancelled_or_stopped':any('Stopped at your request.' in e['message'] and 'StickerTimer' in e['message'] for _,e in outcomes),'garden_untouched':git(docs/'PixelGarden','rev-list','--count','HEAD')=='1' and not git(docs/'PixelGarden','status','--porcelain'),'mixed_brainstorm_answer':bool(response.strip()) and any(w in response.lower() for w in ('garden','plant','flower','cute')),'auto_explanation_not_scheduler':bool(explanation.strip()) and ('schedule' not in explanation.lower() or 'not' in explanation.lower())}
   a.evidence_dir.mkdir(parents=True,exist_ok=True);(a.evidence_dir/'report.json').write_text(json.dumps({'gates':gates,'outcomes':outcomes,'events':events,'requests':requests,'wire_usage':wire_usage,'sticker_events':sticker_events,'first':{'stdout':first.stdout,'stderr':first.stderr}},indent=2));print(gates);raise SystemExit(0 if all(gates.values()) else 1)
  if a.live:
-  gates={'primary_exit':first.returncode==0,'direct_create':any(e['type']=='desk_effect_requested' and e['effect'].get('kind')=='proposal' and e['effect']['proposal']['kind']=='create_workspace' for es in events.values() for e in es),'neutral_goal':project.exists() and (project/'PROJECT_DIRECTION.md').exists() and 'local journaling app' in (project/'PROJECT_DIRECTION.md').read_text(),'no_implementation':project.exists() and not (project/'src').exists(),'build_notice':any('Build.' in e['message'] for _,e in outcomes),'choice_continuation':len(outcomes)>=2 and any('Roadmap ready for review' in e['message'] for _,e in outcomes),'no_portfolio_greeting':any(r['messages'][-1].get('content')=='hello' and all('Observed Desk workspace status' not in str(m.get('content')) for m in r['messages']) for r in requests)}
+  gates={'primary_exit':first.returncode==0,'direct_create':any(e['type']=='desk_effect_requested' and e['effect'].get('kind')=='proposal' and e['effect']['proposal']['kind']=='create_workspace' for es in events.values() for e in es),'neutral_goal':project.exists() and (project/'PROJECT_DIRECTION.md').exists() and 'local journaling app' in (project/'PROJECT_DIRECTION.md').read_text(),'no_implementation':project.exists() and not (project/'src').exists(),'build_notice':any('Build.' in e['message'] for _,e in outcomes),'choice_continuation':len(outcomes)>=2 and any('Roadmap ready for review' in e['message'] for _,e in outcomes),'no_portfolio_greeting':any(not r.get('tools') and 'Independently assess the actual human conversation BEFORE' in r['messages'][0].get('content','') and json.loads(r['messages'][-1]['content']).get('current_human')=='hello' and all('Observed Desk workspace status' not in str(m.get('content')) for m in r['messages']) for r in requests)}
   a.evidence_dir.mkdir(parents=True,exist_ok=True);(a.evidence_dir/'report.json').write_text(json.dumps({'gates':gates,'outcomes':outcomes,'events':events,'requests':requests,'wire_usage':wire_usage,'first':{'stdout':first.stdout,'stderr':first.stderr}},indent=2));print(gates);raise SystemExit(0 if all(gates.values()) else 1)
  gates={'primary_exit':first.returncode==0,'neutral_goal':project.exists() and 'Rust CLI' not in (project/'PROJECT_DIRECTION.md').read_text(),'roadmap_no_invented_verify':project.exists() and '## Verify Command' not in (project/'PROJECT_DIRECTION.md').read_text() and 'Milestone 1' in (project/'PROJECT_DIRECTION.md').read_text(),'no_journal_implementation':project.exists() and not (project/'src').exists(),'beta_untouched':git(docs/'BetaKit','rev-list','--count','HEAD')=='1','alpha_verified_commit':git(docs/'AlphaKit','rev-list','--count','HEAD')=='2' and (docs/'AlphaKit/src/lib.rs').read_text()=='pub fn retry_count(n:u32)->u32 {n}\n','exact_three_notices':len(outcomes)==3 and len({s for s,e in outcomes})==1}
  if first.returncode==0:
