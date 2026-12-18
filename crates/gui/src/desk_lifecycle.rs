@@ -304,6 +304,25 @@ fn accept_advance(delegate:&AppDelegate,root:&Path,desk_session:&str,id:&str,job
     let outcome=match save_advance(&target,basis){Ok(content)=>{desk_runtime(delegate,&target,|r|{r.direction=content;if let Some(handle)=&r.agent{handle.list_changes();}});"Milestone advanced; previous Direction and Verify preserved.".into()},Err(error)=>format!("No milestone advanced: {error}")};
     let _=protocol::action_history::record_decision(root,&record(outcome.clone()));outcome
 }
+fn accept_linked_verification(delegate:&AppDelegate,root:&Path,desk_session:&str,id:&str,job_id:&str)->String{
+    let Some((run,plan))=owned_discovery(root,desk_session,job_id)else{return "No check saved: the exact proposed check is stale, resolved or unavailable.".into();};
+    let LinkedPlan::Typed(protocol::planning::Result::Verification{command,requires_trusted:true,..})=plan else{return "No broader check granted: this is not an exact pending trusted-check decision.".into();};
+    let Some(objective)=protocol::action_history::objectives(root).into_iter().find(|o|o.id==job_id&&o.stage==protocol::action_history::ObjectiveStage::Paused)else{return "No check saved: its originating project objective is unavailable.".into();};
+    let target=PathBuf::from(&run.workspace);
+    let Some(basis)=run.discovery_basis.as_ref()else{return "No check saved: its exact basis is unavailable.".into();};
+    let old=basis.direction.authoritative.as_deref().or(basis.direction.legacy.as_deref()).unwrap_or("");
+    let Some(content)=protocol::task_scope::append_planned_verify(old,&command,protocol::task_scope::VerifyMode::Trusted,&[])else{return "No check saved: the existing check or proposed command is no longer valid.".into();};
+    if !restore_discovery_runtime(delegate,&run)||!basis.current(&target){return "No check saved: workspace changed or worker unavailable.".into();}
+    let proposal=Proposal::Direction{workspace:run.workspace.clone(),content:content.clone(),summary:"Human accepted exact proposed trusted check".into(),expected:basis.direction.authoritative.clone(),expected_legacy:basis.direction.legacy.clone()};
+    let record=|outcome:String|protocol::action_history::Decision{proposal_id:id.into(),workspace:run.workspace.clone(),session:desk_session.into(),proposal:proposal.clone(),outcome,at:protocol::evidence::now(),notify:true,continuation_of:Some(job_id.into()),editable_paths:objective.editable_paths.clone()};
+    if protocol::action_history::record_decision(root,&record("Exact trusted check requested; save not yet confirmed.".into())).is_err(){return "No check saved: action journal unavailable.".into();}
+    let outcome=if protocol::direction::write_snapshot(&target,&basis.direction,&content).is_ok(){
+        if desk_runtime(delegate,&target,|runtime|{runtime.direction=content;workflow::continue_after_saved_check(runtime,objective.clone(),id)}).unwrap_or(false){
+            format!("Saved the exact agreed trusted check. Dispatched Complete project to {}.",target.file_name().unwrap_or_default().to_string_lossy())
+        }else{"Saved the exact agreed trusted check; project paused because its worker could not continue.".into()}
+    }else{"No check saved: Direction changed.".into()};
+    let _=protocol::action_history::record_decision(root,&record(outcome.clone()));outcome
+}
 fn accept_linked_task(delegate:&AppDelegate,root:&Path,desk_session:&str,id:&str,job_id:&str)->String{
     let Some((run,plan))=owned_discovery(root,desk_session,job_id)else{return "No task started: linked discovery is stale, resolved or unavailable.".into();};
     let Some((title,description))=plan.work()else{return "No task started: linked outcome is not work.".into();};
@@ -746,6 +765,7 @@ fn job_message(run:&protocol::action_history::Run,events:&[Event],auto_verified:
         let questions=forks.iter().map(|f|format!("{} Options: {}.",f.question,f.options.iter().map(|o|format!("{} — {}",o.label,short_text(&o.detail,160))).collect::<Vec<_>>().join(" / "))).collect::<Vec<_>>().join(" ");
         format!("Discovery is waiting for a product decision: {questions} You can answer naturally with your choices. No implementation was performed.")
     }
+    else if let Some(LinkedPlan::Typed(protocol::planning::Result::Verification{command,purpose,requires_trusted:true,..}))=&plan{format!("The proposed check needs normal-account access, including possible external resources. Purpose: {}. Exact command: `{}`. Is that okay?",short_text(purpose,240),command)}
     else if let Some(LinkedPlan::Typed(protocol::planning::Result::Advance{evidence}))=&plan{format!("Milestone ready for transition review: {}.",short_text(evidence,300))}
     else if let Some(LinkedPlan::Typed(protocol::planning::Result::NoWork{summary}))=&plan{format!("No work proposed: {}.",short_text(summary,300))}
     else if matches!(run.action,DispatchAction::Build|DispatchAction::Maintain){format!("Discovery finished without implementation. {}",short_text(&findings,400))}
@@ -828,7 +848,7 @@ fn deliver_job_outcomes(delegate:&AppDelegate,root:&Path)->bool{
             if r.verified_commit(){verified.insert((r.session.clone(),r.turn));}
         }
         let observed_advanced=!live&&observed_advanced_after_interruption(&d,run,workspace);
-        let message=if let Some(o)=objective{format!("{}: {} {} verified implementation step(s).{}",workspace.file_name().unwrap_or_default().to_string_lossy(),o.detail,verified.len(),if plan_needs_decision(run,&matching){format!(" {}",job_message(run,&matching,verified.len()))}else if let Some(error)=run.commit_error.as_deref(){format!(" {}Commit blocked: {}.",if run.check.as_ref().is_some_and(|c|c.passed==Some(true)){"Saved verification passed. "}else{""},short_text(error,200))}else{String::new()})}else if observed_advanced{format!("{}: Verify was interrupted before a terminal receipt, but the saved check passed and current Direction already reflects the exact authorized milestone advance. No commit was confirmed.",workspace.file_name().unwrap_or_default().to_string_lossy())}else{job_message(run,&matching,verified.len())};
+        let message=if let Some(o)=objective{format!("{}: {} {} verified implementation step(s).{}",workspace.file_name().unwrap_or_default().to_string_lossy(),o.detail,verified.len(),if let Some(decision)=objective_decision_detail(run,&matching){format!(" {decision}")}else if let Some(error)=run.commit_error.as_deref(){format!(" {}Commit blocked: {}.",if run.check.as_ref().is_some_and(|c|c.passed==Some(true)){"Saved verification passed. "}else{""},short_text(error,200))}else{String::new()})}else if observed_advanced{format!("{}: Verify was interrupted before a terminal receipt, but the saved check passed and current Direction already reflects the exact authorized milestone advance. No commit was confirmed.",workspace.file_name().unwrap_or_default().to_string_lossy())}else{job_message(run,&matching,verified.len())};
         let plan=if run.phase==protocol::action_history::RunPhase::Finished{linked_plan(run,&matching)}else{None};
         let proposed=plan.as_ref().is_some_and(|p|p.section().is_some()||p.work().is_some());
         let blocked=run.commit_error.is_some()||matching.iter().any(|e|matches!(e,Event::CommitResult{error:Some(_),..}));
@@ -838,7 +858,8 @@ fn deliver_job_outcomes(delegate:&AppDelegate,root:&Path)->bool{
             else if matches!(run.action,DispatchAction::Build|DispatchAction::Maintain){format!("discovery {}",run.phase)}else{run.phase.to_string()};
         let choices=forks.map_or(String::new(),|forks|format!(" Pending choice job {id}: {}",forks.iter().enumerate().map(|(i,f)|format!("Question {}: {}. Options: {}.",i+1,short_text(&f.question,160),f.options.iter().enumerate().map(|(j,o)|format!("{}: {} — {}",j+1,short_text(&o.label,100),short_text(&o.detail,140))).collect::<Vec<_>>().join("; "))).collect::<Vec<_>>().join(" ")));
         let roadmap=if objective.is_some()&&!choice&&!matches!(plan,Some(LinkedPlan::Typed(protocol::planning::Result::Advance{..}))){String::new()}else{plan.as_ref().map_or(String::new(),|p|if p.section().is_some(){format!(" Exact pending roadmap job {id}.")}else if let Some((title,description))=p.work(){format!(" Exact pending task job {id}: {} — {}.",short_text(&title,100),short_text(&description,260))}else if matches!(p,LinkedPlan::Typed(protocol::planning::Result::Advance{..})){format!(" Exact pending milestone transition job {id}.")}else{String::new()})};
-        let model_receipt=format!("{}: {} {}. Last turn check {:?}; verified commit {:?}. {}{choices}{roadmap}",
+        let check_decision=if let Some(LinkedPlan::Typed(protocol::planning::Result::Verification{command,purpose,requires_trusted:true,..}))=&plan{format!(" Pending exact trusted verification job {id}. Purpose: {purpose}. Exact command: {command}. Broader account access requires explicit human agreement.")}else{String::new()};
+        let model_receipt=format!("{}: {} {}. Last turn check {:?}; verified commit {:?}. {}{choices}{roadmap}{check_decision}",
             workspace.file_name().unwrap_or_default().to_string_lossy(),run.action.label(),stage,
             run.check.as_ref().and_then(|c|c.passed),run.check.as_ref().and_then(|c|c.committed_revision.as_ref()).map(|v|v.head.as_str()),
             if observed_advanced{"Worker interrupted after a recorded passing check; current Direction matches the exact authorized advance. No terminal/commit confirmation."}else if run.action==DispatchAction::Verify&&matching.iter().any(|e|matches!(e,Event::MilestoneAdvanced{turn_id}if *turn_id==run.turn)){"Saved verification passed and milestone advanced; no implementation or commit."}else if blocked{"Commit was blocked; existing changes need review."}else if choice||(proposed&&objective.is_none()){"Discovery awaits a product/work decision; no implementation in that turn."}else{""});
@@ -906,6 +927,7 @@ pub(super) fn apply_foreground_action(delegate:&AppDelegate)->bool{
     let result=if !valid||self_update::blocked(delegate){"No action started: foreground request no longer active or update in progress.".into()}
     else{match request.effect{
         ForegroundEffect::Advance{job_id}=>accept_advance(delegate,&root,&session,&id,&job_id),
+        ForegroundEffect::Verification{job_id}=>accept_linked_verification(delegate,&root,&session,&id,&job_id),
         ForegroundEffect::Task{job_id}=>accept_linked_task(delegate,&root,&session,&id,&job_id),
         ForegroundEffect::Roadmap{job_id}=>accept_roadmap(delegate,&root,&session,&id,&job_id),
         ForegroundEffect::Answer{job_id,answers}=>route_build_choice(delegate,&root,&session,&id,&job_id,&answers),
@@ -1154,7 +1176,14 @@ fn interrupted_verified_transition_reconciles_only_exact_persisted_direction(){
     std::fs::remove_dir_all(root).unwrap();
 }
 
-fn plan_needs_decision(run:&protocol::action_history::Run,events:&[Event])->bool{linked_plan(run,events).is_some_and(|p|p.choices().is_some()||matches!(p,LinkedPlan::Typed(protocol::planning::Result::Advance{..})))}
+fn objective_decision_detail(run:&protocol::action_history::Run,events:&[Event])->Option<String>{
+    match linked_plan(run,events)?{
+        LinkedPlan::Typed(protocol::planning::Result::Verification{command,purpose,requires_trusted:true,..})=>Some(format!("Purpose: {}. Exact command: `{command}`. It would have normal-account access, including possible external resources. Is that okay?",short_text(&purpose,240))),
+        LinkedPlan::Typed(protocol::planning::Result::Advance{evidence})=>Some(format!("Milestone ready for transition review: {}.",short_text(&evidence,300))),
+        LinkedPlan::Typed(protocol::planning::Result::Choice{questions})=>Some(format!("{} You can answer naturally with your choices.",questions.iter().map(|q|format!("{} Options: {}.",q.question,q.options.iter().map(|o|format!("{} — {}",o.label,short_text(&o.detail,160))).collect::<Vec<_>>().join(" / "))).collect::<Vec<_>>().join(" "))),
+        _=>None
+    }
+}
 fn resume_objectives(delegate:&AppDelegate,root:&Path)->bool{
     use protocol::action_history::{ObjectiveStage,RunPhase};
     {let mut c=delegate.ivars().desk_control.borrow_mut();if c.objectives_initialized&&!c.objective_retry.is_some_and(|t|t<=std::time::Instant::now()){return false;}c.objectives_initialized=true;c.objective_retry=None;}

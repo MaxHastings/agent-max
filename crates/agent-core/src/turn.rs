@@ -299,12 +299,12 @@ pub fn run_turn(
                 // The request and result are still logged for provider replay, but
                 // the only effect is a typed proposal card. Unknown calls cannot run.
                 let args = call.arguments_value();
-                let foreground_action=matches!(call.name.as_str(),"create_workspace"|"dispatch_workspace"|"stop_workspace"|"answer_decision"|"append_milestone"|"accept_roadmap"|"accept_task"|"accept_advance");
+                let foreground_action=matches!(call.name.as_str(),"create_workspace"|"dispatch_workspace"|"stop_workspace"|"answer_decision"|"append_milestone"|"accept_roadmap"|"accept_task"|"accept_advance"|"accept_verification");
                 let seen_key=if foreground_action {
                     match call.name.as_str() {
                         "create_workspace"=>format!("{}",args["name"]),
                         "dispatch_workspace"=>format!("{}:{}",args["workspace"],args["action"]),
-                        "answer_decision"|"accept_roadmap"|"accept_task"|"accept_advance"=>format!("{}",args["job_id"]),
+                        "answer_decision"|"accept_roadmap"|"accept_task"|"accept_advance"|"accept_verification"=>format!("{}",args["job_id"]),
                         "append_milestone"=>format!("{}:{}",args["workspace"],args["title"]),
                         _=>format!("{}",args["workspace"]),
                     }
@@ -326,13 +326,13 @@ pub fn run_turn(
                         emit(Event::DeskEffectRequested{turn_id,proposal_id:proposal_id.clone(),effect:protocol::desk::ForegroundEffect::Stop{active_work:active},invocation_id:invocation_id.unwrap_or_default().into(),deadline_ms:deadline});
                         foreground_result(host_action(&proposal_id,deadline),messages,round_start)?
                     } else { "No Stop sent: the exact running workspace is not known.".into() }
-                } else if matches!(call.name.as_str(),"accept_roadmap"|"accept_task"|"accept_advance") {
+                } else if matches!(call.name.as_str(),"accept_roadmap"|"accept_task"|"accept_advance"|"accept_verification") {
                     if let Some(job_id)=args["job_id"].as_str().filter(|s|!s.is_empty()) {
                         check_cancelled(cancel,messages,round_start)?;
                         desk_proposal_index+=1;
                         let proposal_id=format!("direct-{}-{turn_id}-{desk_proposal_index}",crate::session_id());
                         let deadline=protocol::desk::host_deadline_ms().saturating_add(protocol::desk::HOST_ACTION_WAIT_MS);
-                        emit(Event::DeskEffectRequested{turn_id,proposal_id:proposal_id.clone(),effect:match call.name.as_str(){"accept_roadmap"=>protocol::desk::ForegroundEffect::Roadmap{job_id:job_id.into()},"accept_advance"=>protocol::desk::ForegroundEffect::Advance{job_id:job_id.into()},_=>protocol::desk::ForegroundEffect::Task{job_id:job_id.into()}},invocation_id:invocation_id.unwrap_or_default().into(),deadline_ms:deadline});
+                        emit(Event::DeskEffectRequested{turn_id,proposal_id:proposal_id.clone(),effect:match call.name.as_str(){"accept_roadmap"=>protocol::desk::ForegroundEffect::Roadmap{job_id:job_id.into()},"accept_advance"=>protocol::desk::ForegroundEffect::Advance{job_id:job_id.into()},"accept_verification"=>protocol::desk::ForegroundEffect::Verification{job_id:job_id.into()},_=>protocol::desk::ForegroundEffect::Task{job_id:job_id.into()}},invocation_id:invocation_id.unwrap_or_default().into(),deadline_ms:deadline});
                         foreground_result(host_action(&proposal_id,deadline),messages,round_start)?
                     }else{"No roadmap saved: exact job ID required.".into()}
                 } else if call.name=="answer_decision" {
@@ -404,7 +404,7 @@ pub fn run_turn(
                 if !foreground_action||desk_proposal_index>before{desk_seen.insert(canonical);}
                 if matches!(call.name.as_str(),"source_workspace"|"investigate_workspace"|"workspace_history"|"inspect_workspace"){
                     untrusted_read=true;
-                    specs.retain(|spec| !matches!(spec["function"]["name"].as_str(),Some("create_workspace"|"dispatch_workspace"|"stop_workspace"|"answer_decision"|"append_milestone"|"accept_roadmap"|"accept_task"|"accept_advance")));
+                    specs.retain(|spec| !matches!(spec["function"]["name"].as_str(),Some("create_workspace"|"dispatch_workspace"|"stop_workspace"|"answer_decision"|"append_milestone"|"accept_roadmap"|"accept_task"|"accept_advance"|"accept_verification")));
                 }
                 let persisted=if matches!(call.name.as_str(),"source_workspace"|"investigate_workspace"|"workspace_history"|"inspect_workspace"|"workspace_status"){crate::research::source_receipt(&output)}else{output.clone()};
                 emit(Event::ToolResult { turn_id, call_id: call.id.clone(), name: call.name.clone(), output: persisted });
@@ -420,7 +420,7 @@ pub fn run_turn(
                     "propose_roadmap"=>serde_json::from_value(args.clone()).ok().map(|draft|Plan::Roadmap{draft}),
                     "ask_choices"=>serde_json::from_value(args["questions"].clone()).ok().map(|questions|Plan::Choice{questions}),
                     "propose_advance"=>args["evidence"].as_str().map(|s|Plan::Advance{evidence:s.into()}),
-                    "propose_verification"=>args["command"].as_str().zip(args["purpose"].as_str()).map(|(command,purpose)|Plan::Verification{command:command.into(),purpose:purpose.into()}),
+                    "propose_verification"=>args["command"].as_str().zip(args["purpose"].as_str()).and_then(|(command,purpose)|{let scratch_outputs=if args.get("scratch_outputs").is_some(){serde_json::from_value(args["scratch_outputs"].clone()).ok()?}else{vec![]};Some(Plan::Verification{command:command.into(),purpose:purpose.into(),scratch_outputs,requires_trusted:args["requires_trusted"].as_bool().unwrap_or(false)})}),
                     "finish_discovery"=>args["summary"].as_str().map(|s|Plan::NoWork{summary:s.into()}),
                     _=>None,
                 };
@@ -576,7 +576,7 @@ fn planning_specs(mode:protocol::planning::Mode)->Vec<Value>{
     let mut specs=vec![json!({"type":"function","function":{"name":"ask_choices","description":"Ask only unresolved consequential product choices; no work is performed.","parameters":{"type":"object","properties":{"questions":{"type":"array","items":{"type":"object","properties":{"question":{"type":"string"},"evidence":{"type":"string"},"options":{"type":"array","items":{"type":"object","properties":{"label":{"type":"string"},"detail":{"type":"string"},"recommended":{"type":"boolean"}},"required":["label","detail"]}},"rule":{"type":"string"}},"required":["question","options"]}}},"required":["questions"]}}}),
     json!({"type":"function","function":{"name":"finish_discovery","description":"Record that no work is proposed and why.","parameters":{"type":"object","properties":{"summary":{"type":"string"}},"required":["summary"]}}})];
     if mode==Mode::Roadmap{specs.push(json!({"type":"function","function":{"name":"propose_roadmap","description":"Propose a complete plan based on agreed scope. Rust owns milestone numbering and status. No Verify command or file writes. Include agreed product decisions in context.","parameters":{"type":"object","properties":{"context":{"type":"string"},"milestones":{"type":"array","items":{"type":"object","properties":{"title":{"type":"string"},"detail":{"type":"string"},"exit_criteria":{"type":"string"}},"required":["title","exit_criteria"]}}},"required":["milestones"]}}}));}
-    else if mode==Mode::Verification{specs.push(json!({"type":"function","function":{"name":"propose_verification","description":"Plan a local executable check of the agreed project criteria. This is confined to a disposable exact source snapshot without network/external writes. Do not choose a new product direction. Command is saved only with sandboxed authority, never trusted live execution. Purpose explains what the check tests.","parameters":{"type":"object","properties":{"command":{"type":"string","description":"One exact shell command for the local check"},"purpose":{"type":"string","description":"Plain explanation of the criteria exercised"}},"required":["command","purpose"],"additionalProperties":false}}}));}
+    else if mode==Mode::Verification{specs.push(json!({"type":"function","function":{"name":"propose_verification","description":"Plan a local executable check of the agreed project criteria. Default is confined to a disposable exact source snapshot: original inputs cannot change, only explicitly declared scratch_outputs may be generated, no network/external writes. List every expected temporary file or directory. If check truly requires broader normal-account access, set requires_trusted=true and omit scratch_outputs; the human must explicitly approve that exact command. Do not choose new product direction.","parameters":{"type":"object","properties":{"command":{"type":"string","description":"One exact shell command for the local check"},"purpose":{"type":"string","description":"Plain explanation of the criteria exercised"},"scratch_outputs":{"type":"array","items":{"type":"object","properties":{"path":{"type":"string","description":"Exact workspace-relative temporary output path"},"kind":{"type":"string","enum":["file","directory"]}},"required":["path","kind"],"additionalProperties":false},"description":"Exact temporary files/directories needed by the check. Existing inputs cannot be rewritten; all new outputs discarded after the check."},"requires_trusted":{"type":"boolean","description":"Only true if broader normal-account access is needed and requires explicit human agreement."}},"required":["command","purpose"],"additionalProperties":false}}}));}
     else if mode==Mode::Work{specs.push(json!({"type":"function","function":{"name":"propose_advance","description":"If actual evidence shows the CURRENT milestone is satisfied, request human review before advancing.","parameters":{"type":"object","properties":{"evidence":{"type":"string"}},"required":["evidence"]}}}));}
     specs
 }

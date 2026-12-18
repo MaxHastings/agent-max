@@ -827,7 +827,7 @@ mod tests {
     fn model_cannot_change_saved_verification_mode_or_command(){
         let scratch=Scratch::new("verify-authority");
         let registry=ToolRegistry{root:scratch.path().to_path_buf()};
-        let original=protocol::task_scope::append_sandboxed_verify("## Goal\nOld\n","true").unwrap();
+        let original=protocol::task_scope::append_sandboxed_verify("## Goal\nOld\n","true",&[]).unwrap();
         std::fs::write(scratch.path().join("PROJECT_DIRECTION.md"),&original).unwrap();
         let basis=protocol::direction::snapshot(scratch.path()).unwrap();
         assert!(registry.write_direction(&basis,"write",&json!({"content":"## Goal\nOld\n## Verify Command\ntrue\n"})).is_err());

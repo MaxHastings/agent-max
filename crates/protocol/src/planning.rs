@@ -37,7 +37,7 @@ pub enum Result {
     Roadmap { draft: RoadmapDraft },
     Choice { questions: Vec<Choice> },
     Advance { evidence: String },
-    Verification { command:String, purpose:String },
+    Verification { command:String, purpose:String, #[serde(default)] scratch_outputs:Vec<crate::task_scope::ScratchOutput>, #[serde(default)] requires_trusted:bool },
     NoWork { summary: String },
 }
 impl Result {
@@ -74,7 +74,7 @@ impl Result {
                     })
             }
             Self::Advance { evidence } => mode == Mode::Work && nonempty(evidence),
-            Self::Verification{command,purpose}=>mode==Mode::Verification&&crate::task_scope::valid_planned_check(command)&&nonempty(purpose),
+            Self::Verification{command,purpose,scratch_outputs,requires_trusted}=>mode==Mode::Verification&&crate::task_scope::valid_planned_check(command)&&nonempty(purpose)&&crate::task_scope::valid_check_outputs(scratch_outputs)&&(!requires_trusted||scratch_outputs.is_empty()),
             Self::NoWork { summary } => nonempty(summary),
         }
     }

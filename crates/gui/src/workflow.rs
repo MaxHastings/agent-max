@@ -268,9 +268,10 @@ pub(super) fn advance_objective(state:&mut WorkspaceRuntime){
             if let Err(error)=desk_lifecycle::save_roadmap(root,&o.basis,&section){stop_objective(state,ObjectiveStage::Paused,&error);return;}
             if !plan_objective(state,Some(&run)){stop_objective(state,ObjectiveStage::Paused,"Could not queue next step.");}
         }
-        Some(protocol::planning::Result::Verification{command,purpose:_})=>{
+        Some(protocol::planning::Result::Verification{command,purpose:_,scratch_outputs,requires_trusted})=>{
+            if requires_trusted{stop_objective(state,ObjectiveStage::Paused,"The proposed check needs broader access. Your decision is needed before it can use normal-account permissions.");return;}
             let old=o.basis.direction.authoritative.as_deref().or(o.basis.direction.legacy.as_deref()).unwrap_or("");
-            let Some(content)=protocol::task_scope::append_sandboxed_verify(old,&command)else{stop_objective(state,ObjectiveStage::Paused,"A valid local check could not be saved safely; existing Direction was preserved.");return;};
+            let Some(content)=protocol::task_scope::append_sandboxed_verify(old,&command,&scratch_outputs)else{stop_objective(state,ObjectiveStage::Paused,"A valid local check could not be saved safely; existing Direction was preserved.");return;};
             if protocol::direction::write_snapshot(root,&o.basis.direction,&content).is_err(){stop_objective(state,ObjectiveStage::Paused,"Direction changed before the local check could be saved.");return;}
             if !plan_objective(state,Some(&run)){stop_objective(state,ObjectiveStage::Paused,"Could not queue implementation after saving the local check.");}
         }
@@ -317,4 +318,11 @@ pub(super) fn continue_advance_objective(state:&mut WorkspaceRuntime,mut objecti
     state.dispatch_pending=handle.run_verification(id,basis,true);
     if !state.dispatch_pending{stop_objective(state,ObjectiveStage::Paused,"Could not verify the accepted milestone.");}
     state.dispatch_pending
+}
+
+pub(super) fn continue_after_saved_check(state:&mut WorkspaceRuntime,mut objective:Objective,id:&str)->bool{
+    objective.id=id.into();objective.previous_session=None;objective.previous_turn=None;objective.stage=ObjectiveStage::Planning;
+    state.auto=AutoState{active:true,foreground:true,desk_id:Some(id.into()),objective:Some(objective),phase:"Continuing with the agreed check".into(),..Default::default()};
+    if !plan_objective(state,None){stop_objective(state,ObjectiveStage::Paused,"Could not continue after saving the agreed check.");return false;}
+    state.auto.active
 }

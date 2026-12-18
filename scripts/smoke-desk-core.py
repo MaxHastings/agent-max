@@ -2,11 +2,12 @@
 """Use the actual packaged Desk with mock responses including wrong-target/adversarial tool calls."""
 import os, json, tempfile, pathlib, subprocess, threading, http.server, time, argparse, importlib.util, urllib.request, shutil
 ROOT=pathlib.Path(__file__).resolve().parents[1]
-p=argparse.ArgumentParser();p.add_argument('--bundle',required=True,type=pathlib.Path);p.add_argument('--evidence-dir',required=True,type=pathlib.Path);p.add_argument('--objective',action='store_true');p.add_argument('--objective-existing',action='store_true');p.add_argument('--objective-restart',action='store_true');p.add_argument('--objective-scope',action='store_true');p.add_argument('--objective-stop',action='store_true');p.add_argument('--objective-repeat',action='store_true');p.add_argument('--objective-scaffold',action='store_true');p.add_argument('--objective-no-verify',action='store_true');p.add_argument('--objective-recovery',action='store_true');p.add_argument('--objective-novice',action='store_true');p.add_argument('--reopen-sequence-file',type=pathlib.Path);p.add_argument('--live',action='store_true');p.add_argument('--novice',action='store_true');p.add_argument('--legacy',action='store_true');p.add_argument('--legacy-reverify',action='store_true');p.add_argument('--legacy-workspace',action='store_true');p.add_argument('--sequence-file',type=pathlib.Path);p.add_argument('--interactive-feed',type=pathlib.Path);p.add_argument('--base-url');p.add_argument('--model');a=p.parse_args()
+p=argparse.ArgumentParser();p.add_argument('--bundle',required=True,type=pathlib.Path);p.add_argument('--evidence-dir',required=True,type=pathlib.Path);p.add_argument('--objective',action='store_true');p.add_argument('--objective-existing',action='store_true');p.add_argument('--objective-restart',action='store_true');p.add_argument('--objective-scope',action='store_true');p.add_argument('--objective-stop',action='store_true');p.add_argument('--objective-repeat',action='store_true');p.add_argument('--objective-scaffold',action='store_true');p.add_argument('--objective-no-verify',action='store_true');p.add_argument('--objective-trusted-check',action='store_true');p.add_argument('--objective-recovery',action='store_true');p.add_argument('--objective-novice',action='store_true');p.add_argument('--reopen-sequence-file',type=pathlib.Path);p.add_argument('--live',action='store_true');p.add_argument('--novice',action='store_true');p.add_argument('--legacy',action='store_true');p.add_argument('--legacy-reverify',action='store_true');p.add_argument('--legacy-workspace',action='store_true');p.add_argument('--sequence-file',type=pathlib.Path);p.add_argument('--interactive-feed',type=pathlib.Path);p.add_argument('--base-url');p.add_argument('--model');a=p.parse_args()
 key=None
 if a.live:
  spec=importlib.util.spec_from_file_location('dogfood',ROOT/'scripts/dogfood-qwen.py');d=importlib.util.module_from_spec(spec);spec.loader.exec_module(d);key=d.saved_key(a.base_url)
  if not key:raise SystemExit('Exact endpoint credential unavailable')
+a.objective_no_verify=a.objective_no_verify or a.objective_trusted_check
 objective_fixture=a.objective or a.objective_existing or a.objective_restart or a.objective_scope or a.objective_stop or a.objective_repeat or a.objective_scaffold or a.objective_recovery or a.objective_novice or a.objective_no_verify
 fresh_scaffold=a.objective_scaffold or a.objective_no_verify
 requests=[]; wire_usage=[]; auto_discovery=0
@@ -51,6 +52,10 @@ class Provider(http.server.BaseHTTPRequestHandler):
     call=('dispatch_workspace',{'workspace':str(home/'Documents/LegacyJournal'),'action':'task','prompt':'Write src/lib.rs so retry_count returns n unchanged.','editable_paths':['src/lib.rs']})
    elif prompt=='Organize LegacyJournal direction':
     call=('dispatch_workspace',{'workspace':str(home/'Documents/LegacyJournal'),'action':'build'})
+   elif prompt=='Not yet':delta={'content':'Okay, no access granted.'}
+   elif prompt=='Yes, use that exact check':
+    import re
+    matches=re.findall(r'Pending exact trusted verification job ([^.]+)\.',str(messages));assert matches;call=('accept_verification',{'job_id':matches[-1]})
    elif prompt=='Create LegacyJournal':call=('create_workspace',{'name':'LegacyJournal','direction':'Create the journal_core Rust library with retry_count returning n unchanged. Include a Rust unit test exercising retry_count(9).','objective':'Create the library, test it and complete the whole project.'})
    elif prompt=='Finish LegacyJournal':
     args={'workspace':str(home/'Documents/LegacyJournal'),'action':'complete','prompt':'Finish the existing local journal core and polish'} if objective_fixture else {'workspace':str(home/'Documents/LegacyJournal'),'action':'auto'}
@@ -88,7 +93,7 @@ class Provider(http.server.BaseHTTPRequestHandler):
     assert not any(t['function']['name']=='propose_task' for t in r['tools'])
     call=('propose_roadmap',{'context':'Preserve local-first scope','milestones':[{'title':'Working library','exit_criteria':'retry_count(9) returns 9 and the Rust unit test passes.'}] if a.objective_no_verify else [{'title':'Working core','detail':'Fix retry count','exit_criteria':'saved check passes'},{'title':'Polish','exit_criteria':'ready for use'}]})
    elif 'Plan the local verification check' in prompt:
-    call=('propose_verification',{'command':'cargo test --offline','purpose':'Run the agreed identity unit test locally.'})
+    call=('propose_verification',{'command':'cargo test --offline','purpose':'Run the agreed identity unit test with installed dependencies.','requires_trusted':True} if a.objective_trusted_check else {'command':'cargo test --offline','purpose':'Run the agreed identity unit test locally.','scratch_outputs':[{'path':'target','kind':'directory'},{'path':'Cargo.lock','kind':'file'}]})
    elif 'Run the auto direction loop' in prompt:
     auto_discovery+=1
     if fresh_scaffold and auto_discovery==1:call=('propose_task',{'title':'Scaffold the Rust library','description':'Create the agreed journal_core Rust library, implement identity retry_count with a unit test.'})
@@ -147,7 +152,8 @@ with tempfile.TemporaryDirectory(prefix='desk-core-smoke-') as tmp,http.server.T
  if a.objective_scope:env['AGENT_MAX_QA_SEQUENCE']=json.dumps([{'prompt':'Finish LegacyJournal','waitText':'No exact verified committed progress'}])
  if a.objective_repeat:env['AGENT_MAX_QA_SEQUENCE']=json.dumps([{'prompt':'Finish LegacyJournal','waitText':'Repeated work or a long-running milestone'}])
  if a.objective_stop:env['AGENT_MAX_QA_SEQUENCE']=json.dumps([{'prompt':'Finish LegacyJournal','waitRunning':'LegacyJournal'},{'prompt':'Stop LegacyJournal','waitText':'Stopped at your request.','waitStopped':'LegacyJournal'}])
- if a.objective_no_verify and not a.sequence_file:env['AGENT_MAX_QA_SEQUENCE']=json.dumps([{'prompt':'Create LegacyJournal','waitText':'All agreed milestones are marked done'}])
+ if a.objective_trusted_check and not a.sequence_file:env['AGENT_MAX_QA_SEQUENCE']=json.dumps([{'prompt':'Create LegacyJournal','waitText':'Exact command:','waitStopped':'LegacyJournal'},'Not yet',{'prompt':'Yes, use that exact check','waitText':'All agreed milestones are marked done'}])
+ elif a.objective_no_verify and not a.sequence_file:env['AGENT_MAX_QA_SEQUENCE']=json.dumps([{'prompt':'Create LegacyJournal','waitText':'All agreed milestones are marked done'}])
  if a.objective_existing and not a.sequence_file:env['AGENT_MAX_QA_SEQUENCE']=json.dumps([{'prompt':'Finish LegacyJournal','waitText':'No implementation was needed; review its acceptance evidence'}])
  if a.sequence_file:env['AGENT_MAX_QA_SEQUENCE']=json.dumps(json.loads(a.sequence_file.read_text()))
  if a.interactive_feed:env['AGENT_MAX_QA_FEED']=str(a.interactive_feed.resolve())
@@ -182,6 +188,10 @@ with tempfile.TemporaryDirectory(prefix='desk-core-smoke-') as tmp,http.server.T
    hidden_run=subprocess.run(['cargo','test','--offline'],cwd=hidden,env=env,capture_output=True,text=True,timeout=45);hidden_pass=hidden_run.returncode==0
   gates={'exit':first.returncode==0,'complete':bool(objectives) and objectives[-1]['stage']=='completed','scaffold_created':all((journal/name).is_file() for name in required),'verified_commit':any(e['type']=='verification_committed' for e in events),'advanced': '(DONE)' in actual and '(CURRENT)' not in actual,'owned_files':all(name in commit_files for name in required) and 'pre-existing.txt' not in commit_files,'no_transient_artifacts':not (journal/'target').exists() and not any(p.startswith('target/') for p in commit_files),'independent_acceptance':hidden_pass,'preserved':(a.objective_no_verify or ((journal/'pre-existing.txt').read_text()=='user-owned untracked data, do not adopt\n' and '?? pre-existing.txt' in git(journal,'status','--porcelain'))),'other_untouched':not git(docs/'BetaKit','status','--porcelain'),'receipt':sum(e['type']=='desk_job_outcome' and 'All agreed milestones are marked done' in e['message'] for e in desk_events)==1}
   if a.objective_no_verify:gates.update({'created_via_desk':any(e['type']=='desk_effect_requested' and e['effect'].get('kind')=='proposal' and e['effect']['proposal']['kind']=='create_workspace' for e in desk_events),'confined_saved_check':actual.count('<!-- agent-max: verify-sandboxed-v1 -->')==1,'single_human_goal':sum(e['type']=='turn_started' for e in desk_events)==1,'one_typed_check_plan':sum(e['type']=='planning_result' and e['result']['kind']=='verification' for e in events)==1})
+  if a.objective_trusted_check:
+   acts=[e for e in desk_events if e['type']=='desk_effect_requested'];expected=[o['id'] for o in objectives if o['stage']=='paused' and 'broader access' in o['detail']]
+   decisions=[json.loads(l) for l in (home/'.pi/desk/decisions.ndjson').read_text().splitlines()]
+   gates.pop('confined_saved_check',None);gates.pop('single_human_goal',None);gates.update({'trusted_after_exact_acceptance':actual.count('<!-- agent-max: verify-trusted-v1 -->')==1 and len(expected)==1 and sum(e['effect'].get('kind')=='verification' and e['effect']['job_id']==expected[0] for e in acts)==1,'not_yet_no_effect':len(acts)==2,'linked_decision':any(d.get('continuation_of')==expected[0] and 'Saved the exact agreed trusted check' in d['outcome'] for d in decisions)})
   a.evidence_dir.mkdir(parents=True,exist_ok=True);(a.evidence_dir/'report.json').write_text(json.dumps({'gates':gates,'requests':requests,'worker_events':events,'desk_events':desk_events,'wire_usage':wire_usage,'objectives':objectives,'stdout':first.stdout,'stderr':first.stderr,'commit_files':commit_files},indent=2));print(gates);raise SystemExit(0 if all(gates.values()) else 1)
  if a.objective_existing:
   journal=docs/'LegacyJournal';actual=(journal/'PROJECT_DIRECTION.md').read_text()

@@ -276,7 +276,7 @@ fn saved_sandboxed_verify_mode_never_runs_with_trusted_external_authority(){
     let work=TempWorkspace::new("verify-confined");let home=TempWorkspace::new("verify-confined-home");let outside=TempWorkspace::new("verify-confined-outside");
     let marker=outside.path().join("must-not-exist");
     let command=format!("touch '{}'",marker.display());
-    let document=protocol::task_scope::append_sandboxed_verify("## Goal\nCheck only\n",&command).unwrap();
+    let document=protocol::task_scope::append_sandboxed_verify("## Goal\nCheck only\n",&command,&[]).unwrap();
     std::fs::write(work.path().join("PROJECT_DIRECTION.md"),&document).unwrap();
     assert!(Command::new("git").args(["init","-q"]).current_dir(work.path()).status().unwrap().success());
     let basis=protocol::action_history::DiscoveryBasis::capture(work.path()).unwrap();

@@ -12,61 +12,83 @@ pub struct Scope {
     pub direction: String,
     pub editable_paths: Vec<String>,
 }
-/// Existing human-authored checks keep their trusted execution environment.
-/// New model-planned checks carry an explicit confined policy in the same
-/// authoritative Direction document; no separate mutable permission state.
+/// Existing human-authored checks retain their trusted environment. New
+/// planned checks persist exact confined output paths with their command in
+/// the same Direction document, not in independent mutable permission state.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum VerifyMode { Trusted, Sandboxed }
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct VerifySpec { pub command:String, pub mode:VerifyMode }
+pub struct VerifySpec { pub command:String, pub mode:VerifyMode, pub scratch_outputs:Vec<ScratchOutput> }
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all="snake_case")]
+pub enum ScratchKind { File, Directory }
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ScratchOutput { pub path:String, pub kind:ScratchKind }
 const SANDBOXED_VERIFY_MARKER:&str="<!-- agent-max: verify-sandboxed-v1 -->";
+const TRUSTED_VERIFY_MARKER:&str="<!-- agent-max: verify-trusted-v1 -->";
+const VERIFY_OUTPUTS_PREFIX:&str="<!-- agent-max: verify-outputs-v1 ";
+pub fn valid_check_outputs(outputs:&[ScratchOutput])->bool{
+    let mut seen=std::collections::BTreeSet::new();
+    outputs.iter().all(|output|{
+        let raw=&output.path;
+        let path=Path::new(raw);
+        !raw.is_empty()&&!raw.contains(['\n','\r','\0'])&&!raw.contains("-->")&&path.components().all(|c|if let Component::Normal(part)=c{
+            let part=part.to_string_lossy();!part.eq_ignore_ascii_case(".git")&&!part.eq_ignore_ascii_case(".pi")&&!part.to_ascii_lowercase().starts_with(".env")&&!part.eq_ignore_ascii_case("PROJECT_DIRECTION.md")
+        }else{false})&&path.components().collect::<PathBuf>().to_str()==Some(raw)&&seen.insert(raw.to_ascii_lowercase())
+    })
+}
 pub fn verify_spec(document:&str)->Option<VerifySpec> {
     let (start,end)=crate::milestones::named_section_bounds(document,"## Verify Command").ok()??;
     let section=&document[start..end];
-    let marker_count=section.lines().filter(|line|line.trim().starts_with("<!-- agent-max: verify-")).count();
-    let mut lines = section.lines().skip(1).map(str::trim);
-    let first = lines.find(|line| !line.is_empty())?;
-    let (mode,first)=if first==SANDBOXED_VERIFY_MARKER&&marker_count==1{(VerifyMode::Sandboxed,lines.find(|line|!line.is_empty())?)}else if marker_count!=0{return None;}else{(VerifyMode::Trusted,first)};
+    let markers=section.lines().filter(|line|line.trim().starts_with("<!-- agent-max: verify-")).count();
+    let mut lines=section.lines().skip(1).map(str::trim);
+    let first=lines.find(|line|!line.is_empty())?;
+    let (mode,first,scratch_outputs)=if first==SANDBOXED_VERIFY_MARKER{
+        let second=lines.find(|line|!line.is_empty())?;
+        if let Some(value)=second.strip_prefix(VERIFY_OUTPUTS_PREFIX).and_then(|s|s.strip_suffix(" -->")){
+            let outputs:Vec<ScratchOutput>=serde_json::from_str(value).ok()?;
+            if markers!=2||!valid_check_outputs(&outputs){return None;}
+            (VerifyMode::Sandboxed,lines.find(|line|!line.is_empty())?,outputs)
+        }else if markers==1{(VerifyMode::Sandboxed,second,vec![])}else{return None;}
+    }else if first==TRUSTED_VERIFY_MARKER&&markers==1{(VerifyMode::Trusted,lines.find(|line|!line.is_empty())?,vec![])}
+    else if markers==0{(VerifyMode::Trusted,first,vec![])}else{return None;};
     let command = if first.starts_with("```") {
         let mut command = Vec::new();
         loop {
             let line = lines.next()?;
-            if line.starts_with("```") {
-                break;
-            }
+            if line.starts_with("```") { break; }
             command.push(line);
         }
         command.join("\n")
-    } else if first.starts_with('#') {
-        return None;
-    } else if let Some(inline) = first.strip_prefix('`') {
-        // Markdown inline-code explicitly delimits the operator-approved shell
-        // command. Any natural-language explanation after it is never executed.
-        let (code, tail) = inline.split_once('`')?;
-        let tail = tail.trim_start();
-        if tail.starts_with(['`', ';', '&', '|']) {
-            return None;
-        }
+    } else if first.starts_with('#') { return None; }
+    else if let Some(inline) = first.strip_prefix('`') {
+        // Inline code explicitly delimits a human-authored command.
+        let (code, tail)=inline.split_once('`')?;
+        if tail.trim_start().starts_with(['`',';','&','|']) {return None;}
         code.trim().to_owned()
-    } else {
-        first.to_owned()
-    };
-    (!command.is_empty()).then_some(VerifySpec{command,mode})
+    }else{first.to_owned()};
+    (!command.is_empty()).then_some(VerifySpec{command,mode,scratch_outputs})
 }
 pub fn verify_command(document:&str)->Option<String>{verify_spec(document).map(|spec|spec.command)}
 pub fn valid_planned_check(command:&str)->bool{
     !command.trim().is_empty()&&command==command.trim()&&!command.contains(['\n','\r','\0','`'])&&!command.starts_with('#')
 }
-/// Only initialize an absent section. A malformed or existing policy is not
-/// overwritten by a model plan, and the exact old document is preserved.
-pub fn append_sandboxed_verify(document:&str,command:&str)->Option<String>{
-    if !valid_planned_check(command)||!matches!(crate::milestones::named_section_bounds(document,"## Verify Command"),Ok(None)){return None;}
+/// Initialize only an absent section. Never replace malformed/existing
+/// authority; exact old Direction prose is preserved.
+pub fn append_planned_verify(document:&str,command:&str,mode:VerifyMode,scratch_outputs:&[ScratchOutput])->Option<String>{
+    if !valid_planned_check(command)||!valid_check_outputs(scratch_outputs)||!matches!(crate::milestones::named_section_bounds(document,"## Verify Command"),Ok(None))||mode==VerifyMode::Trusted&&!scratch_outputs.is_empty(){return None;}
     let mut out=document.to_owned();
     if !out.is_empty()&&!out.ends_with('\n'){out.push('\n');}
     if !out.is_empty(){out.push('\n');}
-    out.push_str(&format!("## Verify Command\n{SANDBOXED_VERIFY_MARKER}\n{command}\n"));
-    (verify_spec(&out)==Some(VerifySpec{command:command.into(),mode:VerifyMode::Sandboxed})).then_some(out)
+    out.push_str("## Verify Command\n");
+    if mode==VerifyMode::Sandboxed{
+        out.push_str(&format!("{SANDBOXED_VERIFY_MARKER}\n{VERIFY_OUTPUTS_PREFIX}{} -->\n",serde_json::to_string(scratch_outputs).ok()?));
+    }else{out.push_str(&format!("{TRUSTED_VERIFY_MARKER}\n"));}
+    out.push_str(&format!("{command}\n"));
+    (verify_spec(&out)==Some(VerifySpec{command:command.into(),mode,scratch_outputs:scratch_outputs.to_vec()})).then_some(out)
 }
+pub fn append_sandboxed_verify(document:&str,command:&str,scratch_outputs:&[ScratchOutput])->Option<String>{append_planned_verify(document,command,VerifyMode::Sandboxed,scratch_outputs)}
 fn safe_relative(raw: &str) -> Result<PathBuf, String> {
     let path = Path::new(raw);
     if raw.trim().is_empty()
@@ -268,13 +290,13 @@ mod tests {
 #[test]
 fn planned_verification_preserves_prose_and_cannot_escalate_or_overwrite(){
     let original="## Goal\nA small app\n";
-    let saved=append_sandboxed_verify(original,"cargo test --offline").unwrap();
+    let saved=append_sandboxed_verify(original,"cargo test --offline",&[ScratchOutput{path:"target".into(),kind:ScratchKind::Directory}]).unwrap();
     assert!(saved.starts_with(original));
-    assert_eq!(verify_spec(&saved),Some(VerifySpec{command:"cargo test --offline".into(),mode:VerifyMode::Sandboxed}));
+    assert_eq!(verify_spec(&saved),Some(VerifySpec{command:"cargo test --offline".into(),mode:VerifyMode::Sandboxed,scratch_outputs:vec![ScratchOutput{path:"target".into(),kind:ScratchKind::Directory}]}));
     assert_eq!(verify_spec("## Verify Command\ncargo test\n").unwrap().mode,VerifyMode::Trusted);
-    assert!(append_sandboxed_verify(&saved,"anything else").is_none());
-    assert!(append_sandboxed_verify("## Verify Command\n","cargo test").is_none());
-    assert!(append_sandboxed_verify(original,"echo okay\n## Goal").is_none());
+    assert!(append_sandboxed_verify(&saved,"anything else",&[]).is_none());
+    assert!(append_sandboxed_verify("## Verify Command\n","cargo test",&[]).is_none());
+    assert!(append_sandboxed_verify(original,"echo okay\n## Goal",&[]).is_none());
     assert!(verify_spec("## Verify Command\ncargo test\n<!-- agent-max: verify-sandboxed-v1 -->").is_none());
     assert!(verify_spec("## Verify Command\n<!-- agent-max: verify-sandboxed-v2 -->\ncargo test").is_none());
     assert!(verify_spec("## Verify Command\n<!-- agent-max: verify-sandboxed-v1 -->\n<!-- agent-max: verify-sandboxed-v1 -->\ncargo test").is_none());
