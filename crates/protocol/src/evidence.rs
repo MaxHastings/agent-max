@@ -48,6 +48,9 @@ pub struct Verification {
     pub reason: Option<String>,
     #[serde(default)]
     pub committed_revision: Option<crate::revision::Revision>,
+    /// A one-off confined check is actual evidence, never saved gate authority.
+    #[serde(default)]
+    pub temporary:bool,
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Observation {
@@ -105,18 +108,21 @@ fn verification(path: &Path) -> Option<Verification> {
         let session = dir.file_name()?.to_string_lossy().into_owned();
         let mut last: Option<Verification> = None;
         let mut terminal = BTreeMap::new();
+        let mut temporary_turns=std::collections::BTreeSet::new();
         for event in BufReader::new(file)
             .lines()
             .map_while(Result::ok)
             .filter_map(|line| serde_json::from_str::<Event>(&line).ok())
         {
             match event {
+                Event::DeskDispatchLinked{turn_id,action:crate::desk::DispatchAction::Verify,mode:Some(crate::planning::Mode::Verification),..}=>{temporary_turns.insert(turn_id);},
                 Event::VerificationObserved {
                     turn_id,
                     command,
                     passed,
                     revision,
                     observed_at,
+                    temporary,
                 } => {
                     last = Some(Verification {
                         session: session.clone(),
@@ -128,12 +134,14 @@ fn verification(path: &Path) -> Option<Verification> {
                         observed_at,
                         reason: None,
                         committed_revision: None,
+                        temporary:temporary||temporary_turns.contains(&turn_id),
                     })
                 }
                 Event::VerificationSkipped {
                     turn_id,
                     reason,
                     observed_at,
+                    temporary,
                 } => {
                     last = Some(Verification {
                         session: session.clone(),
@@ -145,6 +153,7 @@ fn verification(path: &Path) -> Option<Verification> {
                         observed_at,
                         reason: Some(reason),
                         committed_revision: None,
+                        temporary:temporary||temporary_turns.contains(&turn_id),
                     })
                 }
                 Event::VerificationCommitted {
@@ -376,7 +385,8 @@ mod tests {
                 command: "cargo test".into(),
                 passed: false,
                 revision: None,
-                observed_at: Some(now())
+                observed_at: Some(now()),
+                temporary:false,
             }
             .to_line()
             .unwrap()

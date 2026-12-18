@@ -659,7 +659,7 @@ pub fn source_receipt(output: &str) -> String {
     // direction, commit prose, path lists, branch names or shell commands.
     if result.get("coherent").is_some() && result.get("commits").is_some(){
         let v=&result["verification"];
-        let verification=if v.is_object(){json!({"session":v["session"],"turn":v["turn"],"passed":v["passed"],"terminal":v["terminal"],"observed_at":v["observed_at"]})}else{Value::Null};
+        let verification=if v.is_object(){json!({"session":v["session"],"turn":v["turn"],"passed":v["passed"],"terminal":v["terminal"],"observed_at":v["observed_at"],"temporary":v["temporary"]})}else{Value::Null};
         return json!({"head":result["head"],"dirty":result["dirty"],"verification":verification,"verification_current":result["verification_current"],"pending_recovery":result["pending_recovery"],"coherent":result["coherent"],"direction_state_at_observation":result["project_plan"]["state"],"current_milestone_number_at_observation":result["project_plan"]["current"]["number"],"linked_outcome_at_observation":result["linked_outcome"],"last_verified_commit_at_observation":result["last_verified_commit"],"note":"Workspace inspected in an earlier turn. Re-read for current Git facts and source."}).to_string();
     }
     if result["latest_worker_report"].is_object() {
@@ -776,8 +776,15 @@ pub fn current_work_state(desk:&Path,workspace:&Path,current:Option<&protocol::r
         let owned=pending.as_ref().and_then(|p|p.ownership.as_ref()).map(|m|m.owned.len());
         let passed=r.check.as_ref().and_then(|c|c.passed);
         let committed=r.verified_commit();
-        let tested_current=passed==Some(true)&&r.check.as_ref().is_some_and(|c|current.is_some_and(|rev|c.committed_revision.as_ref()==Some(rev)||c.revision.as_ref()==Some(rev)));
-        let status=if passed==Some(false){
+        let tested_current=r.phase==protocol::action_history::RunPhase::Finished&&passed==Some(true)&&r.check.as_ref().is_some_and(|c|current.is_some_and(|rev|c.committed_revision.as_ref()==Some(rev)||c.revision.as_ref()==Some(rev)));
+        let temporary=r.action==protocol::desk::DispatchAction::Verify&&r.discovery_mode==Some(protocol::planning::Mode::Verification);
+        let status=if temporary&&passed==Some(false){
+            "Latest temporary confined check failed. No saved Verify, ownership or code changed."
+        }else if temporary&&tested_current{
+            "Latest temporary confined check passed at this exact source. It is not saved verification authority; no ownership, code or commit changed."
+        }else if temporary{
+            "No current passing temporary confined check was confirmed. No saved Verify, ownership or code changed."
+        }else if passed==Some(false){
             "Latest request FAILED actual verification. No verified commit for this request; existing pending edits are not verified. Earlier passing commits are historical."
         }else if pending.as_ref().is_some_and(|p|p.verified_uncommitted.is_some()&&p.verified_uncommitted.as_ref()==current)&&tested_current{
             "Actual check passed; the exact owned changes are intentionally uncommitted because auto-commit was disabled."
@@ -790,7 +797,7 @@ pub fn current_work_state(desk:&Path,workspace:&Path,current:Option<&protocol::r
         }else if passed==Some(true)&&tested_current{
             "Actual check passed at the current revision. This worker step did not confirm an implementation commit."
         }else{"No current verified implementation result was confirmed by the latest worker step."};
-        json!({"id":r.proposal_id,"session":r.session,"turn":r.turn,"phase":r.phase,"check_passed":passed,"tested_revision":r.check.as_ref().and_then(|c|c.revision.as_ref()).map(|v|v.head.clone()),"commit":r.commit,"verified_commit":committed,"commit_blocked":r.commit_error.is_some(),"current_revision_verified":tested_current,"pending_exact_task":pending.is_some(),"pending_owned_file_count":owned,"host_status":status})
+        json!({"id":r.proposal_id,"session":r.session,"turn":r.turn,"phase":r.phase,"check_passed":passed,"temporary_check":temporary,"tested_revision":r.check.as_ref().and_then(|c|c.revision.as_ref()).map(|v|v.head.clone()),"commit":r.commit,"verified_commit":committed,"commit_blocked":r.commit_error.is_some(),"current_revision_verified":tested_current,"pending_exact_task":pending.is_some(),"pending_owned_file_count":owned,"host_status":status})
     });
     let prior=last_verified.map_or(Value::Null,|r|json!({"head":r.commit,"session":r.session,"turn":r.turn,"at":r.at,"belongs_to_latest_step":latest.is_some_and(|l|l.session==r.session&&l.turn==r.turn&&l.proposal_id==r.proposal_id)}));
     json!({"linked_outcome":linked,"last_verified_commit":prior,"pending_recovery":unresolved})

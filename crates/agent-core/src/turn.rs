@@ -54,6 +54,7 @@ pub struct Turn<'a> {
     pub desk_active_work:&'a [protocol::desk::ActiveWork],
     pub desk_dialogue:&'a crate::desk_intent::Dialogue,
     pub desk_session_id:Option<&'a str>,
+    pub temporary_verify:Option<&'a protocol::action_history::DiscoveryBasis>,
 }
 
 /// The single executor for saved verification, shared by task close-out and
@@ -62,13 +63,13 @@ pub fn scratch_for(spec:Option<&protocol::task_scope::VerifySpec>)->Vec<crate::g
 pub struct SavedCheck<'a>{pub command:&'a str,pub sandboxed:bool,pub scratch_outputs:&'a [crate::git::task::ScratchOutput]}
 pub fn run_saved_check(turn_id:u64,attempt:usize,check:SavedCheck<'_>,tools:&ToolRegistry,cancel:&CancelFlag,emit:&mut dyn FnMut(Event),valid:impl Fn()->bool)->Result<(bool,String,Option<protocol::revision::Revision>),HttpError>{
     let SavedCheck{command,sandboxed,scratch_outputs}=check;
-    run_check(turn_id,attempt,(command,||crate::git::task::verify_snapshot(tools.root(),command,cancel,sandboxed,scratch_outputs)),tools,cancel,emit,valid)
+    run_check(turn_id,attempt,(command,false,||crate::git::task::verify_snapshot(tools.root(),command,cancel,sandboxed,scratch_outputs)),tools,cancel,emit,valid)
 }
 
-fn run_check(turn_id:u64,attempt:usize,check:(&str,impl FnOnce()->Result<(bool,String,bool),String>),tools:&ToolRegistry,cancel:&CancelFlag,emit:&mut dyn FnMut(Event),valid:impl Fn()->bool)->Result<(bool,String,Option<protocol::revision::Revision>),HttpError>{
-    let (command,execute)=check;
+fn run_check(turn_id:u64,attempt:usize,check:(&str,bool,impl FnOnce()->Result<(bool,String,bool),String>),tools:&ToolRegistry,cancel:&CancelFlag,emit:&mut dyn FnMut(Event),valid:impl Fn()->bool)->Result<(bool,String,Option<protocol::revision::Revision>),HttpError>{
+    let (command,temporary,execute)=check;
     if cancel.load(Ordering::SeqCst){return Err(HttpError::Cancelled);}
-    if !valid(){return Err(HttpError::Policy("Saved verification authority changed.".into()));}
+    if !valid(){return Err(HttpError::Policy(if temporary{"Temporary verification authority changed."}else{"Saved verification authority changed."}.into()));}
     let call_id=format!("verify-{turn_id}-{attempt}");
     emit(Event::ToolCall{turn_id,call_id:call_id.clone(),name:"verify".into(),input:command.into()});
     let before=protocol::revision::capture(tools.root());
@@ -77,8 +78,8 @@ fn run_check(turn_id:u64,attempt:usize,check:(&str,impl FnOnce()->Result<(bool,S
     if cancel.load(Ordering::SeqCst){return Err(HttpError::Cancelled);}
     let stable=snapshot_stable&&before.is_some()&&before==protocol::revision::capture(tools.root())&&valid();
     let revision=if stable{before}else{None};
-    emit(Event::VerificationObserved{turn_id,command:command.into(),passed:passed&&stable,revision:revision.clone(),observed_at:Some(protocol::evidence::timestamp())});
-    if !stable{return Err(HttpError::Policy("Saved check could not establish a pass on the exact authorized source snapshot; inspect the check result and workspace revision.".into()));}
+    emit(Event::VerificationObserved{turn_id,command:command.into(),passed:passed&&stable,revision:revision.clone(),observed_at:Some(protocol::evidence::timestamp()),temporary});
+    if !stable{return Err(HttpError::Policy(format!("{} check could not establish a result on the exact authorized source snapshot; inspect the check and workspace revision.",if temporary{"Temporary"}else{"Saved"})));}
     Ok((passed,output,revision))
 }
 
@@ -88,7 +89,7 @@ pub fn run_turn(
     decide: &mut dyn FnMut(&str) -> bool,
     host_action:&mut dyn FnMut(&str,u64)->Result<String,HttpError>,
 ) -> Result<(), HttpError> {
-    let Turn { turn_id, prompt, images, messages, byte_budget, limits, client, tools, cancel, read_only, planning_mode, mut task, scope, direct_guard, caller_settings, interactive_desk,invocation_id,desk_active_work,desk_dialogue,desk_session_id } = turn;
+    let Turn { turn_id, prompt, images, messages, byte_budget, limits, client, tools, cancel, read_only, planning_mode, mut task, scope, direct_guard, caller_settings, interactive_desk,invocation_id,desk_active_work,desk_dialogue,desk_session_id,temporary_verify } = turn;
     if tools.is_desk(){
         crate::research::redact_prior_source_results(messages);
         for message in messages.iter_mut(){desk_dialogue.redact_lookup_paths(message);}
@@ -111,6 +112,7 @@ pub fn run_turn(
         verify_scratch=scratch_for(Some(&protocol::task_scope::VerifySpec{command:check.command.clone(),mode:protocol::task_scope::VerifyMode::Sandboxed,scratch_outputs:check.scratch_outputs.clone()}));
     }
     let mut requested_check=false;
+    let mut temporary_command:Option<String>=None;let mut temporary_repair=false;
     let mut attempt = usize::from(retained_check.is_some());
     // A rejected declaration is not an attempted check. The exact predicate
     // remains binding while one correction of its temporary scope is allowed.
@@ -193,6 +195,11 @@ pub fn run_turn(
         use protocol::planning::Mode;
         if mode!=Mode::Work {specs.retain(|spec|spec["function"]["name"]!="propose_task");}
         specs.extend(planning_specs(mode));
+        if temporary_verify.is_some(){
+            if let Some(spec)=specs.iter_mut().find(|s|s["function"]["name"]=="propose_verification"){
+                spec["function"]["description"]=json!("Select one actual meaningful temporary confined check of the human's requested behavior. The host runs it in the immutable exact project-source copy with declared disposable outputs, no edits, network, external writes or saved Verify authority. If broader normal-account permissions are necessary, set requires_trusted=true to report a blocker; no broader permission or approval path exists in this temporary turn.");
+            }
+        }
     }
     if dynamic_check {specs.push(json!({"type":"function","function":{"name":"local_check","description":"Specify an exact confined local check of the actual implementation and requested behavior. The harness runs it in an immutable source snapshot with cwd at its root before any commit, and reports failures for correction. No network or external writes. Declare temporary files or directories if needed; existing inputs cannot change. This check applies only to this task, not future project authority.","parameters":{"type":"object","properties":{"command":{"type":"string"},"purpose":{"type":"string"},"scratch_outputs":{"type":"array","items":{"type":"object","properties":{"path":{"type":"string"},"kind":{"type":"string","enum":["file","directory"]}},"required":["path","kind"]}}},"required":["command","purpose"],"additionalProperties":false}}}));}
     let mut budget = limits.budget(client.model(),byte_budget);
@@ -289,6 +296,12 @@ pub fn run_turn(
             }
             if let Some(scope)=scope{scope.validate_authorization(tools.root()).map_err(HttpError::Policy)?;}
             if let Some(guard)=direct_guard{guard.validate_authority(tools.root()).map_err(HttpError::Policy)?;}
+            if temporary_verify.is_some()&&!submitted_plan{
+                if requested_check{return Err(HttpError::Policy("No exact confined check was selected; no verification was executed.".into()));}
+                requested_check=true;
+                messages.push(json!({"role":"user","content":"No check has run. Use propose_verification with one exact meaningful confined command and its temporary output declarations; do not answer with a claim that the project was checked."}));
+                continue;
+            }
             if dynamic_check&&verify.is_none(){
                 if requested_check{return Err(HttpError::Policy("No confined local check was supplied for the requested outcome; any edits are preserved for review.".into()));}
                 requested_check=true;
@@ -324,7 +337,7 @@ pub fn run_turn(
                     owner.checkpoint_stage("Started verify. Check its result.").map_err(HttpError::Policy)?;
                     attempt+=1;
                     admission_rejected=false;
-                    run_check(turn_id,attempt,(command.as_str(),||prepared.run(tools.root(),command,cancel)),tools,cancel,emit,valid)?
+                    run_check(turn_id,attempt,(command.as_str(),false,||prepared.run(tools.root(),command,cancel)),tools,cancel,emit,valid)?
                 }else{
                     attempt+=1;
                     if let Some(task)=task.as_deref_mut(){task.checkpoint_stage("Started verify. Check its result.").map_err(HttpError::Policy)?;}
@@ -356,7 +369,7 @@ pub fn run_turn(
                 let call_id=format!("verify-{turn_id}-skipped");
                 emit(Event::ToolCall{turn_id,call_id:call_id.clone(),name:"verify".into(),input:"Not configured".into()});
                 emit(Event::ToolResult{turn_id,call_id,name:"verify".into(),output:reason.clone()});
-                emit(Event::VerificationSkipped{turn_id,reason,observed_at:Some(protocol::evidence::timestamp())});
+                emit(Event::VerificationSkipped{turn_id,reason,observed_at:Some(protocol::evidence::timestamp()),temporary:false});
             }
             if approved {changed_files.retain(|p|originals.get(p)!=Some(&digest(p)));}
             if !changed_files.is_empty() {
@@ -482,7 +495,19 @@ pub fn run_turn(
                         }
                     }
                 }
-                if eligible&&valid_candidate&&call.name!="plan_project"&&(call.name!="stop_workspace"||untrusted_read) {
+                if eligible&&valid_candidate&&call.name=="verify_workspace"{
+                    // A read-only check may be exactly what the human requested
+                    // while explicitly prohibiting edits. No mutation hold is
+                    // lifted. Independently authorize actual execution itself.
+                    let action=json!({"workspace":args["workspace"],"focus":args["focus"],"temporary":proposal.as_ref().and_then(|p|p.as_ref().ok()).is_some_and(|p|matches!(p,protocol::desk::Proposal::VerifyWorkspace{basis,focus,..}if focus.is_some()||basis.direction.authoritative.as_deref().and_then(protocol::task_scope::verify_spec).is_none()))});
+                    let result=crate::desk_intent::authorize(desk_dialogue,visible_prompt,&call.name,&action,None,budget,client,cancel);
+                    let judgment=foreground_result(result,messages,round_start)?;
+                    let verdict=record_judgment_usage(judgment,&mut usage_rounds,client.model());
+                    if !verdict.is_some_and(|v|v.decision==crate::desk_intent::Decision::Allow){
+                        refusal=Some("No verification dispatched: the human did not clearly authorize an actual check of this exact project, or the independent check was unavailable. No source edits or permissions were granted.".into());
+                    }
+                }
+                if eligible&&valid_candidate&&!matches!(call.name.as_str(),"plan_project"|"verify_workspace")&&(call.name!="stop_workspace"||untrusted_read) {
                     if conversation_assessment.is_none(){
                         let result=crate::desk_intent::assess(desk_dialogue,visible_prompt,turn_id,budget,client,cancel);
                         let judgment=foreground_result(result,messages,round_start)?;
@@ -512,7 +537,8 @@ pub fn run_turn(
                             "work_on_project"=>&["workspace","outcome","editable_paths","whole_roadmap"],
                             "append_milestone"=>&["workspace","title","exit_criteria"],
                             "revise_direction"=>&["workspace","goal","remaining_roadmap"],
-                            "verify_workspace"|"stop_workspace"=>&["workspace"],
+                            "verify_workspace"=>&["workspace","focus"],
+                            "stop_workspace"=>&["workspace"],
                             "register_workspace"=>&["candidate_id","workspace"],
                             "answer_decision"=>&["job_id","answers"],
                             _=>&["job_id"],
@@ -737,7 +763,42 @@ pub fn run_turn(
                     _=>None,
                 };
                 let result=result.filter(|r|r.allowed(planning_mode.unwrap_or(Mode::Work)) && (planning_mode.is_some()||matches!(r,Plan::Work{..})) && !approved && !submitted_plan);
-                let output=if let Some(result)=result{
+                let output=if let (Some(basis),Some(result))=(temporary_verify,result.as_ref()){
+                    if !basis.current(tools.root()){return Err(HttpError::Policy("Verification source changed before execution; no check executed.".into()));}
+                    match result{
+                        Plan::Verification{command,scratch_outputs,requires_trusted,..}=>{
+                            if *requires_trusted{
+                                let reason="The planned check requires broader normal-account permissions. Temporary verification cannot grant them; no check was executed.";
+                                emit(Event::VerificationSkipped{turn_id,reason:reason.into(),observed_at:Some(protocol::evidence::timestamp()),temporary:true});
+                                return Err(HttpError::Policy(reason.into()));
+                            }
+                            if temporary_command.as_ref().is_some_and(|prior|prior!=command){
+                                return Err(HttpError::Policy("The temporary check predicate changed after an invalid scratch declaration; no check executed.".into()));
+                            }
+                            temporary_command=Some(command.clone());
+                            let scratch=scratch_for(Some(&protocol::task_scope::VerifySpec{command:command.clone(),mode:protocol::task_scope::VerifyMode::Sandboxed,scratch_outputs:scratch_outputs.clone()}));
+                            match crate::git::task::PreparedVerification::prepare(tools.root(),true,&scratch){
+                                Ok(prepared)=>{
+                                    if cancel.load(Ordering::SeqCst){return Err(HttpError::Cancelled);}
+                                    if !basis.current(tools.root())||!prepared.current(tools.root())||!protocol::desk::registered_workspace(tools.root()){return Err(HttpError::Policy("Exact verification authority or source changed; no check executed.".into()));}
+                                    let (passed,_,_)=run_check(turn_id,1,(command.as_str(),true,||prepared.run(tools.root(),command,cancel)),tools,cancel,emit,||basis.current(tools.root())&&protocol::desk::registered_workspace(tools.root()))?;
+                                    submitted_plan=true;
+                                    format!("Actual temporary confined check {}. No saved Verify, Direction, ownership, code or commit changed.",if passed{"passed"}else{"failed"})
+                                },
+                                Err(crate::git::task::VerifyPreparationError::Scratch(reason)) if !temporary_repair=>{
+                                    temporary_repair=true;
+                                    format!("No check executed. Temporary scratch admission rejected: {reason}. Correct the scratch declarations using this exact unchanged command: {command}. Copied source stays immutable.")
+                                },
+                                Err(error)=>return Err(HttpError::Policy(format!("No temporary check executed: {}",error.message()))),
+                            }
+                        },
+                        _=>{
+                            let reason="A meaningful exact confined check was not selected. No verification was executed.";
+                            emit(Event::VerificationSkipped{turn_id,reason:reason.into(),observed_at:Some(protocol::evidence::timestamp()),temporary:true});
+                            return Err(HttpError::Policy(reason.into()));
+                        }
+                    }
+                }else if let Some(result)=result{
                     submitted_plan=true;
                     emit(Event::PlanningResult{turn_id,result});
                     "Typed planning result recorded for review; no changes made.".to_owned()
@@ -1078,7 +1139,7 @@ mod usage_tests {
             tools: &tools,
             cancel: &cancel,
             read_only: false, planning_mode:None,
-            task: None, scope: None, direct_guard:None, caller_settings:None, interactive_desk:false,invocation_id:None,desk_active_work:&[],desk_dialogue:&crate::desk_intent::Dialogue::default(),desk_session_id:None,
+            task: None, scope: None, direct_guard:None, caller_settings:None, interactive_desk:false,invocation_id:None,desk_active_work:&[],desk_dialogue:&crate::desk_intent::Dialogue::default(),desk_session_id:None,temporary_verify:None,
         }, &mut |event| events.push(event), &mut |_| false, &mut |_,_|Err(HttpError::Policy("No native host in unit test".into())));
         assert!(result.is_ok());
         let usage = events.iter().find_map(|event| match event {

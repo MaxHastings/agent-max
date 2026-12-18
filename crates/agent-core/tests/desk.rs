@@ -867,3 +867,43 @@ fn two_observations_of_replaced_folder_in_one_human_turn_cannot_dispatch(){
     assert!(events.iter().any(|e|matches!(e,Event::ToolResult{name,output,..}if name=="register_workspace"&&output.contains("changed during this very lookup turn"))));
     assert!(!home.path().join(".pi/workspaces.json").exists());
 }
+
+#[test]
+fn exact_read_only_verification_does_not_lift_no_edit_restriction(){
+    use std::{io::{BufRead,BufReader,Write},process::{Command,Stdio}};
+    let home=TempWorkspace::new("desk-verify-only-home");let workspace=TempWorkspace::new("desk-verify-only-project");
+    let root=workspace.path().canonicalize().unwrap();let desk=home.path().join(".pi/desk");
+    std::fs::create_dir_all(&desk).unwrap();
+    assert!(Command::new("git").args(["init","-q"]).current_dir(&root).status().unwrap().success());
+    std::fs::write(root.join("source.txt"),"original").unwrap();
+    std::fs::write(home.path().join(".pi/workspaces.json"),serde_json::json!([root]).to_string()).unwrap();
+    let expected=protocol::action_history::DiscoveryBasis::capture(&root).unwrap();
+    let args=Box::leak(serde_json::json!({"workspace":root,"focus":"check original behavior"}).to_string().into_boxed_str());
+    let mut server=MockServer::start(vec![
+        Reply{text:None,tool_call:Some(("verify_workspace",args))},
+        Reply{text:Some(r#"{"decision":"allow"}"#),tool_call:None},
+    ],false);
+    let mut child=Command::new(env!("CARGO_BIN_EXE_agent-core")).current_dir(&desk)
+        .env("HOME",home.path()).env("AGENT_BASE_URL",&server.base_url).env("AGENT_MODEL",support::ENV_MODEL).env("AGENT_API_KEY","test-key")
+        .stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+    let mut stdin=child.stdin.take().unwrap();let mut stdout=BufReader::new(child.stdout.take().unwrap());
+    let send=|stdin:&mut std::process::ChildStdin,r:Request|{writeln!(stdin,"{}",serde_json::to_string(&r).unwrap()).unwrap();stdin.flush().unwrap();};
+    send(&mut stdin,Request::StartDeskTurn{prompt:"Do not edit anything. Actually test the original behavior on this project now.".into(),invocation_id:"human".into(),active_work:vec![],images:vec![]});
+    let mut line=String::new();let mut dispatched=0;
+    loop{line.clear();assert_ne!(stdout.read_line(&mut line).unwrap(),0);match serde_json::from_str::<Event>(&line).unwrap(){
+        Event::DeskConversationAssessed{..}=>panic!("Read-only verification should not lift a mutation hold"),
+        Event::DeskEffectRequested{proposal_id,effect,..}=>{
+            let protocol::desk::ForegroundEffect::Proposal{proposal,..}=effect else{panic!("wrong effect")};
+            let Proposal::VerifyWorkspace{basis,focus,..}=proposal.as_ref() else{panic!("wrong proposal")};
+            assert_eq!(basis,&expected);assert_eq!(focus.as_deref(),Some("check original behavior"));dispatched+=1;
+            send(&mut stdin,Request::DeskActionResponse{proposal_id,outcome:"Dispatched temporary confined check.".into()});
+        },
+        Event::TurnCompleted{..}=>break,
+        Event::TurnFailed{error,..}=>panic!("verification failed: {error}"),
+        _=>()
+    }}
+    assert_eq!(dispatched,1);send(&mut stdin,Request::Shutdown);assert!(child.wait().unwrap().success());
+    let _=request_from(&mut server);let judgment=request_from(&mut server);
+    assert!(judgment["messages"].to_string().contains("Do not edit anything"));
+    assert_eq!(protocol::action_history::DiscoveryBasis::capture(&root).unwrap(),expected);
+}

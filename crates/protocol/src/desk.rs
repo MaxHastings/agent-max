@@ -231,6 +231,7 @@ impl DispatchAction {
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Proposal {
     RegisterWorkspace {workspace:String,identity:ExistingWorkspace},
+    VerifyWorkspace {workspace:String,basis:crate::action_history::DiscoveryBasis,focus:Option<String>},
     CreateWorkspace {
         workspace: String,
         direction: String,
@@ -264,6 +265,7 @@ impl Proposal {
         match self {
             Self::CreateWorkspace { workspace, .. }
             | Self::RegisterWorkspace {workspace,..}
+            | Self::VerifyWorkspace {workspace,..}
             | Self::Direction { workspace, .. }
             | Self::Dispatch { workspace, .. }
             | Self::SelfUpdate { workspace, .. } => workspace,
@@ -293,6 +295,9 @@ impl Proposal {
         }
     }
     pub fn validate_dispatch(&self, path: &Path) -> Result<(), String> {
+        if let Self::VerifyWorkspace{basis,..}=self{
+            if !basis.current(path){return Err("Verification source or Direction changed since the exact request.".into());}
+        }
         if let Self::SelfUpdate {
             expected_revision, ..
         } = self
@@ -494,7 +499,7 @@ pub fn foreground_specs(mut specs:Vec<Value>)->Vec<Value>{
     specs.push(json!({"type":"function","function":{"name":"plan_project","description":"Prepare a read-only plan for a workspace ONLY when the human requests planning before implementation. Choose roadmap for project direction and review for assessing existing work or maintenance, even if no roadmap exists. For requested concrete work use work_on_project instead.","parameters":{"type":"object","properties":{"workspace":{"type":"string"},"focus":{"type":"string"},"purpose":{"type":"string","enum":["roadmap","review"]}},"required":["workspace"],"additionalProperties":false}}}));
     specs.push(json!({"type":"function","function":{"name":"find_project","description":"Find an existing project folder by name under Documents/Desktop using bounded local directory metadata only. If name is omitted, retrieve the compact exact candidates already observed in this conversation (no new search or raw paths); use that for a confirmation after older context was compacted. No file contents, registration or project work.","parameters":{"type":"object","properties":{"name":{"type":"string"}},"additionalProperties":false}}}));
     specs.push(json!({"type":"function","function":{"name":"register_workspace","description":"Register one exact existing project folder selected by the human. Use its native lookup candidate_id (including from an earlier turn) or exact absolute path explicitly provided by the human. A replaced folder needs a fresh human selection, never relookup automatically to override old consent. No project edits, init or work.","parameters":{"type":"object","properties":{"workspace":{"type":"string"},"candidate_id":{"type":"string"}},"additionalProperties":false}}}));
-    specs.push(json!({"type":"function","function":{"name":"verify_workspace","description":"Run the existing saved verification check when specifically asked to check/test without edits. No model edits or commit.","parameters":{"type":"object","properties":{"workspace":{"type":"string"}},"required":["workspace"],"additionalProperties":false}}}));
+    specs.push(json!({"type":"function","function":{"name":"verify_workspace","description":"Actually check/test the selected project without editing files, saving Direction, committing or advancing milestones. With no focus, run its existing saved verification if valid; otherwise inspect and run a temporary confined check. An explicit focus requests a temporary check of that behavior, not a new standing Verify command. Broader permissions are never granted by this tool.","parameters":{"type":"object","properties":{"workspace":{"type":"string"},"focus":{"type":"string","description":"Optional specific behavior the human asked to verify in a temporary read-only check"}},"required":["workspace"],"additionalProperties":false}}}));
     specs.push(json!({"type":"function","function":{"name":"stop_workspace","description":"Request immediate Stop of one exact known running workspace; no rollback and no broad cancellation. Use when the human asks to stop or cancel that workspace, even if they also want to discuss something else. Rust validates the target and returns the actual result.","parameters":{"type":"object","properties":{"workspace":{"type":"string","description":"Exact registered workspace path"}},"required":["workspace"],"additionalProperties":false}}}));
     specs.push(json!({"type":"function","function":{"name":"answer_decision","description":"Continue the exact pending linked Build after the human has chosen each product option. Use the job ID and question/option numbers from its outcome. Do not guess choices.","parameters":{"type":"object","properties":{"job_id":{"type":"string"},"answers":{"type":"array","items":{"type":"object","properties":{"question":{"type":"integer","minimum":1},"option":{"type":"integer","minimum":1}},"required":["question","option"],"additionalProperties":false}}},"required":["job_id","answers"],"additionalProperties":false}}}));
     specs.push(json!({"type":"function","function":{"name":"revise_direction","description":"Save the human's explicitly agreed change of project direction, not code. Optional goal replaces only the goal section. Optional remaining_roadmap replaces only CURRENT/UPCOMING milestones; an empty milestones list intentionally retires them all, omitted leaves the roadmap unchanged. Completed milestones, unrelated prose, and exact existing Verify authority are preserved. For a small independent task use work_on_project instead.","parameters":{"type":"object","properties":{"workspace":{"type":"string"},"goal":{"type":"string"},"remaining_roadmap":{"type":"object","properties":{"context":{"type":"string"},"milestones":{"type":"array","items":{"type":"object","properties":{"title":{"type":"string"},"detail":{"type":"string"},"exit_criteria":{"type":"string"}},"required":["title","exit_criteria"],"additionalProperties":false}}},"required":["milestones"],"additionalProperties":false}},"required":["workspace"],"additionalProperties":false}}}));
@@ -541,6 +546,11 @@ pub fn proposal_from_tool(name: &str, args: &Value) -> Result<Proposal, String> 
             expected_revision: crate::revision::capture(&target)
                 .ok_or("Cannot identify candidate source")?,
         }),
+        "verify_workspace"=>{
+            let focus=args.get("focus").map(|v|serde_json::from_value::<String>(v.clone())).transpose().map_err(|_|"Invalid verification focus")?.map(|s|s.trim().to_owned()).filter(|s|!s.is_empty());
+            let basis=crate::action_history::DiscoveryBasis::capture(&target).ok_or("Cannot identify an exact Git-visible verification snapshot.")?;
+            Ok(Proposal::VerifyWorkspace{workspace,basis,focus})
+        },
         "append_milestone" => append_milestone(&target,&field("title")?,&field("exit_criteria")?).ok_or("Cannot append that milestone to current Direction".into()),
         "revise_direction"=>{
             let draft=direction_draft_from_args(args)?;
@@ -560,8 +570,8 @@ pub fn proposal_from_tool(name: &str, args: &Value) -> Result<Proposal, String> 
                 expected_legacy: expected.legacy,
             })
         }
-        "propose_workspace_dispatch" | "work_on_project" | "plan_project" | "verify_workspace" => {
-            let action: DispatchAction = match name { "work_on_project"=>DispatchAction::Complete,"plan_project"=>match args["purpose"].as_str(){None|Some("roadmap")=>DispatchAction::Build,Some("review")=>DispatchAction::Maintain,_=>return Err("Invalid planning purpose".into())},"verify_workspace"=>DispatchAction::Verify,_=>serde_json::from_value(args["action"].clone()).map_err(|_|"Unknown dispatch action")? };
+        "propose_workspace_dispatch" | "work_on_project" | "plan_project" => {
+            let action: DispatchAction = match name { "work_on_project"=>DispatchAction::Complete,"plan_project"=>match args["purpose"].as_str(){None|Some("roadmap")=>DispatchAction::Build,Some("review")=>DispatchAction::Maintain,_=>return Err("Invalid planning purpose".into())},_=>serde_json::from_value(args["action"].clone()).map_err(|_|"Unknown dispatch action")? };
             let prompt = args[match name {"work_on_project"=>"outcome","plan_project"=>"focus",_=>"prompt"}]
                 .as_str()
                 .map(str::trim)

@@ -132,7 +132,7 @@ fn main() {
         let invocation_id=match &request { Request::StartDeskTurn{invocation_id,..}=>Some(invocation_id.clone()),_=>None };
         let interactive_desk=invocation_id.is_some();
         let desk_active_work=match &request{Request::StartDeskTurn{active_work,..}=>active_work.clone(),_=>vec![]};
-        let discovery_mode=match &request{Request::StartDiscovery{mode,..}|Request::StartDeskDiscovery{mode,..}=>Some(*mode),_=>None};
+        let discovery_mode=match &request{Request::StartDiscovery{mode,..}|Request::StartDeskDiscovery{mode,..}=>Some(*mode),Request::RunTemporaryVerification{..}=>Some(protocol::planning::Mode::Verification),_=>None};
         let (request,link)=match request{
             Request::StartDeskTurn { prompt,images,.. } => (Request::StartTurnWithImages { prompt,images },None),
             Request::StartTurn { prompt } => (Request::StartTurnWithImages { prompt,images:vec![] },None),
@@ -140,6 +140,7 @@ fn main() {
             Request::RunDeskTask{proposal_id,action,title,description,authority}=>(if let protocol::desk::TaskAuthority::Standing{scope}=authority{Request::RunScopedTask{title,description,scope}}else{Request::RunApprovedTask{title,description}},Some((proposal_id,action))),
             Request::ResumeDeskTask{proposal_id,title,description,..}=>(Request::RunApprovedTask{title,description},Some((proposal_id,protocol::desk::DispatchAction::Task))),
             Request::ResumeVerifiedTask{ref proposal_id,..}=>{let id=proposal_id.clone();(request,Some((id,protocol::desk::DispatchAction::Task)))},
+            Request::RunTemporaryVerification{ref proposal_id,..}=>{let id=proposal_id.clone();(request,Some((id,protocol::desk::DispatchAction::Verify)))},
             Request::RunVerification{ref proposal_id,..}=>{let id=proposal_id.clone();(request,Some((id,protocol::desk::DispatchAction::Verify)))},
             other=>(other,None),
         };
@@ -277,7 +278,7 @@ fn main() {
                     turn::Turn {
                         turn_id, prompt: &prompt, images: &[], messages: &mut fresh_context,
                         byte_budget, limits:&mut limits, client: &client, tools: &tools, cancel: &cancel,
-                        read_only: false, planning_mode:None, task: Some(&mut task), scope: scope.as_ref(), direct_guard:direct_guard.as_ref(), caller_settings:Some(&settings), interactive_desk,invocation_id:invocation_id.as_deref(),desk_active_work:&desk_active_work,desk_dialogue:&desk_intent::Dialogue::default(),desk_session_id:None,
+                        read_only: false, planning_mode:None, task: Some(&mut task), scope: scope.as_ref(), direct_guard:direct_guard.as_ref(), caller_settings:Some(&settings), interactive_desk,invocation_id:invocation_id.as_deref(),desk_active_work:&desk_active_work,desk_dialogue:&desk_intent::Dialogue::default(),desk_session_id:None,temporary_verify:None,
                     },
                     &mut |event| {
                         if let Event::VerificationObserved{passed,revision,..}=&event {verified_revision=if *passed{revision.clone()}else{None};}
@@ -352,6 +353,28 @@ fn main() {
                 }
             }
 
+            Request::RunTemporaryVerification{basis,focus,..}=>{
+                let turn_id=next_turn_id;next_turn_id+=1;
+                let _active=cancellation.start(turn_id);let tools=ToolRegistry::new();
+                if tools.is_desk()||!protocol::desk::registered_workspace(tools.root())||!basis.current(tools.root())||focus.trim().is_empty(){
+                    for event in [Event::TurnStarted{turn_id,prompt:"Temporary confined verification".into()},Event::TurnFailed{turn_id,error:"Verification basis, registration or focus changed; no check executed.".into()}]{
+                        if !write_event(&mut stdout,&mut event_log,&event){std::process::exit(1);}
+                    }
+                    continue;
+                }
+                let client=match ChatClient::from_settings(&settings){Ok(client)=>client,Err(error)=>{
+                    if !write_event(&mut stdout,&mut event_log,&Event::TurnFailed{turn_id,error:error.to_string()}){std::process::exit(1);}continue;
+                }};
+                let prompt=format!("Human-requested temporary verification (not implementation): {focus}\nInspect actual project inputs read-only. Choose one meaningful exact local command that checks the requested behavior using propose_verification. The harness will execute it in a confined disposable copy of this exact Git-visible source, with declared temporary outputs only. Do not edit any files, save or change the project's Verify Command, commit, request broader permissions, or advance a milestone. If the check truly cannot run confined, identify that with requires_trusted; nothing broader will execute. Never claim a result before the harness runs it.");
+                let mut fresh_context=vec![];
+                let outcome=turn::run_turn(turn::Turn{turn_id,prompt:&prompt,images:&[],messages:&mut fresh_context,byte_budget,limits:&mut limits,client:&client,tools:&tools,cancel:&cancel,read_only:true,planning_mode:Some(protocol::planning::Mode::Verification),task:None,scope:None,direct_guard:None,caller_settings:Some(&settings),interactive_desk:false,invocation_id:None,desk_active_work:&[],desk_dialogue:&desk_intent::Dialogue::default(),desk_session_id:None,temporary_verify:Some(&basis)},
+                    &mut |event|{if !write_event(&mut stdout,&mut event_log,&event){std::process::exit(1);}},
+                    &mut |_|false,&mut |_,_|Err(HttpError::Policy("No foreground mutation in temporary verification.".into())));
+                // A read-only planning turn emits its own terminal success.
+                let terminal=match outcome{Ok(())=>None,Err(HttpError::Cancelled)=>Some(Event::TurnCancelled{turn_id}),Err(error)=>Some(Event::TurnFailed{turn_id,error:error.to_string()})};
+                if let Some(terminal)=terminal{if !write_event(&mut stdout,&mut event_log,&terminal){std::process::exit(1);}}
+            },
+
             Request::RunVerification{basis,advance_after_pass,..}=>{
                 let turn_id=next_turn_id;next_turn_id+=1;
                 let _active=cancellation.start(turn_id);
@@ -359,7 +382,7 @@ fn main() {
                 let label=if advance_after_pass{"Verify and advance accepted milestone"}else{"Run saved verification"};
                 if !write_event(&mut stdout,&mut event_log,&Event::TurnStarted{turn_id,prompt:label.into()}){std::process::exit(1);}
                 let result=(||->Result<(),HttpError>{
-                    if tools.is_desk()||protocol::recovery::has_unresolved(tools.root())||!basis.current(tools.root()){return Err(HttpError::Policy("Verification basis changed or recovery is required.".into()));}
+                    if tools.is_desk()||advance_after_pass&&protocol::recovery::has_unresolved(tools.root())||!basis.current(tools.root()){return Err(HttpError::Policy("Verification basis changed or recovery is required before advancement.".into()));}
                     let old=basis.direction.authoritative.as_deref().ok_or_else(||HttpError::Policy("No saved authoritative Direction.".into()))?;
                     let spec=protocol::task_scope::verify_spec(old).ok_or_else(||HttpError::Policy("No valid saved verification check.".into()))?;
                     let command=spec.command.clone();let scratch=turn::scratch_for(Some(&spec));
@@ -708,7 +731,7 @@ fn main() {
                     turn::Turn {
                         turn_id, prompt: &prompt, images: &[], messages: &mut history,
                         byte_budget, limits:active_limits, client: &client, tools: &tools, cancel: &cancel,
-                        read_only: true, planning_mode:Some(mode), task: None, scope: None, direct_guard:None, caller_settings:None, interactive_desk:false,invocation_id:invocation_id.as_deref(),desk_active_work:&[],desk_dialogue:&desk_intent::Dialogue::default(),desk_session_id:None,
+                        read_only: true, planning_mode:Some(mode), task: None, scope: None, direct_guard:None, caller_settings:None, interactive_desk:false,invocation_id:invocation_id.as_deref(),desk_active_work:&[],desk_dialogue:&desk_intent::Dialogue::default(),desk_session_id:None,temporary_verify:None,
                     },
                     &mut |event| {
                         if !write_event(&mut stdout, &mut event_log, &event) {
@@ -779,7 +802,7 @@ fn main() {
                     turn::Turn {
                         turn_id, prompt: &prompt, images: &images, messages: &mut history,
                         byte_budget, limits:&mut limits, client: &client, tools: &tools, cancel: &cancel,
-                        read_only: false, planning_mode:None, task: None, scope: None, direct_guard:None, caller_settings:Some(&settings), interactive_desk,invocation_id:invocation_id.as_deref(),desk_active_work:&desk_active_work,desk_dialogue:&desk_dialogue,desk_session_id:Some(&desk_session_id),
+                        read_only: false, planning_mode:None, task: None, scope: None, direct_guard:None, caller_settings:Some(&settings), interactive_desk,invocation_id:invocation_id.as_deref(),desk_active_work:&desk_active_work,desk_dialogue:&desk_dialogue,desk_session_id:Some(&desk_session_id),temporary_verify:None,
                     },
                     &mut |event| {
                         if !write_event(&mut stdout, &mut event_log, &event) {

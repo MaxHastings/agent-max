@@ -464,6 +464,10 @@ fn render_row(idx: usize, row: &transcript::Row, strip_decision: bool) -> Option
             // A directly authorized read-only request already has a complete conversational receipt.
             if proposal_id.starts_with("direct-") && outcome.is_some(){return None;}
             let (title, detail) = match proposal {
+                protocol::desk::Proposal::VerifyWorkspace{workspace,focus,..}=>(
+                    "Verify existing project without edits".to_string(),
+                    format!("<div class=\"dc-option-detail\"><code>{}</code><br>{}</div>",escape_html(workspace),escape_html(focus.as_deref().unwrap_or("Run its existing check or a temporary confined check.")))
+                ),
                 protocol::desk::Proposal::RegisterWorkspace{workspace,..}=>(
                     "Register existing workspace".to_string(),
                     format!("<div class=\"dc-option-detail\"><code>{}</code><br>Register only; no project files changed.</div>",escape_html(workspace))
