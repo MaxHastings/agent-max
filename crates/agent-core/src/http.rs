@@ -53,7 +53,7 @@ impl HttpError {
 impl std::fmt::Display for HttpError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            HttpError::Policy(message) => write!(f, "Standing permission paused: {message}"),
+            HttpError::Policy(message) => write!(f, "Action paused: {message}"),
             HttpError::Stalled => write!(f, "Verification repeated without observed progress. Review the failure before resuming."),
             HttpError::Io(err) => write!(f, "network error: {err}"),
             HttpError::UnsupportedUrl(msg) => write!(f, "{msg}"),

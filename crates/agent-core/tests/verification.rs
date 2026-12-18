@@ -145,6 +145,7 @@ fn authoritative_failing_gate_overrides_stale_preferences_and_blocks_commit() {
 #[test]
 fn identical_failure_without_changes_pauses() {
     let work = TempWorkspace::new("stall");
+    assert!(Command::new("git").args(["init","-q"]).current_dir(work.path()).status().unwrap().success());
     std::fs::write(
         work.path().join("PROJECT_DIRECTION.md"),
         "## Verify Command\nfalse",

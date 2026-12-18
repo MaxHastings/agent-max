@@ -62,13 +62,13 @@ pub fn run_saved_check(turn_id:u64,attempt:usize,command:&str,tools:&ToolRegistr
     let call_id=format!("verify-{turn_id}-{attempt}");
     emit(Event::ToolCall{turn_id,call_id:call_id.clone(),name:"verify".into(),input:command.into()});
     let before=protocol::revision::capture(tools.root());
-    let (passed,output)=tools.run_command(command,cancel).unwrap_or_else(|err|(false,err));
+    let (passed,output,snapshot_stable)=crate::git::task::verify_snapshot(tools.root(),command,cancel).unwrap_or_else(|err|(false,format!("Cannot verify exact source snapshot: {err}"),false));
     emit(Event::ToolResult{turn_id,call_id,name:"verify".into(),output:output.clone()});
     if cancel.load(Ordering::SeqCst){return Err(HttpError::Cancelled);}
-    let stable=before==protocol::revision::capture(tools.root())&&valid();
+    let stable=snapshot_stable&&before.is_some()&&before==protocol::revision::capture(tools.root())&&valid();
     let revision=if stable{before}else{None};
-    emit(Event::VerificationObserved{turn_id,command:command.into(),passed,revision:revision.clone(),observed_at:Some(protocol::evidence::timestamp())});
-    if !stable{return Err(HttpError::Policy("Workspace changed during verification; review the new revision.".into()));}
+    emit(Event::VerificationObserved{turn_id,command:command.into(),passed:passed&&stable,revision:revision.clone(),observed_at:Some(protocol::evidence::timestamp())});
+    if !stable{return Err(HttpError::Policy("Saved check could not establish a pass on the exact authorized source snapshot; inspect the check result and workspace revision.".into()));}
     Ok((passed,output,revision))
 }
 
@@ -149,7 +149,10 @@ pub fn run_turn(
     if tools.is_desk()&&interactive_desk {specs=protocol::desk::foreground_specs(specs);}
     if scope.is_some(){specs.retain(|spec|spec["function"]["name"]!="exec");}
     if approved { specs.retain(|spec| spec["function"]["name"] != "propose_task"); }
-    if approved{for spec in &mut specs{if spec["function"]["name"]=="exec"{spec["function"]["description"]=json!("Run a local command in a disposable isolated copy of this project's visible files. Successful regular-file outputs inside task scope are imported if the original revision is unchanged. No network, live Git history, private metadata, external writes, deletions, or unowned dirty-file edits. Generate necessary manifests and lockfiles during the task: the trusted final Verify is a check and must not change Git-visible bytes. Use read/grep for source and typed edits when possible.");}}}
+    if approved{for spec in &mut specs{if spec["function"]["name"]=="exec"{
+        spec["function"]["description"]=json!("Run a local command in a disposable isolated source copy. Specify exact relative regular file outputs to import (omit or [] to import nothing). All undeclared outputs, including build artifacts, are discarded. No network, live Git history, private metadata, external writes, or unowned dirty-file edits. Generate necessary manifests and lockfiles explicitly; Verify checks the exact inputs and discards all new artifacts.");
+        spec["function"]["parameters"]["properties"]["outputs"]=json!({"type":"array","items":{"type":"string"},"description":"Exact relative regular files to import after success, e.g. generated source/manifests/lockfiles. Omit or [] to import nothing; no directories or glob patterns."});
+    }}}
     if let Some(mode)=planning_mode {
         use protocol::planning::Mode;
         if mode!=Mode::Work {specs.retain(|spec|spec["function"]["name"]!="propose_task");}
@@ -494,8 +497,10 @@ pub fn run_turn(
             else if allowed && path.is_some() && task.as_deref().is_some_and(|t|!t.can_write()){
                 ToolOutcome::new("error: Existing user-owned or conflicting edits; task will not overwrite them. Review before continuing.".into())
             }else if allowed && call.name=="exec" && task.is_some(){
-                let command=call.arguments_value()["command"].as_str().unwrap_or_default().to_owned();
-                match task.as_deref_mut().unwrap().isolated_exec(&command,cancel,|path|direct_guard.is_none_or(|g|g.allows_path(path))){
+                let arguments=call.arguments_value();
+                let command=arguments["command"].as_str().unwrap_or_default().to_owned();
+                let declared=match arguments.get("outputs"){None=>Ok(vec![]),Some(value)=>serde_json::from_value::<Vec<String>>(value.clone()).map_err(|_|"outputs must be an array of exact relative file paths".to_owned())};
+                match declared.and_then(|outputs|task.as_deref_mut().unwrap().isolated_exec(&command,&outputs,cancel,|path|direct_guard.is_none_or(|g|g.allows_path(path)))){
                     Ok((output,paths))=>{for path in paths {if !changed_files.contains(&path){changed_files.push(path);}}ToolOutcome::new(output)},
                     Err(error)=>ToolOutcome::new(format!("error: {error}")),
                 }

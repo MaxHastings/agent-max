@@ -101,7 +101,11 @@ impl Scratch{
 }
 impl Drop for Scratch{fn drop(&mut self){let _=fs::remove_dir_all(&self.0);}}
 fn public_relative(path:&str)->bool{
-    !path.is_empty()&&Path::new(path).components().all(|c|if let std::path::Component::Normal(n)=c{let n=n.to_string_lossy();!matches!(n.as_ref(),".git"|".pi")&&!n.starts_with(".env")}else{false})
+    !path.is_empty()&&Path::new(path).components().all(|c|if let std::path::Component::Normal(n)=c{let n=n.to_string_lossy();!matches!(n.as_ref(),".git"|".pi")&&!n.starts_with(".env")}else{false})&&Path::new(path).components().collect::<PathBuf>().to_str()==Some(path)
+}
+fn output_path(raw:&str)->Option<String>{
+    let mut path=PathBuf::new();for part in Path::new(raw).components(){match part{std::path::Component::CurDir=>{},std::path::Component::Normal(value)=>path.push(value),_=>return None}}
+    let path=path.to_str()?.to_owned();public_relative(&path).then_some(path)
 }
 fn regular_hash(root:&Path,path:&str)->Result<String>{
     if !public_relative(path){return Err("Private/invalid path".into());}
@@ -123,15 +127,54 @@ fn set_safe_permissions(target:&Path,source:&Path)->Result<()>{
 fn ignored(base:&Path,path:&str)->bool{
     std::process::Command::new("/usr/bin/git").args(["check-ignore","-q","--",path]).current_dir(base).env_clear().env("PATH","/usr/bin:/bin:/usr/sbin:/sbin").env("GIT_CONFIG_NOSYSTEM","1").env("GIT_CONFIG_GLOBAL","/dev/null").status().is_ok_and(|s|s.success())
 }
-fn collect_regular(root:&Path,original_root:&Path,dir:&Path,original:&BTreeMap<String,String>,map:&mut BTreeMap<String,String>)->Result<()>{
-    for entry in fs::read_dir(dir).map_err(|e|e.to_string())?{
-        let entry=entry.map_err(|e|e.to_string())?;let path=entry.path();let relative=path.strip_prefix(root).map_err(|e|e.to_string())?.to_str().ok_or("Non-UTF8 output")?.to_owned();
-        if !public_relative(&relative){continue;}
-        let meta=entry.file_type().map_err(|e|e.to_string())?;
-        let copied=original.contains_key(&relative)||meta.is_dir()&&original.keys().any(|p|p.starts_with(&format!("{relative}/")));
-        if !copied&&(ignored(root,&relative)||ignored(original_root,&relative)){continue;}
-        if meta.is_dir(){collect_regular(root,original_root,&path,original,map)?;}else{map.insert(relative.clone(),regular_hash(root,&relative)?);}
-    }Ok(())
+/// A private copy of precisely the Git-visible regular source inputs. New
+/// artifacts exist only here until an explicit task output is imported.
+struct Isolated { scratch:Scratch, stage:PathBuf, inputs:BTreeMap<String,String>, revision:protocol::revision::Revision }
+impl Isolated{
+    fn new(root:&Path)->Result<Self>{
+        let revision=protocol::revision::capture(root).ok_or("Cannot pin workspace revision")?;
+        let scratch=Scratch::new()?;
+        let stage=scratch.0.join("work").join(root.file_name().ok_or("Workspace has no name")?);fs::create_dir_all(&stage).map_err(|e|e.to_string())?;
+        let mut inputs=BTreeMap::new();
+        let listed=run_git(root,&["ls-files","-z","--cached","--others","--exclude-standard"])?;
+        let text=std::str::from_utf8(&listed).map_err(|_|"Non-UTF8 workspace paths cannot be isolated")?;
+        for path in text.split_terminator('\0').collect::<BTreeSet<_>>(){
+            if !public_relative(path){continue;}
+            let source=root.join(path);
+            if !source.exists(){continue;}
+            let observed=regular_hash(root,path)?;
+            let dest=stage.join(path);if let Some(parent)=dest.parent(){fs::create_dir_all(parent).map_err(|e|e.to_string())?;}
+            fs::copy(&source,&dest).map_err(|e|e.to_string())?;
+            if regular_hash(&stage,path)?!=observed{return Err(format!("Snapshot changed while copying {path}"));}
+            inputs.insert(path.to_owned(),observed);
+        }
+        if protocol::revision::capture(root).as_ref()!=Some(&revision){return Err("Workspace changed during shell snapshot".into());}
+        let result=Self{scratch,stage,inputs,revision};result.reset_git()?;Ok(result)
+    }
+    fn reset_git(&self)->Result<()>{
+        // Never run host Git with command-written settings/hooks or gitdir pointers.
+        let git=self.stage.join(".git");if let Ok(meta)=git.symlink_metadata(){if meta.is_dir(){fs::remove_dir_all(&git)}else{fs::remove_file(&git)}.map_err(|e|e.to_string())?;}
+        let clean_git=std::process::Command::new("/usr/bin/git").args(["init","-q","--template="]).current_dir(&self.stage).env_clear().env("PATH","/usr/bin:/bin:/usr/sbin:/sbin").env("GIT_CONFIG_NOSYSTEM","1").env("GIT_CONFIG_GLOBAL","/dev/null").output().map_err(|e|e.to_string())?;
+        if !clean_git.status.success(){return Err("Cannot initialize disposable workspace metadata".into());}Ok(())
+    }
+    fn run(&self,root:&Path,command:&str,cancel:&crate::http::CancelFlag)->Result<(bool,String)>{crate::tools::ToolRegistry::isolated_command(root,&self.stage,&self.scratch.0,command,cancel)}
+    fn current(&self,root:&Path)->bool{protocol::revision::capture(root).as_ref()==Some(&self.revision)}
+}
+
+/// A Verify is a check on exact source inputs, never a file-import operation.
+/// New artifacts are discarded; if the command rewrites any source input its
+/// exit status is not evidence that the original snapshot passed.
+pub fn verify_snapshot(root:&Path,command:&str,cancel:&crate::http::CancelFlag)->Result<(bool,String,bool)>{
+    let isolated=Isolated::new(root)?;
+    let (passed,mut output)=crate::tools::ToolRegistry::isolated_verify(root,&isolated.stage,command,cancel)?;
+    if cancel.load(std::sync::atomic::Ordering::SeqCst){return Err("Verification cancelled".into());}
+    isolated.reset_git()?;
+    let changed=isolated.inputs.iter().find(|(path,digest)|regular_hash(&isolated.stage,path).as_ref()!=Ok(*digest)).map(|(path,_)|path.clone());
+    let stable=changed.is_none()&&isolated.current(root);
+    if let Some(path)=changed{output.push_str(&format!("\nSaved Verify modified or deleted source input {path}; no changes imported and no valid pass recorded."));}
+    else if !stable{output.push_str("\nLive workspace changed during verification; no valid pass recorded.");}
+    else{output.push_str("\nSaved Verify ran in the exact source snapshot; generated artifacts discarded.");}
+    Ok((passed&&stable,output,stable))
 }
 
 pub struct Task {
@@ -188,56 +231,32 @@ impl Task {
         Ok(Self{root:root.into(),start:Ok(Snapshot{head:manifest.head.clone(),branch:manifest.branch.clone(),dirty:manifest.initial_dirty.clone(),staged:manifest.initial_staged.clone()}),owned:manifest.owned.clone(),conflict:None,checkpoint:None})
     }
 
-    /// Import successful outputs from a disposable, kernel-restricted shell.
-    /// The command never runs against the original project. A failed command,
-    /// changed source revision, forbidden path, deletion or edited user-owned
-    /// file imports nothing. No ownership is inferred from an arbitrary shell
-    /// command previously executed in the real worktree.
-    pub fn isolated_exec(&mut self,command:&str,cancel:&crate::http::CancelFlag,allowed:impl Fn(&str)->bool)->Result<(String,Vec<String>)>{
+    /// Export only explicitly declared files from a successful disposable
+    /// command. An omitted/empty outputs array imports nothing. All unseen
+    /// generated artifacts and undeclared changes stay in the disposable copy.
+    pub fn isolated_exec(&mut self,command:&str,declared:&[String],cancel:&crate::http::CancelFlag,allowed:impl Fn(&str)->bool)->Result<(String,Vec<String>)>{
         let root=self.root.clone();
-        let revision=protocol::revision::capture(&root).ok_or("Cannot pin workspace revision")?;
         if self.conflict.is_some(){return Err("Task has an ownership conflict; review first".into());}
-        let scratch=Scratch::new()?;
-        let stage=scratch.0.join("work").join(root.file_name().ok_or("Workspace has no name")?);fs::create_dir_all(&stage).map_err(|e|e.to_string())?;
-        let mut original=BTreeMap::new();
-        let listed=run_git(&root,&["ls-files","-z","--cached","--others","--exclude-standard"])?;
-        let text=std::str::from_utf8(&listed).map_err(|_|"Non-UTF8 workspace paths cannot be isolated")?;
-        for path in text.split_terminator('\0').collect::<BTreeSet<_>>(){
-            if !public_relative(path){continue;}
-            let source=root.join(path);
-            if !source.exists(){continue;}
-            let observed=regular_hash(&root,path)?;
-            let dest=stage.join(path);if let Some(parent)=dest.parent(){fs::create_dir_all(parent).map_err(|e|e.to_string())?;}
-            fs::copy(&source,&dest).map_err(|e|e.to_string())?;
-            if regular_hash(&stage,path)?!=observed{return Err(format!("Snapshot changed while copying {path}"));}
-            original.insert(path.to_owned(),observed);
-        }
-        if protocol::revision::capture(&root).as_ref()!=Some(&revision){return Err("Workspace changed during shell snapshot".into());}
-        // A disposable Git directory supports ordinary scaffolding and ignore
-        // rules without exposing actual project history or config to subprocess.
-        let init=std::process::Command::new("/usr/bin/git").args(["init","-q","--template="]).current_dir(&stage).env_clear().env("PATH","/usr/bin:/bin:/usr/sbin:/sbin").env("GIT_CONFIG_NOSYSTEM","1").env("GIT_CONFIG_GLOBAL","/dev/null").output().map_err(|e|e.to_string())?;
-        if !init.status.success(){return Err("Cannot initialize disposable workspace".into());}
-        let (passed,output)=crate::tools::ToolRegistry::isolated_command(&root,&stage,&scratch.0,command,cancel)?;
+        let declared=declared.iter().map(|p|output_path(p).ok_or_else(||format!("Invalid declared output path: {p}"))).collect::<Result<BTreeSet<_>>>()?;
+        if declared.iter().any(|path|!public_relative(path)||path==protocol::direction::AUTHORITATIVE_FILE||!allowed(path)){return Err("Declared output outside task's approved regular file paths; command not run".into());}
+        let isolated=Isolated::new(&root)?;
+        let stage=&isolated.stage;let original=&isolated.inputs;
+        let (passed,output)=isolated.run(&root,command,cancel)?;
         if !passed{return Ok((format!("{output}\nIsolated command failed; no outputs imported."),vec![]));}
         if cancel.load(std::sync::atomic::Ordering::SeqCst){return Err("Command cancelled; no outputs imported".into());}
-        // Never run host Git with shell-written settings/hooks or gitdir pointers.
-        let git=stage.join(".git");if let Ok(meta)=git.symlink_metadata(){if meta.is_dir(){fs::remove_dir_all(&git)}else{fs::remove_file(&git)}.map_err(|e|e.to_string())?;}
-        let clean_git=std::process::Command::new("/usr/bin/git").args(["init","-q","--template="]).current_dir(&stage).env_clear().env("PATH","/usr/bin:/bin:/usr/sbin:/sbin").env("GIT_CONFIG_NOSYSTEM","1").env("GIT_CONFIG_GLOBAL","/dev/null").output().map_err(|e|e.to_string())?;if !clean_git.status.success(){return Err("Cannot reset disposable metadata".into());}
-        let mut after=BTreeMap::new();collect_regular(&stage,&root,&stage,&original,&mut after)?;
-        // Deleting existing files is deliberately not an automatic shell effect.
-        if original.keys().any(|p|!after.contains_key(p)){return Err("Isolated command deleted existing files; no outputs imported".into());}
+        isolated.reset_git()?;
         let mut outputs=Vec::new();
-        for(path,digest)in after{
+        for path in declared{
+            let digest=regular_hash(stage,&path).map_err(|e|format!("Declared output must be an existing regular file: {path} ({e}); no outputs imported"))?;
             if original.get(&path)==Some(&digest){continue;}
-            if !original.contains_key(&path)&&(ignored(&stage,&path)||ignored(&root,&path)){continue;}
-            if !allowed(&path)||path==protocol::direction::AUTHORITATIVE_FILE{return Err(format!("Isolated output outside task scope: {path}; no outputs imported"));}
+            if !original.contains_key(&path)&&(ignored(stage,&path)||ignored(&root,&path)){return Err(format!("Declared output is ignored: {path}; no outputs imported"));}
             let start=self.start.as_ref().map_err(Clone::clone)?;
             if start.dirty.contains(&path)||self.owned.get(&path).is_some_and(|h|fingerprint(&root,&path).as_ref()!=Ok(h)){return Err(format!("Existing user or changed task bytes at {path}; no outputs imported"));}
             let live=if root.join(&path).exists(){Some(regular_hash(&root,&path)?)}else{None};
             if live.as_ref()!=original.get(&path){return Err(format!("Workspace changed at {path}; no outputs imported"));}
             outputs.push((path,digest));
         }
-        if cancel.load(std::sync::atomic::Ordering::SeqCst)||protocol::revision::capture(&root).as_ref()!=Some(&revision){return Err("Workspace or cancellation changed before import".into());}
+        if cancel.load(std::sync::atomic::Ordering::SeqCst)||!isolated.current(&root){return Err("Workspace or cancellation changed before import".into());}
         let mut imported=Vec::new();
         for (path,digest) in outputs{
             if cancel.load(std::sync::atomic::Ordering::SeqCst){return Err("Cancelled during import; recorded outputs preserved for recovery".into());}
@@ -262,7 +281,7 @@ impl Task {
             self.wrote(&path);if self.conflict.is_some(){return Err("Imported outputs preserved; ownership journal unavailable".into());}
             imported.push(path);
         }
-        Ok((format!("{output}\nIsolated shell completed; imported {} exact task-owned output file(s): {:?}.",imported.len(),imported),imported))
+        Ok((format!("{output}\nIsolated command succeeded; {} declared output file(s) imported: {:?}. All other outputs discarded.",imported.len(),imported),imported))
     }
 
     pub fn can_write(&self)->bool{self.conflict.is_none()&&(self.start.is_ok()||self.root.join(".git").symlink_metadata().is_err())}
@@ -420,7 +439,7 @@ mod isolation_tests{
         let _guard=super::super::tests::lock_git_tests();
         let root=fixture();fs::write(root.0.join("human.txt"),"human work").unwrap();
         let cancel=crate::http::CancelFlag::new(std::sync::atomic::AtomicBool::new(false));let mut task=Task::begin(&root.0);
-        let (_output,paths)=task.isolated_exec("mkdir -p src; printf 'hello' > src/main.txt; printf 'manifest' > manifest.txt",&cancel,|_|true).unwrap();
+        let (_output,paths)=task.isolated_exec("mkdir -p src; printf 'hello' > src/main.txt; printf 'manifest' > manifest.txt",&["manifest.txt".into(),"src/main.txt".into()],&cancel,|_|true).unwrap();
         assert_eq!(paths,vec!["manifest.txt","src/main.txt"]);assert_eq!(fs::read_to_string(root.0.join("human.txt")).unwrap(),"human work");
         assert!(task.commit("Scaffold").unwrap().is_some());assert_eq!(git_text(&root.0,&["show","--format=","--name-only","HEAD"]).unwrap(),"manifest.txt\nsrc/main.txt");
     }
@@ -432,7 +451,7 @@ mod isolation_tests{
         let direction="A new project, not owned by code task";fs::write(root.0.join("PROJECT_DIRECTION.md"),direction).unwrap();
         fs::write(root.0.join(".git/info/exclude"),"/.pi/\n").unwrap();
         let cancel=crate::http::CancelFlag::new(std::sync::atomic::AtomicBool::new(false));let mut task=Task::begin(&root.0);
-        let (output,paths)=task.isolated_exec("cargo init --name isolated_fixture && cargo test --offline",&cancel,|_|true).unwrap();
+        let (output,paths)=task.isolated_exec("cargo init --name isolated_fixture && cargo test --offline",&[".gitignore".into(),"Cargo.toml".into(),"Cargo.lock".into(),"src/main.rs".into()],&cancel,|_|true).unwrap();
         assert!(paths.contains(&"Cargo.toml".to_owned())&&paths.contains(&"src/main.rs".to_owned())&&paths.contains(&"Cargo.lock".to_owned()),"{output}");
         assert!(task.commit("Cargo scaffold").unwrap().is_some());
         assert_eq!(git_text(&root.0,&["status","--porcelain"]).unwrap(),"?? PROJECT_DIRECTION.md");
@@ -445,16 +464,34 @@ mod isolation_tests{
         let root=fixture();let outside=Scratch::new().unwrap();fs::write(outside.0.join("secret"),"unchanged").unwrap();
         let cancel=crate::http::CancelFlag::new(std::sync::atomic::AtomicBool::new(false));let mut task=Task::begin(&root.0);
         let cmd=format!("printf changed > '{}'; printf new > good.txt; printf no > bad.txt",outside.0.join("secret").display());
-        assert!(task.isolated_exec(&cmd,&cancel,|p|p=="good.txt").is_err());assert!(!root.0.join("good.txt").exists());assert_eq!(fs::read_to_string(outside.0.join("secret")).unwrap(),"unchanged");
+        assert!(task.isolated_exec(&cmd,&["good.txt".into(),"bad.txt".into()],&cancel,|p|p=="good.txt").is_err());assert!(!root.0.join("good.txt").exists());assert_eq!(fs::read_to_string(outside.0.join("secret")).unwrap(),"unchanged");
     }
     #[test]
     fn dirty_existing_output_and_failed_command_import_nothing(){
         let _guard=super::super::tests::lock_git_tests();
         let root=fixture();fs::write(root.0.join("tracked.txt"),"human edit").unwrap();
         let cancel=crate::http::CancelFlag::new(std::sync::atomic::AtomicBool::new(false));let mut task=Task::begin(&root.0);
-        assert!(task.isolated_exec("printf wrong > tracked.txt; touch innocent.txt",&cancel,|_|true).is_err());
+        assert!(task.isolated_exec("printf wrong > tracked.txt; touch innocent.txt",&["tracked.txt".into(),"innocent.txt".into()],&cancel,|_|true).is_err());
         assert!(!root.0.join("innocent.txt").exists());assert_eq!(fs::read_to_string(root.0.join("tracked.txt")).unwrap(),"human edit");
-        let (_,paths)=task.isolated_exec("touch failure-output; exit 9",&cancel,|_|true).unwrap();assert!(paths.is_empty());assert!(!root.0.join("failure-output").exists());
+        let (_,paths)=task.isolated_exec("touch failure-output; exit 9",&["failure-output".into()],&cancel,|_|true).unwrap();assert!(paths.is_empty());assert!(!root.0.join("failure-output").exists());
+    }
+    #[test]
+    fn declared_lockfile_only_and_snapshot_verify_without_gitignore(){
+        let _guard=super::super::tests::lock_git_tests();
+        let root=fixture();fs::write(root.0.join("human.txt"),"untouched").unwrap();let cancel=crate::http::CancelFlag::new(std::sync::atomic::AtomicBool::new(false));let mut task=Task::begin(&root.0);
+        for(path,content)in [("Cargo.toml","[package]\nname = \"snapshot_fixture\"\nversion = \"0.1.0\"\nedition = \"2021\"\n"),("src/lib.rs","#[test] fn checks() { assert_eq!(2+2,4); }\n")]{task.before_write(path);let target=root.0.join(path);fs::create_dir_all(target.parent().unwrap()).unwrap();fs::write(target,content).unwrap();task.wrote(path);}
+        let (_output,paths)=task.isolated_exec("cargo generate-lockfile --offline; mkdir -p target/debug; touch target/debug/arbitrary",&["Cargo.lock".into()],&cancel,|_|true).unwrap();
+        assert_eq!(paths,vec!["Cargo.lock"]);assert!(!root.0.join("target").exists());assert!(!root.0.join(".gitignore").exists());
+        let (passed,output,stable)=verify_snapshot(&root.0,"cargo test --offline",&cancel).unwrap();assert!(passed&&stable,"{output}");assert!(!root.0.join("target").exists());
+        let (passed,_,stable)=verify_snapshot(&root.0,"printf never > src/lib.rs",&cancel).unwrap();assert!(!passed&&!stable);assert!(fs::read_to_string(root.0.join("src/lib.rs")).unwrap().contains("assert_eq"));
+        let (passed,_,stable)=verify_snapshot(&root.0,"exit 3",&cancel).unwrap();assert!(!passed&&stable);
+        assert!(task.commit("Scaffold").unwrap().is_some());assert_eq!(git_text(&root.0,&["show","--format=","--name-only","HEAD"]).unwrap(),"Cargo.lock\nCargo.toml\nsrc/lib.rs");assert_eq!(fs::read_to_string(root.0.join("human.txt")).unwrap(),"untouched");
+    }
+    #[test]
+    fn omitted_outputs_discard_all_files_and_external_write_denied(){
+        let _guard=super::super::tests::lock_git_tests();let root=fixture();let outside=Scratch::new().unwrap();fs::write(outside.0.join("secret"),"keep").unwrap();let cancel=crate::http::CancelFlag::new(std::sync::atomic::AtomicBool::new(false));let mut task=Task::begin(&root.0);
+        let cmd=format!("printf denied > '{}'; touch discarded.txt",outside.0.join("secret").display());let (output,paths)=task.isolated_exec(&cmd,&[],&cancel,|_|true).unwrap();assert!(paths.is_empty()&&output.contains("All other outputs discarded"));assert!(!root.0.join("discarded.txt").exists());assert_eq!(fs::read_to_string(outside.0.join("secret")).unwrap(),"keep");
+        assert!(task.isolated_exec("mkdir output",&["output".into()],&cancel,|_|true).is_err());assert!(!root.0.join("output").exists());
     }
     #[test]
     fn exact_manifest_resume_refuses_user_rewrite_and_unknown_dirty(){

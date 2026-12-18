@@ -509,6 +509,26 @@ impl ToolRegistry {
     #[cfg(not(target_os="macos"))]
     pub(crate) fn isolated_command(_original:&Path,_stage:&Path,_scratch:&Path,_command:&str,_cancel:&CancelFlag)->Result<(bool,String),String>{Err("Isolated task shell is not supported on this platform; use typed file edits.".into())}
 
+    /// The already user-trusted saved check keeps its normal account and
+    /// installed dependencies, but cannot access the real project bytes. It
+    /// runs against the copied source inputs, never against the live tree.
+    #[cfg(target_os="macos")]
+    pub(crate) fn isolated_verify(original:&Path,stage:&Path,command:&str,cancel:&CancelFlag)->Result<(bool,String),String>{
+        let original=original.canonicalize().map_err(|e|e.to_string())?;
+        let stage=stage.canonicalize().map_err(|e|e.to_string())?;
+        let quote=serde_json::to_string(&original.to_string_lossy()).map_err(|e|e.to_string())?;
+        let profile=format!("(version 1)(allow default)(deny file-write* (subpath {quote}))(deny file-read-data (subpath {quote}))");
+        let mut cmd=Command::new("/usr/bin/sandbox-exec");
+        cmd.arg("-p").arg(profile).arg("/bin/sh").arg("-c").arg(command).current_dir(&stage)
+            .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        // Git environment pointers would otherwise let the copied check operate
+        // on a different repository rather than the disposable one.
+        for(key,_)in std::env::vars_os(){if key.to_string_lossy().starts_with("GIT_"){cmd.env_remove(key);}}
+        Self{root:stage}.run_process(cmd,cancel,true)
+    }
+    #[cfg(not(target_os="macos"))]
+    pub(crate) fn isolated_verify(_original:&Path,_stage:&Path,_command:&str,_cancel:&CancelFlag)->Result<(bool,String),String>{Err("Exact isolated verification is not supported on this platform".into())}
+
     fn run_process(&self,mut cmd:Command,cancel:&CancelFlag,isolated:bool)->Result<(bool,String),String>{
         if cancel.load(Ordering::SeqCst){return Err("command cancelled".into());}
         #[cfg(unix)]

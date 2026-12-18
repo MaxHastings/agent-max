@@ -266,7 +266,7 @@ fn direct_isolated_task_cannot_import_shell_or_typed_writes_outside_named_paths(
         vec![
             Reply {
                 text: None,
-                tool_call: Some(("exec", r#"{"command":"touch forbidden-shell-marker"}"#)),
+                tool_call: Some(("exec", r#"{"command":"touch forbidden-shell-marker","outputs":["forbidden-shell-marker"]}"#)),
             },
             Reply {
                 text: None,
