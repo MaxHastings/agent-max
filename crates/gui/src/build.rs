@@ -3,11 +3,11 @@
 use protocol::desk::DispatchAction;
 
 pub fn roadmap_prompt(direction:&str)->String{
-    format!("The existing PROJECT_DIRECTION.md has no canonical roadmap. Preserve all prose and Verify. Inspect workspace evidence read-only. If an actually unresolved consequential product decision blocks a plan, use ask_choices; otherwise use propose_roadmap with the agreed context and ordered concrete milestones. Rust assigns status and number; only the validated section is saved after acceptance. Never write files or invent a Verify command. Existing Direction:\n{direction}")
+    format!("The existing PROJECT_DIRECTION.md has no canonical roadmap. Preserve all prose and Verify. Inspect workspace evidence read-only. If an actually unresolved consequential product decision blocks a plan, use ask_choices; otherwise use propose_roadmap with the agreed context and ordered meaningful product outcomes. Group the implementation steps and tests needed for one usable outcome into one milestone; scaffolding, running checks, committing, and updating Direction are lifecycle operations, not separate product milestones. A small project may need only one milestone. Rust assigns status and number; only the validated section is saved after acceptance. Never write files or claim a verification command is already saved when it is not. Verification is planned separately. Existing Direction:\n{direction}")
 }
 pub fn roadmap_followup(answers:&[(String,String)])->String{
     let choices=crate::decision::format_decision_reply(answers);
-    format!("{choices}\nContinue read-only. Use propose_roadmap with the selected choices in context and concrete milestones/exit criteria. If another genuine consequential choice is unresolved, use ask_choices. Do not write files or propose a Verify command.")
+    format!("{choices}\nContinue read-only. Use propose_roadmap with selected choices in context and meaningful product outcomes/exit criteria, grouping supporting implementation and check steps. If another genuine consequential choice is unresolved, use ask_choices. Do not write files or propose a Verify command.")
 }
 pub fn work_prompt(action:DispatchAction,active:Option<&str>)->String{
     let policy=match action{
