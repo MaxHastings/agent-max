@@ -1430,7 +1430,7 @@ fn apply_update(state: &mut WorkspaceRuntime, update: agent::Update) {
                     state.live_activity = None;
                     if state.auto.active {
                         state.auto.active = false;
-                        state.status = Some(format!("Auto paused: {error}"));
+                        state.status = Some(format!("{} paused: {error}",if state.auto.objective.as_ref().is_some_and(|o|o.bounded_outcome){"Requested outcome"}else{"Auto"}));
                     }
                 }
                 Event::TurnCancelled { .. } => {

@@ -361,3 +361,38 @@ fn empty_terminal_after_status_read_repairs_text_only_without_new_authority() {
     for i in [2,5] {assert!(requests[i].get("tools").is_none());assert!(requests[i]["messages"].to_string().contains("No more tools or actions"));}
     assert!(!requests[3]["messages"].to_string().contains("Harness protocol recovery"));
 }
+
+#[test]
+fn reopened_status_distinguishes_failed_pending_work_from_old_verified_commit(){
+    use protocol::action_history::{Check,Run,RunPhase};
+    let home=TempWorkspace::new("desk-status-pending");
+    let desk=home.path().join(".pi/desk");std::fs::create_dir_all(&desk).unwrap();
+    let root=home.path().join("Documents/Project");std::fs::create_dir_all(root.join(".pi/sessions/worker")).unwrap();
+    let root=root.canonicalize().unwrap();
+    let git=|args:&[&str]|assert!(std::process::Command::new("git").args(["-c","user.name=Fixture","-c","user.email=fixture@example.invalid"]).args(args).current_dir(&root).status().unwrap().success());
+    git(&["init","-q"]);std::fs::write(root.join(".gitignore"),"/.pi/\n").unwrap();
+    std::fs::write(root.join("index.html"),"old verified").unwrap();git(&["add","."]);git(&["commit","-qm","initial verified"]);
+    std::fs::write(home.path().join(".pi/workspaces.json"),serde_json::json!([root]).to_string()).unwrap();
+    let first=protocol::revision::capture(&root).unwrap();
+    let prior=Run{proposal_id:"old".into(),workspace:root.display().to_string(),session:"worker".into(),turn:1,action:protocol::desk::DispatchAction::Complete,phase:RunPhase::Finished,at:1,check:Some(Check{command:Some("true".into()),passed:Some(true),revision:Some(first.clone()),committed_revision:Some(first.clone())}),commit:Some(first.head.clone()),commit_error:None,workflow_end:None,discovery_basis:None,discovery_mode:None};
+    protocol::action_history::record_run(&desk,&prior).unwrap();
+    std::fs::write(root.join("index.html"),"new pending").unwrap();let second=protocol::revision::capture(&root).unwrap();
+    let latest=Run{proposal_id:"new".into(),turn:2,phase:RunPhase::Failed,at:2,check:Some(Check{command:Some("false".into()),passed:Some(false),revision:Some(second),committed_revision:None}),commit:None,..prior.clone()};
+    protocol::action_history::record_run(&desk,&latest).unwrap();
+    let mut owned=std::collections::BTreeMap::new();owned.insert("index.html".into(),"fixture-owned".into());
+    protocol::recovery::Pending{task_id:Some("new".into()),authority:None,direction:None,title:"Correction".into(),description:"User requested change".into(),stage:"Verification failed".into(),ownership:Some(protocol::recovery::Ownership{head:first.head.clone(),branch:first.branch.clone().unwrap(),initial_dirty:Default::default(),initial_staged:Default::default(),owned,conflict:None})}.save(&root,"worker").unwrap();
+    let inspect=Box::leak(serde_json::json!({"workspace":root}).to_string().into_boxed_str());
+    let mut server=MockServer::start(vec![Reply{text:None,tool_call:Some(("inspect_workspace",inspect))},Reply{text:Some("The correction is unverified."),tool_call:None}],false);
+    let reqs=[Request::StartDeskTurn{prompt:"What actually changed?".into(),invocation_id:"native".into(),active_work:vec![],images:vec![]},Request::Shutdown].map(|r|serde_json::to_string(&r).unwrap());
+    let (events,code,_)=run_stdin_with_env(&desk,&server.base_url,&reqs,&[("HOME",home.path().display().to_string())]);
+    assert_eq!(code,Some(0));
+    let _=request_from(&mut server);let wire=request_from(&mut server);
+    let actual:serde_json::Value=serde_json::from_str(wire["messages"].as_array().unwrap().last().unwrap()["content"].as_str().unwrap()).unwrap();
+    assert_eq!(actual["linked_outcome"]["check_passed"],false);
+    assert_eq!(actual["linked_outcome"]["verified_commit"],false);
+    assert_eq!(actual["linked_outcome"]["pending_owned_file_count"],1);
+    assert_eq!(actual["last_verified_commit"]["belongs_to_latest_step"],false);
+    assert!(actual["linked_outcome"]["host_status"].as_str().unwrap().contains("No verified commit for this request"));
+    assert!(actual.get("latest_worker_report").is_none());
+    assert!(events.iter().any(|e|matches!(e,Event::TurnCompleted{..})));
+}

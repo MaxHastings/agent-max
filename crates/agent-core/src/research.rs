@@ -707,6 +707,35 @@ fn latest_report(desk: &Path, workspace: &Path) -> Option<Value> {
     }
     Some(report)
 }
+/// Compact host facts for current status. Worker prose and earlier verified
+/// commits are not evidence that a later dirty/failed request passed.
+pub fn current_work_state(desk:&Path,workspace:&Path,current:Option<&protocol::revision::Revision>,unresolved:bool)->Value{
+    let runs=protocol::action_history::runs(desk);
+    let latest=runs.iter().rev().find(|r|Path::new(&r.workspace)==workspace);
+    let last_verified=runs.iter().rev().find(|r|Path::new(&r.workspace)==workspace&&r.verified_commit());
+    let linked=latest.map_or(Value::Null,|r|{
+        let pending=protocol::recovery::Pending::load(workspace,&r.session).filter(|p|p.task_id.as_deref()==Some(&r.proposal_id));
+        let owned=pending.as_ref().and_then(|p|p.ownership.as_ref()).map(|m|m.owned.len());
+        let passed=r.check.as_ref().and_then(|c|c.passed);
+        let committed=r.verified_commit();
+        let tested_current=passed==Some(true)&&r.check.as_ref().is_some_and(|c|current.is_some_and(|rev|c.committed_revision.as_ref()==Some(rev)||c.revision.as_ref()==Some(rev)));
+        let status=if passed==Some(false){
+            "Latest request FAILED actual verification. No verified commit for this request; existing pending edits are not verified. Earlier passing commits are historical."
+        }else if unresolved{
+            "Pending recovery exists. Retained edits are not a confirmed committed result; inspect recovery before further work."
+        }else if committed&&tested_current{
+            "Latest implementation committed and actual check passed at the current revision."
+        }else if committed{
+            "Latest implementation was verified and committed at an earlier revision; current source has not been confirmed by that result."
+        }else if passed==Some(true)&&tested_current{
+            "Actual check passed at the current revision. This worker step did not confirm an implementation commit."
+        }else{"No current verified implementation result was confirmed by the latest worker step."};
+        json!({"id":r.proposal_id,"session":r.session,"turn":r.turn,"phase":r.phase,"check_passed":passed,"tested_revision":r.check.as_ref().and_then(|c|c.revision.as_ref()).map(|v|v.head.clone()),"commit":r.commit,"verified_commit":committed,"commit_blocked":r.commit_error.is_some(),"current_revision_verified":tested_current,"pending_exact_task":pending.is_some(),"pending_owned_file_count":owned,"host_status":status})
+    });
+    let prior=last_verified.map_or(Value::Null,|r|json!({"head":r.commit,"session":r.session,"turn":r.turn,"at":r.at,"belongs_to_latest_step":latest.is_some_and(|l|l.session==r.session&&l.turn==r.turn&&l.proposal_id==r.proposal_id)}));
+    json!({"linked_outcome":linked,"last_verified_commit":prior,"pending_recovery":unresolved})
+}
+
 pub fn current_workspace_report(desk: &Path, workspace: &Path, caller: Option<&Settings>) -> Value {
     if caller.is_some_and(|caller| {
         Settings::load_for(workspace).is_ok_and(|settings| caller.same_provider(&settings))
