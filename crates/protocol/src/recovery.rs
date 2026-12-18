@@ -1,5 +1,5 @@
 //! One local checkpoint for the latest approved task in each thread.
-//! Never deserialize an executable command or replay a tool call.
+//! Retained local verification is data, executable only through the confined check gate.
 use serde::{Deserialize, Serialize};
 use std::{
     fs,
@@ -18,6 +18,21 @@ pub struct Ownership {
     pub conflict: Option<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LocalCheck {
+    pub command: String,
+    pub scratch_outputs: Vec<crate::task_scope::ScratchOutput>,
+}
+
+impl LocalCheck {
+    pub fn valid(&self) -> bool {
+        crate::planning::Result::Verification {
+            command: self.command.clone(), purpose: "Retained task check".into(),
+            scratch_outputs: self.scratch_outputs.clone(), requires_trusted: false,
+        }.allowed(crate::planning::Mode::Verification)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Pending {
     #[serde(default)]
@@ -31,6 +46,13 @@ pub struct Pending {
     pub stage: String,
     #[serde(default)]
     pub ownership: Option<Ownership>,
+    /// New checkpoints prove that a missing local check has never been attempted.
+    #[serde(default)]
+    pub check_history_complete: bool,
+    #[serde(default)]
+    pub local_check: Option<LocalCheck>,
+    #[serde(default)]
+    pub continuation_of: Option<String>,
 }
 
 fn path(root: &Path, id: &str) -> io::Result<PathBuf> {
@@ -38,18 +60,48 @@ fn path(root: &Path, id: &str) -> io::Result<PathBuf> {
         return Err(io::Error::other("Invalid thread"));
     }
     let dir = root.join(".pi/sessions").join(id);
+    for current in [root.join(".pi"), root.join(".pi/sessions"), dir.clone()] {
+        if !current.symlink_metadata()?.is_dir() { return Err(io::Error::other("Unsafe checkpoint directory")); }
+    }
     if !dir.canonicalize()?.starts_with(root.canonicalize()?) {
         return Err(io::Error::other("Invalid checkpoint directory"));
     }
     Ok(dir.join("pending.json"))
 }
 
+/// Exactly one ordinary, readable checkpoint; uncertainty blocks mutation.
+pub fn sole_pending(root: &Path) -> io::Result<Option<(String, Pending)>> {
+    for dir in [root.join(".pi"), root.join(".pi/sessions")] {
+        match dir.symlink_metadata() {
+            Ok(m) if m.is_dir() => (),
+            Ok(_) => return Err(io::Error::other("Unsafe checkpoint directory")),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e),
+        }
+    }
+    let mut found = None;
+    for entry in fs::read_dir(root.join(".pi/sessions"))? {
+        let entry = entry?;
+        let kind = entry.file_type()?;
+        if kind.is_symlink() { return Err(io::Error::other("Unsafe checkpoint session")); }
+        if !kind.is_dir() { continue; }
+        let file = entry.path().join("pending.json");
+        match file.symlink_metadata() {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e),
+            Ok(m) if !m.is_file() => return Err(io::Error::other("Unsafe checkpoint file")),
+            Ok(_) => (),
+        }
+        if found.is_some() { return Err(io::Error::other("Multiple interrupted tasks")); }
+        let id = entry.file_name().into_string().map_err(|_| io::Error::other("Invalid checkpoint session"))?;
+        let pending = Pending::load(root, &id).ok_or_else(||io::Error::other("Malformed interrupted task"))?;
+        found = Some((id, pending));
+    }
+    Ok(found)
+}
+
 pub fn has_unresolved(root:&Path)->bool{
-    let sessions=root.join(".pi/sessions");
-    if root.join(".pi").symlink_metadata().is_ok_and(|m|!m.is_dir()){return true;}
-    if sessions.symlink_metadata().is_ok_and(|m|!m.is_dir()){return true;}
-    let dirs=match fs::read_dir(sessions){Ok(dirs)=>dirs,Err(e)=>return e.kind()!=io::ErrorKind::NotFound};
-    dirs.flatten().any(|entry|entry.file_type().is_ok_and(|m|m.is_dir())&&entry.path().join("pending.json").symlink_metadata().is_ok())
+    !matches!(sole_pending(root), Ok(None))
 }
 impl Pending {
     pub fn save(&self, root: &Path, id: &str) -> io::Result<()> {
@@ -75,6 +127,12 @@ impl Pending {
         serde_json::from_slice(&fs::read(dest).ok()?).ok()
     }
 
+    /// Atomic replacement of the same checkpoint under the worker's existing workspace lease.
+    pub fn replace(&self, root:&Path, id:&str, next:&Self)->io::Result<()> {
+        if Self::load(root,id).as_ref()!=Some(self) { return Err(io::Error::other("Checkpoint changed")); }
+        next.save(root,id)
+    }
+
     pub fn clear(&self, root: &Path, id: &str) -> io::Result<()> {
         if Self::load(root, id).as_ref() != Some(self) {
             return Err(io::Error::other("Checkpoint changed"));
@@ -98,7 +156,7 @@ fn checkpoint_survives_restart_and_stale_clear_is_refused() {
         title: "Example".into(),
         description: "Fix tests".into(),
         stage: "Starting".into(),
-        ownership: None,
+        ownership: None, check_history_complete:false, local_check:None, continuation_of:None,
     };
     task.save(&root, "test").unwrap();
     let old = Pending::load(&root, "test").unwrap();
@@ -124,4 +182,25 @@ fn unresolved_checkpoint_in_any_thread_blocks_mutating_handoff(){
     fs::remove_file(old.join("pending.json")).unwrap();
     assert!(!has_unresolved(&root));
     fs::remove_dir_all(root).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn recovery_selection_rejects_ambiguous_or_unsafe_checkpoint_paths(){
+    let root=std::env::temp_dir().join(format!("recovery-select-{}",std::process::id()));
+    let a=root.join(".pi/sessions/a");let b=root.join(".pi/sessions/b");
+    fs::create_dir_all(&a).unwrap();fs::create_dir_all(&b).unwrap();
+    let prior=Pending{task_id:Some("a".into()),authority:None,direction:None,title:"Task".into(),description:"Prior".into(),stage:"Stopped".into(),ownership:None,check_history_complete:true,local_check:None,continuation_of:None};
+    prior.save(&root,"a").unwrap();
+    assert_eq!(sole_pending(&root).unwrap(),Some(("a".into(),prior.clone())));
+    fs::write(b.join("pending.json"),"broken").unwrap();
+    assert!(sole_pending(&root).is_err());
+    fs::remove_file(b.join("pending.json")).unwrap();
+    std::os::unix::fs::symlink(a.join("pending.json"),b.join("pending.json")).unwrap();
+    assert!(sole_pending(&root).is_err());
+    fs::remove_file(b.join("pending.json")).unwrap();
+    fs::remove_dir(&b).unwrap();
+    std::os::unix::fs::symlink(&a,&b).unwrap();
+    assert!(sole_pending(&root).is_err());
+    fs::remove_dir_all(&root).unwrap();
 }

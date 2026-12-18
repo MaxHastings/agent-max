@@ -118,10 +118,12 @@ fn main() {
     while let Ok(request) = received.recv() {
         let task_authority=match &request{
             Request::RunDeskTask{proposal_id,authority,..}=>Some((proposal_id.clone(),authority.clone())),
+            Request::ResumeDeskTask{proposal_id,guard,..}=>Some((proposal_id.clone(),protocol::desk::TaskAuthority::Foreground{guard:guard.clone()})),
             Request::RunScopedTask{scope,..}=>Some((format!("local-{}-{}",event_log.session_id,next_turn_id),protocol::desk::TaskAuthority::Standing{scope:scope.clone()})),
             Request::RunApprovedTask{..}|Request::AcceptProposal{..}=>Some((format!("local-{}-{}",event_log.session_id,next_turn_id),protocol::desk::TaskAuthority::Reviewed)),_=>None};
-        let direct_guard=match &request{Request::RunDeskTask{authority:protocol::desk::TaskAuthority::Foreground{guard},..}=>Some(guard.clone()),_=>None};
-        let direct_task=matches!(&request,Request::RunDeskTask{authority:protocol::desk::TaskAuthority::Foreground{..},..});
+        let direct_guard=match &request{Request::RunDeskTask{authority:protocol::desk::TaskAuthority::Foreground{guard},..}=>Some(guard.clone()),Request::ResumeDeskTask{guard,..}=>Some(guard.clone()),_=>None};
+        let continuation=match &request{Request::ResumeDeskTask{pending_session,task_id,..}=>Some((pending_session.clone(),task_id.clone())),_=>None};
+        let direct_task=matches!(&request,Request::RunDeskTask{authority:protocol::desk::TaskAuthority::Foreground{..},..}|Request::ResumeDeskTask{..});
         let invocation_id=match &request { Request::StartDeskTurn{invocation_id,..}=>Some(invocation_id.clone()),_=>None };
         let interactive_desk=invocation_id.is_some();
         let desk_active_work=match &request{Request::StartDeskTurn{active_work,..}=>active_work.clone(),_=>vec![]};
@@ -131,6 +133,7 @@ fn main() {
             Request::StartTurn { prompt } => (Request::StartTurnWithImages { prompt,images:vec![] },None),
             Request::StartDeskDiscovery{proposal_id,action,prompt,mode}=>(Request::StartDiscovery{prompt,fresh_context:true,mode},Some((proposal_id,action))),
             Request::RunDeskTask{proposal_id,action,title,description,authority}=>(if let protocol::desk::TaskAuthority::Standing{scope}=authority{Request::RunScopedTask{title,description,scope}}else{Request::RunApprovedTask{title,description}},Some((proposal_id,action))),
+            Request::ResumeDeskTask{proposal_id,title,description,..}=>(Request::RunApprovedTask{title,description},Some((proposal_id,protocol::desk::DispatchAction::Task))),
             Request::ResumeVerifiedTask{ref proposal_id,..}=>{let id=proposal_id.clone();(request,Some((id,protocol::desk::DispatchAction::Task)))},
             Request::RunVerification{ref proposal_id,..}=>{let id=proposal_id.clone();(request,Some((id,protocol::desk::DispatchAction::Verify)))},
             other=>(other,None),
@@ -150,7 +153,7 @@ fn main() {
                 }
                 history.push(json!({"role":"user","content":prompt}));history.push(json!({"role":"assistant","content":message}));
             }
-            Request::StartDeskDiscovery{..}|Request::RunDeskTask{..}=>unreachable!("Desk requests are normalized above"),
+            Request::StartDeskDiscovery{..}|Request::RunDeskTask{..}|Request::ResumeDeskTask{..}=>unreachable!("Desk requests are normalized above"),
             Request::Shutdown => {
                 let _ = stdout.flush();
                 return;
@@ -196,7 +199,7 @@ fn main() {
                 // A stale cancellation must not abort the accepted turn.
                 let _active_turn = cancellation.start(turn_id);
 
-                let prompt = format!("{title}: {description}");
+                let mut prompt = format!("{title}: {description}");
                 let mut fresh_context: Vec<Value> = Vec::new();
                 if let Some(scope)=&scope {
                     if protocol::recovery::has_unresolved(tools.root()){
@@ -213,24 +216,58 @@ fn main() {
                     continue;
                 }
                 if let Some(guard)=&direct_guard{
-                    if protocol::recovery::has_unresolved(tools.root()) || guard.validate(tools.root()).is_err()||guard.validate_authority(tools.root()).is_err(){
+                    if continuation.is_none() && protocol::recovery::has_unresolved(tools.root()) || guard.validate(tools.root()).is_err()||guard.validate_authority(tools.root()).is_err(){
                         if !write_event(&mut stdout,&mut event_log,&Event::TurnFailed{turn_id,error:"Direct task state changed or needs recovery; no edit started.".into()}){std::process::exit(1);}
                         continue;
                     }
                 }
-                if protocol::recovery::has_unresolved(tools.root()){
+                if continuation.is_none() && protocol::recovery::has_unresolved(tools.root()){
                     if !write_event(&mut stdout,&mut event_log,&Event::TurnFailed{turn_id,error:"Workspace has a preserved prior task; inspect or resume exact ownership before new edits.".into()}){std::process::exit(1);}
                     continue;
                 }
                 let mut verified_revision=None;
-                let mut task = git::task::Task::begin(tools.root());
                 let thread=event_log.session_id.clone();
                 let (task_id,authority)=task_authority.map_or((None,None),|(id,a)|(Some(id),Some(a)));
-                let pending=protocol::recovery::Pending{title:title.clone(),description,stage:"Starting task".into(),ownership:None,task_id,authority,direction:protocol::direction::snapshot(tools.root()).ok()};
-                if let Err(error)=task.attach_checkpoint(thread,pending){
-                    if !write_event(&mut stdout,&mut event_log,&Event::TurnFailed{turn_id,error}){std::process::exit(1);}
-                    continue;
-                }
+                let mut pending=protocol::recovery::Pending{title:title.clone(),description,stage:"Starting task".into(),ownership:None,task_id,authority,direction:protocol::direction::snapshot(tools.root()).ok(),check_history_complete:true,local_check:None,continuation_of:None};
+                let prepared=(||->Result<git::task::Task,String>{
+                    if let Some((session,prior_id))=&continuation{
+                        let guard=direct_guard.as_ref().ok_or("Missing direct continuation authority")?;
+                        let (actual_session,prior)=protocol::recovery::sole_pending(tools.root()).map_err(|e|e.to_string())?.ok_or("No exact interrupted task remains")?;
+                        if actual_session!=*session||prior.task_id.as_ref()!=Some(prior_id)||pending.task_id.as_ref()==Some(prior_id)||!prior.check_history_complete{
+                            return Err("Interrupted task identity or verification history is unavailable; no edits started".into());
+                        }
+                        if prior.direction!=pending.direction||prior.direction.is_none(){return Err("Direction changed since interrupted task".into());}
+                        let Some(protocol::desk::TaskAuthority::Foreground{guard:old})=prior.authority.as_ref() else{return Err("Prior task did not have direct foreground authority".into());};
+                        old.validate_authority(tools.root())?;
+                        let manifest=prior.ownership.as_ref().ok_or("No recorded task ownership")?;
+                        if !manifest.owned.keys().all(|path|old.allows_path(path)&&guard.allows_path(path)){
+                            return Err("Retained edits fall outside the newly authorized scope; review required before continuation".into());
+                        }
+                        if prior.local_check.as_ref().is_some_and(|check|!check.valid()){
+                            return Err("Retained local verification is malformed".into());
+                        }
+                        let mut task=git::task::Task::resume(tools.root(),&prior)?;
+                        pending.local_check=prior.local_check.clone();
+                        pending.continuation_of=Some(prior_id.clone());
+                        pending.stage="Continuing exact retained ownership".into();
+                        guard.validate(tools.root())?;
+                        guard.validate_authority(tools.root())?;
+                        prompt=format!("Previous interrupted task (context only, superseded by the current instruction): {}: {}\nCurrent authorized outcome: {prompt}\nInspect the retained edits before proceeding. Complete the current outcome, including any required correction of prior work, not the old request. Existing verification authority remains unchanged.",prior.title,prior.description);
+                        task.adopt_checkpoint(session.clone(),&prior,pending)?;
+                        Ok(task)
+                    }else{
+                        let mut task=git::task::Task::begin(tools.root());
+                        task.attach_checkpoint(thread,pending)?;
+                        Ok(task)
+                    }
+                })();
+                let mut task=match prepared{
+                    Ok(task)=>task,
+                    Err(error)=>{
+                        if !write_event(&mut stdout,&mut event_log,&Event::TurnFailed{turn_id,error}){std::process::exit(1);}
+                        continue;
+                    }
+                };
                 let outcome = turn::run_turn(
                     turn::Turn {
                         turn_id, prompt: &prompt, images: &[], messages: &mut fresh_context,
@@ -336,7 +373,9 @@ fn main() {
                     let pending=protocol::recovery::Pending::load(tools.root(),&pending_session).filter(|p|p.task_id.as_deref()==Some(task_id.as_str())).ok_or_else(||HttpError::Policy("Exact interrupted task not found.".into()))?;
                     if pending.direction.as_ref()!=Some(&basis.direction){return Err(HttpError::Policy("Saved Direction or verification authority changed since interrupted task.".into()));}
                     let authority=pending.authority.as_ref().ok_or_else(||HttpError::Policy("Original task authority unavailable.".into()))?;
-                    let spec=basis.direction.authoritative.as_deref().and_then(protocol::task_scope::verify_spec).ok_or_else(||HttpError::Policy("No valid saved verification check.".into()))?;
+                    let spec=basis.direction.authoritative.as_deref().and_then(protocol::task_scope::verify_spec)
+                        .or_else(||pending.local_check.as_ref().filter(|check|pending.check_history_complete&&check.valid()).map(|check|protocol::task_scope::VerifySpec{command:check.command.clone(),mode:protocol::task_scope::VerifyMode::Sandboxed,scratch_outputs:check.scratch_outputs.clone()}))
+                        .ok_or_else(||HttpError::Policy("No valid saved verification check.".into()))?;
                     let command=spec.command.clone();let scratch=turn::scratch_for(Some(&spec));
                     let valid=||match authority{
                         protocol::desk::TaskAuthority::Reviewed=>true,

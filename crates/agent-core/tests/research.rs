@@ -446,3 +446,44 @@ fn failed_confined_check_can_add_only_missing_scratch_and_run_exact_command() {
     assert!(events.iter().any(|e|matches!(e,Event::ToolResult{name,output,..}if name=="add_check_scratch"&&output.starts_with("No scratch change"))));
     assert!(!root.join("generated.tmp").exists());
 }
+
+#[test]
+fn retained_foreground_task_can_amend_after_restart_but_cannot_replace_check_or_adopt_dirt() {
+    use protocol::desk::{DirectTaskGuard,TaskAuthority};
+    let (home,_workspace,_desk,root)=fixture("resume-owned");
+    let guard=|paths:Vec<String>|DirectTaskGuard{workspace:root.display().to_string(),direction:None,revision:protocol::revision::capture(&root).unwrap(),named_paths:paths};
+    let initial=Request::RunDeskTask{proposal_id:"original".into(),action:protocol::desk::DispatchAction::Complete,title:"First draft".into(),description:"Create draft".into(),authority:TaskAuthority::Foreground{guard:guard(vec!["src/lib.rs".into()])}};
+    let server=MockServer::start(vec![
+        Reply{text:None,tool_call:Some(("write",r#"{"path":"src/lib.rs","content":"draft"}"#))},
+        Reply{text:None,tool_call:Some(("local_check",r#"{"command":"grep -q amended src/lib.rs","purpose":"Check intended completion"}"#))},
+        Reply{text:Some("Draft."),tool_call:None},
+        Reply{text:Some("Still draft."),tool_call:None},
+    ],false);
+    let run=|request:&Request,server:&MockServer|run_stdin_with_env(&root,&server.base_url,&[serde_json::to_string(request).unwrap(),r#"{"type":"shutdown"}"#.into()],&[("HOME",home.path().display().to_string())]).0;
+    let events=run(&initial,&server);
+    assert!(events.iter().any(|e|matches!(e,Event::VerificationObserved{passed:false,..})));
+    let (session,pending)=protocol::recovery::sole_pending(&root).unwrap().unwrap();
+    assert!(pending.check_history_complete);
+    assert_eq!(pending.local_check.as_ref().unwrap().command,"grep -q amended src/lib.rs");
+    let amend=|paths: Vec<String>|Request::ResumeDeskTask{proposal_id:"amend".into(),pending_session:session.clone(),task_id:"original".into(),title:"Current outcome".into(),description:"Amend the old draft".into(),guard:guard(paths)};
+    let empty=MockServer::start(vec![],false);
+    let events=run(&amend(vec!["README.md".into()]),&empty);
+    assert!(events.iter().any(|e|matches!(e,Event::TurnFailed{error,..} if error.contains("outside"))));
+    assert_eq!(protocol::recovery::sole_pending(&root).unwrap().unwrap().1,pending);
+    fs::write(root.join("unknown.txt"),"human").unwrap();
+    let events=run(&amend(vec![]),&empty);
+    assert!(events.iter().any(|e|matches!(e,Event::TurnFailed{error,..} if error.contains("Unattributed"))));
+    assert_eq!(fs::read_to_string(root.join("unknown.txt")).unwrap(),"human");
+    fs::remove_file(root.join("unknown.txt")).unwrap();
+    let server=MockServer::start(vec![
+        Reply{text:None,tool_call:Some(("local_check",r#"{"command":"true","purpose":"Bypass"}"#))},
+        Reply{text:None,tool_call:Some(("write",r#"{"path":"src/lib.rs","content":"amended"}"#))},
+        Reply{text:Some("Done."),tool_call:None},
+    ],false);
+    let events=run(&amend(vec!["src/lib.rs".into()]),&server);
+    assert!(events.iter().any(|e|matches!(e,Event::ToolResult{name,output,..}if name=="local_check"&&output.contains("pinned"))));
+    assert!(events.iter().any(|e|matches!(e,Event::VerificationObserved{command,passed:true,..}if command=="grep -q amended src/lib.rs")));
+    assert!(events.iter().any(|e|matches!(e,Event::VerificationCommitted{..})));
+    assert_eq!(fs::read_to_string(root.join("src/lib.rs")).unwrap(),"amended");
+    assert!(!protocol::recovery::has_unresolved(&root));
+}

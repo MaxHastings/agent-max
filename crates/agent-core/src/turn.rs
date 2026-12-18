@@ -95,8 +95,14 @@ pub fn run_turn(
     }else if direct_guard.is_some(){verify_spec.as_ref().map(|s|s.command.clone())}else{approved.then(crate::direction::verify_command).flatten()};
 
     let dynamic_check=approved&&direct_guard.is_some()&&verify.is_none()&&direction_at_start.as_ref().is_some_and(|s|matches!(protocol::milestones::named_section_bounds(s.authoritative.as_deref().or(s.legacy.as_deref()).unwrap_or(""),"## Verify Command"),Ok(None)));
+    let retained_check=task.as_ref().and_then(|task|task.local_check()).cloned();
+    if let Some(check)=&retained_check{
+        if !dynamic_check||!check.valid(){return Err(HttpError::Policy("Retained verification authority changed or is invalid".into()));}
+        verify=Some(check.command.clone());verify_sandboxed=true;
+        verify_scratch=scratch_for(Some(&protocol::task_scope::VerifySpec{command:check.command.clone(),mode:protocol::task_scope::VerifyMode::Sandboxed,scratch_outputs:check.scratch_outputs.clone()}));
+    }
     let mut requested_check=false;
-    let mut attempt = 0;
+    let mut attempt = usize::from(retained_check.is_some());
     let mut failed_at = std::collections::HashSet::new();
     let mut originals = std::collections::BTreeMap::new();
     let digest = |path:&str| {
@@ -254,7 +260,7 @@ pub fn run_turn(
             }
             if let Some(scope)=scope{scope.validate_authorization(tools.root()).map_err(HttpError::Policy)?;}
             if let Some(guard)=direct_guard{guard.validate_authority(tools.root()).map_err(HttpError::Policy)?;}
-            if dynamic_check&&verify.is_none()&&!changed_files.is_empty(){
+            if dynamic_check&&verify.is_none()&&(!changed_files.is_empty()||task.as_ref().is_some_and(|task|task.has_changes())){
                 if requested_check{return Err(HttpError::Policy("No confined local check was supplied for the changed outcome; edits are preserved for review.".into()));}
                 requested_check=true;
                 messages.push(json!({"role":"user","content":"The harness cannot commit changed files without an actual check. Use local_check with the exact command that tests the requested behavior; it runs from a disposable source snapshot. No additional permission is needed for this confined check."}));
@@ -262,6 +268,10 @@ pub fn run_turn(
             }
             if let Some(command) = &verify {
                 attempt += 1;
+                if dynamic_check {
+                    let scratch_outputs=verify_scratch.iter().map(|s|protocol::task_scope::ScratchOutput{path:s.path.clone(),kind:if s.directory{protocol::task_scope::ScratchKind::Directory}else{protocol::task_scope::ScratchKind::File}}).collect();
+                    task.as_deref_mut().ok_or_else(||HttpError::Policy("Missing task ownership".into()))?.pin_local_check(protocol::recovery::LocalCheck{command:command.clone(),scratch_outputs}).map_err(HttpError::Policy)?;
+                }
                 if let Some(task)=task.as_deref_mut(){task.checkpoint_stage("Started verify. Check its result.").map_err(HttpError::Policy)?;}
                 let (passed,output,_)=run_saved_check(turn_id,attempt,SavedCheck{command,sandboxed:verify_sandboxed,scratch_outputs:&verify_scratch},tools,cancel,emit,||scope.is_none_or(|scope|scope.validate_authorization(tools.root()).is_ok())&&direct_guard.is_none_or(|guard|guard.validate_authority(tools.root()).is_ok()))?;
                 if !passed {
@@ -505,7 +515,9 @@ pub fn run_turn(
                         let mut combined:Vec<_>=verify_scratch.iter().map(|s|protocol::task_scope::ScratchOutput{path:s.path.clone(),kind:if s.directory{protocol::task_scope::ScratchKind::Directory}else{protocol::task_scope::ScratchKind::File}}).collect();
                         for item in additions{if !combined.contains(&item){combined.push(item);}}
                         if combined.len()>verify_scratch.len()&&protocol::task_scope::valid_check_outputs(&combined){
-                            verify_scratch=scratch_for(Some(&protocol::task_scope::VerifySpec{command:verify.clone().unwrap_or_default(),mode:protocol::task_scope::VerifyMode::Sandboxed,scratch_outputs:combined}));
+                            let command=verify.clone().unwrap_or_default();
+                            task.as_deref_mut().ok_or_else(||HttpError::Policy("Missing task ownership".into()))?.pin_local_check(protocol::recovery::LocalCheck{command:command.clone(),scratch_outputs:combined.clone()}).map_err(HttpError::Policy)?;
+                            verify_scratch=scratch_for(Some(&protocol::task_scope::VerifySpec{command,mode:protocol::task_scope::VerifyMode::Sandboxed,scratch_outputs:combined}));
                             "Additional temporary check outputs recorded. The exact attempted command is unchanged; existing input protection remains.".to_owned()
                         }else{"No scratch change: invalid, duplicate or conflicting paths.".into()}
                     }else{"No scratch change: supply exact temporary paths and their kind.".into()}

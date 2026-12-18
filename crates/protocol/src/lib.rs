@@ -47,6 +47,8 @@ pub enum Request {
     /// Host-owned saved verification, optionally completing the exact accepted milestone.
     RunVerification{proposal_id:String,basis:action_history::DiscoveryBasis,advance_after_pass:bool},
     /// Reverify and finalize only an exact previously authorized task manifest.
+    /// Resume retained foreground ownership under a newly authorized outcome, never a replay.
+    ResumeDeskTask{proposal_id:String,pending_session:String,task_id:String,title:String,description:String,guard:desk::DirectTaskGuard},
     ResumeVerifiedTask{proposal_id:String,pending_session:String,task_id:String,basis:action_history::DiscoveryBasis},
     /// Abandon the in-flight turn: the agent stops streaming and reports it as cancelled.
     Cancel { turn_id: u64 },

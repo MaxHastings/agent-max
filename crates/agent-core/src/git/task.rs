@@ -250,6 +250,25 @@ impl Task {
         self.checkpoint=Some((session,pending));
         self.checkpoint_stage("Starting task")
     }
+    /// Adopt the same checkpoint atomically; do not delete old ownership or create a second file.
+    pub fn adopt_checkpoint(&mut self,session:String,prior:&protocol::recovery::Pending,mut next:protocol::recovery::Pending)->Result<()> {
+        next.ownership=self.ownership();
+        prior.replace(&self.root,&session,&next).map_err(|e|format!("Cannot adopt interrupted task: {e}"))?;
+        self.checkpoint=Some((session,next));
+        Ok(())
+    }
+    pub fn local_check(&self)->Option<&protocol::recovery::LocalCheck>{
+        self.checkpoint.as_ref().and_then(|(_,pending)|pending.local_check.as_ref())
+    }
+    pub fn pin_local_check(&mut self,check:protocol::recovery::LocalCheck)->Result<()> {
+        if !check.valid(){return Err("Invalid confined local check".into());}
+        let Some((_,pending))=self.checkpoint.as_mut() else{return Err("Missing ownership checkpoint".into());};
+        if pending.local_check.as_ref().is_some_and(|old|old.command!=check.command||old.scratch_outputs.iter().any(|entry|!check.scratch_outputs.contains(entry))){
+            return Err("Attempted local verification cannot be replaced or narrowed".into());
+        }
+        pending.local_check=Some(check);
+        self.checkpoint_stage("Pinned exact task-local verification")
+    }
     pub fn checkpoint_stage(&mut self, stage: &str) -> Result<()> {
         let ownership=self.ownership();
         if let Some((id,pending))=self.checkpoint.as_mut(){
@@ -611,7 +630,7 @@ mod isolation_tests{
     fn exact_manifest_resume_refuses_user_rewrite_and_unknown_dirty(){
         let _guard=super::super::tests::lock_git_tests();
         let root=fixture();let session="test";fs::create_dir_all(root.0.join(".pi/sessions/test")).unwrap();let mut task=Task::begin(&root.0);
-        let pending=protocol::recovery::Pending{task_id:Some("job".into()),authority:Some(protocol::desk::TaskAuthority::Reviewed),direction:None,title:"task".into(),description:"test".into(),stage:"start".into(),ownership:None};
+        let pending=protocol::recovery::Pending{check_history_complete:false,local_check:None,continuation_of:None,task_id:Some("job".into()),authority:Some(protocol::desk::TaskAuthority::Reviewed),direction:None,title:"task".into(),description:"test".into(),stage:"start".into(),ownership:None};
         task.attach_checkpoint(session.into(),pending).unwrap();task.before_write("tracked.txt");fs::write(root.0.join("tracked.txt"),"owned").unwrap();task.wrote("tracked.txt");
         let saved=protocol::recovery::Pending::load(&root.0,session).unwrap();assert!(Task::resume(&root.0,&saved).is_ok());
         fs::write(root.0.join("unrelated.txt"),"unknown").unwrap();assert!(Task::resume(&root.0,&saved).is_err());fs::remove_file(root.0.join("unrelated.txt")).unwrap();
