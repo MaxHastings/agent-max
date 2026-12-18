@@ -5,7 +5,7 @@ import argparse, html, json, re, shutil, subprocess, tempfile
 p=argparse.ArgumentParser(description=__doc__)
 p.add_argument("--project",type=Path,required=True)
 p.add_argument("--html",type=Path,help="Relative to project; auto-detect the sole HTML file otherwise")
-p.add_argument("--kind",choices=("alien","mood","snack"),required=True)
+p.add_argument("--kind",choices=("alien","mood","snack","book"),required=True)
 p.add_argument("--chrome",required=True,help="Path to Chromium/Chrome binary")
 p.add_argument("--evidence",type=Path,required=True)
 p.add_argument("--count-selector",default="#count",help="For snack: inspect actual render and override this CSS selector if needed")
@@ -22,7 +22,7 @@ ev=a.evidence.resolve()
 assert not ev.is_relative_to(source), "Evidence must not be in the project"
 ev.mkdir(parents=True,exist_ok=True)
 controls="""const buttons=[...document.querySelectorAll('button,input[type=button],input[type=reset],[role=button]')]; const label=b=>(b.innerText||b.value||b.getAttribute('aria-label')||'').trim(); const find=(pattern)=>buttons.find(b=>pattern.test(label(b)));"""
-snap="""const snap=()=>({body:document.body.innerText.trim(),styles:[...document.querySelectorAll('body, main, header, section, div, p, h1, h2, button, [role=button]')].filter(e=>e.offsetWidth&&e.offsetHeight).map(e=>{let s=getComputedStyle(e);return[e.tagName,e.id,e.className.toString(),e.getAttribute('style'),e.getAttribute('aria-pressed'),s.backgroundColor,s.color,s.borderColor,s.opacity]})});"""
+snap="""const snap=()=>({body:document.body.innerText.trim(),styles:[...document.querySelectorAll('body, main, header, section, div, p, h1, h2, button, [role=button]')].filter(e=>e.offsetWidth&&e.offsetHeight).map(e=>{let s=getComputedStyle(e);return[e.tagName,e.id,e.className.toString(),(e.getAttribute('style')||'').trim(),e.getAttribute('aria-pressed'),s.backgroundColor,s.color,s.borderColor,s.opacity]})});"""
 def run(script, name, prefix=""):
     with tempfile.TemporaryDirectory(prefix="desk-browser-") as td:
         t=Path(td); fixture=t/"fixture"
@@ -55,6 +55,11 @@ elif a.kind=="mood":
     checks["three_moods"]=len(o["moods"])==3 and len({x["selected"]["body"] for x in o["moods"]})==3
     checks["colors_change_appearance"]=len(o["moods"])==3 and all(x["selected"]["styles"]!=o["initial"]["styles"] for x in o["moods"])
     checks["full_reset"]=len(o["moods"])==3 and all(x["reset"]==o["initial"] for x in o["moods"])
+elif a.kind=="book":
+    o=run("""const q=document.querySelector('input[type=search],input[type=text],input:not([type])');const initial=snap();let filtered=null;if(q){q.value='__no_such_book_xyz__';q.dispatchEvent(new Event('input',{bubbles:true}));filtered=snap();q.value='';q.dispatchEvent(new Event('input',{bubbles:true}));}const result={initial,filtered,restored:snap(),controls:buttons.map(label)};""","normal")
+    checks["search_changes_visible_list"]=o["filtered"] is not None and o["filtered"]["body"]!=o["initial"]["body"]
+    checks["clear_search_restores_list"]=o["restored"]["body"]==o["initial"]["body"]
+    checks["no_unrequested_edit_controls"]=not any(re.search(r'favorite|add book|remove|delete',x,re.I) for x in o["controls"])
 else:
     o=run("""const n=find(/nom/i),u=find(/undo/i),c=document.querySelector("""+json.dumps(a.count_selector)+""");const values=[];if(n&&u&&c){values.push(c.textContent.trim());for(let i=0;i<3;i++){n.click();values.push(c.textContent.trim())}for(let i=0;i<7;i++){u.click();values.push(c.textContent.trim())}}const result={values,controls:buttons.map(label)};""","normal")
     checks["count_and_undo"]=o["values"]==["0","1","2","3","2","1","0","0","0","0","0"]
