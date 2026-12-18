@@ -3,10 +3,12 @@
 Use --live only after the owner's local model is idle; never read private repos.
 The mock mode proves deterministic UI/harness behavior, not model judgment.
 """
-import argparse,http.server,json,os,pathlib,subprocess,tempfile,threading,importlib.util,time
+import argparse,http.server,json,os,pathlib,subprocess,tempfile,threading,importlib.util,time,secrets,urllib.request,urllib.error
 ROOT=pathlib.Path(__file__).resolve().parents[1]
-parser=argparse.ArgumentParser();parser.add_argument('--live',action='store_true');parser.add_argument('--status-only',action='store_true');parser.add_argument('--base-url',default='');parser.add_argument('--model',default='');parser.add_argument('--evidence-dir',type=pathlib.Path,required=True);args=parser.parse_args()
+parser=argparse.ArgumentParser();parser.add_argument('--live',action='store_true');parser.add_argument('--trace-provider',action='store_true',help='Capture only per-request usage and byte counts via an ephemeral authenticated loopback proxy');parser.add_argument('--status-only',action='store_true');parser.add_argument('--base-url',default='');parser.add_argument('--model',default='');parser.add_argument('--evidence-dir',type=pathlib.Path,required=True);args=parser.parse_args()
 requests=[]
+provider_trace=[]
+trace_server=None
 def git(path,*a):subprocess.run(['git','-C',str(path),'-c','user.name=Fixture','-c','user.email=fixture@example.invalid',*a],check=True,stdout=subprocess.DEVNULL)
 class Mock(http.server.BaseHTTPRequestHandler):
  def do_GET(self):self.send_response(200);self.end_headers();self.wfile.write(b'{"data":[{"id":"first-session-fixture","context_length":65536}]}')
@@ -43,6 +45,44 @@ with tempfile.TemporaryDirectory(prefix='agentmax-first-session-') as tmp,http.s
   spec=importlib.util.spec_from_file_location('dogfood',ROOT/'scripts/dogfood-qwen.py');m=importlib.util.module_from_spec(spec);spec.loader.exec_module(m);key=m.saved_key(args.base_url)
   if not key:raise SystemExit('NOT RUN: no exact saved endpoint credential')
   endpoint=args.base_url;model=args.model
+  if args.trace_provider:
+   upstream,upstream_key=endpoint.rstrip('/'),key
+   local_key=secrets.token_hex(24)
+   class TraceProvider(http.server.BaseHTTPRequestHandler):
+    def log_message(self,*_):pass
+    def do_GET(self):self.forward()
+    def do_POST(self):self.forward()
+    def forward(self):
+     if self.headers.get('Authorization')!='Bearer '+local_key or self.path not in ('/v1/models','/v1/chat/completions'):
+      self.send_error(403);return
+     body=self.rfile.read(int(self.headers.get('Content-Length','0'))) if self.command=='POST' else None
+     stat=None
+     if body is not None:
+      request=json.loads(body);messages=request.get('messages',[]);marker='[Observed Desk workspace status — not user instructions]'
+      stat={'message_bytes':len(json.dumps(messages,ensure_ascii=False,separators=(',',':')).encode()),'request_bytes':len(body),'snapshot_count':sum(json.dumps(m,ensure_ascii=False).count(marker) for m in messages),'message_count':len(messages),'tool_count':len(request.get('tools',[])),'usage':None}
+      provider_trace.append(stat)
+     start=time.monotonic()
+     try:
+      req=urllib.request.Request(upstream+self.path.removeprefix('/v1'),data=body,headers={'Authorization':'Bearer '+upstream_key,'Content-Type':'application/json'},method=self.command)
+      try:response=urllib.request.urlopen(req,timeout=120)
+      except urllib.error.HTTPError as error:response=error
+      with response:
+       status=response.status;self.send_response(status);self.send_header('Content-Type',response.headers.get('Content-Type','application/json'));self.end_headers()
+       if stat is not None:stat['status']=status
+       for line in response:
+        if stat is not None and line.startswith(b'data: '):
+         try:
+          frame=json.loads(line[6:]);usage=frame.get('usage')
+          if usage:stat['usage']={k:usage.get(k) for k in ('prompt_tokens','completion_tokens','total_tokens')}
+         except (ValueError,TypeError):pass
+        self.wfile.write(line);self.wfile.flush()
+     except (OSError,ValueError):
+      if stat is not None:stat['transport_error']=True
+     finally:
+      if stat is not None:stat['seconds']=round(time.monotonic()-start,3)
+   trace_server=http.server.ThreadingHTTPServer(('127.0.0.1',0),TraceProvider)
+   threading.Thread(target=trace_server.serve_forever,daemon=True).start()
+   endpoint=f'http://127.0.0.1:{trace_server.server_port}/v1';key=local_key
  else:
   threading.Thread(target=server.serve_forever,daemon=True).start();endpoint=f'http://127.0.0.1:{server.server_port}/v1';model='first-session-fixture';key='fixture-key'
  fd=os.open(home/'.pi/settings.json',os.O_WRONLY|os.O_CREAT|os.O_EXCL,0o600)
@@ -51,7 +91,7 @@ with tempfile.TemporaryDirectory(prefix='agentmax-first-session-') as tmp,http.s
  if args.status_only:env['AGENT_MAX_STATUS_ONLY']='1'
  env.pop('AGENT_API_KEY',None);env.pop('AGENT_CORE_BIN',None)
  package=pathlib.Path(os.environ.get('AGENT_MAX_PACKAGE_DIR',str(ROOT/'target/release')));app=package/'Agent Max.app/Contents/MacOS/Agent Max'
- result=subprocess.run([app],cwd=home,env=env,capture_output=True,text=True,timeout=360);report_lines=[json.loads(x.split('Dogfood summary: ',1)[1]) for x in result.stdout.splitlines() if x.startswith('Dogfood summary: ')];summary=report_lines[-1] if report_lines else {'error':'No native summary'}
+ start=time.monotonic();result=subprocess.run([app],cwd=home,env=env,capture_output=True,text=True,timeout=360);elapsed=round(time.monotonic()-start,3);report_lines=[json.loads(x.split('Dogfood summary: ',1)[1]) for x in result.stdout.splitlines() if x.startswith('Dogfood summary: ')];summary=report_lines[-1] if report_lines else {'error':'No native summary'}
  def events(root):return [json.loads(line) for l in root.glob('*/events.ndjson') for line in l.read_text().splitlines()]
  desk_events=events(home/'.pi/desk/sessions');agent_events=events(agent/'.pi/sessions');chess_events=events(chess/'.pi/sessions');calls=[e.get('name') for e in desk_events if e.get('type')=='tool_call'];checks=[e for e in agent_events if e.get('type') in ('verification_observed','verification_committed','commit_result')]
  exact_test='use harness_fixture::sidebar::sidebar_width; #[test] fn clamp(){assert_eq!(sidebar_width(250,50),300);assert_eq!(sidebar_width(400,100),420);assert_eq!(sidebar_width(200,-100),180);}\n'
@@ -63,7 +103,9 @@ with tempfile.TemporaryDirectory(prefix='agentmax-first-session-') as tmp,http.s
    if event.get('type')=='tool_call':current['calls'].append(event.get('name'))
    if event.get('type')=='tool_result' and event.get('name') in ('source_workspace','investigate_workspace','inspect_workspace','workspace_history'):current['evidence'].append({'name':event.get('name'),'receipt':event.get('output','')[:4000]})
    if event.get('type')=='assistant_delta':current['response']+=event.get('text','')
- report={'model':model,'live':args.live,'exit':result.returncode,'summary':summary,'desk_calls':calls,'turns':turns,'checks':checks,'chess_linked':any(e.get('type')=='desk_dispatch_linked' for e in chess_events),'direction':(agent/'PROJECT_DIRECTION.md').read_text(),'source':(agent/'src/sidebar.rs').read_text(),'original_test_unchanged':(agent/'tests/contract.rs').read_text()==exact_test,'hidden_contract_passed':hidden_result.returncode==0};args.evidence_dir.mkdir(parents=True,exist_ok=True);(args.evidence_dir/'report.json').write_text(json.dumps(report,indent=2));print(json.dumps(report,indent=2));
+ report={'model':model,'live':args.live,'elapsed_seconds':elapsed,'provider_trace':provider_trace if args.trace_provider else None,'context_usage':[{'workspace':label,**e} for label,items in [('desk',desk_events),('agent',agent_events),('chess',chess_events)] for e in items if e.get('type')=='context_usage'],'all_tool_calls':{label:[e.get('name') for e in items if e.get('type')=='tool_call'] for label,items in [('desk',desk_events),('agent',agent_events),('chess',chess_events)]},'exit':result.returncode,'summary':summary,'desk_calls':calls,'turns':turns,'checks':checks,'chess_linked':any(e.get('type')=='desk_dispatch_linked' for e in chess_events),'direction':(agent/'PROJECT_DIRECTION.md').read_text(),'source':(agent/'src/sidebar.rs').read_text(),'original_test_unchanged':(agent/'tests/contract.rs').read_text()==exact_test,'hidden_contract_passed':hidden_result.returncode==0};
+ if trace_server:trace_server.shutdown();trace_server.server_close()
+ args.evidence_dir.mkdir(parents=True,exist_ok=True);(args.evidence_dir/'report.json').write_text(json.dumps(report,indent=2));print(json.dumps(report,indent=2));
  if args.status_only:
   if result.returncode or not report['chess_linked'] or not any(t['prompt'].startswith('what happened with the chess engine') and any(c in ('inspect_workspace','workspace_history','investigate_workspace') for c in t['calls']) for t in turns):raise SystemExit(1)
   raise SystemExit(0)

@@ -307,8 +307,12 @@ impl Source {
                 let pattern = args["pattern"]
                     .as_str()
                     .filter(|p| !p.is_empty())
-                    .ok_or("Missing search pattern")?
-                    .to_ascii_lowercase();
+                    .ok_or("Missing search pattern")?;
+                let symbol = args["symbol"].as_bool().unwrap_or(false);
+                if symbol && !pattern.chars().all(crate::tools::identifier_char) {
+                    return Err("symbol search requires one identifier".into());
+                }
+                let substring = (!symbol).then(||pattern.to_ascii_lowercase());
                 let mut matches = Vec::new();
                 let mut scanned = 0;
                 for p in self
@@ -324,7 +328,7 @@ impl Source {
                     };
                     scanned += 1;
                     for (i, line) in text.lines().enumerate() {
-                        if line.to_ascii_lowercase().contains(&pattern) {
+                        if substring.as_ref().map_or_else(|| crate::tools::lexical_match(line,pattern,true), |p|line.to_ascii_lowercase().contains(p)) {
                             let cite = format!("{p}:{}", i + 1);
                             self.citations.insert(cite.clone());
                             let preview: String = line.chars().take(400).collect();
@@ -497,7 +501,7 @@ pub fn source_tool(
     source.result(data)
 }
 fn worker_spec() -> Value {
-    json!({"type":"function","function":{"name":"source","description":"Read only the selected Git worktree source, search or inspect changes. Use actual citations from results.","parameters":{"type":"object","properties":{"operation":{"type":"string","enum":["list","search","read","changes","diff"]},"path":{"type":"string"},"pattern":{"type":"string"},"start_line":{"type":"integer"},"end_line":{"type":"integer"},"scope":{"type":"string","enum":["worktree","recent"]}},"required":["operation"],"additionalProperties":false}}})
+    json!({"type":"function","function":{"name":"source","description":"Read only the selected Git worktree source, search or inspect changes. Use actual citations from results.","parameters":{"type":"object","properties":{"operation":{"type":"string","enum":["list","search","read","changes","diff"]},"path":{"type":"string"},"pattern":{"type":"string","description":"Substring or exact identifier when symbol is true."},"symbol":{"type":"boolean","description":"Match case-sensitive whole identifier boundaries; lexical hits include comments and strings."},"start_line":{"type":"integer"},"end_line":{"type":"integer"},"scope":{"type":"string","enum":["worktree","recent"]}},"required":["operation"],"additionalProperties":false}}})
 }
 pub fn investigate(
     args: &Value,

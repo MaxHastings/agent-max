@@ -56,13 +56,15 @@ impl ToolRegistry {
                 "function": {
                     "name": "read",
                     "description": format!(
-                        "Read a UTF-8 text file from the workspace at {}. Paths are relative to the workspace root.",
+                        "Read UTF-8 source. Use start_line/end_line (1-based inclusive) for a focused implementation or reference; omit them for the whole file. Workspace root: {}.",
                         self.root.display()
                     ),
                     "parameters": {
                         "type": "object",
                         "properties": {
                             "path": { "type": "string", "description": "File path to read." },
+                            "start_line": { "type": "integer", "description": "Optional first line, inclusive, starting at 1." },
+                            "end_line": { "type": "integer", "description": "Optional last line, inclusive; defaults to 120 lines from start, at most 400 lines returned." },
                         },
                         "required": ["path"],
                     },
@@ -85,13 +87,16 @@ impl ToolRegistry {
                 "type": "function",
                 "function": {
                     "name": "grep",
-                    "description": "Search for a text substring across workspace files (read-only, skips .git/target/node_modules).",
+                    "description": "Search workspace source by text or whole identifier (lexical, not semantic). Returns file:line; request context_lines to see definitions and references without reading whole files.",
                     "parameters": {
                         "type": "object",
                         "properties": {
                             "pattern": { "type": "string", "description": "Text pattern to search for." },
                             "path": { "type": "string", "description": "Optional workspace-relative file or directory (default '.')." },
                             "ignore_case": { "type": "boolean", "description": "Case-insensitive search when true." },
+                            "symbol": { "type": "boolean", "description": "Match whole identifier boundaries instead of substrings. Comments and strings are still lexical hits." },
+                            "context_lines": { "type": "integer", "description": "Surrounding lines on either side of each match, 0–20." },
+                            "max_matches": { "type": "integer", "description": "Maximum matching lines, 1–500 (default 60 for contextual/symbol search; otherwise 500)." },
                         },
                         "required": ["pattern"],
                     },
@@ -230,13 +235,12 @@ impl ToolRegistry {
             }
             "read" => {
                 let path = required_str(arguments, "path")?;
-                self.read(&path).map(ToolOutcome::new)
+                self.read(&path, arguments).map(ToolOutcome::new)
             }
             "grep" => {
                 let pattern = required_str(arguments, "pattern")?;
                 let path = arguments.get("path").and_then(Value::as_str).unwrap_or(".");
-                let ignore_case = arguments.get("ignore_case").and_then(Value::as_bool).unwrap_or(false);
-                self.grep(&pattern, path, ignore_case).map(ToolOutcome::new)
+                self.grep(&pattern, path, arguments, cancel).map(ToolOutcome::new)
             }
             "find" => {
                 let pattern = arguments.get("pattern").and_then(Value::as_str).unwrap_or("");
@@ -304,46 +308,85 @@ impl ToolRegistry {
         }
     }
 
-    fn read(&self, path: &str) -> Result<String, String> {
+    fn read(&self, path: &str, args: &Value) -> Result<String, String> {
         let path = self.resolve(path)?;
         let contents = std::fs::read_to_string(&path)
             .map_err(|err| format!("read failed for {}: {err}", self.display(&path)))?;
-        Ok(clamp(&contents))
+        if args.get("start_line").is_none() && args.get("end_line").is_none() {
+            return Ok(clamp(&contents));
+        }
+        let start = positive_arg(args, "start_line")?.unwrap_or(1);
+        let requested_end = positive_arg(args, "end_line")?.unwrap_or(start.saturating_add(119));
+        if requested_end < start { return Err("end_line precedes start_line".into()); }
+        let total = contents.split_inclusive('\n').count();
+        if start > total { return Err(format!("{} has only {total} lines", self.display(&path))); }
+        let end = requested_end.min(start.saturating_add(399)).min(total);
+        let body = contents.split_inclusive('\n').skip(start - 1).take(end - start + 1).collect::<String>();
+        // The source remains verbatim, including newlines, so an exact edit can
+        // reuse it. The header is evidence, not part of the editable source.
+        let remaining = if end < requested_end && end < total { "; requested range limited to 400 lines" } else { "" };
+        let display = self.display(&path);
+        let mut header = format!("{display}:{start}-{end} of {total} lines{remaining} (verbatim source follows):\n");
+        if header.len().saturating_add(body.len()) > MAX_OUTPUT_BYTES {
+            header = format!("{display}: requested lines {start}-{end} of {total} (byte-limited excerpt follows, not the complete range):\n");
+        }
+        Ok(clamp(&format!("{header}{body}")))
     }
 
-    fn grep(&self, pattern: &str, raw_path: &str, ignore_case: bool) -> Result<String, String> {
+    fn grep(&self, pattern: &str, raw_path: &str, args: &Value, cancel: &CancelFlag) -> Result<String, String> {
         let start = if raw_path.trim().is_empty() || raw_path.trim() == "." {
             self.root.clone()
         } else {
             self.resolve(raw_path)?
         };
+        let ignore_case = args["ignore_case"].as_bool().unwrap_or(false);
+        let symbol = args["symbol"].as_bool().unwrap_or(false);
+        let context = match args.get("context_lines") {
+            Some(v) => v.as_u64().filter(|n| *n <= 20).ok_or("context_lines must be an integer from 0 to 20")? as usize,
+            None => 0,
+        };
+        let limit = positive_arg(args, "max_matches")?.unwrap_or(if symbol || context > 0 { 60 } else { 500 });
+        if limit > 500 { return Err("max_matches must not exceed 500".into()); }
+        if symbol && !pattern.chars().all(identifier_char) { return Err("symbol search requires one identifier".into()); }
         let needle = if ignore_case { pattern.to_ascii_lowercase() } else { pattern.to_string() };
         let mut files = Vec::new();
         collect_files(&start, &mut files, 10_000);
-        let mut matches = Vec::new();
-        for file in files {
-            if matches.len() >= 500 {
-                break;
-            }
-            let Ok(text) = std::fs::read_to_string(&file) else {
-                continue;
-            };
+        let scan_limited = files.len() == 10_000;
+        let mut output = Vec::new();
+        let mut matched = 0;
+        let mut bytes = 0usize;
+        let mut limited = false;
+        'files: for file in files {
+            if cancel.load(Ordering::SeqCst) { return Err("Search cancelled".into()); }
+            // Keep the same root/path boundaries for a recursive search as explicit reads.
             let rel = self.display(&file);
-            for (idx, line) in text.lines().enumerate() {
-                let hay = if ignore_case { line.to_ascii_lowercase() } else { line.to_string() };
-                if hay.contains(&needle) {
-                    matches.push(format!("{rel}:{}: {}", idx + 1, line.trim_end()));
-                    if matches.len() >= 500 {
-                        break;
-                    }
+            let Ok(resolved) = self.resolve(&rel) else { continue; };
+            let Ok(text) = std::fs::read_to_string(&resolved) else { continue; };
+            let lines: Vec<_> = text.lines().collect();
+            let mut selected = std::collections::BTreeMap::new();
+            for (idx, line) in lines.iter().enumerate() {
+                let hay = if ignore_case { std::borrow::Cow::Owned(line.to_ascii_lowercase()) } else { std::borrow::Cow::Borrowed(*line) };
+                if !lexical_match(&hay, &needle, symbol) { continue; }
+                if matched >= limit { limited = true; break; }
+                matched += 1;
+                for n in idx.saturating_sub(context)..=idx.saturating_add(context).min(lines.len() - 1) {
+                    selected.entry(n).or_insert(false);
                 }
+                selected.insert(idx, true);
             }
+            for (idx, is_match) in selected {
+                let line = if is_match { format!("{rel}:{}: {}", idx + 1, lines[idx].trim_end()) }
+                    else { format!("{rel}-{}- {}", idx + 1, lines[idx].trim_end()) };
+                if bytes.saturating_add(line.len() + 1) > MAX_OUTPUT_BYTES - 100 { limited = true; break 'files; }
+                bytes += line.len() + 1;
+                output.push(line);
+            }
+            if limited { break; }
         }
-        if matches.is_empty() {
-            Ok("(no matches)".to_string())
-        } else {
-            Ok(clamp(&matches.join("\n")))
+        if limited || scan_limited {
+            output.push("[Search output limited; narrow the path or pattern for more results.]".into());
         }
+        if output.is_empty() { Ok("(no matches)".to_string()) } else { Ok(output.join("\n")) }
     }
 
     fn find(&self, pattern: &str, raw_path: &str) -> Result<String, String> {
@@ -604,6 +647,21 @@ fn collect_files(dir: &Path, out: &mut Vec<PathBuf>, limit: usize) {
     }
 }
 
+fn positive_arg(args: &Value, key: &str) -> Result<Option<usize>, String> {
+    args.get(key).map(|v| v.as_u64().and_then(|n| usize::try_from(n).ok()).filter(|n| *n > 0)
+        .ok_or_else(|| format!("{key} must be a positive integer"))).transpose()
+}
+
+pub(crate) fn identifier_char(c: char) -> bool { c == '_' || c.is_alphanumeric() }
+
+pub(crate) fn lexical_match(hay: &str, needle: &str, symbol: bool) -> bool {
+    if !symbol { return hay.contains(needle); }
+    hay.match_indices(needle).any(|(index, _)| {
+        !hay[..index].chars().next_back().is_some_and(identifier_char) &&
+        !hay[index + needle.len()..].chars().next().is_some_and(identifier_char)
+    })
+}
+
 fn required_str(arguments: &Value, key: &str) -> Result<String, String> {
     arguments
         .get(key)
@@ -810,6 +868,44 @@ mod tests {
             .execute("update_plan", &json!({ "steps": [{"title": "Build", "status": "in_progress"}] }))
             .unwrap();
         assert!(plan_out.output.contains("1 steps"));
+    }
+
+    #[test]
+    fn focused_read_preserves_source_and_validates_boundaries() {
+        let scratch = Scratch::new("focused-read");
+        let registry = ToolRegistry { root: scratch.path().to_path_buf() };
+        let source = "// first\r\npub fn retry_count(n:u32)->u32 {\r\n    n\r\n}\r\n// final";
+        std::fs::write(scratch.path().join("lib.rs"), source).unwrap();
+        assert_eq!(registry.execute("read", &json!({"path":"lib.rs"})).unwrap().output, source);
+        let output = registry.execute("read", &json!({"path":"lib.rs","start_line":2,"end_line":4})).unwrap().output;
+        assert!(output.starts_with("lib.rs:2-4 of 5 lines"));
+        assert_eq!(output.split_once('\n').unwrap().1, "pub fn retry_count(n:u32)->u32 {\r\n    n\r\n}\r\n");
+        let output = registry.execute("read", &json!({"path":"lib.rs","start_line":5})).unwrap().output;
+        assert_eq!(output.split_once('\n').unwrap().1, "// final");
+        for args in [json!({"path":"lib.rs","start_line":0}),json!({"path":"lib.rs","start_line":6}),json!({"path":"lib.rs","start_line":4,"end_line":3}),json!({"path":"../lib.rs","start_line":2})] {
+            assert!(registry.execute("read",&args).is_err());
+        }
+        std::fs::write(scratch.path().join("long.rs"), "line\n".repeat(500)).unwrap();
+        let output = registry.execute("read", &json!({"path":"long.rs","start_line":3,"end_line":500})).unwrap().output;
+        assert!(output.contains("long.rs:3-402 of 500 lines; requested range limited to 400 lines"));
+        assert_eq!(output.split_once('\n').unwrap().1.lines().count(),400);
+    }
+
+    #[test]
+    fn lexical_symbol_search_preserves_real_lines_and_surrounding_context() {
+        let scratch = Scratch::new("lexical-symbol");
+        let registry = ToolRegistry { root: scratch.path().to_path_buf() };
+        std::fs::write(scratch.path().join("lib.rs"), "fn retry_counter() {}\nfn retry_count() {\n    // here\n}\nfn run() { retry_count(); }\n// retry_count is lexical even in comments\nfn not_retry_count() {}\nfn retry_counté() {}\n").unwrap();
+        let result = registry.execute("grep", &json!({"pattern":"retry_count","symbol":true,"context_lines":1})).unwrap().output;
+        assert!(result.contains("lib.rs:2: fn retry_count() {"));
+        assert!(result.contains("lib.rs:5: fn run() { retry_count(); }"));
+        assert!(result.contains("lib.rs:6: // retry_count is lexical even in comments"));
+        assert!(result.contains("lib.rs-3-     // here"));
+        assert!(!result.contains("lib.rs:1:") && !result.contains("lib.rs:7:") && !result.contains("lib.rs:8:"));
+        let limited=registry.execute("grep", &json!({"pattern":"retry_count","symbol":true,"max_matches":1})).unwrap().output;
+        assert!(limited.contains("lib.rs:2:") && limited.contains("Search output limited"));
+        assert!(!limited.contains("lib.rs:5:"));
+        assert!(registry.execute("grep", &json!({"pattern":"fn retry_count","symbol":true})).is_err());
     }
 
     /// A scratch workspace root under the temp dir, removed when the test ends.

@@ -55,8 +55,18 @@ fn excerpt(text: &str, limit: usize) -> String {
 /// Compact older tool results first, keeping IDs and complete call/result groups.
 /// Drop entire old turns only if excerpts alone cannot fit the request.
 pub fn window_for(history: &[Value], byte_budget: usize) -> Vec<Value> {
-    let mut size = wire_size(history);
+    window_with_current(history, byte_budget, None)
+}
+
+/// Attach current observed context to the outgoing copy only. The durable user
+/// message remains exactly what the user wrote, so it replays identically and
+/// never presents old snapshots as current facts on later turns.
+pub fn window_with_current(history: &[Value], byte_budget: usize, current: Option<(usize, &Value)>) -> Vec<Value> {
     let mut window = history.to_vec();
+    if let Some((index, message)) = current {
+        window[index] = message.clone();
+    }
+    let mut size = wire_size(&window);
     let target = byte_budget - byte_budget / 5;
     if size <= target { return window; }
     let limit = (byte_budget / 32).clamp(128, 4096);
@@ -88,7 +98,7 @@ pub fn window_for(history: &[Value], byte_budget: usize) -> Vec<Value> {
     // A short first request often contains the lasting goal. Preserve it as
     // historical user text only when there is room after the recent turns.
     let first = leading_system_count(history);
-    if let Some(intent) = history.get(first).filter(|m| m["role"]=="user") {
+    if let Some(intent) = history.get(first).filter(|m| m["role"]=="user" && current.is_none_or(|(index,_)|index != first)) {
         if window.get(first)!=Some(intent) && serialized_length(intent)<=2048
             && wire_size(&window) + serialized_length(intent) < byte_budget {
             window.insert(first,intent.clone());
@@ -104,6 +114,22 @@ fn compact_window_retains_short_original_goal_and_latest_request() {
         json!({"role":"assistant","content":"large".repeat(1000)}),
         json!({"role":"user","content":"Now add a window"})];
     assert_eq!(window_for(&history,512),vec![history[0].clone(),history[2].clone()]);
+}
+
+#[test]
+fn current_observation_is_not_a_second_historical_intent_during_tool_compaction() {
+    use serde_json::json;
+    let mut history = vec![json!({"role":"user","content":"Keep native"})];
+    let observed = json!({"role":"user","content":"Keep native\nObserved current workspace status"});
+    for id in 0..12 {
+        history.push(json!({"role":"assistant","tool_calls":[{"id":id}]}));
+        history.push(json!({"role":"tool","tool_call_id":id,"content":"result".repeat(20)}));
+    }
+    let window = window_with_current(&history, 420, Some((0,&observed)));
+    assert_eq!(window.iter().filter(|m|m["role"]=="user").count(),1);
+    assert_eq!(window.first(),Some(&observed));
+    assert!(wire_size(&window)<=420);
+    assert_eq!(history[0]["content"],"Keep native");
 }
 
 fn whole_turns(history: &[Value], byte_budget: usize) -> Vec<Value> {

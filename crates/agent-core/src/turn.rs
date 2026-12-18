@@ -88,15 +88,23 @@ pub fn run_turn(
         Some(first) if first["role"] == "system" => *first = system,
         _ => messages.insert(0, system),
     }
-    if images.is_empty() {
-        messages.push(json!({ "role": "user", "content": prompt }));
-    } else {
-        let mut parts = vec![json!({ "type": "text", "text": prompt })];
-        for url in images {
-            parts.push(json!({ "type": "image_url", "image_url": { "url": url } }));
+    let user_message = |text: &str| {
+        if images.is_empty() {
+            json!({ "role": "user", "content": text })
+        } else {
+            let mut parts = vec![json!({ "type": "text", "text": text })];
+            for url in images {
+                parts.push(json!({ "type": "image_url", "image_url": { "url": url } }));
+            }
+            json!({ "role": "user", "content": parts })
         }
-        messages.push(json!({ "role": "user", "content": parts }));
-    }
+    };
+    let current_user = messages.len();
+    // Actual chat survives unchanged. Runtime observations belong only to this
+    // turn's requests, including follow-up tool rounds and overflow retries.
+    let observed = (visible_prompt != prompt).then(|| user_message(prompt));
+    let current_context = observed.as_ref().map(|message| (current_user, message));
+    messages.push(user_message(visible_prompt));
 
     // Files this turn changed with successful `write`/`edit` calls, reported as
     // `FilesChanged` when the turn completes.
@@ -117,7 +125,7 @@ pub fn run_turn(
         if bootstrap_initial { specs.retain(|spec| spec["function"]["name"] != "propose_task"); }
         // The provider only reads a window of the history: whole oldest turns fall away
         // until the serialized messages fit the budget. The history itself stays whole.
-        let window = crate::context::window_for(messages, budget);
+        let window = crate::context::window_with_current(messages, budget, current_context);
         let mut streamed = false;
         let result = client.stream_events(
             &window,
@@ -145,7 +153,7 @@ pub fn run_turn(
                 // Never repeat an identical request or replay a partially streamed response.
                 let mut smaller = size.min(budget) / 2;
                 loop {
-                    let retry = crate::context::window_for(messages, smaller);
+                    let retry = crate::context::window_with_current(messages, smaller, current_context);
                     if crate::context::wire_size(&retry) < size { break; }
                     if smaller == 0 { return Err(err); }
                     smaller /= 2;

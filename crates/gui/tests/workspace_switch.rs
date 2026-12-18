@@ -140,9 +140,9 @@ fn start_in_puts_the_agent_child_in_the_chosen_workspace() {
         .expect("the read spec should be there");
     let description = read["function"]["description"].as_str().expect("the read spec should describe its workspace");
     let named = description
-        .split_once("workspace at ")
-        .and_then(|(_, tail)| tail.split_once(". "))
-        .map(|(path, _)| path.trim())
+        .rsplit_once("Workspace root: ")
+        .and_then(|(_, tail)| tail.strip_suffix('.'))
+        .map(str::trim)
         .unwrap_or_else(|| panic!("the read spec should name its workspace, got {description:?}"));
 
     assert_eq!(

@@ -112,3 +112,60 @@ fn desk_reaction_is_one_terminal_message_and_not_authorization(){
     assert!(events.iter().any(|e|matches!(e,Event::TurnCompleted{..})));
     assert!(protocol::desk::reaction_emoji(&serde_json::json!({"emoji":"<script>"})).is_none());
 }
+
+#[test]
+fn desk_observations_are_current_only_but_chat_survives_reopening() {
+    let home = TempWorkspace::new("desk-observations-home");
+    let desk = home.path().join(".pi/desk");
+    std::fs::create_dir_all(&desk).unwrap();
+    let marker = protocol::desk::CONTEXT_MARKER;
+    let first = format!("Last time you said Project A was running; keep its native design.{marker}Project A: running. Project B: idle.");
+    let second = format!("Did it finish?{marker}Project A: finished. Project B: running.");
+    let third = format!("What was our design preference?{marker}Project A: idle. Project B: finished.");
+    let mut server = MockServer::start(vec![
+        Reply { text: Some("Keep the native design."), tool_call: None },
+        Reply { text: None, tool_call: Some(("inspect_workspace", r#"{"workspace":"not registered"}"#)) },
+        Reply { text: Some("It finished."), tool_call: None },
+        Reply { text: Some("Native design."), tool_call: None },
+    ], false);
+    let env = [("HOME",home.path().display().to_string())];
+    let (events, status, _) = support::run_turns_with_env(&desk, &server.base_url, &[&first,&second], &env);
+    assert_eq!(status, Some(0));
+    let session_id = std::fs::read_dir(desk.join("sessions")).unwrap().next().unwrap().unwrap().file_name().into_string().unwrap();
+    let requests = [Request::OpenSession{session_id}, Request::StartTurn{prompt:third.clone()}, Request::Shutdown].map(|r|serde_json::to_string(&r).unwrap());
+    let (_,status,_) = run_stdin_with_env(&desk,&server.base_url,&requests,&env);
+    assert_eq!(status,Some(0));
+    let requests: Vec<_>=(0..4).map(|_|request_from(&mut server)).collect();
+    server.stop();
+    for (i, request) in requests.iter().enumerate() {
+        let messages=request["messages"].as_array().unwrap();
+        let users: Vec<_>=messages.iter().filter(|m|m["role"]=="user").map(|m|m["content"].as_str().unwrap()).collect();
+        assert_eq!(users.first().unwrap().split(marker).next().unwrap(), "Last time you said Project A was running; keep its native design.");
+        assert_eq!(users.iter().filter(|s|s.contains(marker)).count(),1,"one current snapshot only in request {i}");
+        let expected=if i==0 {&first} else if i<3 {&second} else {&third};
+        assert_eq!(users.last(),Some(&expected.as_str()));
+        if i>0 {assert!(!users.iter().any(|s|s.contains("Project A: running. Project B: idle.")));}
+        if i==3 {assert!(!users.iter().any(|s|s.contains("Project A: finished. Project B: running.")));}
+    }
+    assert!(events.iter().any(|e|matches!(e,Event::TurnStarted{prompt,..} if prompt=="Last time you said Project A was running; keep its native design.")));
+    assert!(!events.iter().any(|e|matches!(e,Event::TurnStarted{prompt,..} if prompt.contains(marker))));
+}
+
+#[test]
+fn a_literal_context_marker_in_user_text_remains_in_history() {
+    let home=TempWorkspace::new("literal-marker-home");
+    let desk=home.path().join(".pi/desk");
+    std::fs::create_dir_all(&desk).unwrap();
+    let marker=protocol::desk::CONTEXT_MARKER;
+    let visible=format!("Keep this literal note:{marker}The preceding label is text I wrote.");
+    let first=format!("{visible}{marker}Current runtime A");
+    let second=format!("Recite my literal note.{marker}Current runtime B");
+    let mut server=MockServer::start(vec![Reply{text:Some("Noted."),tool_call:None},Reply{text:Some("Your note."),tool_call:None}],false);
+    let (events,status,_)=support::run_turns_with_env(&desk,&server.base_url,&[&first,&second],&[("HOME",home.path().display().to_string())]);
+    assert_eq!(status,Some(0));
+    assert!(events.iter().any(|e|matches!(e,Event::TurnStarted{prompt,..} if prompt==&visible)));
+    let _=request_from(&mut server);
+    let second_request=request_from(&mut server);
+    let users:Vec<_>=second_request["messages"].as_array().unwrap().iter().filter(|m|m["role"]=="user").map(|m|m["content"].as_str().unwrap()).collect();
+    assert_eq!(users,[visible.as_str(),second.as_str()]);
+}

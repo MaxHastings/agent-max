@@ -365,3 +365,19 @@ fn source_uses_actual_caller_provider_not_fresh_changed_config() {
     assert!(!second.to_string().contains("UNIQUE_RAW_FIXTURE"));
     assert!(events.iter().any(|e|matches!(e,Event::ToolResult{name,output,..} if name=="source_workspace" && output.contains("scoped"))));
 }
+
+#[test]
+fn desk_symbol_search_matches_definition_and_reference_not_prefixes() {
+    let (home, _workspace, desk, root) = fixture("symbol");
+    fs::write(root.join("src/lib.rs"), "pub fn retry_count(n:u32)->u32 { n }\nfn retry_counter() {}\nfn apply() { retry_count(3); }\n// retry_count is a comment\nfn retry_counté() {}\n").unwrap();
+    let args = leak(json!({"workspace":root,"operation":"search","symbol":true,"pattern":"retry_count"}));
+    let mut server=MockServer::start(vec![Reply{text:None,tool_call:Some(("source_workspace",args))},Reply{text:Some("Found references."),tool_call:None}],false);
+    let lines=[turn("Where is retry_count defined and used?"),r#"{"type":"shutdown"}"#.into()];
+    let (_,status,_)=run_stdin_with_env(&desk,&server.base_url,&lines,&[("HOME",home.path().display().to_string())]);
+    assert_eq!(status,Some(0));
+    let _=request_from(&mut server);
+    let req=request_from(&mut server);
+    let output:serde_json::Value=serde_json::from_str(req["messages"].as_array().unwrap().last().unwrap()["content"].as_str().unwrap()).unwrap();
+    let citations:Vec<_>=output["data"]["matches"].as_array().unwrap().iter().map(|m|m["citation"].as_str().unwrap()).collect();
+    assert_eq!(citations,["src/lib.rs:1","src/lib.rs:3","src/lib.rs:4"]);
+}
