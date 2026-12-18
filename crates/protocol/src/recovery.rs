@@ -129,6 +129,26 @@ pub fn foreground_continuation(desk:&Path,target:&Path)->Option<ForegroundContin
     Some(ForegroundContinuation{pending_session,task_id:task_id.clone(),prior_goal:original.goal,owned_paths:ownership.owned.keys().cloned().collect(),prior_scope:original.editable_paths})
 }
 
+/// Worker startup already holds the exclusive workspace lease, proving an old
+/// worker cannot still own this exact pending turn. Reconcile it before the new
+/// idle worker takes up the lease (otherwise Desk could mistake idle ownership
+/// for the old interrupted process still running).
+pub fn reconcile_dead_pending_run(desk:&Path,target:&Path)->io::Result<()>{
+    let Some((_,pending))=sole_pending(target)? else{return Ok(());};
+    let Some(task_id)=pending.task_id else{return Ok(());};
+    if !matches!(pending.authority,Some(crate::desk::TaskAuthority::Foreground{..})){return Ok(());}
+    let Some(run)=crate::action_history::read_runs(desk)?.into_iter().rev().find(|r|r.proposal_id==task_id&&Path::new(&r.workspace)==target) else{return Ok(());};
+    if run.phase.terminal(){return Ok(());}
+    let events=path(target,&run.session).ok().and_then(|p|{
+        let path=p.with_file_name("events.ndjson");
+        if !path.symlink_metadata().ok()?.is_file(){return None;}
+        let text=fs::read_to_string(path).ok()?;
+        text.lines().map(|line|serde_json::from_str::<crate::Event>(line).ok()).collect::<Option<Vec<_>>>()
+    }).unwrap_or_default();
+    let run=crate::action_history::reconcile_dead_run(run,&events);
+    crate::action_history::record_run(desk,&run)
+}
+
 pub fn has_unresolved(root:&Path)->bool{
     !matches!(sole_pending(root), Ok(None))
 }

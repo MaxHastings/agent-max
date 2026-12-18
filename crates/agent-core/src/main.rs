@@ -63,6 +63,11 @@ fn main() {
     let _lease=match root.as_deref().map(protocol::lease::acquire).transpose(){
         Ok(lease)=>lease,Err(e)=>{eprintln!("{e}");std::process::exit(1);}
     };
+    if let (Some(target),Some(desk))=(root.as_deref(),protocol::desk::root()){
+        if !protocol::desk::is_desk(target){
+            if let Err(error)=protocol::recovery::reconcile_dead_pending_run(&desk,target){eprintln!("Interrupted task journal not reconciled: {error}");}
+        }
+    }
     let mut stdout = io::stdout();
 
     // Accumulated conversation history for the whole session: every turn's
