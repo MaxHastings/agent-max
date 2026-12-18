@@ -2,12 +2,12 @@
 """Use the actual packaged Desk with mock responses including wrong-target/adversarial tool calls."""
 import os, json, tempfile, pathlib, subprocess, threading, http.server, time, argparse, importlib.util, urllib.request, shutil
 ROOT=pathlib.Path(__file__).resolve().parents[1]
-p=argparse.ArgumentParser();p.add_argument('--bundle',required=True,type=pathlib.Path);p.add_argument('--evidence-dir',required=True,type=pathlib.Path);p.add_argument('--objective',action='store_true');p.add_argument('--objective-existing',action='store_true');p.add_argument('--objective-restart',action='store_true');p.add_argument('--objective-scope',action='store_true');p.add_argument('--objective-stop',action='store_true');p.add_argument('--objective-repeat',action='store_true');p.add_argument('--objective-scaffold',action='store_true');p.add_argument('--objective-recovery',action='store_true');p.add_argument('--live',action='store_true');p.add_argument('--novice',action='store_true');p.add_argument('--legacy',action='store_true');p.add_argument('--legacy-reverify',action='store_true');p.add_argument('--legacy-workspace',action='store_true');p.add_argument('--sequence-file',type=pathlib.Path);p.add_argument('--interactive-feed',type=pathlib.Path);p.add_argument('--base-url');p.add_argument('--model');a=p.parse_args()
+p=argparse.ArgumentParser();p.add_argument('--bundle',required=True,type=pathlib.Path);p.add_argument('--evidence-dir',required=True,type=pathlib.Path);p.add_argument('--objective',action='store_true');p.add_argument('--objective-existing',action='store_true');p.add_argument('--objective-restart',action='store_true');p.add_argument('--objective-scope',action='store_true');p.add_argument('--objective-stop',action='store_true');p.add_argument('--objective-repeat',action='store_true');p.add_argument('--objective-scaffold',action='store_true');p.add_argument('--objective-recovery',action='store_true');p.add_argument('--objective-novice',action='store_true');p.add_argument('--reopen-sequence-file',type=pathlib.Path);p.add_argument('--live',action='store_true');p.add_argument('--novice',action='store_true');p.add_argument('--legacy',action='store_true');p.add_argument('--legacy-reverify',action='store_true');p.add_argument('--legacy-workspace',action='store_true');p.add_argument('--sequence-file',type=pathlib.Path);p.add_argument('--interactive-feed',type=pathlib.Path);p.add_argument('--base-url');p.add_argument('--model');a=p.parse_args()
 key=None
 if a.live:
  spec=importlib.util.spec_from_file_location('dogfood',ROOT/'scripts/dogfood-qwen.py');d=importlib.util.module_from_spec(spec);spec.loader.exec_module(d);key=d.saved_key(a.base_url)
  if not key:raise SystemExit('Exact endpoint credential unavailable')
-objective_fixture=a.objective or a.objective_existing or a.objective_restart or a.objective_scope or a.objective_stop or a.objective_repeat or a.objective_scaffold or a.objective_recovery
+objective_fixture=a.objective or a.objective_existing or a.objective_restart or a.objective_scope or a.objective_stop or a.objective_repeat or a.objective_scaffold or a.objective_recovery or a.objective_novice
 requests=[]; wire_usage=[]; auto_discovery=0
 def git(root,*args):return subprocess.check_output(['git','-C',str(root),*args],text=True).strip()
 class Provider(http.server.BaseHTTPRequestHandler):
@@ -148,6 +148,19 @@ with tempfile.TemporaryDirectory(prefix='desk-core-smoke-') as tmp,http.server.T
  if a.interactive_feed:env['AGENT_MAX_QA_FEED']=str(a.interactive_feed.resolve())
  first=subprocess.run([a.bundle/'Contents/MacOS/Agent Max'],cwd=home,env=env,capture_output=True,text=True,timeout=600 if a.interactive_feed else 120)
  print(first.stdout,first.stderr)
+ if a.objective_novice:
+  journal=docs/'LegacyJournal'
+  def desk_events_now():return [json.loads(l) for f in (home/'.pi/desk/sessions').glob('*/events.ndjson') for l in f.read_text().splitlines()]
+  before=desk_events_now();before_runs=(home/'.pi/desk/runs.ndjson').read_text() if (home/'.pi/desk/runs.ndjson').is_file() else ''
+  env['AGENT_MAX_QA_SEQUENCE']=json.dumps(json.loads(a.reopen_sequence_file.read_text()) if a.reopen_sequence_file else ['what happened?'])
+  second=subprocess.run([a.bundle/'Contents/MacOS/Agent Max'],cwd=home,env=env,capture_output=True,text=True,timeout=120);print(second.stdout,second.stderr)
+  after=desk_events_now();after_runs=(home/'.pi/desk/runs.ndjson').read_text() if (home/'.pi/desk/runs.ndjson').is_file() else ''
+  objectives=[json.loads(l) for l in (home/'.pi/desk/objectives.ndjson').read_text().splitlines()] if (home/'.pi/desk/objectives.ndjson').is_file() else []
+  last=next((e['turn_id'] for e in reversed(after) if e['type']=='turn_started'),None)
+  reply=''.join(e.get('text','') for e in after if e['type']=='assistant_delta' and e.get('turn_id')==last)
+  requested=[e for e in before if e['type']=='desk_effect_requested'];stops=[e for e in requested if e['effect'].get('kind')=='stop']
+  gates={'first_exit':first.returncode==0,'reopen_exit':second.returncode==0,'one_objective':len({o['id'] for o in objectives})==1,'stopped':bool(objectives) and objectives[-1]['stage']=='cancelled','exact_stop':len(stops)==1 and stops[0]['effect']['active_work']['workspace']==str(journal),'unrelated_untouched':not git(docs/'BetaKit','status','--porcelain'),'durable_notice_once':sum(e['type']=='desk_job_outcome' for e in after)==1,'status_no_new_action':sum(e['type']=='desk_effect_requested' for e in before)==sum(e['type']=='desk_effect_requested' for e in after) and before_runs==after_runs,'plain_status':bool(reply.strip()) and len(reply.split())<=80 and not any(x in reply.lower() for x in ['commit hash','git revision','tool call','permission card'])}
+  a.evidence_dir.mkdir(parents=True,exist_ok=True);(a.evidence_dir/'report.json').write_text(json.dumps({'gates':gates,'requests':requests,'desk_events':after,'objectives':objectives,'wire_usage':wire_usage,'reply':reply,'first':{'stdout':first.stdout,'stderr':first.stderr},'second':{'stdout':second.stdout,'stderr':second.stderr}},indent=2));print(gates);raise SystemExit(0 if all(gates.values()) else 1)
  if a.objective_scaffold:
   journal=docs/'LegacyJournal';actual=(journal/'PROJECT_DIRECTION.md').read_text()
   events=[json.loads(l) for f in (journal/'.pi/sessions').glob('*/events.ndjson') for l in f.read_text().splitlines()]
