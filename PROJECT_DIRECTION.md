@@ -50,7 +50,9 @@ cargo build -p agent-core && cargo test --workspace && cargo clippy --workspace 
 - Compact inline action summaries, exact conversational confirmation and attached non-authorizing reactions; no redundant approvals.
 - Exit criteria: isolated native packaged creation/reopen, collision/traversal/symlink refusal, ambiguous approval refusal, emoji replay, all earlier native and release gates.
 
-### Milestone 16 (CURRENT): Desk source-grounded collaboration
+### Milestone 16 (DONE): Desk source-grounded collaboration
 - Reproduce first-session friction: answer from actual source and recent diffs without asking permission to research; optional isolated read-only investigator reuses configured Builder, returns cited findings only. Verify actual local tag/running bundle and reconcile current runtime status with historical worker report.
 - Preserve informed task control: exact explicit user dispatch, truthful conversational receipt, safe same-Verify Direction update while running, shared structured-write CAS.
 - Exit criteria: first-session packaged replay, direct/independent research and privacy boundary regression, live local model replay when idle, no changes to active user checkout or deployment before review.
+
+- Verification: integrated v0.4.1 build 8 passed 258 Cargo tests, strict Clippy, packaged WKWebView first-session + sidebar persistence, stale/restarted Direction, workspace creation and packaged updater success/rollback. Live Qwen replay on isolated test projects passed the original + independent task contract, exact verified commit and queued Direction without redundant approval. User checkout and interrupted recovery remain unchanged; publication/installation pending safe handoff.
