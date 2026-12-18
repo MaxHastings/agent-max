@@ -84,12 +84,12 @@ impl Transcript {
             },
 
             Event::ToolCall { name, input, .. } => {
-                if matches!(name.as_str(), "propose_direction_update" | "propose_workspace_dispatch" | "propose_workspace_create" | "create_workspace" | "dispatch_workspace" | "stop_workspace" | "react") { return; }
+                if matches!(name.as_str(), "propose_direction_update" | "propose_workspace_dispatch" | "propose_workspace_create" | "create_workspace" | "dispatch_workspace" | "work_on_project" | "plan_project" | "verify_workspace" | "stop_workspace" | "react") { return; }
                 self.rows.push(Row::ToolCall { name: name.clone(), input: input.clone() });
             }
 
             Event::ToolResult { name, output, .. } => {
-                if matches!(name.as_str(), "propose_direction_update" | "propose_workspace_dispatch" | "propose_workspace_create" | "create_workspace" | "dispatch_workspace" | "stop_workspace" | "react") { return; }
+                if matches!(name.as_str(), "propose_direction_update" | "propose_workspace_dispatch" | "propose_workspace_create" | "create_workspace" | "dispatch_workspace" | "work_on_project" | "plan_project" | "verify_workspace" | "stop_workspace" | "react") { return; }
                 self.rows.push(Row::ToolResult { name: name.clone(), output: output.clone() });
             }
 

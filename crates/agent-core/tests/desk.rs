@@ -259,14 +259,14 @@ fn invalid_foreground_arguments_can_be_corrected_but_dispatched_effect_cannot_du
     let workspace=workspace.canonicalize().unwrap();
     std::fs::write(home.path().join(".pi/workspaces.json"),serde_json::json!([workspace]).to_string()).unwrap();
     let args=|goal:Option<&str>|->&'static str{
-        let mut value=serde_json::json!({"workspace":workspace,"action":"complete"});
-        if let Some(goal)=goal{value["prompt"]=serde_json::json!(goal);}
+        let mut value=serde_json::json!({"workspace":workspace,"whole_roadmap":true});
+        if let Some(goal)=goal{value["outcome"]=serde_json::json!(goal);}
         Box::leak(value.to_string().into_boxed_str())
     };
     let mut server=MockServer::start(vec![
-        Reply{text:None,tool_call:Some(("dispatch_workspace",args(None)))},
-        Reply{text:None,tool_call:Some(("dispatch_workspace",args(Some("Finish the whole project"))))},
-        Reply{text:None,tool_call:Some(("dispatch_workspace",args(Some("Duplicate attempt with different prose"))))},
+        Reply{text:None,tool_call:Some(("work_on_project",args(None)))},
+        Reply{text:None,tool_call:Some(("work_on_project",args(Some("Finish the whole project"))))},
+        Reply{text:None,tool_call:Some(("work_on_project",args(Some("Duplicate attempt with different prose"))))},
         Reply{text:Some("Done"),tool_call:None},
     ],false);
     let mut child=Command::new(env!("CARGO_BIN_EXE_agent-core")).current_dir(&desk)

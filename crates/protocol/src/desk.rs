@@ -336,7 +336,7 @@ pub struct ChoiceAnswer {pub question:usize,pub option:usize}
 #[derive(Clone,Debug,Serialize,Deserialize,PartialEq,Eq)]
 #[serde(tag="kind",rename_all="snake_case")]
 pub enum ForegroundEffect {
-    Proposal { proposal: Box<Proposal>, #[serde(default)] editable_paths:Vec<String>, #[serde(default)] start_objective:Option<String> },
+    Proposal { proposal: Box<Proposal>, #[serde(default)] editable_paths:Vec<String>, #[serde(default)] start_objective:Option<String>, #[serde(default)] bounded_outcome:bool },
     Stop { active_work: ActiveWork },
     Answer { job_id:String, answers:Vec<ChoiceAnswer> },
     Roadmap {job_id:String},
@@ -358,21 +358,20 @@ pub fn foreground_specs(mut specs:Vec<Value>)->Vec<Value>{
         match function["name"].as_str(){
             Some("propose_workspace_create")=>{
                 function["name"]=json!("create_workspace");
-                function["description"]=json!("Create a NEW empty folder and register a workspace with the user's neutral goal. Plain setup never starts implementation. Use only when the human requested creation and selected a project idea. If the same human explicitly requests creating AND finishing the project, include the exact desired outcome in objective to start its durable scoped workflow after creation; omit for brainstorming, setup-only, or not-yet-coding requests. The host validates the local effect.");
-                function["parameters"]["properties"]["start_build"]["description"]=json!("Optional read-only planning kickoff only; false or omitted for plain setup, omitted when objective is supplied.");
-                function["parameters"]["properties"]["objective"]=json!({"type":"string","description":"Optional exact whole-project outcome when the human explicitly asked to create and finish it now. Omit for ordinary setup or idea discussion."});
+                function["description"]=json!("Create a NEW empty folder and register a workspace with the user's neutral goal. Plain setup never starts implementation. Use only when the human requested creation and selected a project idea. If the human asks to make or build the actual project, include the exact desired outcome in objective to start its durable scoped workflow after creation; omit for brainstorming, setup-only, or not-yet-coding requests. The host validates the local effect.");
+                function["parameters"]["properties"].as_object_mut().unwrap().remove("start_build");
+                function["parameters"]["properties"]["objective"]=json!({"type":"string","description":"Optional exact requested project outcome when the human asks for actual implementation now. Omit for ordinary setup or idea discussion."});
+                function["parameters"]["properties"]["whole_roadmap"]=json!({"type":"boolean","description":"Only true when the human explicitly requests a multi-milestone project roadmap to be completed."});
                 function["parameters"]["required"]=json!(["name","direction"]);
             },
             Some("propose_workspace_dispatch")=>{
-                function["name"]=json!("dispatch_workspace");
-                function["parameters"]["properties"]["action"]["enum"]=json!(["build","maintain","task","auto","verify","complete"]);
-                function["parameters"]["properties"]["prompt"]["description"]=json!("Required exact desired outcome for Task or Complete. Optional discovery focus for Build/Maintain. Omit for Auto/Verify.");
-                function["parameters"]["properties"]["editable_paths"]=json!({"type":"array","description":"Optional exact workspace-relative files for Task. Omit for project-local discovery/editing; never absolute paths.","items":{"type":"string"}});
-                function["description"]=json!("Route an actually requested workspace Build, Maintain, or existing milestone Auto; Build/Maintain are read-only discovery; Verify runs the existing saved check without model edits or commit. The host enforces workspace scope and current state. Auto runs one agreed current milestone. Complete owns the requested project outcome across the whole roadmap, including planning an unstructured Direction, until finished, stopped, or blocked. Use Complete up front when the user asks you to finish a project end to end; its worker investigates and acts in the bound workspace. Do not inspect raw source first for this request. Do not call for status or brainstorming. Rust validates target, authority and scope.");
+                *function=json!({"name":"work_on_project","description":"Carry out the human’s requested concrete project outcome, from inspecting the workspace through implementation, verification and a durable result. All ordinary fixes, features and builds use this one operation. It owns the work; no need to ask for approval of routine plans. Do not use for brainstorming, status, or a request to explore without changes. Use the exact registered workspace and agreed outcome, including constraints. Only set whole_roadmap when the human explicitly asks to complete the whole existing project roadmap; otherwise work stops at the requested outcome.","parameters":{"type":"object","properties":{"workspace":{"type":"string","description":"Exact registered workspace path"},"outcome":{"type":"string","description":"Requested user-visible result and agreed constraints"},"editable_paths":{"type":"array","items":{"type":"string"},"description":"Optional exact workspace-relative editable files; omit for workspace-local work."},"whole_roadmap":{"type":"boolean","description":"Only true when asked to complete the whole existing project roadmap."}},"required":["workspace","outcome"],"additionalProperties":false}});
             },
             _=>{}
         }
     }
+    specs.push(json!({"type":"function","function":{"name":"plan_project","description":"Prepare a read-only plan for a workspace ONLY when the human asks to see a plan before any implementation. For requested concrete work use work_on_project instead.","parameters":{"type":"object","properties":{"workspace":{"type":"string"},"focus":{"type":"string"}},"required":["workspace"],"additionalProperties":false}}}));
+    specs.push(json!({"type":"function","function":{"name":"verify_workspace","description":"Run the existing saved verification check when specifically asked to check/test without edits. No model edits or commit.","parameters":{"type":"object","properties":{"workspace":{"type":"string"}},"required":["workspace"],"additionalProperties":false}}}));
     specs.push(json!({"type":"function","function":{"name":"stop_workspace","description":"Request immediate Stop of one exact known running workspace; no rollback and no broad cancellation. Use when the human asks to stop or cancel that workspace, even if they also want to discuss something else. Rust validates the target and returns the actual result.","parameters":{"type":"object","properties":{"workspace":{"type":"string","description":"Exact registered workspace path"}},"required":["workspace"],"additionalProperties":false}}}));
     specs.push(json!({"type":"function","function":{"name":"answer_decision","description":"Continue the exact pending linked Build after the human has chosen each product option. Use the job ID and question/option numbers from its outcome. Do not guess choices.","parameters":{"type":"object","properties":{"job_id":{"type":"string"},"answers":{"type":"array","items":{"type":"object","properties":{"question":{"type":"integer","minimum":1},"option":{"type":"integer","minimum":1}},"required":["question","option"],"additionalProperties":false}}},"required":["job_id","answers"],"additionalProperties":false}}}));
     specs.push(json!({"type":"function","function":{"name":"append_milestone","description":"Record an agreed project goal as a new milestone, preserving all previous milestones and saved verification.","parameters":{"type":"object","properties":{"workspace":{"type":"string"},"title":{"type":"string"},"exit_criteria":{"type":"string"}},"required":["workspace","title","exit_criteria"],"additionalProperties":false}}}));
@@ -397,14 +396,14 @@ pub fn proposal_from_tool(name: &str, args: &Value) -> Result<Proposal, String> 
         return Ok(Proposal::CreateWorkspace {
             workspace,
             direction: if name=="create_workspace" {format!("## Goal\n{}\n",field("direction")?.split_whitespace().collect::<Vec<_>>().join(" "))} else {field("direction")?},
-            start_build: if name=="create_workspace"{args["objective"].as_str().is_none_or(|s|s.trim().is_empty())&&args["start_build"].as_bool().unwrap_or(false)}else{args["start_build"].as_bool().ok_or("Missing start_build")?},
+            start_build: if name=="create_workspace"{false}else{args["start_build"].as_bool().ok_or("Missing start_build")?},
         });
     }
     let raw = field("workspace")?;
     let target = PathBuf::from(&raw)
         .canonicalize()
         .map_err(|_| "Workspace unavailable")?;
-    if !known_workspaces().contains(&target) || (matches!(name,"dispatch_workspace"|"append_milestone") && Path::new(&raw)!=target) {
+    if !known_workspaces().contains(&target) || (matches!(name,"work_on_project"|"plan_project"|"verify_workspace"|"append_milestone") && Path::new(&raw)!=target) {
         return Err("Unknown workspace".into());
     }
     let workspace = target.to_string_lossy().into_owned();
@@ -429,10 +428,9 @@ pub fn proposal_from_tool(name: &str, args: &Value) -> Result<Proposal, String> 
                 expected_legacy: expected.legacy,
             })
         }
-        "propose_workspace_dispatch" | "dispatch_workspace" => {
-            let action: DispatchAction = serde_json::from_value(args["action"].clone())
-                .map_err(|_| "Unknown dispatch action")?;
-            let prompt = args["prompt"]
+        "propose_workspace_dispatch" | "work_on_project" | "plan_project" | "verify_workspace" => {
+            let action: DispatchAction = match name { "work_on_project"=>DispatchAction::Complete,"plan_project"=>DispatchAction::Build,"verify_workspace"=>DispatchAction::Verify,_=>serde_json::from_value(args["action"].clone()).map_err(|_|"Unknown dispatch action")? };
+            let prompt = args[match name {"work_on_project"=>"outcome","plan_project"=>"focus",_=>"prompt"}]
                 .as_str()
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
@@ -443,7 +441,7 @@ pub fn proposal_from_tool(name: &str, args: &Value) -> Result<Proposal, String> 
             if matches!(action,DispatchAction::Auto|DispatchAction::Verify) && prompt.is_some() {
                 return Err("Auto and Verify take no arbitrary prompt".into());
             }
-            if matches!(action,DispatchAction::Verify|DispatchAction::Complete)&&name!="dispatch_workspace"{return Err("Verify requires a foreground request".into());}
+            if matches!(action,DispatchAction::Verify|DispatchAction::Complete)&&name!="work_on_project"&&name!="verify_workspace"{return Err("Verify requires a foreground request".into());}
             let mutating = matches!(action, DispatchAction::Task | DispatchAction::Auto | DispatchAction::Verify | DispatchAction::Complete);
             let expected_direction = if mutating {
                 crate::direction::read_authoritative(&target).map_err(|e| e.to_string())?
@@ -455,7 +453,7 @@ pub fn proposal_from_tool(name: &str, args: &Value) -> Result<Proposal, String> 
             } else {
                 None
             };
-            if name=="dispatch_workspace" && mutating && action!=DispatchAction::Complete {
+            if matches!(name,"verify_workspace"|"work_on_project") && mutating && action!=DispatchAction::Complete {
                 let direction=expected_direction.as_deref().ok_or("Set project Direction before editing")?;
                 if expected_revision.is_none() || crate::task_scope::verify_command(direction).is_none(){return Err("A trusted saved Verify Command and Git revision are required before scoped work.".into());}
                 if action==DispatchAction::Auto && crate::milestones::state(direction).active().is_none(){return Err(format!("Auto needs a valid CURRENT milestone (Direction: {}). If unstructured, Build can propose a roadmap; append_milestone can initialize an agreed milestone.",crate::milestones::state(direction).label()));}

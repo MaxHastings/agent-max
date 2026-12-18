@@ -300,6 +300,8 @@ pub struct Objective {
     pub id:String,
     pub workspace:String,
     pub goal:String,
+    #[serde(default)] pub bounded_outcome:bool,
+    #[serde(default)] pub queued_after:Option<String>,
     pub editable_paths:Vec<String>,
     pub basis:DiscoveryBasis,
     pub stage:ObjectiveStage,
@@ -312,7 +314,7 @@ pub struct Objective {
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all="snake_case")]
-pub enum ObjectiveStage { Planning, Implementing, Recovering, Advancing, Paused, Completed, Cancelled }
+pub enum ObjectiveStage { Queued, Planning, Implementing, Recovering, Advancing, Paused, Completed, Cancelled }
 impl ObjectiveStage {
     pub fn active(self)->bool{matches!(self,Self::Planning|Self::Implementing|Self::Recovering|Self::Advancing)}
 }

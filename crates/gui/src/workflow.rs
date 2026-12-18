@@ -192,19 +192,26 @@ fn plan_objective(state:&mut WorkspaceRuntime,previous:Option<&protocol::action_
     let Some(basis)=DiscoveryBasis::capture(root)else{return false;};
     let Some(handle)=state.agent.as_ref()else{return false;};
     let direction=basis.direction.authoritative.as_deref().or(basis.direction.legacy.as_deref()).unwrap_or("");
-    let (mode,prompt)=match protocol::milestones::state(direction){
+    let verification_plan=||{(protocol::planning::Mode::Verification,format!("Plan the local verification check for the agreed project. Inspect Direction and actual source read-only. Return propose_verification with one exact command and a plain purpose matching the agreed criteria. The harness already creates the exact disposable source snapshot, starts the command with its working directory at the copied project root, and discards outputs. Specify only the ordinary check command from that working directory; do not copy the live project or create your own snapshot. The check has no external writes or network. Declare each temporary output path and whether file or directory. If broader account access is genuinely required, set requires_trusted=true so the human can decide; if a product choice is unresolved, use ask_choices. Do not implement anything yet.\nDirection:\n{direction}"))};
+    let (mode,prompt)=if o.bounded_outcome {
+        if protocol::task_scope::verify_spec(direction).is_some() {
+            (protocol::planning::Mode::Outcome,"Inspect actual source read-only and plan the exact requested outcome, not unrelated roadmap milestones. Use propose_task for concrete implementation and relevant acceptance tests; if actual source and test evidence already satisfy the outcome, use complete_outcome with exact evidence. Use ask_choices only for a consequential unresolved choice; finish_discovery if genuinely blocked. Do not write or run commands during this planning turn. Routine implementation decisions belong to the worker. Preserve existing roadmap and unrelated files.".into())
+        } else if matches!(protocol::milestones::named_section_bounds(direction,"## Verify Command"),Ok(None)) {
+            verification_plan()
+        }else{stop_objective(state,ObjectiveStage::Paused,"The existing verification section needs repair; it was not overwritten.");return true;}
+    }else{match protocol::milestones::state(direction){
         protocol::milestones::State::Unstructured=>(protocol::planning::Mode::Roadmap,build::roadmap_prompt(direction)),
         protocol::milestones::State::Ready(_)=>{
             if protocol::task_scope::verify_spec(direction).is_some(){(protocol::planning::Mode::Work,build::work_prompt(protocol::desk::DispatchAction::Complete,active_milestone_summary(state).as_deref()))}
             else if matches!(protocol::milestones::named_section_bounds(direction,"## Verify Command"),Ok(None)){
-                (protocol::planning::Mode::Verification,format!("Plan the local verification check for the agreed project. Inspect Direction and actual source read-only. Return propose_verification with one exact command and a plain purpose matching the agreed criteria. The harness already creates the exact disposable source snapshot, starts the command with its working directory at the copied project root, and discards outputs. Specify only the ordinary check command from that working directory; do not copy the live project or create your own snapshot. The check has no external writes or network. Declare each temporary output path and whether file or directory. If broader account access is genuinely required, set requires_trusted=true so the human can decide; if a product choice is unresolved, use ask_choices. Do not implement anything yet.\nDirection:\n{direction}"))
+                verification_plan()
             }else{stop_objective(state,ObjectiveStage::Paused,"The existing verification section needs repair; it was not overwritten.");return true;}
         },
-        protocol::milestones::State::Exhausted(_)=>{let initial=previous.is_none();stop_objective(state,if initial{ObjectiveStage::Paused}else{ObjectiveStage::Completed},if initial{"The existing roadmap is already completed; agree on a new objective or milestone before expanding scope."}else{"All agreed milestones are marked done after verified work and model-reviewed readiness."});return true;},
+        protocol::milestones::State::Exhausted(_)=>{let initial=previous.is_none();if !initial{state.auto.objective.as_mut().unwrap().basis=basis.clone();}stop_objective(state,if initial{ObjectiveStage::Paused}else{ObjectiveStage::Completed},if initial{"The existing roadmap is already completed; agree on a new objective or milestone before expanding scope."}else{"All agreed milestones are marked done after verified work and model-reviewed readiness."});return true;},
         protocol::milestones::State::Invalid=>{stop_objective(state,ObjectiveStage::Paused,"Direction is invalid. Repair it before continuing.");return true;},
-    };
+    }};
     let prior=previous.map_or(String::new(),|run|{
-        if run.verified_commit(){format!("\nHost evidence from the immediately preceding task: {}. Saved verification passed and exact committed revision {} was confirmed. Assess remaining milestone criteria against actual source; don't repeat completed work.",o.detail,run.commit.as_deref().unwrap_or_default())}
+        if run.verified_commit(){format!("\nHost evidence from the immediately preceding task: {}. Saved verification passed and exact committed revision {} was confirmed. Assess remaining {} against actual source; don't repeat completed work.",o.detail,run.commit.as_deref().unwrap_or_default(),if o.bounded_outcome{"requested outcome criteria"}else{"milestone criteria"})}
         else if run.action==protocol::desk::DispatchAction::Verify&&run.check.as_ref().is_some_and(|c|c.passed==Some(true)){String::from("\nHost evidence: the preceding saved verification passed and the prior milestone advancement was confirmed. Work toward the currently active milestone.")}
         else{String::new()}
     });
@@ -217,11 +224,11 @@ fn plan_objective(state:&mut WorkspaceRuntime,previous:Option<&protocol::action_
     let queued=handle.start_linked_planning(&o.id,protocol::desk::DispatchAction::Complete,&prompt,mode);
     state.dispatch_pending=queued;queued
 }
-pub(super) fn begin_objective(state:&mut WorkspaceRuntime,id:&str,goal:&str,editable_paths:Vec<String>)->bool{
+pub(super) fn begin_objective(state:&mut WorkspaceRuntime,id:&str,goal:&str,editable_paths:Vec<String>,bounded_outcome:bool)->bool{
     let Some(root)=state.workspace.as_ref()else{return false};
     if protocol::desk::root().is_none_or(|desk|protocol::action_history::read_objectives(&desk).map_or(true,|items|items.iter().any(|o|o.stage.active()&&Path::new(&o.workspace)==root)))||protocol::recovery::has_unresolved(root)||(!editable_paths.is_empty()&&protocol::task_scope::validate_paths(root,&editable_paths).is_err()){return false;}
     let Some(basis)=DiscoveryBasis::capture(root)else{return false};
-    state.auto=AutoState{active:true,step:1,foreground:true,desk_id:Some(id.into()),objective:Some(Objective{id:id.into(),workspace:root.to_string_lossy().into_owned(),goal:goal.into(),editable_paths,basis,stage:ObjectiveStage::Planning,step:1,detail:"Starting project objective".into(),previous_turn:None,previous_session:None,verified_milestone:None,seen_work:vec![]}),..Default::default()};
+    state.auto=AutoState{active:true,step:1,foreground:true,desk_id:Some(id.into()),objective:Some(Objective{id:id.into(),workspace:root.to_string_lossy().into_owned(),goal:goal.into(),bounded_outcome,queued_after:None,editable_paths,basis,stage:ObjectiveStage::Planning,step:1,detail:"Starting project objective".into(),previous_turn:None,previous_session:None,verified_milestone:None,seen_work:vec![]}),..Default::default()};
     if !plan_objective(state,None){stop_objective(state,ObjectiveStage::Paused,"Worker or journal unavailable.");return false;}
     true
 }
@@ -253,6 +260,11 @@ pub(super) fn advance_objective(state:&mut WorkspaceRuntime){
         return;
     }
     if o.stage==ObjectiveStage::Advancing{
+        if o.bounded_outcome {
+            let passed=run.check.as_ref().is_some_and(|c|c.passed==Some(true)&&c.revision.as_ref()==Some(&o.basis.revision))&&o.basis.current(root);
+            stop_objective(state,if passed{ObjectiveStage::Completed}else{ObjectiveStage::Paused},if passed{"Requested outcome is ready after model review and saved verification."}else{"Requested outcome could not be confirmed by saved verification."});
+            return;
+        }
         let expected=o.basis.direction.authoritative.as_deref().and_then(protocol::milestones::advance);
         let changed=run.check.as_ref().is_some_and(|c|c.passed==Some(true)&&c.revision.as_ref()==Some(&o.basis.revision))&&expected.is_some()&&protocol::direction::read_authoritative(root).ok().flatten()==expected;
         if !changed{stop_objective(state,ObjectiveStage::Paused,"Milestone verification or advance was not confirmed.");return;}
@@ -282,7 +294,12 @@ pub(super) fn advance_objective(state:&mut WorkspaceRuntime){
             if protocol::task_scope::verify_command(&direction).is_none(){stop_objective(state,ObjectiveStage::Paused,"A trusted saved Verify command is needed before implementation.");return;}
             let guard=protocol::desk::DirectTaskGuard{workspace:o.workspace.clone(),direction:Some(direction),revision:o.basis.revision.clone(),named_paths:o.editable_paths.clone()};
             let obj=state.auto.objective.as_mut().unwrap();obj.seen_work.push(key);obj.stage=ObjectiveStage::Implementing;obj.previous_session=Some(run.session);obj.previous_turn=Some(run.turn);obj.detail=title.clone();
-            if !objective_checkpoint(obj)||!handle.run_desk_task(&o.id,protocol::desk::DispatchAction::Complete,&title,&description,protocol::desk::TaskAuthority::Foreground{guard}){stop_objective(state,ObjectiveStage::Paused,"Could not queue scoped implementation.");return;}
+            if !objective_checkpoint(obj)||!handle.run_desk_task(&o.id,protocol::desk::DispatchAction::Complete,&title,&format!("Original user-requested outcome and constraints: {}\nCurrent implementation step: {description}",o.goal),protocol::desk::TaskAuthority::Foreground{guard}){stop_objective(state,ObjectiveStage::Paused,"Could not queue scoped implementation.");return;}
+            state.dispatch_pending=true;
+        }
+        Some(protocol::planning::Result::OutcomeReady{evidence}) if o.bounded_outcome=>{
+            let obj=state.auto.objective.as_mut().unwrap();obj.stage=ObjectiveStage::Advancing;obj.previous_session=Some(run.session);obj.previous_turn=Some(run.turn);obj.detail=format!("Verifying requested outcome: {evidence}");
+            if !objective_checkpoint(obj)||!handle.run_verification(&o.id,o.basis,false){stop_objective(state,ObjectiveStage::Paused,"Could not queue the saved verification.");return;}
             state.dispatch_pending=true;
         }
         Some(protocol::planning::Result::Advance{..})=>{

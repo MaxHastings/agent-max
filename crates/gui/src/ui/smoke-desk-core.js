@@ -17,7 +17,7 @@
         }
         if(step.done){post({kind:'smoke_result',error:''});return;}
         if(typeof step==='string'||step.prompt)await send(typeof step==='string'?step:step.prompt);
-        if(step.waitText)await wait('observation '+step.waitText,()=>text().includes(step.waitText));
+        if(step.waitText)await wait('observation '+step.waitText,()=>text().split(step.waitText).length-1>=(step.waitOccurrences||1));
         if(step.waitRunning)await wait('running '+step.waitRunning,()=>running(step.waitRunning));
         if(step.waitStopped)await wait('stopped '+step.waitStopped,()=>!running(step.waitStopped));
         post({kind:'qa_observed',index:i,transcript:text(),running:[...document.querySelectorAll('[data-ws-path]')].filter(e=>e.querySelector('.activity-dot')).map(e=>e.dataset.wsPath)});
@@ -40,7 +40,7 @@
           await wait('stale trusted-check click refused',()=>q('#status-text').textContent.includes('no longer pending'));
         }
         if(typeof step==='string'||step.prompt)await send(typeof step==='string'?step:step.prompt);
-        if(step.waitText)await wait('observation '+step.waitText,()=>text().includes(step.waitText));
+        if(step.waitText)await wait('observation '+step.waitText,()=>text().split(step.waitText).length-1>=(step.waitOccurrences||1));
         if(step.waitRunning)await wait('running '+step.waitRunning,()=>running(step.waitRunning));
         if(step.waitStopped)await wait('stopped '+step.waitStopped,()=>!running(step.waitStopped));
         if(!noCards())throw Error('unexpected routine approval card');
@@ -49,12 +49,12 @@
     }
     if(window.coreLegacy==='reverify'){
       await send('Fix the agreed LegacyJournal retry bug');
-      await wait('verified original fix',()=>text().includes('Verification passed and changes were committed')&&!running('LegacyJournal'));
+      await wait('verified original fix',()=>text().includes('Requested outcome is ready')&&!running('LegacyJournal'));
       await send('Organize LegacyJournal direction');
       await wait('new typed roadmap',()=>text().includes('Roadmap ready for review')&&!running('LegacyJournal'));
       await send('Save that roadmap');
       await wait('legacy direction saved',()=>text().includes('Roadmap saved with the existing trusted Verify command'));
-      await send('Start Auto LegacyJournal');
+      await send('Review current LegacyJournal milestone');
       await wait('advance proposed against stale check',()=>text().includes('Milestone ready for transition review')&&!running('LegacyJournal'));
       await send('Advance that milestone');
       await wait('actual reverify and advance receipt',()=>text().includes('Saved verification passed; milestone advanced')&&!running('LegacyJournal'));
@@ -79,16 +79,18 @@
       await wait('legacy result survives reopen',()=>text().includes('LegacyJournal: Build. Roadmap ready for review'));
       await send('Save that roadmap');
       await wait('existing verify retained',()=>text().includes('Roadmap saved with the existing trusted Verify command'));
-      await send('Start Auto LegacyJournal');
-      await wait('legacy Auto verified terminal',()=>text().includes('Auto stopped')&&text().includes('1 step(s) have verified commits')&&!running('LegacyJournal'));
+      await send('Fix the agreed LegacyJournal retry bug');
+      await wait('legacy scoped work verified terminal',()=>text().includes('Requested outcome is ready')&&!running('LegacyJournal'));
+      await send('Review current LegacyJournal milestone');
+      await wait('typed milestone review',()=>text().includes('Milestone ready for transition review')&&!running('LegacyJournal'));
       await send('Advance that milestone');
       await wait('milestone transition recorded',()=>text().includes('Milestone advanced; previous Direction and Verify preserved'));
       if(!noCards())throw Error('legacy transition generated routine approval card');
       post({kind:'smoke_result',error:''});return;
     }
     if(window.coreResume){
-      await wait('replayed outcome',()=>text().includes('Auto stopped'));
-      if((text().match(/Auto stopped/g)||[]).length!==1)throw Error('duplicated Auto outcome on restart');
+      await wait('replayed outcome',()=>text().includes('All agreed milestones are marked done'));
+      if((text().match(/All agreed milestones are marked done/g)||[]).length!==1)throw Error('duplicated Auto outcome on restart');
       post({kind:'smoke_result',error:''});return;
     }
     if(window.coreNovice){
@@ -154,8 +156,8 @@
     if(running('AlphaKit')||!noCards())throw Error('status caused action');
     await send('Start Auto AlphaKit');
     await wait('Auto running',()=>running('AlphaKit'));
-    await wait('Auto final outcome',()=>text().includes('Auto stopped')&&!running('AlphaKit'));
-    if((text().match(/Auto stopped/g)||[]).length!==1||!text().includes('1 step(s) have verified commits'))throw Error('bad Auto outcome');
+    await wait('Auto final outcome',()=>text().includes('All agreed milestones are marked done')&&!running('AlphaKit'));
+    if((text().match(/All agreed milestones are marked done/g)||[]).length!==1||!text().includes('1 verified implementation step(s)'))throw Error('bad Auto outcome');
     if(!noCards())throw Error('redundant approvals');
     post({kind:'smoke_result',error:''});
   }catch(e){post({kind:'smoke_result',error:String(e)});}
