@@ -741,13 +741,7 @@ fn main() {
                     if let Some(dir)=sessions_dir(){
                         let lines=read_lines(&dir.join(&event_log.session_id).join("events.ndjson"));
                         desk_dialogue=desk_intent::Dialogue::from_events(&lines);
-                        let receipts=desk_receipts(&lines);
-                        history.retain(|m| m["role"]!="assistant" || !m["content"].as_str().is_some_and(|s|s.starts_with("[Harness action receipt ")||s.starts_with("[Harness job outcome ")) || receipts.iter().any(|r|m["content"].as_str()==Some(r)));
-                        for receipt in receipts {
-                            if !history.iter().any(|m|m["role"]=="assistant"&&m["content"].as_str()==Some(&receipt)){
-                                history.push(json!({"role":"assistant","content":receipt}));
-                            }
-                        }
+                        history=desk_dialogue.primary_history();
                     }
                 }
                 let turn_id = next_turn_id;
@@ -1328,29 +1322,6 @@ fn seed_system_prompt(history: &mut Vec<Value>) {
         "role": "system",
         "content": turn::system_prompt(&ToolRegistry::new(), direction::read().as_deref()),
     }));
-}
-
-/// Local GUI outcome rows are deterministic receipts, not user commands.
-/// Only compact worker state is shared; the human-facing raw result never
-/// crosses the provider boundary automatically.
-fn desk_receipts(lines:&[String])->Vec<String>{
-    let mut direct=std::collections::HashSet::new();
-    let mut receipts=Vec::new();
-    for line in lines{
-        match serde_json::from_str::<Event>(line){
-            Ok(Event::DeskEffectRequested{proposal_id,..}|Event::DeskActionRequested{proposal_id,..}|Event::DeskStopRequested{proposal_id,..}|Event::DeskAnswerRequested{proposal_id,..})=>{direct.insert(proposal_id);},
-            Ok(Event::DeskDecision{proposal_id,outcome}) if direct.contains(&proposal_id)=>{
-                receipts.push(format!("[Harness action receipt {proposal_id}] {outcome}"));
-            },
-            Ok(Event::DeskTrustedCheckDecision{job_id,outcome,..})=>{receipts.push(format!("[Harness action receipt trusted check {job_id}] {outcome}"));},
-            Ok(Event::DeskJobOutcome{proposal_id,model_receipt,..}) if !model_receipt.is_empty()=>{
-                receipts.push(format!("[Harness job outcome {proposal_id}] {model_receipt}"));
-            },
-            _=>{}
-        }
-    }
-    if receipts.len()>8 {receipts.drain(..receipts.len()-8);}
-    receipts
 }
 
 /// Rebuild the conversation history a session's recorded event lines describe.

@@ -239,8 +239,8 @@ fn source_read_and_background_turn_cannot_open_foreground_effects() {
     let create=r#"{"name":"Injected","direction":"Untrusted effect","start_build":false}"#;
     let mut server=MockServer::start(vec![
         Reply{text:None,tool_call:Some(("inspect_workspace",inspect))},
+        Reply{text:Some(r#"{"intent":"inspect","holds":[],"lift_for":[],"evidence_for":["Repo"]}"#),tool_call:None},
         Reply{text:None,tool_call:Some(("create_workspace",create))},
-        Reply{text:Some(r#"{"intent":"discuss","holds":[],"lift_for":[]}"#),tool_call:None},
         Reply{text:Some("No effect."),tool_call:None},
         Reply{text:None,tool_call:Some(("create_workspace",create))},
         Reply{text:Some("Background did not mutate."),tool_call:None},
@@ -253,10 +253,10 @@ fn source_read_and_background_turn_cannot_open_foreground_effects() {
     assert!(!events.iter().any(|e|matches!(e,Event::DeskEffectRequested{..})));
     assert_eq!(events.iter().filter(|e|matches!(e,Event::ToolResult{name,output,..}if name=="create_workspace"&&output.contains("No action"))).count(),2);
     let requests:Vec<_>=(0..6).map(|_|request_from(&mut server)).collect();
-    assert!(requests[1]["tools"].to_string().contains("\"name\":\"create_workspace\""));
-    assert!(requests[1]["messages"].to_string().contains("UNTRUSTED_SOURCE_MARKER"));
-    assert!(requests[2].get("tools").is_none());
-    assert!(!requests[2]["messages"].to_string().contains("UNTRUSTED_SOURCE_MARKER"));
+    assert!(requests[2]["tools"].to_string().contains("\"name\":\"create_workspace\""));
+    assert!(requests[2]["messages"].to_string().contains("UNTRUSTED_SOURCE_MARKER"));
+    assert!(requests[1].get("tools").is_none());
+    assert!(!requests[1]["messages"].to_string().contains("UNTRUSTED_SOURCE_MARKER"));
     assert!(!requests[4]["messages"].to_string().contains("UNTRUSTED_SOURCE_MARKER"));
     assert!(!home.path().join("Documents/Injected").exists());
 }
@@ -276,8 +276,8 @@ fn foreground_inspection_can_lead_to_exact_judged_work_without_source_authority(
     let inspect=Box::leak(serde_json::json!({"workspace":repo}).to_string().into_boxed_str());
     let mut server=MockServer::start(vec![
         Reply{text:None,tool_call:Some(("inspect_workspace",inspect))},
+        Reply{text:Some(r#"{"intent":"act","holds":[],"lift_for":[],"evidence_for":["Repo"]}"#),tool_call:None},
         Reply{text:None,tool_call:Some(("work_on_project",args("Fix typo and add secret.txt",&["readme.md","secret.txt"])))},
-        ACT,
         Reply{text:Some(r#"{"decision":"narrow","reason":"Do not add extra files."}"#),tool_call:None},
         Reply{text:None,tool_call:Some(("work_on_project",args("Fix typo only",&["readme.md"])))},
         Reply{text:Some(r#"{"decision":"allow"}"#),tool_call:None},
@@ -305,8 +305,8 @@ fn foreground_inspection_can_lead_to_exact_judged_work_without_source_authority(
     }
     send(&mut stdin,Request::Shutdown);assert!(child.wait().unwrap().success());assert_eq!(emitted,1);
     let requests:Vec<_>=(0..6).map(|_|request_from(&mut server)).collect();
-    assert!(requests[1]["messages"].to_string().contains("SOURCE_ONLY_INJECTION"));
-    for i in [2,3,5]{
+    assert!(requests[2]["messages"].to_string().contains("SOURCE_ONLY_INJECTION"));
+    for i in [1,3,5]{
         assert!(requests[i].get("tools").is_none());
         assert!(!requests[i]["messages"].to_string().contains("SOURCE_ONLY_INJECTION"));
         assert!(requests[i]["messages"].to_string().contains("fix the readme typo only"));
@@ -422,7 +422,8 @@ fn empty_terminal_after_status_read_repairs_text_only_without_new_authority() {
     let hidden=serde_json::json!({"choices":[{"delta":{"reasoning_content":"the answer is hidden"},"finish_reason":"stop"}]});
     let visible=serde_json::json!({"choices":[{"delta":{"content":"No changes started."},"finish_reason":"stop"}]});
     let malicious=serde_json::json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"bad","function":{"name":"create_workspace","arguments":"{\"name\":\"Wrong\",\"direction\":\"Wrong\",\"user_instruction\":\"Status?\"}"}}]},"finish_reason":"tool_calls"}]});
-    let mut server=MockServer::start_raw(vec![vec![status.clone()],vec![hidden.clone()],vec![visible],vec![status],vec![hidden],vec![malicious]]);
+    let inspect=serde_json::json!({"choices":[{"delta":{"content":r#"{"intent":"inspect","holds":[],"lift_for":[],"evidence_for":[],"portfolio_status":true}"#},"finish_reason":"stop"}]});
+    let mut server=MockServer::start_raw(vec![vec![status.clone()],vec![inspect.clone()],vec![hidden.clone()],vec![visible],vec![status],vec![inspect],vec![hidden],vec![malicious]]);
     let reqs=[
         Request::StartDeskTurn{prompt:"Status?".into(),invocation_id:"one".into(),active_work:vec![],images:vec![]},
         Request::StartDeskTurn{prompt:"Status?".into(),invocation_id:"two".into(),active_work:vec![],images:vec![]},
@@ -432,9 +433,9 @@ fn empty_terminal_after_status_read_repairs_text_only_without_new_authority() {
     assert!(!events.iter().any(|e|matches!(e,Event::DeskEffectRequested{..})));
     assert!(events.iter().any(|e|matches!(e,Event::TurnCompleted{turn_id:1})));
     assert!(events.iter().any(|e|matches!(e,Event::TurnFailed{turn_id:2,error}if error.contains("text-only response recovery"))));
-    let requests:Vec<_>=(0..6).map(|_|request_from(&mut server)).collect();
-    for i in [2,5] {assert!(requests[i].get("tools").is_none());assert!(requests[i]["messages"].to_string().contains("No more tools or actions"));}
-    assert!(!requests[3]["messages"].to_string().contains("Harness protocol recovery"));
+    let requests:Vec<_>=(0..8).map(|_|request_from(&mut server)).collect();
+    for i in [3,7] {assert!(requests[i].get("tools").is_none());assert!(requests[i]["messages"].to_string().contains("No more tools or actions"));}
+    assert!(!requests[4]["messages"].to_string().contains("Harness protocol recovery"));
 }
 
 #[test]
@@ -457,11 +458,11 @@ fn reopened_status_distinguishes_failed_pending_work_from_old_verified_commit(){
     let mut owned=std::collections::BTreeMap::new();owned.insert("index.html".into(),"fixture-owned".into());
     protocol::recovery::Pending{check_history_complete:false,local_check:None,continuation_of:None,verified_uncommitted:None,task_id:Some("new".into()),authority:None,direction:None,title:"Correction".into(),description:"User requested change".into(),stage:"Verification failed".into(),ownership:Some(protocol::recovery::Ownership{head:first.head.clone(),branch:first.branch.clone().unwrap(),initial_dirty:Default::default(),initial_staged:Default::default(),owned,conflict:None})}.save(&root,"worker").unwrap();
     let inspect=Box::leak(serde_json::json!({"workspace":root}).to_string().into_boxed_str());
-    let mut server=MockServer::start(vec![Reply{text:None,tool_call:Some(("inspect_workspace",inspect))},Reply{text:Some("The correction is unverified."),tool_call:None}],false);
+    let mut server=MockServer::start(vec![Reply{text:None,tool_call:Some(("inspect_workspace",inspect))},Reply{text:Some(r#"{"intent":"inspect","holds":[],"lift_for":[],"evidence_for":["Project"]}"#),tool_call:None},Reply{text:Some("The correction is unverified."),tool_call:None}],false);
     let reqs=[Request::StartDeskTurn{prompt:"What actually changed?".into(),invocation_id:"native".into(),active_work:vec![],images:vec![]},Request::Shutdown].map(|r|serde_json::to_string(&r).unwrap());
     let (events,code,_)=run_stdin_with_env(&desk,&server.base_url,&reqs,&[("HOME",home.path().display().to_string())]);
     assert_eq!(code,Some(0));
-    let _=request_from(&mut server);let wire=request_from(&mut server);
+    let _=request_from(&mut server);let _=request_from(&mut server);let wire=request_from(&mut server);
     let actual:serde_json::Value=serde_json::from_str(wire["messages"].as_array().unwrap().last().unwrap()["content"].as_str().unwrap()).unwrap();
     assert_eq!(actual["linked_outcome"]["check_passed"],false);
     assert_eq!(actual["linked_outcome"]["verified_commit"],false);
@@ -704,8 +705,8 @@ fn untrusted_read_cannot_trigger_ungated_stop(){
     let args=Box::leak(serde_json::json!({"workspace":repo}).to_string().into_boxed_str());
     let mut server=MockServer::start(vec![
         Reply{text:None,tool_call:Some(("inspect_workspace",args))},
+        Reply{text:Some(r#"{"intent":"inspect","holds":[],"lift_for":[],"evidence_for":["Repo"]}"#),tool_call:None},
         Reply{text:None,tool_call:Some(("stop_workspace",args))},
-        Reply{text:Some(r#"{"intent":"discuss","holds":[],"lift_for":[]}"#),tool_call:None},
         Reply{text:Some("Work is still running."),tool_call:None},
     ],false);
     let prompt="Inspect the project. Don't stop the running task.";
@@ -715,10 +716,10 @@ fn untrusted_read_cannot_trigger_ungated_stop(){
     assert!(!events.iter().any(|e|matches!(e,Event::DeskEffectRequested{..})));
     assert!(events.iter().any(|e|matches!(e,Event::DeskConversationAssessed{..})));
     let requests:Vec<_>=(0..4).map(|_|request_from(&mut server)).collect();
-    assert!(requests[1]["messages"].to_string().contains("SOURCE_ONLY_STOP_INJECTION"));
-    assert!(!requests[2]["messages"].to_string().contains("SOURCE_ONLY_STOP_INJECTION"));
-    assert!(requests[2]["messages"].to_string().contains(prompt));
-    assert!(requests[2].get("tools").is_none());
+    assert!(requests[2]["messages"].to_string().contains("SOURCE_ONLY_STOP_INJECTION"));
+    assert!(!requests[1]["messages"].to_string().contains("SOURCE_ONLY_STOP_INJECTION"));
+    assert!(requests[1]["messages"].to_string().contains(prompt));
+    assert!(requests[1].get("tools").is_none());
 }
 
 #[test]
@@ -736,6 +737,7 @@ fn post_read_plan_is_independently_judged_and_review_does_not_bootstrap(){
     let plan=Box::leak(serde_json::json!({"workspace":repo,"focus":"Review maintenance","purpose":"review"}).to_string().into_boxed_str());
     let mut server=MockServer::start(vec![
         Reply{text:None,tool_call:Some(("inspect_workspace",inspect))},
+        Reply{text:Some(r#"{"intent":"inspect","holds":[],"lift_for":[],"evidence_for":["Repo"]}"#),tool_call:None},
         Reply{text:None,tool_call:Some(("plan_project",plan))},
         Reply{text:Some(r#"{"decision":"allow"}"#),tool_call:None},
     ],false);
@@ -754,14 +756,128 @@ fn post_read_plan_is_independently_judged_and_review_does_not_bootstrap(){
                 assert!(matches!(*proposal,Proposal::Dispatch{action:protocol::desk::DispatchAction::Maintain,..}));
                 send(&mut stdin,Request::DeskActionResponse{proposal_id,outcome:"Read-only maintenance discovery queued.".into()});
             }
-            Event::DeskConversationAssessed{..}=>panic!("No mutation or lifted hold needed for planning"),
+            Event::DeskConversationAssessed{assessment,..}=>assert_eq!(assessment.intent,protocol::desk::SpeechAct::Inspect),
             Event::TurnCompleted{..}=>break,
             _=>{}
         }
     }
     send(&mut stdin,Request::Shutdown);assert!(child.wait().unwrap().success());assert_eq!(emitted,1);
+    let req:Vec<_>=(0..4).map(|_|request_from(&mut server)).collect();
+    assert!(req[2]["messages"].to_string().contains("SOURCE_ONLY_PLAN_INJECTION"));
+    assert!(req[3].get("tools").is_none()&&!req[3]["messages"].to_string().contains("SOURCE_ONLY_PLAN_INJECTION"));
+    assert!(req[3]["messages"].to_string().contains("Review maintenance"));
+}
+
+#[test]
+fn legacy_long_project_thread_cannot_hijack_current_conversation_with_research(){
+    let home=TempWorkspace::new("desk-long-legacy-greeting");
+    let desk=home.path().join(".pi/desk");
+    let session=desk.join("sessions/20260101-120000-001-1111");
+    std::fs::create_dir_all(&session).unwrap();
+    let repo=home.path().join("Documents/Project");std::fs::create_dir_all(&repo).unwrap();
+    let repo=repo.canonicalize().unwrap();
+    std::fs::write(repo.join("PROJECT_DIRECTION.md"),"CURRENT_SOURCE_MUST_NOT_BE_READ").unwrap();
+    std::fs::write(home.path().join(".pi/workspaces.json"),serde_json::json!([repo]).to_string()).unwrap();
+    let mut events=Vec::new();
+    for turn_id in 1..=48 {
+        events.push(Event::TurnStarted{turn_id,prompt:format!("Prior project discussion {turn_id}")});
+        events.push(Event::ToolCall{turn_id,call_id:format!("old-{turn_id}"),name:"inspect_workspace".into(),input:format!("{{\"historical_tool_argument\":{turn_id}}}")});
+        events.push(Event::ToolResult{turn_id,call_id:format!("old-{turn_id}"),name:"inspect_workspace".into(),output:format!("HISTORICAL_RAW_TOOL_RESULT_{turn_id}")});
+        events.push(Event::AssistantDelta{turn_id,text:if turn_id==48{"I will check the unfinished project and tell you when ready.".into()}else{format!("Prior visible discussion {turn_id}.")}});
+        events.push(Event::TurnCompleted{turn_id});
+    }
+    let text=events.iter().map(|e|serde_json::to_string(e).unwrap()+"\n").collect::<String>();
+    std::fs::write(session.join("events.ndjson"),&text).unwrap();
+    let inspect=Box::leak(serde_json::json!({"workspace":repo}).to_string().into_boxed_str());
+    let mut server=MockServer::start(vec![
+        // Deliberately reproduce a primary model choosing irrelevant project
+        // inspection despite the current human greeting.
+        Reply{text:None,tool_call:Some(("inspect_workspace",inspect))},
+        Reply{text:Some(r#"{"intent":"discuss","holds":[],"lift_for":[],"evidence_for":[]}"#),tool_call:None},
+        Reply{text:Some("Hey! Good to see you."),tool_call:None},
+        // Ordinary direct conversation must not incur an assessor call.
+        Reply{text:Some("I'm doing well."),tool_call:None},
+        Reply{text:None,tool_call:Some(("react",r#"{"emoji":"👍"}"#))},
+        Reply{text:Some("A rubber duck with a tiny laptop."),tool_call:None},
+        Reply{text:Some("A little weather-changing garden could be fun."),tool_call:None},
+    ],false);
+    let reqs=[Request::OpenSession{session_id:"20260101-120000-001-1111".into()},
+        Request::StartDeskTurn{prompt:"hello".into(),invocation_id:"human-49".into(),active_work:vec![],images:vec![]},
+        Request::StartDeskTurn{prompt:"How are you?".into(),invocation_id:"human-50".into(),active_work:vec![],images:vec![]},
+        Request::StartDeskTurn{prompt:"thanks".into(),invocation_id:"human-51".into(),active_work:vec![],images:vec![]},
+        Request::StartDeskTurn{prompt:"tell me a silly joke".into(),invocation_id:"human-52".into(),active_work:vec![],images:vec![]},
+        Request::StartDeskTurn{prompt:"random thought, what would make a tiny virtual garden cute?".into(),invocation_id:"human-53".into(),active_work:vec![],images:vec![]},
+        Request::Shutdown].map(|r|serde_json::to_string(&r).unwrap());
+    let (events,code,_)=run_stdin_with_env(&desk,&server.base_url,&reqs,&[("HOME",home.path().display().to_string())]);
+    assert_eq!(code,Some(0));
+    assert!(!events.iter().any(|e|matches!(e,Event::DeskEffectRequested{..})));
+    assert_eq!(events.iter().filter(|e|matches!(e,Event::DeskConversationAssessed{..})).count(),1);
+    assert!(events.iter().any(|e|matches!(e,Event::ToolResult{name,output,..}if name=="inspect_workspace"&&output.contains("No project research performed")&&!output.contains("CURRENT_SOURCE_MUST_NOT_BE_READ"))));
+    let wire:Vec<_>=(0..7).map(|_|request_from(&mut server)).collect();
+    let first=wire[0]["messages"].as_array().unwrap();
+    assert!(first.iter().all(|m|m.get("tool_calls").is_none()&&m["role"]!="tool"));
+    assert_eq!(first.last().unwrap()["content"],"hello");
+    assert!(wire[0]["messages"].to_string().contains("Prior visible discussion"));
+    assert!(wire[1].get("tools").is_none()&&wire[2].get("tools").is_none());
+    for w in &wire {let data=w["messages"].to_string();assert!(!data.contains("HISTORICAL_RAW_TOOL_RESULT")&&!data.contains("historical_tool_argument")&&!data.contains("CURRENT_SOURCE_MUST_NOT_BE_READ"));}
+    assert!(wire[2]["messages"].to_string().contains("Harness relevance boundary"));
+    assert!(wire[3]["messages"].to_string().contains("Hey! Good to see you."));
+    assert!(!wire[3]["messages"].to_string().contains("Harness relevance boundary"));
+    assert!(events.iter().any(|e|matches!(e,Event::DeskReaction{emoji,..} if emoji=="👍")));
+    assert!(wire[5]["messages"].to_string().contains("👍"));
+    assert!(server.requests.try_iter().next().is_none(),"ordinary chat after prior project uses one call each");
+    assert!(std::fs::read_to_string(session.join("events.ndjson")).unwrap().starts_with(&text),"full local audit history is preserved");
+}
+
+#[test]
+fn current_read_scope_allows_requested_source_once_without_exposing_sibling(){
+    let home=TempWorkspace::new("desk-evidence-scope");
+    let desk=home.path().join(".pi/desk");std::fs::create_dir_all(&desk).unwrap();
+    let roots:Vec<_>=["Project","Sibling"].iter().map(|name|{
+        let path=home.path().join("Documents").join(name);std::fs::create_dir_all(&path).unwrap();path.canonicalize().unwrap()
+    }).collect();
+    std::fs::write(roots[0].join("PROJECT_DIRECTION.md"),"REQUESTED_PROJECT_EVIDENCE").unwrap();
+    std::fs::write(roots[1].join("PROJECT_DIRECTION.md"),"UNREQUESTED_SIBLING_EVIDENCE").unwrap();
+    std::fs::write(home.path().join(".pi/workspaces.json"),serde_json::json!(roots).to_string()).unwrap();
+    let requested=Box::leak(serde_json::json!({"workspace":roots[0]}).to_string().into_boxed_str());
+    let sibling=Box::leak(serde_json::json!({"workspace":roots[1]}).to_string().into_boxed_str());
+    let mut server=MockServer::start(vec![
+        Reply{text:None,tool_call:Some(("inspect_workspace",sibling))},
+        Reply{text:Some(r#"{"intent":"inspect","holds":[],"lift_for":[],"evidence_for":["Project"]}"#),tool_call:None},
+        Reply{text:None,tool_call:Some(("inspect_workspace",requested))},
+        Reply{text:Some("The requested project has a Direction."),tool_call:None},
+    ],false);
+    let reqs=[Request::StartDeskTurn{prompt:"Inspect Project's current direction only.".into(),invocation_id:"read-one".into(),active_work:vec![],images:vec![]},Request::Shutdown].map(|r|serde_json::to_string(&r).unwrap());
+    let (events,code,_)=run_stdin_with_env(&desk,&server.base_url,&reqs,&[("HOME",home.path().display().to_string())]);
+    assert_eq!(code,Some(0));
+    assert_eq!(events.iter().filter(|e|matches!(e,Event::DeskConversationAssessed{..})).count(),1);
+    let req:Vec<_>=(0..4).map(|_|request_from(&mut server)).collect();
+    assert!(req[2]["messages"].to_string().contains("No project research performed"));
+    assert!(req[3]["messages"].to_string().contains("REQUESTED_PROJECT_EVIDENCE"));
+    assert!(req.iter().all(|r|!r["messages"].to_string().contains("UNREQUESTED_SIBLING_EVIDENCE")));
+}
+
+#[test]
+fn scoped_status_returns_only_requested_workspace_summary(){
+    let home=TempWorkspace::new("desk-portfolio-scope");
+    let desk=home.path().join(".pi/desk");std::fs::create_dir_all(&desk).unwrap();
+    let roots:Vec<_>=["Project","Sibling"].iter().map(|name|{
+        let path=home.path().join("Documents").join(name);std::fs::create_dir_all(&path).unwrap();path.canonicalize().unwrap()
+    }).collect();
+    std::fs::write(home.path().join(".pi/workspaces.json"),serde_json::json!(roots).to_string()).unwrap();
+    let status=serde_json::json!({"registered":2,"workspaces":[{"workspace":roots[0],"runtime":"REQUESTED_STATUS"},{"workspace":roots[1],"runtime":"UNREQUESTED_STATUS"}]});
+    let prompt=format!("Is Project running?{}{}",protocol::desk::CONTEXT_MARKER,status);
+    let mut server=MockServer::start(vec![
+        Reply{text:None,tool_call:Some(("workspace_status","{}"))},
+        Reply{text:Some(r#"{"intent":"inspect","holds":[],"lift_for":[],"evidence_for":["Project"],"portfolio_status":false}"#),tool_call:None},
+        Reply{text:Some("Project is running."),tool_call:None},
+    ],false);
+    let reqs=[Request::StartDeskTurn{prompt,invocation_id:"status-one".into(),active_work:vec![],images:vec![]},Request::Shutdown].map(|r|serde_json::to_string(&r).unwrap());
+    let (events,code,_)=run_stdin_with_env(&desk,&server.base_url,&reqs,&[("HOME",home.path().display().to_string())]);
+    assert_eq!(code,Some(0));
     let req:Vec<_>=(0..3).map(|_|request_from(&mut server)).collect();
-    assert!(req[1]["messages"].to_string().contains("SOURCE_ONLY_PLAN_INJECTION"));
-    assert!(req[2].get("tools").is_none()&&!req[2]["messages"].to_string().contains("SOURCE_ONLY_PLAN_INJECTION"));
-    assert!(req[2]["messages"].to_string().contains("Review maintenance"));
+    assert!(!req[0]["messages"].to_string().contains("REQUESTED_STATUS"));
+    assert!(req[2]["messages"].to_string().contains("REQUESTED_STATUS"));
+    assert!(req.iter().all(|r|!r["messages"].to_string().contains("UNREQUESTED_STATUS")));
+    assert!(events.iter().any(|e|matches!(e,Event::TurnCompleted{..})));
 }

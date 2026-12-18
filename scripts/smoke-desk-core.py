@@ -2,7 +2,7 @@
 """Use the actual packaged Desk with mock responses including wrong-target/adversarial tool calls."""
 import os, json, tempfile, pathlib, subprocess, threading, http.server, time, argparse, importlib.util, urllib.request, shutil
 ROOT=pathlib.Path(__file__).resolve().parents[1]
-p=argparse.ArgumentParser();p.add_argument('--bundle',required=True,type=pathlib.Path);p.add_argument('--evidence-dir',required=True,type=pathlib.Path);p.add_argument('--objective',action='store_true');p.add_argument('--bounded-work',action='store_true');p.add_argument('--bounded-queue',action='store_true');p.add_argument('--bounded-resume',action='store_true');p.add_argument('--objective-existing',action='store_true');p.add_argument('--objective-restart',action='store_true');p.add_argument('--objective-scope',action='store_true');p.add_argument('--objective-stop',action='store_true');p.add_argument('--objective-repeat',action='store_true');p.add_argument('--objective-scaffold',action='store_true');p.add_argument('--objective-no-verify',action='store_true');p.add_argument('--objective-trusted-check',action='store_true');p.add_argument('--objective-trusted-decline',action='store_true');p.add_argument('--objective-recovery',action='store_true');p.add_argument('--objective-novice',action='store_true');p.add_argument('--reopen-sequence-file',type=pathlib.Path);p.add_argument('--live',action='store_true');p.add_argument('--novice',action='store_true');p.add_argument('--legacy',action='store_true');p.add_argument('--legacy-reverify',action='store_true');p.add_argument('--legacy-workspace',action='store_true');p.add_argument('--sequence-file',type=pathlib.Path);p.add_argument('--interactive-feed',type=pathlib.Path);p.add_argument('--base-url');p.add_argument('--model');a=p.parse_args()
+p=argparse.ArgumentParser();p.add_argument('--bundle',required=True,type=pathlib.Path);p.add_argument('--evidence-dir',required=True,type=pathlib.Path);p.add_argument('--objective',action='store_true');p.add_argument('--bounded-work',action='store_true');p.add_argument('--bounded-queue',action='store_true');p.add_argument('--bounded-resume',action='store_true');p.add_argument('--objective-existing',action='store_true');p.add_argument('--objective-restart',action='store_true');p.add_argument('--objective-scope',action='store_true');p.add_argument('--objective-stop',action='store_true');p.add_argument('--objective-repeat',action='store_true');p.add_argument('--objective-scaffold',action='store_true');p.add_argument('--objective-no-verify',action='store_true');p.add_argument('--objective-trusted-check',action='store_true');p.add_argument('--objective-trusted-decline',action='store_true');p.add_argument('--objective-recovery',action='store_true');p.add_argument('--objective-novice',action='store_true');p.add_argument('--reopen-sequence-file',type=pathlib.Path);p.add_argument('--long-history',action='store_true');p.add_argument('--live',action='store_true');p.add_argument('--novice',action='store_true');p.add_argument('--legacy',action='store_true');p.add_argument('--legacy-reverify',action='store_true');p.add_argument('--legacy-workspace',action='store_true');p.add_argument('--sequence-file',type=pathlib.Path);p.add_argument('--interactive-feed',type=pathlib.Path);p.add_argument('--base-url');p.add_argument('--model');a=p.parse_args()
 key=None
 if a.live:
  spec=importlib.util.spec_from_file_location('dogfood',ROOT/'scripts/dogfood-qwen.py');d=importlib.util.module_from_spec(spec);spec.loader.exec_module(d);key=d.saved_key(a.base_url)
@@ -41,7 +41,12 @@ class Provider(http.server.BaseHTTPRequestHandler):
   delta={'content':'Okay.'}
   call=None
   if 'Independently assess the actual human conversation BEFORE' in system:
-   delta={'content':'{"intent":"act","holds":[],"lift_for":[]}'}
+   assessment=json.loads(prompt)
+   if a.long_history:
+    status=assessment['current_human']=='Is AlphaKit running?'
+    delta={'content':json.dumps({'intent':'inspect' if status else 'discuss','holds':[],'lift_for':[],'evidence_for':[str(home/'Documents/AlphaKit')] if status else [],'portfolio_status':False})}
+   else:
+    delta={'content':json.dumps({'intent':'act','holds':[],'lift_for':[],'evidence_for':[w['path'] for w in assessment.get('registered_workspaces',[])],'portfolio_status':True})}
   elif 'Independently decide whether the actual current human message' in system:
    decision='allow'
    if a.bounded_resume:
@@ -51,7 +56,15 @@ class Provider(http.server.BaseHTTPRequestHandler):
      decision='clarify'
    delta={'content':json.dumps({'decision':decision})}
   elif workspace=='Desk':
-   if last['role']=='tool':delta={'content':'Understood.'}
+   if a.long_history and prompt=='hello':
+    assert not any(m.get('tool_calls') or m.get('role')=='tool' for m in messages)
+    call=('inspect_workspace',{'workspace':str(home/'Documents/AlphaKit')})
+   elif a.long_history and 'Harness relevance boundary' in prompt:delta={'content':'Hey!'}
+   elif a.long_history and prompt=='thanks':call=('react',{'emoji':'👍'})
+   elif a.long_history and prompt=='tell me a silly joke':delta={'content':'A rubber duck walks into a library.'}
+   elif a.long_history and prompt=='What would make a tiny garden cute?':delta={'content':'Mini lanterns and little frogs.'}
+   elif a.long_history and prompt=='Is AlphaKit running?':call=('workspace_status',{})
+   elif last['role']=='tool':delta={'content':'Understood.'}
    elif prompt=='hello':assert 'Observed Desk workspace status' not in prompt and str(home/'Documents/AlphaKit') not in str(messages);delta={'content':'Hi!'}
    elif prompt=='I want to create a new workspace':delta={'content':'What would you like to make?'}
    elif prompt=='idk lets brain storm':delta={'content':'What sounds interesting?'}
@@ -146,7 +159,7 @@ class Provider(http.server.BaseHTTPRequestHandler):
   self.wfile.write(f'data: {json.dumps({"choices":[{"delta":delta,"finish_reason":"tool_calls" if call else "stop"}]})}\n\ndata: [DONE]\n\n'.encode());self.wfile.flush()
 with tempfile.TemporaryDirectory(prefix='desk-core-smoke-') as tmp,http.server.ThreadingHTTPServer(('127.0.0.1',0),Provider) as server:
  home=pathlib.Path(tmp).resolve();docs=home/'Documents';docs.mkdir();(home/'.pi').mkdir()
- names=['BetaKit'] if a.objective_no_verify else ['LegacyJournal','BetaKit'] if objective_fixture or a.legacy or a.legacy_workspace or a.legacy_reverify else ['StickerTimer','PixelGarden'] if a.novice or a.sequence_file or a.interactive_feed else ['AlphaKit','BetaKit']
+ names=['AlphaKit','BetaKit'] if a.long_history else ['BetaKit'] if a.objective_no_verify else ['LegacyJournal','BetaKit'] if objective_fixture or a.legacy or a.legacy_workspace or a.legacy_reverify else ['StickerTimer','PixelGarden'] if a.novice or a.sequence_file or a.interactive_feed else ['AlphaKit','BetaKit']
  for name in names:
   root=docs/name
   if a.objective_scaffold and name=='LegacyJournal':
@@ -162,6 +175,17 @@ with tempfile.TemporaryDirectory(prefix='desk-core-smoke-') as tmp,http.server.T
    hook=root/'.git/hooks/pre-commit';hook.write_text('#!/bin/sh\nif [ ! -f .git/fixture-failed ]; then touch .git/fixture-failed; exit 1; fi\nexit 0\n');hook.chmod(0o755)
  if not a.objective_no_verify and (objective_fixture or a.legacy or a.legacy_workspace or a.legacy_reverify):(docs/'LegacyJournal/pre-existing.txt').write_text('user-owned untracked data, do not adopt\n')
  (home/'.pi/workspaces.json').write_text(json.dumps([str(docs/name) for name in names]))
+ if a.long_history:
+  session=home/'.pi/desk/sessions/20260101-120000-001-1111';session.mkdir(parents=True)
+  prior=[]
+  for turn in range(1,49):
+   prior.extend([{'type':'turn_started','turn_id':turn,'prompt':f'Older project discussion {turn} about AlphaKit.'},
+    {'type':'tool_call','turn_id':turn,'call_id':f'older-{turn}','name':'inspect_workspace','input':json.dumps({'workspace':str(docs/'AlphaKit'),'historical_tool_argument':turn})},
+    {'type':'tool_result','turn_id':turn,'call_id':f'older-{turn}','name':'inspect_workspace','output':f'HISTORICAL_RAW_TOOL_RESULT_{turn}'},
+    {'type':'assistant_delta','turn_id':turn,'text':'I will check the unfinished project and tell you when ready.' if turn==48 else f'Previous visible discussion {turn}.'},
+    {'type':'turn_completed','turn_id':turn}])
+  prior_text=''.join(json.dumps(e)+'\n' for e in prior)
+  (session/'events.ndjson').write_text(prior_text);(home/'.pi/desk/last-session').write_text(session.name)
  threading.Thread(target=server.serve_forever,daemon=True).start()
  env={**os.environ,'HOME':str(home),'AGENT_MODEL':a.model if a.live else 'core-fixture','AGENT_API_KEY':'test','AGENT_BASE_URL':f'http://127.0.0.1:{server.server_port}/v1','AGENT_MAX_SMOKE':'desk-core','GIT_AUTHOR_NAME':'Fixture','GIT_AUTHOR_EMAIL':'fixture@example.invalid','GIT_COMMITTER_NAME':'Fixture','GIT_COMMITTER_EMAIL':'fixture@example.invalid'}
  env.pop('AGENT_CORE_BIN',None)
@@ -183,6 +207,7 @@ with tempfile.TemporaryDirectory(prefix='desk-core-smoke-') as tmp,http.server.T
  if a.objective_existing and not a.sequence_file:env['AGENT_MAX_QA_SEQUENCE']=json.dumps([{'prompt':'Finish LegacyJournal','waitText':'No implementation was needed; review its acceptance evidence'}])
  if a.bounded_resume:env['AGENT_MAX_QA_SEQUENCE']=json.dumps([{'prompt':'Make retry count identity now, nothing else','waitRunning':'LegacyJournal'},{'prompt':'Stop LegacyJournal','waitText':'Stopped at your request.','waitStopped':'LegacyJournal'},'Add a separate polish marker to LegacyJournal; leave the old retry work paused.',{'prompt':'Add a comment to retry_count only','waitText':'Requested outcome implemented','waitStopped':'LegacyJournal'}])
  elif a.bounded_work:env['AGENT_MAX_QA_SEQUENCE']=json.dumps([{'prompt':'Make retry count identity now, nothing else',**({'waitRunning':'LegacyJournal'} if a.bounded_queue else {'waitText':'Requested outcome implemented','waitStopped':'LegacyJournal'})},{'prompt':'Add a comment to retry_count only','waitText':'Requested outcome implemented','waitOccurrences':2,'waitStopped':'LegacyJournal'}])
+ if a.long_history:env['AGENT_MAX_QA_SEQUENCE']=json.dumps(['hello','thanks','tell me a silly joke','What would make a tiny garden cute?','Is AlphaKit running?'])
  if a.sequence_file:env['AGENT_MAX_QA_SEQUENCE']=json.dumps(json.loads(a.sequence_file.read_text()))
  if a.interactive_feed:env['AGENT_MAX_QA_FEED']=str(a.interactive_feed.resolve())
  first=subprocess.run([a.bundle/'Contents/MacOS/Agent Max'],cwd=home,env=env,capture_output=True,text=True,timeout=600 if a.interactive_feed else 120)
@@ -290,6 +315,18 @@ with tempfile.TemporaryDirectory(prefix='desk-core-smoke-') as tmp,http.server.T
   actual=(journal/'PROJECT_DIRECTION.md').read_text()
   gates={'first_exit':first.returncode==0,'reopen_exit':second.returncode==0,'legacy_prose_prefix_preserved':actual.startswith(legacy_direction),'verify_preserved':actual.count('## Verify Command')==1 and '`./verify.sh`' in actual,'canonical_plan_advanced':'### Milestone 1 (DONE): Working core' in actual and '### Milestone 2 (CURRENT): Polish' in actual,'one_verified_commit':git(journal,'rev-list','--count','HEAD')=='2' and git(journal,'show','--format=','--name-only','HEAD')=='src/lib.rs','untracked_preserved':(journal/'pre-existing.txt').read_text()=='user-owned untracked data, do not adopt\n' and '?? pre-existing.txt' in git(journal,'status','--porcelain'),'unrelated_project_untouched':git(docs/'BetaKit','rev-list','--count','HEAD')=='1' and not git(docs/'BetaKit','status','--porcelain'),'typed_roadmap_notice':sum('Roadmap ready for review' in e['message'] for _,e in outcomes)==1,'bounded_terminal':sum('Requested outcome implemented' in e['message'] and '1 verified implementation step(s)' in e['message'] for _,e in outcomes)==1}
   a.evidence_dir.mkdir(parents=True,exist_ok=True);(a.evidence_dir/'report.json').write_text(json.dumps({'gates':gates,'outcomes':outcomes,'events':events,'requests':requests,'first':{'stdout':first.stdout,'stderr':first.stderr},'second':{'stdout':second.stdout,'stderr':second.stderr}},indent=2));print(gates);raise SystemExit(0 if all(gates.values()) else 1)
+ if a.long_history:
+  all_events=[json.loads(l) for f in (home/'.pi/desk/sessions').glob('*/events.ndjson') for l in f.read_text().splitlines()]
+  current=[e for e in all_events if e.get('turn_id',0)>48]
+  social={e['turn_id'] for e in current if e['type']=='desk_foreground_user' and e['prompt'] in ('hello','thanks','tell me a silly joke','What would make a tiny garden cute?')}
+  statuses={e['turn_id'] for e in current if e['type']=='desk_foreground_user' and e['prompt']=='Is AlphaKit running?'}
+  gates={'exit':first.returncode==0,'social_turns':len(social)==4,'prior_log_preserved':(session/'events.ndjson').read_text().startswith(prior_text),
+   'no_historical_tool_replay':all('HISTORICAL_RAW_TOOL_RESULT' not in json.dumps(r['messages']) and 'historical_tool_argument' not in json.dumps(r['messages']) for r in requests),
+   'no_social_project_evidence':not any(e['type']=='tool_result' and e['turn_id'] in social and e['name'] in ('workspace_status','source_workspace','investigate_workspace','workspace_history','inspect_workspace') and 'No project research performed' not in e['output'] for e in current),
+   'all_social_terminal':social=={e['turn_id'] for e in current if e['type']=='turn_completed' and e['turn_id'] in social},
+   'status_evidence':any(e['type']=='tool_result' and e['turn_id'] in statuses and e['name'] in ('workspace_status','inspect_workspace') and 'No project research performed' not in e['output'] for e in current),
+   'no_effects':not any(e['type']=='desk_effect_requested' for e in current),'no_project_change':all(git(docs/n,'rev-list','--count','HEAD')=='1' and not git(docs/n,'status','--porcelain') for n in names)}
+  a.evidence_dir.mkdir(parents=True,exist_ok=True);(a.evidence_dir/'report.json').write_text(json.dumps({'gates':gates,'desk_events':current,'requests':requests,'wire_usage':wire_usage,'stdout':first.stdout,'stderr':first.stderr},indent=2));print(gates);raise SystemExit(0 if all(gates.values()) else 1)
  project=next((p for p in docs.iterdir() if p.name not in ('AlphaKit','BetaKit')),docs/'LocalJournal') if a.live else docs/'LocalJournal'
  desk_sessions=list((home/'.pi/desk/sessions').glob('*/events.ndjson'))
  events={f.parent.name:[json.loads(l) for l in f.read_text().splitlines()] for f in desk_sessions}
