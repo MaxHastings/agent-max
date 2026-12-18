@@ -25,6 +25,13 @@ fn path(root: &Path, id: &str) -> io::Result<PathBuf> {
     Ok(dir.join("pending.json"))
 }
 
+pub fn has_unresolved(root:&Path)->bool{
+    let sessions=root.join(".pi/sessions");
+    if root.join(".pi").symlink_metadata().is_ok_and(|m|!m.is_dir()){return true;}
+    if sessions.symlink_metadata().is_ok_and(|m|!m.is_dir()){return true;}
+    let dirs=match fs::read_dir(sessions){Ok(dirs)=>dirs,Err(e)=>return e.kind()!=io::ErrorKind::NotFound};
+    dirs.flatten().any(|entry|entry.file_type().is_ok_and(|m|m.is_dir())&&entry.path().join("pending.json").symlink_metadata().is_ok())
+}
 impl Pending {
     pub fn save(&self, root: &Path, id: &str) -> io::Result<()> {
         let dest = path(root, id)?;
@@ -79,5 +86,19 @@ fn checkpoint_survives_restart_and_stale_clear_is_refused() {
     assert!(task.save(&root, "../other").is_err());
     task.clear(&root, "test").unwrap();
     assert!(Pending::load(&root, "test").is_none());
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn unresolved_checkpoint_in_any_thread_blocks_mutating_handoff(){
+    let root=std::env::temp_dir().join(format!("recovery-all-{}",std::process::id()));
+    let old=root.join(".pi/sessions/older");
+    let newer=root.join(".pi/sessions/newer");
+    fs::create_dir_all(&old).unwrap();fs::create_dir_all(&newer).unwrap();
+    assert!(!has_unresolved(&root));
+    fs::write(old.join("pending.json"),"malformed but unresolved").unwrap();
+    assert!(has_unresolved(&root));
+    fs::remove_file(old.join("pending.json")).unwrap();
+    assert!(!has_unresolved(&root));
     fs::remove_dir_all(root).unwrap();
 }

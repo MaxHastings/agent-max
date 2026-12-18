@@ -205,10 +205,10 @@ define_class!(
     unsafe impl NSApplicationDelegate for AppDelegate {
         #[unsafe(method(applicationDidFinishLaunching:))]
         fn did_finish_launching(&self, _notification: &NSNotification) {
-            let root = self_update::startup_workspace(self).or_else(|| std::env::current_dir()
-                .ok()
-                .filter(|p| p != Path::new("/"))
-                .or_else(|| std::env::var_os("HOME").map(PathBuf::from)));
+            let home=std::env::var_os("HOME").and_then(|p|PathBuf::from(p).canonicalize().ok());
+            let explicit=std::env::current_dir().ok().and_then(|p|p.canonicalize().ok())
+                .filter(|p|p!=Path::new("/")&&Some(p)!=home.as_ref());
+            let root=self_update::startup_workspace(self).or(explicit).or_else(||persistence::prepare_initial_desk().ok());
             let root=root.and_then(|path|protocol::desk::workspace_identity(&path).ok());
             {
                 let mut state = self.ivars().state.borrow_mut();
@@ -277,10 +277,15 @@ define_class!(
             self.ivars().state.borrow_mut().web_loaded = true;
             paint(self);
             if std::env::var_os("AGENT_MAX_SMOKE").is_some() {
+                if std::env::var_os("AGENT_MAX_SMOKE_SCREENSHOT_DIR").is_some(){evaluate(self,"window.captureScreenshots=true;");}
                 if std::env::var("AGENT_MAX_SMOKE").as_deref() == Ok("manual") {
                     evaluate(self, "window.manualImages = true;");
                 }
-                evaluate(self, include_str!("ui/smoke.js"));
+                match std::env::var("AGENT_MAX_SMOKE").as_deref(){
+                    Ok("first-launch")=>evaluate(self,include_str!("ui/smoke-first-launch.js")),
+                    Ok("dogfood")=>{if std::env::var("AGENT_MAX_DOGFOOD_PHASE").as_deref()==Ok("resume"){evaluate(self,"window.dogfoodResume=true");}evaluate(self,include_str!("ui/smoke-dogfood.js"));},
+                    _=>evaluate(self,include_str!("ui/smoke.js")),
+                }
             }
         }
     }
@@ -319,7 +324,10 @@ impl AppDelegate {
 }
 
 fn shell_document() -> String {
+    use base64::Engine as _;
+    let avatar=base64::engine::general_purpose::STANDARD.encode(include_bytes!("../../../assets/desk-avatar.png"));
     INDEX_HTML
+        .replace("/*__DESK_AVATAR__*/",&avatar)
         .replace("/*__STYLES__*/", STYLES_CSS)
         .replace("/*__SCRIPT__*/", APP_JS)
 }
@@ -591,6 +599,25 @@ fn handle_ui_message(delegate: &AppDelegate, msg: &Value) {
         "install_update"=>self_update::install(delegate,&msg["drafts"]),
         "update_drafts_restored"=>{if self_update::draft_ack(delegate,msg){ivars.state.borrow_mut().update_drafts_restored=true;}},
         "attach_images" => attach_images(delegate),
+        "dogfood_summary" if std::env::var("AGENT_MAX_SMOKE").as_deref()==Ok("dogfood") => {println!("Dogfood summary: {}",msg["summary"]);},
+        "smoke_resize" if std::env::var_os("AGENT_MAX_SMOKE").is_some() => {
+            if let Some(window)=ivars.window.get(){window.setContentSize(if msg["wide"]==true{NSSize::new(1180.0,780.0)}else{NSSize::new(760.0,620.0)});}
+        }
+        "smoke_snapshot" if std::env::var_os("AGENT_MAX_SMOKE").is_some() => {
+            if let (Some(dir),Some(view),Some(name))=(std::env::var_os("AGENT_MAX_SMOKE_SCREENSHOT_DIR"),ivars.webview.get(),msg["name"].as_str()){
+                if ["desk","workspace","review","narrow"].contains(&name){
+                    let path=PathBuf::from(dir).join(format!("{name}.tiff"));
+                    let view_ref=view.clone();let name=name.to_owned();
+                    let block=block2::RcBlock::new(move|image:*mut objc2_app_kit::NSImage,_error:*mut objc2_foundation::NSError|{
+                        let ok=unsafe{image.as_ref()}.and_then(|i|i.TIFFRepresentation()).is_some_and(|data|
+                            data.writeToFile_atomically(&NSString::from_str(&path.to_string_lossy()),true));
+                        let js=NSString::from_str(&format!("window.smokeSnapshots[{}]={ok}",json!(name)));
+                        unsafe{view_ref.evaluateJavaScript_completionHandler(&js,None);}
+                    });
+                    unsafe{view.takeSnapshotWithConfiguration_completionHandler(None,&block);}
+                }
+            }
+        }
         "smoke_titles" if std::env::var_os("AGENT_MAX_SMOKE").is_some() => {
             // The Python host owns the smoke fixture assertions. Keep the rendered
             // titles available to it without putting test-only state in the UI.
@@ -683,6 +710,7 @@ fn handle_ui_message(delegate: &AppDelegate, msg: &Value) {
             if prompt.is_empty() {
                 return;
             }
+            if desk_lifecycle::direct_request(delegate,&prompt){paint(delegate);return;}
             let prompt = if ivars.state.borrow().workspace.as_deref().is_some_and(protocol::desk::is_desk) { desk_chat_prompt(delegate, &prompt) } else {prompt};
             let mut state = ivars.state.borrow_mut();
             if state.new_thread_pending || state.streaming_turn.is_some() || state.dispatch_pending { return; }
@@ -733,7 +761,7 @@ fn handle_ui_message(delegate: &AppDelegate, msg: &Value) {
             if !state.new_thread_pending {
                 if state.agent.as_ref().is_some_and(agent::Agent::new_session) {
                     state.new_thread_pending = true;
-                    state.status = Some(if state.streaming_turn.is_some() {
+                    state.status = Some(if state.streaming_turn.is_some() || state.dispatch_pending {
                         "New thread will open when the current turn ends."
                     } else { "Opening new thread…" }.into());
                 } else {
@@ -1153,7 +1181,7 @@ fn drain_runtime(state: &mut WorkspaceRuntime, background: bool, focused: bool,
         let completed = matches!(update, agent::Update::Event(Event::TurnCompleted { .. }));
         let failed = matches!(update, agent::Update::Event(Event::TurnFailed { .. }));
         apply_update(state, update);
-        if running && (completed || failed) && !state.auto.active && (background || !focused) {
+        if running && (completed || failed) && !state.auto.active && state.proactive.is_none() && (background || !focused) {
             let notice = if failed { "Failed" } else if active_decision(state).is_some() {
                 "Decision"
             } else { "Finished" };
@@ -1181,7 +1209,7 @@ fn apply_update(state: &mut WorkspaceRuntime, update: agent::Update) {
                     state.streaming_turn = Some(turn_id);
                     state.usage = None;
                     state.turn_started_at = Some(Instant::now());
-                    state.status = None;
+                    state.status = state.new_thread_pending.then(||"New thread will open when the current turn ends.".into());
                     state.plan_steps.clear();
                     state.live_activity = Some("Working…".to_string());
                 }
@@ -1475,10 +1503,10 @@ fn desk_chat_prompt(delegate: &AppDelegate, prompt: &str) -> String {
     if let Some(root)=protocol::desk::root(){for run in protocol::action_history::runs(&root){runs.insert(run.workspace.clone(),run);}}
     let statuses: Vec<_> = protocol::desk::known_workspaces().iter().map(|path| {
         let runtime = background.get(path).or_else(|| (active.workspace.as_deref()==Some(path)).then_some(&*active));
-        let status = runtime.map_or("Idle (worker not started)", |r| {
+        let status = runtime.map_or(if protocol::recovery::has_unresolved(path){"Needs recovery review"}else{"Idle (worker not started)"}, |r| {
             if r.dispatch_pending { "Dispatch queued" }
             else if r.streaming_turn.is_some() || r.auto.active { "Running" }
-            else if r.pending.is_some() { "Needs recovery review" }
+            else if r.pending.is_some() || protocol::recovery::has_unresolved(path) { "Needs recovery review" }
             else { r.notice.unwrap_or("Idle") }
         });
         let milestone = protocol::milestones::read_from(path).and_then(|p| milestone_summary(p.active())).unwrap_or_else(|| "no active milestone".into());
@@ -1673,8 +1701,9 @@ fn paint(delegate: &AppDelegate) {
                     .unwrap_or_else(|| p.display().to_string());
                 let runtime = background.get(p).or_else(|| (state.workspace.as_ref() == Some(p)).then_some(&*state));
                 json!({ "name": name, "path": p.display().to_string(),
-                    "running": runtime.is_some_and(|r| r.streaming_turn.is_some() || r.dispatch_pending),
-                    "notice": runtime.and_then(|r| r.notice) })
+                    "running": runtime.is_some_and(|r| r.streaming_turn.is_some() || r.dispatch_pending || r.auto.active),
+                    "needs_review": protocol::recovery::has_unresolved(p)||runtime.is_some_and(|r|active_decision(r).is_some()),
+                    "notice": runtime.and_then(|r| r.notice).or_else(||protocol::recovery::has_unresolved(p).then_some("Recovery")) })
             })
             .collect();
         let workspace_path = state.workspace.as_ref().map(|p| p.display().to_string()).unwrap_or_default();
@@ -1746,6 +1775,7 @@ fn paint(delegate: &AppDelegate) {
             "active_milestone": milestone_json["active_milestone"],
             "milestones": milestone_json["milestones"],
             "streaming": state.streaming_turn.is_some() || state.dispatch_pending,
+            "turn_running":state.streaming_turn.is_some(),
             "new_thread_pending": state.new_thread_pending,
             "auto_active": state.auto.active,
             "auto_label": state.auto.phase,

@@ -10,7 +10,7 @@
 //! Rule: <one-line priority -> option>
 //! ```
 
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DecisionOption {
@@ -47,7 +47,7 @@ pub fn parse_decisions(text: &str) -> Vec<DecisionFork> {
             .trim_end_matches("**")
             .trim();
 
-        if let Some(rest) = strip_ci_prefix(cleaned, "decision:") {
+        if let Some(rest) = decision_heading(cleaned) {
             if let Some(prev) = current.take() {
                 if !prev.options.is_empty() {
                     forks.push(prev);
@@ -69,7 +69,13 @@ pub fn parse_decisions(text: &str) -> Vec<DecisionFork> {
             continue;
         };
 
-        if let Some(rest) = strip_ci_prefix(cleaned, "evidence:") {
+        let metadata = cleaned
+            .strip_prefix("- ")
+            .or_else(|| cleaned.strip_prefix("* "))
+            .unwrap_or(cleaned)
+            .trim_matches('*')
+            .trim();
+        if let Some(rest) = strip_ci_prefix(metadata, "evidence:") {
             let ev = rest.trim();
             if !ev.is_empty() {
                 fork.evidence = Some(ev.to_string());
@@ -77,8 +83,8 @@ pub fn parse_decisions(text: &str) -> Vec<DecisionFork> {
             continue;
         }
 
-        if let Some(rest) = strip_ci_prefix(cleaned, "rule of thumb:")
-            .or_else(|| strip_ci_prefix(cleaned, "rule:"))
+        if let Some(rest) = strip_ci_prefix(metadata, "rule of thumb:")
+            .or_else(|| strip_ci_prefix(metadata, "rule:"))
         {
             let r = rest.trim();
             if !r.is_empty() {
@@ -87,10 +93,7 @@ pub fn parse_decisions(text: &str) -> Vec<DecisionFork> {
             continue;
         }
 
-        if let Some(bullet) = cleaned
-            .strip_prefix("- ")
-            .or_else(|| cleaned.strip_prefix("* "))
-        {
+        if let Some(bullet) = option_item(cleaned) {
             if let Some(opt) = parse_option(bullet) {
                 fork.options.push(opt);
             }
@@ -144,7 +147,10 @@ pub const ROADMAP_QUESTION: &str = "Approve a milestone roadmap for this workspa
 /// question — the decision whose approved follow-up must persist the roadmap into
 /// `PROJECT_DIRECTION.md` instead of proceeding generically.
 pub fn is_roadmap_question(question: &str) -> bool {
-    question.trim().to_ascii_lowercase().starts_with(&ROADMAP_QUESTION.to_ascii_lowercase())
+    question
+        .trim()
+        .to_ascii_lowercase()
+        .starts_with(&ROADMAP_QUESTION.to_ascii_lowercase())
 }
 
 /// Format the follow-up prompt for an approved roadmap Decision Card.
@@ -182,7 +188,10 @@ pub const ADVANCE_QUESTION: &str = "Advance to the next milestone?";
 /// the decision whose approved follow-up must persist the advance into
 /// `PROJECT_DIRECTION.md` instead of proceeding generically.
 pub fn is_advance_question(question: &str) -> bool {
-    question.trim().to_ascii_lowercase().starts_with(&ADVANCE_QUESTION.to_ascii_lowercase())
+    question
+        .trim()
+        .to_ascii_lowercase()
+        .starts_with(&ADVANCE_QUESTION.to_ascii_lowercase())
 }
 
 /// Format a 1-click "Dig deeper" prompt for one decision fork.
@@ -197,7 +206,8 @@ pub fn dig_deeper_prompt(question: &str) -> String {
 /// Format a "Let Pi decide" prompt.
 pub fn let_pi_decide_prompt(questions: &[String]) -> String {
     if questions.is_empty() {
-        return "Choose the cleanest reversible option and propose the next step via propose_task.".to_string();
+        return "Choose the cleanest reversible option and propose the next step via propose_task."
+            .to_string();
     }
     format!(
         "Choose the cleanest, most reversible option for each open decision ({}) and immediately propose the next step via propose_task.",
@@ -214,6 +224,26 @@ fn strip_ci_prefix<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
     }
 }
 
+/// Local models often print numbered Markdown decision headings. Only accept an
+/// actual `Decision` label followed by a colon (optionally a number).
+fn decision_heading(line: &str) -> Option<&str> {
+    strip_ci_prefix(line, "decision:").or_else(|| {
+        let numbered = strip_ci_prefix(line, "decision ")?;
+        let (number, question) = numbered.split_once(':')?;
+        (!number.is_empty() && number.bytes().all(|b| b.is_ascii_digit())).then_some(question)
+    })
+}
+
+/// A numbered Markdown list is just another unambiguous option list inside a fork.
+fn option_item(line: &str) -> Option<&str> {
+    line.strip_prefix("- ")
+        .or_else(|| line.strip_prefix("* "))
+        .or_else(|| {
+            let (number, item) = line.split_once(". ")?;
+            (!number.is_empty() && number.bytes().all(|b| b.is_ascii_digit())).then_some(item)
+        })
+}
+
 fn parse_option(bullet: &str) -> Option<DecisionOption> {
     let trimmed = bullet.trim();
     if trimmed.is_empty() {
@@ -224,6 +254,8 @@ fn parse_option(bullet: &str) -> Option<DecisionOption> {
     } else if let Some((h, d)) = trimmed.split_once(" -- ") {
         (h.trim(), d.trim().to_string())
     } else if let Some((h, d)) = trimmed.split_once(" - ") {
+        (h.trim(), d.trim().to_string())
+    } else if let Some((h, d)) = trimmed.split_once(" Tradeoff: ") {
         (h.trim(), d.trim().to_string())
     } else {
         (trimmed, String::new())
@@ -240,7 +272,11 @@ fn parse_option(bullet: &str) -> Option<DecisionOption> {
     if label.is_empty() {
         return None;
     }
-    Some(DecisionOption { label, detail, recommended })
+    Some(DecisionOption {
+        label,
+        detail,
+        recommended,
+    })
 }
 
 #[cfg(test)]
@@ -262,13 +298,54 @@ Decision: Where should Settings live?
 ";
         let forks = parse_decisions(reply);
         assert_eq!(forks.len(), 2);
-        assert_eq!(forks[0].question, "What is the review view's source of truth?");
-        assert_eq!(forks[0].evidence.as_deref(), Some("Only per-write diffs exist today."));
+        assert_eq!(
+            forks[0].question,
+            "What is the review view's source of truth?"
+        );
+        assert_eq!(
+            forks[0].evidence.as_deref(),
+            Some("Only per-write diffs exist today.")
+        );
         assert_eq!(forks[0].options.len(), 2);
         assert!(forks[0].options[0].recommended);
         assert_eq!(forks[0].options[0].label, "Git worktree review");
         assert!(forks[0].rule.as_deref().unwrap().contains("git CLI"));
         assert_eq!(forks[1].options.len(), 2);
+    }
+
+    #[test]
+    fn parses_real_qwen_numbered_markdown_decisions_without_metadata_as_options() {
+        let forks = parse_decisions(
+            "**Decision 1: What does max_attempts mean?**\n- Evidence: The test expects 3.\n- Option A: Honor the cap. Tradeoff: changes behavior.\n- Option B: Keep +1. Tradeoff: preserves behavior.\n- Rule: Prefer A when safety matters.\n\n**Decision 2: Minimal or hardening?**\n- Evidence: Tiny fixture.\n- Option A: Minimal. Tradeoff: fewer changes.\n- Option B: Harden. Tradeoff: more complexity.\n- Rule: Default to A.",
+        );
+        assert_eq!(forks.len(), 2);
+        assert_eq!(forks[0].question, "What does max_attempts mean?");
+        assert_eq!(forks[0].evidence.as_deref(), Some("The test expects 3."));
+        assert_eq!(forks[0].options.len(), 2);
+        assert_eq!(forks[0].options[0].label, "Option A: Honor the cap.");
+        assert_eq!(forks[0].options[0].detail, "changes behavior.");
+        assert_eq!(
+            forks[0].rule.as_deref(),
+            Some("Prefer A when safety matters.")
+        );
+        assert_eq!(forks[1].options.len(), 2);
+        assert!(!forks[1].options[0].recommended); // no invented recommendation
+    }
+
+    #[test]
+    fn real_qwen_numbered_options_keep_labels_separate_from_tradeoffs() {
+        let forks = parse_decisions(
+            "**Decision: Scope of the next step?**\nEvidence: Tiny pure function.\nOptions:\n1. **Reliability hardening only** — fix the contradiction. Tradeoff: smallest diff.\n2. **Grow into a retry executor** — expands scope.\nRule: I recommend Option 1.",
+        );
+        assert_eq!(forks.len(), 1);
+        assert_eq!(forks[0].options.len(), 2);
+        assert_eq!(forks[0].options[0].label, "Reliability hardening only");
+        assert_eq!(
+            forks[0].options[0].detail,
+            "fix the contradiction. Tradeoff: smallest diff."
+        );
+        assert!(!forks[0].options[0].recommended);
+        assert!(parse_decisions("Decision unclear: No actual fork.\n1. Ignore me.").is_empty());
     }
 
     #[test]
@@ -279,7 +356,10 @@ Decision: Where should Settings live?
 
     #[test]
     fn the_roadmap_followup_names_the_target_file_and_the_parsed_heading_shape() {
-        let followup = roadmap_followup("Approve a milestone roadmap for this workspace?", "3-stage roadmap, Option B");
+        let followup = roadmap_followup(
+            "Approve a milestone roadmap for this workspace?",
+            "3-stage roadmap, Option B",
+        );
 
         assert!(
             followup.contains("PROJECT_DIRECTION.md"),
@@ -301,7 +381,10 @@ Decision: Where should Settings live?
 
     #[test]
     fn the_roadmap_followup_marks_milestone_1_current_with_exit_criteria() {
-        let followup = roadmap_followup("Approve a milestone roadmap for this workspace?", "3-stage roadmap");
+        let followup = roadmap_followup(
+            "Approve a milestone roadmap for this workspace?",
+            "3-stage roadmap",
+        );
 
         assert!(
             followup.contains("CURRENT"),
@@ -319,7 +402,10 @@ Decision: Where should Settings live?
 
     #[test]
     fn the_roadmap_followup_preserves_existing_content_and_scopes_the_task_to_milestone_1() {
-        let followup = roadmap_followup("Approve a milestone roadmap for this workspace?", "3-stage roadmap");
+        let followup = roadmap_followup(
+            "Approve a milestone roadmap for this workspace?",
+            "3-stage roadmap",
+        );
 
         assert!(
             followup.contains("preserving the rest of any existing PROJECT_DIRECTION.md content"),
@@ -334,7 +420,9 @@ Decision: Where should Settings live?
             "the proposed task must be the single task advancing Milestone 1: {followup}"
         );
         assert!(
-            followup.contains("Do not write to the workspace or run commands during this planning turn"),
+            followup.contains(
+                "Do not write to the workspace or run commands during this planning turn"
+            ),
             "the follow-up turn stays read-only discovery: {followup}"
         );
         assert!(
@@ -357,10 +445,7 @@ Decision: Where should Settings live?
             !is_advance_question("What is the review view's source of truth?"),
             "ordinary decisions must keep the generic follow-up"
         );
-        assert!(
-            !is_advance_question(""),
-            "an empty question never matches"
-        );
+        assert!(!is_advance_question(""), "an empty question never matches");
     }
 
     #[test]

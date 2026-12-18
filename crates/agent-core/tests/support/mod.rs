@@ -28,9 +28,9 @@ pub struct Reply {
 pub const ENV_MODEL: &str = "mock-model";
 
 /// The wall-clock budget one harness launch may take. A launch that outlives it is killed and
-/// the test fails on the elapsed time, so a hung agent fails one test in a second instead of
-/// stalling the whole suite. Every harness run is measured against it.
-pub const RUN_BUDGET: Duration = Duration::from_secs(1);
+/// the test fails on the elapsed time, so a hung agent fails instead of stalling the whole suite. Git fingerprint
+/// and policy checks are exercised on real disk; allow five seconds under concurrent tests.
+pub const RUN_BUDGET: Duration = Duration::from_secs(5);
 
 /// Mock server: serves one streamed SSE completion per request, recording bodies.
 pub struct MockServer {

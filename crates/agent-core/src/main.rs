@@ -124,6 +124,16 @@ fn main() {
         let scope=match &request {Request::RunScopedTask{scope,..}=>Some(scope.clone()),_=>None};
         let autonomous = matches!(request, Request::RunApprovedTask { .. } | Request::RunScopedTask { .. });
         match request {
+            Request::RecordDeskDirect{prompt,proposal_id,proposal,outcome}=>{
+                let turn_id=next_turn_id;next_turn_id+=1;
+                if !std::env::current_dir().ok().is_some_and(|p|protocol::desk::is_desk(&p)){continue;}
+                let message=if outcome.starts_with("Dispatched") {format!("{outcome}. You can keep chatting here while the workspace reviews it.")}else{outcome.clone()};
+                for event in [Event::TurnStarted{turn_id,prompt:prompt.clone()},Event::DeskProposal{turn_id,proposal_id:proposal_id.clone(),proposal},
+                    Event::DeskDecision{proposal_id,outcome},Event::AssistantDelta{turn_id,text:message.clone()},Event::TurnCompleted{turn_id}]{
+                    if !write_event(&mut stdout,&mut event_log,&event){std::process::exit(1);}
+                }
+                history.push(json!({"role":"user","content":prompt}));history.push(json!({"role":"assistant","content":message}));
+            }
             Request::StartDeskDiscovery{..}|Request::RunDeskTask{..}=>unreachable!("Desk requests are normalized above"),
             Request::Shutdown => {
                 let _ = stdout.flush();
@@ -172,6 +182,10 @@ fn main() {
                 let prompt = format!("{title}: {description}");
                 let mut fresh_context: Vec<Value> = Vec::new();
                 if let Some(scope)=&scope {
+                    if protocol::recovery::has_unresolved(tools.root()){
+                        if !write_event(&mut stdout,&mut event_log,&Event::TurnFailed{turn_id,error:"Workspace needs interrupted-task recovery review.".into()}){std::process::exit(1);}
+                        continue;
+                    }
                     if let Err(error)=scope.validate_initial(tools.root(),&description) {
                         if !write_event(&mut stdout,&mut event_log,&Event::TurnFailed{turn_id,error}) {std::process::exit(1);}
                         continue;
@@ -231,8 +245,13 @@ fn main() {
                                 Ok(None) => None,
                                 Err(error) => Some(Event::CommitResult { hash: None, subject: None, error: Some(error) }),
                             };
-                            if result.is_some_and(|event| !write_event(&mut stdout, &mut event_log, &event)) {
-                                std::process::exit(1);
+                            if let Some(event)=result{
+                                let committed_hash=match &event{Event::CommitResult{hash,..}=>hash.as_deref(),_=>None};
+                                if !write_event(&mut stdout,&mut event_log,&event){std::process::exit(1);}
+                                if let (Some(hash),Some(tested),Some(committed))=(committed_hash,verified_revision.clone(),protocol::revision::capture(tools.root())){
+                                    if committed.head.starts_with(hash)&&tested.content_fingerprint.is_some()&&tested.content_fingerprint==committed.content_fingerprint
+                                        &&!write_event(&mut stdout,&mut event_log,&Event::VerificationCommitted{turn_id,tested,committed}){std::process::exit(1);}
+                                }
                             }
                         }
                         if let Err(e)=pending.clear(tools.root(),&thread){eprintln!("Checkpoint cleanup: {e}");}
@@ -955,9 +974,12 @@ impl SessionLog {
                 write=true;
             }
             Event::TurnStarted{turn_id,..}=>if let Some(run)=self.linked.as_mut().filter(|r|r.turn==*turn_id){run.phase="started".into();write=true;},
-            Event::VerificationObserved{turn_id,command,passed,revision,..}=>if let Some(run)=self.linked.as_mut().filter(|r|r.turn==*turn_id){run.check=Some(Check{command:Some(command.clone()),passed:Some(*passed),revision:revision.clone()});write=true;},
-            Event::VerificationSkipped{turn_id,..}=>if let Some(run)=self.linked.as_mut().filter(|r|r.turn==*turn_id){run.check=Some(Check{command:None,passed:None,revision:None});write=true;},
+            Event::VerificationObserved{turn_id,command,passed,revision,..}=>if let Some(run)=self.linked.as_mut().filter(|r|r.turn==*turn_id){run.check=Some(Check{command:Some(command.clone()),passed:Some(*passed),revision:revision.clone(),committed_revision:None});write=true;},
+            Event::VerificationSkipped{turn_id,..}=>if let Some(run)=self.linked.as_mut().filter(|r|r.turn==*turn_id){run.check=Some(Check{command:None,passed:None,revision:None,committed_revision:None});write=true;},
             Event::CommitResult{hash,..}=>if let Some(run)=self.linked.as_mut(){run.commit=hash.clone();write=true;},
+            Event::VerificationCommitted{turn_id,tested,committed}=>if let Some(run)=self.linked.as_mut().filter(|r|r.turn==*turn_id){
+                if let Some(check)=run.check.as_mut().filter(|c|c.revision.as_ref()==Some(tested)){check.committed_revision=Some(committed.clone());write=true;}
+            },
             Event::TurnCompleted{turn_id}|Event::TurnCancelled{turn_id}|Event::TurnFailed{turn_id,..}=>if let Some(run)=self.linked.as_mut().filter(|r|r.turn==*turn_id){
                 run.phase=match event{Event::TurnCompleted{..}=>"finished",Event::TurnCancelled{..}=>"cancelled",_=>"failed"}.into();write=true;
             },
@@ -1210,6 +1232,7 @@ fn rebuild_history(lines: &[String]) -> Vec<Value> {
             | Event::ToolStreaming { .. }
             | Event::WorktreeChanges { .. }
             | Event::DeskDispatchLinked { .. }
+            | Event::VerificationCommitted { .. }
             | Event::VerificationSkipped { .. }
             | Event::VerificationObserved { .. }
             | Event::CommitResult { .. }

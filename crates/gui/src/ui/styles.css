@@ -1401,7 +1401,14 @@ html, body {
 
 .desk-section { margin-bottom: 6px; }
 .desk-item { display:flex; align-items:center; gap:8px; width:100%; }
-.desk-icon { color:var(--accent); font-size:15px; }
+ .desk-avatar { width:22px;height:22px;object-fit:cover;border-radius:50%;flex-shrink:0; }
+.desk-topbar .desk-avatar { width:25px;height:25px; }
+.desk-topbar { display:inline-flex;align-items:center;gap:8px; }
+.desk-topbar small { font-weight:400;color:var(--text-dim);margin-left:4px; }
+.desk-empty .desk-portrait { width:58px;height:58px;display:block;margin:0 auto 12px; }
+.desk-working .desk-avatar { animation:desk-breathe 1.9s ease-in-out infinite; }
+@keyframes desk-breathe { 0%,100% { box-shadow:0 0 0 0 rgba(74,222,128,.08); } 50% { box-shadow:0 0 0 4px rgba(74,222,128,.16); } }
+@media(prefers-reduced-motion:reduce){.desk-working .desk-avatar{animation:none;}}
 .desk-running { margin-left:auto; }
 
 .desk-hidden { display:none !important; }
@@ -1416,3 +1423,22 @@ html, body {
 .desk-grant-scope { display:flex; flex-direction:column; gap:6px; margin:4px 0 8px 24px; }
 .desk-grant-scope[hidden] { display:none; }
 .desk-grant-scope textarea { width:100%; }
+
+.desk-topbar { color: var(--text-muted); font-weight: 600; letter-spacing: .01em; }
+.desk-empty { max-width: 500px; margin: 15vh auto 0; padding: 0 22px; text-align:center; }
+.desk-empty h2 { font-size: 23px; font-weight: 620; letter-spacing:-.025em; margin-bottom:8px; }
+.desk-empty p { color:var(--text-muted); line-height:1.65; margin:0; }
+.workspace-heading { display:flex; flex-wrap:wrap; align-items:center; gap:5px; }
+#workspace-summary { font-size:10px; font-weight:400; color:var(--text-muted); letter-spacing:0; text-transform:none; }
+#self-update { gap:10px; }
+#self-update-text { flex:1; min-width:0; overflow-wrap:anywhere; }
+@media (max-width: 800px) {
+  #sidebar { width: 190px; min-width: 180px; padding: 10px 7px; }
+  #topbar { height:auto; min-height:44px; flex-shrink:0; gap:6px; padding:6px 10px; flex-wrap:wrap; }
+  .topbar-left,.topbar-right { min-width:0; flex-wrap:wrap; }
+  .composer-wrap { padding: 8px 12px 12px; }
+  .composer-left,.composer-right { flex-wrap:wrap; }
+  .transcript { padding-inline: 12px; }
+}
+
+.roadmap-preview { white-space:pre-wrap; overflow-wrap:anywhere; font:inherit; color:var(--text); background:var(--bg); border:1px solid var(--border); border-radius:7px; padding:12px; margin:10px 0; max-height:280px; overflow-y:auto; }

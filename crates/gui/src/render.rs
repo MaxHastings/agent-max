@@ -113,6 +113,14 @@ pub fn render_rows(
 
     let mut i = 0;
     while i < rows.len() {
+        if matches!(&rows[i],transcript::Row::Prompt(text)if text.starts_with("Desk review ·")){
+            let end=rows[i+1..].iter().position(|row|matches!(row,transcript::Row::Prompt(_))).map_or(rows.len(),|next|i+1+next);
+            if !rows[i+1..end].iter().any(|row|matches!(row,transcript::Row::DeskProposal{..}|transcript::Row::Failure{..}|transcript::Row::Cancelled)){
+                flush_group(&mut group,group_start_idx,false,&mut out);
+                i=end;
+                continue;
+            }
+        }
         match &rows[i] {
             transcript::Row::ToolCall { name, .. } | transcript::Row::ToolResult { name, .. }
                 if name == "propose_task" || name == "update_plan" =>
@@ -279,7 +287,9 @@ fn turn_divider_row(after_idx: usize, secs: u64) -> Value {
 fn render_row(idx: usize, row: &transcript::Row, strip_decision: bool) -> Option<Value> {
     Some(match row {
         transcript::Row::Prompt(text) => {
-            let display = if text.starts_with("Build the next step for this workspace.") {
+            let display = if text.starts_with("Desk review ·") {
+                "Desk checked project progress"
+            } else if text.starts_with("Build the next step for this workspace.") {
                 "Build"
             } else if text.starts_with("Maintain this workspace.") {
                 "Maintain"
@@ -391,13 +401,15 @@ fn render_row(idx: usize, row: &transcript::Row, strip_decision: bool) -> Option
                 Some(transcript::Decision::Accept) => "<div class=\"dc-resolved\">Accepted — running in fresh context</div>".to_string(),
                 Some(_) => "<div class=\"dc-resolved\">Declined</div>".to_string(),
             };
+            let kicker=if roadmap{"Project direction"}else{"Suggested task"};
+            let detail=if roadmap{format!("<pre class=\"roadmap-preview\">{}</pre>",escape_html(description))}
+                else{format!("<div class=\"dc-option-detail\">{}</div>",render_inline_code(description))};
             json!({
                 "kind": "proposal",
                 "sig": format!("pr:{idx}:{decision:?}:{}", title.len()),
                 "html": format!(
-                    "<div class=\"decision-card\"><div class=\"dc-kicker\">Suggested task</div><div class=\"dc-question\">{}</div><div class=\"dc-option-detail\">{}</div>{footer}</div>",
-                    escape_html(title),
-                    render_inline_code(description)
+                    "<div class=\"decision-card\"><div class=\"dc-kicker\">{kicker}</div><div class=\"dc-question\">{}</div>{detail}{footer}</div>",
+                    escape_html(title)
                 ),
             })
         }
@@ -407,9 +419,15 @@ fn render_row(idx: usize, row: &transcript::Row, strip_decision: bool) -> Option
                     "Prepare a verified Agent Max update".to_string(),
                     r#"<div class="dc-option-detail">Build, workspace tests, Clippy, release build and real packaged smoke. Installing requires separate approval.</div>"#.to_string(),
                 ),
-                protocol::desk::Proposal::Direction { summary, content, .. } => (
+                protocol::desk::Proposal::Direction { summary, content, expected, expected_legacy,.. } => (
                     "Update project direction".to_string(),
-                    format!("<div class=\"dc-option-detail\">{}</div><details><summary>Exact proposed direction</summary><pre class=\"tool-body\">{}</pre></details>", escape_html(summary), escape_html(content))
+                    {
+                        let old=expected.as_deref().or(expected_legacy.as_deref()).unwrap_or("");
+                        let prior=protocol::task_scope::verify_command(old);
+                        let next=protocol::task_scope::verify_command(content);
+                        let gate=if prior!=next{format!("<p class=\"dc-option-detail\"><strong>Verify Command changes</strong><br>From: <code>{}</code><br>To: <code>{}</code></p>",escape_html(prior.as_deref().unwrap_or("None")),escape_html(next.as_deref().unwrap_or("None")))}else{String::new()};
+                        format!("<div class=\"dc-option-detail\">{}</div>{gate}<details><summary>Exact proposed direction</summary><pre class=\"tool-body\">{}</pre></details>",escape_html(summary),escape_html(content))
+                    }
                 ),
                 protocol::desk::Proposal::Dispatch { action, prompt, .. } => (
                     format!("Dispatch {}", action.label()),
@@ -420,9 +438,10 @@ fn render_row(idx: usize, row: &transcript::Row, strip_decision: bool) -> Option
                 Some(outcome) => format!("<div class=\"dc-resolved\">{}</div>", escape_html(outcome)),
                 None => format!("<div class=\"dc-actions\"><button class=\"btn-primary btn-sm\" data-action=\"desk-approve\" data-proposal-id=\"{}\">Approve</button><button class=\"btn-ghost btn-sm\" data-action=\"desk-decline\" data-proposal-id=\"{}\">Decline</button></div>", escape_html(proposal_id), escape_html(proposal_id)),
             };
+            let name=std::path::Path::new(proposal.workspace()).file_name().and_then(|name|name.to_str()).unwrap_or(proposal.workspace());
             json!({"kind":"desk-proposal","sig":format!("desk:{proposal_id}:{outcome:?}"),"html":format!(
-                "<div class=\"decision-card\"><div class=\"dc-kicker\">Desk proposal · {}</div><div class=\"dc-question\">{}</div>{detail}{footer}</div>",
-                escape_html(proposal.workspace()), escape_html(&title))
+                "<div class=\"decision-card\"><div class=\"dc-kicker\" title=\"{}\">Desk · {}</div><div class=\"dc-question\">{}</div>{detail}{footer}</div>",
+                escape_html(proposal.workspace()),escape_html(name),escape_html(&title))
             })
         },
         transcript::Row::Failure { error } => json!({

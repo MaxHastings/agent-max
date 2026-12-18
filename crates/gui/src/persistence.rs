@@ -22,7 +22,7 @@ pub fn load_recent_workspaces() -> Vec<PathBuf> {
         let mut paths=Vec::new();
         for path in list {
             if let Ok(path)=protocol::desk::workspace_identity(Path::new(&path)){
-                if path.is_dir()&&!protocol::desk::is_desk(&path)&&!paths.contains(&path){paths.push(path);}
+                if path.is_dir()&&!protocol::desk::is_desk(&path)&&!paths.contains(&path)&&std::env::var_os("HOME").and_then(|h|PathBuf::from(h).canonicalize().ok()).as_ref()!=Some(&path){paths.push(path);}
             }
         }
         paths
@@ -208,6 +208,16 @@ pub fn quick_files(root: &Path) -> Vec<String> {
         }
     }
     files
+}
+
+/// A Finder launch without a selected project opens Desk, not the entire home as a repo.
+pub fn prepare_initial_desk()->Result<PathBuf,String>{
+    let recent=load_recent_workspaces();
+    let source=recent.first().map(PathBuf::as_path);
+    let settings:Value=source.and_then(|path|std::fs::read_to_string(path.join(".pi/settings.json")).ok())
+        .and_then(|text|serde_json::from_str(&text).ok()).unwrap_or(Value::Null);
+    let director=settings["director_preset"].as_str().filter(|name|find_provider_preset(name).is_some()).unwrap_or("");
+    prepare_desk(source,director,settings["base_url"].as_str().unwrap_or(""),settings["model"].as_str().unwrap_or(""))
 }
 
 /// Seed Desk once from the active workspace's Director (or Builder if unset).

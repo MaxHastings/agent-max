@@ -9,6 +9,13 @@
       await new Promise(resolve => setTimeout(resolve, 50));
     }
   };
+  const post = msg=>window.webkit.messageHandlers.pi.postMessage(JSON.stringify(msg));
+  const capture = async name=>{
+    if(!window.captureScreenshots)return;
+    window.smokeSnapshots ||= {};post({kind:"smoke_snapshot",name});
+    await wait("native snapshot "+name,()=>window.smokeSnapshots[name]!==undefined);
+    if(!window.smokeSnapshots[name])throw new Error("Native snapshot failed: "+name);
+  };
   const report = error => window.webkit.messageHandlers.pi.postMessage(
     JSON.stringify({ kind: "smoke_result", error }));
   try {
@@ -19,6 +26,7 @@
     click("#btn-settings-save");
     click("#btn-attach");
     await wait("native attachment", () => find(".att-chip img"));
+    const deskScreenshot=find(".att-chip img").src;
     if (window.manualImages) {
       find("#prompt-input").focus();
       await wait("native attachment", () => document.querySelectorAll(".att-chip").length === 3);
@@ -60,6 +68,8 @@
     await wait("Decision Card", () => find("#decision-host .decision-card")?.innerText.includes("Which file"));
     click("#tab-review");
     await wait("review diff", () => find("#review-feed").innerText.includes("sample.rs"));
+    if(!find("#review-feed").textContent.includes("Binary file added")||find("#review-feed").textContent.includes("IHDR"))throw new Error("Binary asset rendered as text diff");
+    await capture("review");
     click("#tab-files");
     await wait("tree", () => find('[data-file-path="sample.rs"]'));
     click('[data-file-path="sample.rs"]');
@@ -261,10 +271,18 @@
     click("#dc-continue");
     await wait("complete roadmap proposal", () => find(".proposal .decision-card")?.innerText.includes("Approve project direction"));
     await wait("roadmap proposal completes", () => find("#btn-cancel").classList.contains("hidden"));
+    if(!find(".proposal .roadmap-preview")?.textContent.includes("\n## Verify Command\ncargo test"))throw new Error("Roadmap preview hid exact verification");
     click('.proposal [data-action="accept"]');
     await wait("approved bootstrap written", () => find("#status-text").textContent.includes("Approved roadmap saved"));
     click("#btn-direction");
     await wait("bootstrap visible", () => find("#direction-input").value.includes("## Goal") && find("#direction-input").value.includes("## Verify Command") && find("#direction-input").value.includes("## Milestones"));
+    if(find("#direction-input").scrollTop>2)throw new Error("Direction opened below the goal");
+    await capture("workspace");
+    post({kind:"smoke_resize"});
+    await wait("narrow workspace",()=>window.innerWidth<=800);
+    if(find("#btn-direction").getBoundingClientRect().right>window.innerWidth||find("#btn-send").getBoundingClientRect().right>window.innerWidth)throw new Error("narrow workspace controls overflow");
+    post({kind:"smoke_resize",wide:true});
+    await wait("restore wide workspace",()=>window.innerWidth>800);
     click("#btn-direction-close");
     click("#btn-maintain");
     await wait("maintain after bootstrap", () => !find("#btn-cancel").classList.contains("hidden"));
@@ -312,6 +330,7 @@
     await wait("Beta direction opened",()=>find("#direction-input").value.includes("Clean up beta safely."));
     find("#direction-input").value += "\nA changed priority for proactive review.";
     click("#btn-direction-save");
+    await wait("Beta direction actually saved",()=>find("#status-text").textContent.includes("Direction saved"));
     click("#btn-direction-close");
     await wait("proactive standing dispatch",()=>find("#workspace-name").textContent==="beta" && find('[data-ws-path$="/beta"] .activity-dot'));
     await wait("proactive standing dispatch completed",()=>!find('[data-ws-path$="/beta"] .activity-dot'));
@@ -320,9 +339,26 @@
     const totalDeskThreads=document.querySelectorAll(".thread-row").length;
     shortcut("n");
     await wait("new Desk thread",()=>document.querySelectorAll(".thread-row").length===totalDeskThreads+1&&find("#transcript").textContent==="");
+    if(find("#desk-empty").classList.contains("hidden"))throw new Error("Desk first impression missing");
     find("#prompt-input").value="Learn from beta history";
     click("#btn-send");
     await wait("durable Desk history in a fresh thread",()=>find("#transcript").textContent.includes("Beta history is grounded")&&find("#btn-cancel").classList.contains("hidden"));
+    find("#prompt-input").value="Investigate beta reconnect problems";
+    click("#btn-send");
+    await wait("direct authorized review",()=>find("#transcript").textContent.includes("You can keep chatting here")&&find('#transcript .desk-proposal .dc-resolved'));
+    if(find('#transcript .desk-proposal [data-action="desk-approve"]'))throw new Error("direct read-only instruction required redundant approval");
+    await wait("direct worker done",()=>!find('[data-ws-path$="/beta"] .activity-dot'));
+    window.piApp.attachImages([deskScreenshot]);
+    await wait("Desk screenshot attachment",()=>find(".att-chip img"));
+    find("#prompt-input").value="What do you think of this layout?";
+    click("#btn-send");
+    await wait("casual screenshot critique in Desk",()=>find("#transcript").textContent.includes("Give the primary action more room")&&find("#btn-cancel").classList.contains("hidden"));
+    await capture("desk");
+    post({kind:"smoke_resize"});
+    await wait("narrow packaged window",()=>window.innerWidth<=800);
+    const sendRect=find("#btn-send").getBoundingClientRect();
+    if(sendRect.right>window.innerWidth||sendRect.left<0||document.body.scrollWidth>window.innerWidth)throw new Error("narrow composition overflows");
+    await capture("narrow");
     report("");
   } catch (error) {
     report(String(error) + " " + error.stack);

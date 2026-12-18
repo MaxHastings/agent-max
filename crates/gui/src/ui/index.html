@@ -15,7 +15,7 @@
           <span class="icon">+</span><span>New thread</span>
         </button>
         <button class="sidebar-action" id="btn-quick" title="Search threads and files (⌘K)">
-          <span class="icon">⌕</span><span>Search threads &amp; files · ⌘K</span>
+          <span class="icon">⌕</span><span id="quick-label">Search threads &amp; files · ⌘K</span>
         </button>
         <button class="sidebar-action" id="btn-open-workspace" title="Open another workspace folder">
           <span class="icon">⌘</span><span>Open workspace…</span>
@@ -24,10 +24,10 @@
     </div>
 
     <div class="sidebar-group desk-section">
-      <button id="btn-desk" class="workspace-item desk-item" title="Desk · Your cross-workspace assistant (⌘0)"><span class="desk-icon">◉</span><span>Desk</span><span class="desk-running"></span></button>
+      <button id="btn-desk" class="workspace-item desk-item" title="Desk · Your cross-workspace assistant (⌘0)"><img class="desk-avatar" src="data:image/png;base64,/*__DESK_AVATAR__*/" alt="" /><span>Desk</span><span class="desk-running"></span></button>
     </div>
     <div id="workspaces-section" class="sidebar-group hidden">
-      <div class="sidebar-section-label">WORKSPACES</div>
+      <div class="sidebar-section-label workspace-heading">WORKSPACES <span id="workspace-summary"></span></div>
       <div id="workspace-list" class="workspace-list"></div>
     </div>
 
@@ -45,7 +45,8 @@
   <main id="main">
     <header id="topbar">
       <div class="topbar-left">
-        <div class="segmented" role="tablist">
+        <span id="desk-topbar" class="desk-topbar hidden"><img class="desk-avatar" src="data:image/png;base64,/*__DESK_AVATAR__*/" alt="" /><span>Agent Max <small>Desk</small></span></span>
+        <div id="workspace-tabs" class="segmented" role="tablist">
           <button class="seg-btn active" id="tab-chat" role="tab">Chat</button>
           <button class="seg-btn" id="tab-review" role="tab">
             Review <span id="review-badge" class="badge hidden">0</span>
@@ -84,6 +85,7 @@
 
     <section id="chat-view" class="view">
       <div id="transcript-scroll" class="transcript-scroll">
+        <div id="desk-empty" class="desk-empty hidden"><img class="desk-avatar desk-portrait" src="data:image/png;base64,/*__DESK_AVATAR__*/" alt="Agent Max" /><h2>What’s on your mind?</h2><p>Think through ideas, share a screenshot, or ask Agent Max about your projects. Desk can look at workspace progress without leaving this conversation.</p></div>
         <div id="transcript" class="transcript"></div>
         <div id="live-activity" class="live-activity hidden">
           <span class="thinking-dot"></span>
@@ -212,10 +214,7 @@
         <span>Provider Base URL</span>
         <input id="settings-base-url" type="text" placeholder="http://127.0.0.1:18080/v1" autocomplete="off" spellcheck="false" />
       </label>
-      <label class="field">
-        <span>Verify Command</span>
-        <input id="settings-verify" placeholder="Use PROJECT_DIRECTION.md" spellcheck="false" />
-      </label>
+      <p id="verify-direction-note" class="muted">Project checks are configured in Project Direction, not in provider settings.</p>
       <label class="field">
         <span>Builder Model</span>
         <input id="settings-model" type="text" placeholder="qwen4-35b-a3b-gsq-rco-iq3_xxs" autocomplete="off" spellcheck="false" />

@@ -7,7 +7,15 @@ cd "$ROOT"
 echo "Building release binaries (agent-core + gui)…"
 cargo build --release -p agent-core -p gui -p agent-max-updater
 
-APP="$ROOT/target/release/Agent Max.app"
+PACKAGE_DIR="${AGENT_MAX_PACKAGE_DIR:-$ROOT/target/release}"
+case "$PACKAGE_DIR" in "$ROOT/target/"*) ;; *) echo "Package output must be under this checkout target directory" >&2; exit 1 ;; esac
+mkdir -p "$PACKAGE_DIR"
+PACKAGE_DIR="$(cd "$PACKAGE_DIR" && pwd -P)"
+case "$PACKAGE_DIR" in "$ROOT/target/"*) ;; *) echo "Package output escaped target directory" >&2; exit 1 ;; esac
+APP="$PACKAGE_DIR/Agent Max.app"
+if /bin/ps -axo command= | awk -v prefix="$APP/Contents/MacOS/" 'index($0,prefix)==1 {found=1} END{exit !found}'; then
+  echo "This bundle has running processes; choose a new AGENT_MAX_PACKAGE_DIR." >&2; exit 1
+fi
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 
@@ -42,9 +50,9 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
   <key>CFBundlePackageType</key>
   <string>APPL</string>
   <key>CFBundleShortVersionString</key>
-  <string>0.3.1</string>
+  <string>0.4.0</string>
   <key>CFBundleVersion</key>
-  <string>6</string>
+  <string>7</string>
   <key>LSMinimumSystemVersion</key>
   <string>13.0</string>
   <key>NSHighResolutionCapable</key>
@@ -61,7 +69,7 @@ codesign --verify --deep --strict "$APP"
 echo "Built bundle: $APP"
 du -sh "$APP"
 
-DIST="$ROOT/target/release/Agent-Max-macOS-arm64"
+DIST="$PACKAGE_DIR/Agent-Max-macOS-arm64"
 test "$(lipo -archs "$APP/Contents/MacOS/Agent Max")" = arm64
 test "$(lipo -archs "$APP/Contents/MacOS/agent-core")" = arm64
 test "$(lipo -archs "$APP/Contents/MacOS/agent-max-updater")" = arm64

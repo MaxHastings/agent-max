@@ -22,6 +22,7 @@ pub mod recovery;
 pub enum Request {
     /// Ask the agent to run one turn against a user prompt.
     StartTurn { prompt: String },
+    RecordDeskDirect {prompt:String,proposal_id:String,proposal:desk::Proposal,outcome:String},
     /// Ask the agent to run one turn with attached image data URLs (e.g. pasted screenshots).
     StartTurnWithImages { prompt: String, images: Vec<String> },
     /// Run a read-only discovery turn (Build/Maintain/Auto/Decision follow-up).
@@ -174,6 +175,7 @@ pub enum Event {
         #[serde(default)] observed_at: Option<u64>,
     },
     VerificationSkipped { turn_id: u64, reason: String, #[serde(default)] observed_at: Option<u64> },
+    VerificationCommitted {turn_id:u64, tested:revision::Revision, committed:revision::Revision},
     TurnCompleted { turn_id: u64 },
     /// A turn could not finish: carries the failure reason the agent reported.
     TurnFailed { turn_id: u64, error: String },

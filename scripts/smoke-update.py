@@ -2,7 +2,7 @@
 """Real packaged self-update and rollback on two isolated profiles. Never touches /Applications."""
 import json, os, pathlib, shutil, subprocess, tempfile, time
 ROOT=pathlib.Path(__file__).resolve().parents[1]
-BUNDLE=ROOT/"target/release/Agent Max.app"
+BUNDLE=pathlib.Path(os.environ.get("AGENT_MAX_PACKAGE_DIR",str(ROOT/"target/release")))/"Agent Max.app"
 
 def wait_for(fn,timeout=70):
     deadline=time.monotonic()+timeout

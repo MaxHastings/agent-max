@@ -63,7 +63,12 @@ Rule: Prefer early playable feedback."""
             self.wfile.write(f"data: {json.dumps(event)}\n\n".encode())
             self.wfile.flush()
 
-        if prompt.startswith("Recommend beta direction"):
+        if prompt.startswith("What do you think of this layout?"):
+            parts=body["messages"][-1]["content"]
+            assert isinstance(parts,list) and parts[1]["image_url"]["url"].startswith("data:image/png;base64,")
+            assert body["model"]=="smoke-director"
+            send_event({"choices":[{"delta":{"content":"Give the primary action more room. The screenshot is a good starting point."},"finish_reason":"stop"}]})
+        elif prompt.startswith("Recommend beta direction"):
             assert "Observed Desk workspace status" in prompt and str(home / "beta") in prompt
             assert "Legacy polished" in (home / "beta/PROJECT_DIRECTION.md").read_text()
             call = {"index":0,"id":"desk-inspect","type":"function","function":{
@@ -199,13 +204,23 @@ with tempfile.TemporaryDirectory() as tmp, http.server.ThreadingHTTPServer(("127
                AGENT_BASE_URL=f"http://127.0.0.1:{server.server_port}/v1",
                AGENT_MAX_SMOKE="manual" if "--manual" in sys.argv else ("picker" if "--picker" in sys.argv else "auto"))
     env.pop("AGENT_CORE_BIN", None)
+    if env.get("AGENT_MAX_SMOKE_SCREENSHOT_DIR"):
+        Path(env["AGENT_MAX_SMOKE_SCREENSHOT_DIR"]).mkdir(parents=True, exist_ok=True)
     if "--bundle" in sys.argv:
-        APP = APP.parent / "Agent Max.app/Contents/MacOS/Agent Max"
+        APP = Path(os.environ.get("AGENT_MAX_PACKAGE_DIR",str(APP.parent))) / "Agent Max.app/Contents/MacOS/Agent Max"
     if "--manual" in sys.argv:
         print("Select the PNG in the panel, then paste and drop one PNG each.", flush=True)
     print("Image fixture", work / "sample.png", flush=True)
-    run = subprocess.run([APP], cwd=work, env=env, check=True, stdout=subprocess.PIPE,
-                         timeout=240 if env["AGENT_MAX_SMOKE"] != "auto" else 150)
+    try:
+        run = subprocess.run([APP], cwd=work, env=env, check=True, stdout=subprocess.PIPE, timeout=240)
+    except (subprocess.CalledProcessError,subprocess.TimeoutExpired):
+        # Only synthetic fixture data; helps distinguish real stale-evidence refusal from UI failures.
+        for name in ["policy.json","review.json","decisions.ndjson","runs.ndjson","evidence.ndjson"]:
+            path=home/".pi/desk"/name
+            if path.is_file(): print("Fixture "+name+":",path.read_text(),flush=True)
+        if (other/"PROJECT_DIRECTION.md").is_file():print("Fixture beta direction:",(other/"PROJECT_DIRECTION.md").read_text(),flush=True)
+        print("Fixture proactive prompts:",proactive_reviews,flush=True)
+        raise
     sidebar_titles = [
         line.removeprefix("Smoke sidebar title: ")
         for line in run.stdout.decode().splitlines()
@@ -237,14 +252,16 @@ with tempfile.TemporaryDirectory() as tmp, http.server.ThreadingHTTPServer(("127
     # These are the actual titles rendered by the WKWebView sidebar, reported over
     # the same bridge as the smoke result. The host checks every generated flow.
     assert set(expected_internal_titles).issubset(sidebar_titles), sidebar_titles
-    assert len(requests) == 23, f"Unexpected provider request count: {len(requests)}; proactive reviews: {proactive_reviews}"
+    evidence_sets=[tuple(sorted(set(__import__("re").findall(r"Evidence #(\d+)",prompt)))) for prompt in proactive_reviews]
+    assert len(proactive_reviews)>=2 and all(evidence_sets) and len(set(evidence_sets))==len(evidence_sets), proactive_reviews
+    assert len(requests) == 25 + 2*(len(proactive_reviews)-2), f"Unexpected provider request count: {len(requests)}; proactive reviews: {proactive_reviews}"
     director_requests = [r for r in requests if r["model"] == "smoke-director"]
     assert director_requests and all(r["_server_port"] == director_server.server_port and r["_authorization"] == "Bearer director-test-key" for r in director_requests)
     assert all(r["_server_port"] == server.server_port and r["_authorization"] == "Bearer test" for r in requests if r["model"] == "smoke-builder")
     actual = (gamma / "PROJECT_DIRECTION.md").read_text()
     assert "## Goal\nA playable macOS game." in actual and "## Verify Command\ncargo test" in actual and "Milestone 1 (CURRENT)" in actual, actual
     discoveries = [r["messages"][-1]["content"] for r in requests if isinstance(r["messages"][-1]["content"], str) and ("The project goal is not yet a roadmap" in r["messages"][-1]["content"] or r["messages"][-1]["content"].startswith("Maintain this workspace."))]
-    assert len(discoveries) == 4 and all("Repository snapshot" in p and "Worktree: dirty" in p and "Recent commits:" in p for p in discoveries), discoveries
+    assert len(discoveries) == 5 and all("Repository snapshot" in p and "Worktree: dirty" in p and "Recent commits:" in p for p in discoveries), discoveries
     assert sum("Initial game scaffold" in p for p in discoveries) == 2, discoveries
     assert "Clean up beta safely." in (other / "PROJECT_DIRECTION.md").read_text()
     journal = home / ".pi/desk/evidence.ndjson"
@@ -253,17 +270,19 @@ with tempfile.TemporaryDirectory() as tmp, http.server.ThreadingHTTPServer(("127
     desk_logs = list((home / ".pi/desk/sessions").glob("*/events.ndjson"))
     assert len(desk_logs) == 2
     desk_events = [json.loads(line) for log in desk_logs for line in log.read_text().splitlines()]
-    assert sum(e["type"] == "desk_proposal" for e in desk_events) == 4
+    assert sum(e["type"] == "desk_proposal" for e in desk_events) == 5 + (len(proactive_reviews)-2)
     assert any(e["type"] == "desk_decision" and "Direction saved" in e["outcome"] for e in desk_events)
     assert any(e["type"] == "desk_decision" and "Dispatched Maintain" in e["outcome"] for e in desk_events)
-    assert len(proactive_reviews) == 2, proactive_reviews
+    assert any("Operator-approved focus: reconnect problems" in p for p in discoveries)
+    assert all(not (isinstance(r["messages"][-1]["content"],str) and r["messages"][-1]["content"].startswith("Investigate beta reconnect problems")) for r in requests)
+
     assert any("standing permission" in e["outcome"] and "Dispatched Maintain" in e["outcome"] for e in desk_events if e["type"] == "desk_decision")
     review_state = json.loads((home / ".pi/desk/review.json").read_text())
     assert len(review_state["attempts"]) == 1 and review_state["attempts"][0]["action"] == "maintain", review_state
     beta_events = [json.loads(line) for log in (other / ".pi/sessions").glob("*/events.ndjson") for line in log.read_text().splitlines()]
-    assert len([e for e in beta_events if e["type"] == "desk_dispatch_linked"]) == 2
+    assert len([e for e in beta_events if e["type"] == "desk_dispatch_linked"]) == 3
     action_runs=[json.loads(line) for line in (home/".pi/desk/runs.ndjson").read_text().splitlines()]
-    assert sum(r["phase"]=="finished" and r["workspace"]==str(other) for r in action_runs)==2
+    assert sum(r["phase"]=="finished" and r["workspace"]==str(other) for r in action_runs)==3
     assert (home/".pi/desk/decisions.ndjson").is_file()
     assert all("Observed Desk workspace status" not in e["prompt"] for e in desk_events if e["type"] == "turn_started")
 

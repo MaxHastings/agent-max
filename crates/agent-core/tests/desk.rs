@@ -44,6 +44,7 @@ fn desk_tools_propose_without_writing_or_dispatching() {
 fn standing_task_enforces_paths_and_denies_model_shell_exec() {
     let workspace=TempWorkspace::new("scoped-task");
     let root=workspace.path().canonicalize().unwrap();
+    assert!(std::process::Command::new("git").args(["init","-q"]).current_dir(&root).status().unwrap().success());
     let direction="## Verify Command\ntrue\n";
     std::fs::write(root.join("PROJECT_DIRECTION.md"),direction).unwrap();
     std::fs::create_dir(root.join("src")).unwrap();
@@ -53,10 +54,11 @@ fn standing_task_enforces_paths_and_denies_model_shell_exec() {
         Reply{text:None,tool_call:Some(("write",r#"{"path":"src/ok.rs","content":"fn ok() {}"}"#))},
         Reply{text:Some("Done"),tool_call:None},
     ],false);
-    let scope=protocol::task_scope::Scope{authorization_id:"approval-1".into(),grant_id:"grant-1".into(),expected_revision:None,workspace:root.display().to_string(),direction:direction.into(),editable_paths:vec!["src/".into()]};
+    let scope=protocol::task_scope::Scope{authorization_id:"approval-1".into(),grant_id:"grant-1".into(),expected_revision:protocol::revision::capture(&root),workspace:root.display().to_string(),direction:direction.into(),editable_paths:vec!["src/".into()]};
     let home=TempWorkspace::new("standing-home");
     let desk=home.path().join(".pi/desk");
     std::fs::create_dir_all(&desk).unwrap();
+    std::fs::write(home.path().join(".pi/workspaces.json"),serde_json::json!([root]).to_string()).unwrap();
     let policy=protocol::desk_policy::Policy{enabled:true,interval_minutes:60,grants:vec![protocol::desk_policy::Grant{id:"grant-1".into(),workspace:scope.workspace.clone(),action:protocol::desk::DispatchAction::Task,expected_direction:Some(direction.into()),prompt:Some("Write ok.rs".into()),editable_paths:scope.editable_paths.clone()}]};
     protocol::desk_policy::save(&desk,"policy.json",&policy).unwrap();
     let review=protocol::desk_policy::ReviewState{attempts:vec![protocol::desk_policy::DispatchReceipt{grant_id:"grant-1".into(),workspace:scope.workspace.clone(),action:protocol::desk::DispatchAction::Task,evidence_id:1,approval_id:"approval-1".into()}],..Default::default()};
@@ -73,13 +75,15 @@ fn standing_task_enforces_paths_and_denies_model_shell_exec() {
 fn revoking_a_standing_grant_stops_the_next_worker_action(){
     let workspace=TempWorkspace::new("revoke-work");
     let root=workspace.path().canonicalize().unwrap();
+    assert!(std::process::Command::new("git").args(["init","-q"]).current_dir(&root).status().unwrap().success());
     let direction="## Verify Command\ntrue\n";
     std::fs::write(root.join("PROJECT_DIRECTION.md"),direction).unwrap();
     std::fs::create_dir(root.join("src")).unwrap();
     let home=TempWorkspace::new("revoke-home");
     let desk=home.path().join(".pi/desk");
     std::fs::create_dir_all(&desk).unwrap();
-    let scope=protocol::task_scope::Scope{authorization_id:"id".into(),grant_id:"grant".into(),expected_revision:None,workspace:root.display().to_string(),direction:direction.into(),editable_paths:vec!["src/".into()]};
+    std::fs::write(home.path().join(".pi/workspaces.json"),serde_json::json!([root]).to_string()).unwrap();
+    let scope=protocol::task_scope::Scope{authorization_id:"id".into(),grant_id:"grant".into(),expected_revision:protocol::revision::capture(&root),workspace:root.display().to_string(),direction:direction.into(),editable_paths:vec!["src/".into()]};
     let policy=protocol::desk_policy::Policy{enabled:true,interval_minutes:60,grants:vec![protocol::desk_policy::Grant{id:"grant".into(),workspace:scope.workspace.clone(),action:protocol::desk::DispatchAction::Task,expected_direction:Some(direction.into()),prompt:Some("Edit approved files".into()),editable_paths:scope.editable_paths.clone()}]};
     protocol::desk_policy::save(&desk,"policy.json",&policy).unwrap();
     let review=protocol::desk_policy::ReviewState{attempts:vec![protocol::desk_policy::DispatchReceipt{grant_id:"grant".into(),workspace:scope.workspace.clone(),action:protocol::desk::DispatchAction::Task,evidence_id:1,approval_id:"id".into()}],..Default::default()};

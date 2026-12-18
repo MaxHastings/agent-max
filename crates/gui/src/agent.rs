@@ -36,6 +36,9 @@ pub struct Agent {
 }
 
 impl Agent {
+    pub fn record_desk_direct(&self,prompt:&str,proposal_id:&str,proposal:protocol::desk::Proposal,outcome:String)->bool{
+        self.requests.send(Request::RecordDeskDirect{prompt:prompt.into(),proposal_id:proposal_id.into(),proposal,outcome}).is_ok()
+    }
     /// Ask the agent to run one turn against `prompt`.
     pub fn start_turn(&self, prompt: &str) -> bool {
         self.requests.send(Request::StartTurn { prompt: prompt.to_string() }).is_ok()

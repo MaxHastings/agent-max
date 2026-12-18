@@ -153,6 +153,7 @@ impl Transcript {
             | Event::TerminalExited { .. }
             | Event::WorktreeChanges { .. }
             | Event::DeskDispatchLinked { .. }
+            | Event::VerificationCommitted { .. }
             | Event::VerificationSkipped { .. }
             | Event::VerificationObserved { .. }
             | Event::CommitResult { .. }

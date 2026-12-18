@@ -150,7 +150,6 @@
       model: $("settings-model").value.trim(),
       api_key: $("settings-api-key").value.trim(),
       director_preset: $("settings-director").value.trim(),
-      verify_command: $("settings-verify").value.trim(),
       auto_commit: $("settings-auto-commit").checked,
     });
     $("settings-api-key").value = "";
@@ -392,7 +391,7 @@
     quick.showModal();
     query.focus();
     showResults();
-    post({ kind: "quick_files" });
+    if(!state.isDesk)post({ kind: "quick_files" });
   };
   query.oninput = showResults;
   query.onkeydown = e => {
@@ -1130,14 +1129,20 @@
       $("self-update-text").textContent=update?.message||"";
       $("btn-install-update").classList.toggle("hidden",!update?.ready);
       $("btn-desk").classList.toggle("active", state.isDesk);
+      $("btn-desk").classList.toggle("desk-working",Boolean(p.desk_running||(state.isDesk&&p.streaming)));
+      $("desk-topbar").classList.toggle("desk-working",Boolean(state.isDesk&&p.streaming));
       $("btn-desk").querySelector(".desk-running").innerHTML = p.desk_running || (state.isDesk && p.streaming) ? dot : "";
       for (const id of ["tab-review","tab-files","btn-direction","btn-build","btn-maintain","btn-auto","branch","milestone-pill"]) {
         $(id).classList.toggle("desk-hidden", state.isDesk);
       }
       $("settings-auto-commit").closest("label").classList.toggle("hidden", state.isDesk);
       $("settings-director").closest("label").classList.toggle("hidden", state.isDesk);
-      $("settings-verify").closest("label").classList.toggle("hidden", state.isDesk);
-      $("prompt-input").placeholder = state.isDesk ? "What should we work on next?" : "Ask anything…";
+      $("verify-direction-note").classList.toggle("hidden",state.isDesk);
+      $("prompt-input").placeholder = state.isDesk ? "Think with Agent Max, or ask about your projects…" : "What do you want to build or fix?";
+      $("quick-label").textContent=state.isDesk?"Search threads · ⌘K":"Search threads & files · ⌘K";
+      $("quick-input").placeholder=state.isDesk?"Search threads…":"Search threads and files…";
+      $("workspace-tabs").classList.toggle("hidden",state.isDesk);
+      $("desk-topbar").classList.toggle("hidden",!state.isDesk);
       if (state.isDesk) setTab("chat");
       state.usage = p.usage;
       updateTokens();
@@ -1170,6 +1175,9 @@
 
       // Multi-workspace switcher (memoized so streaming never causes flicker)
       const wsList = p.recent_workspaces || [];
+      const running=wsList.filter(w=>w.running).length;
+      const needs=wsList.filter(w=>!w.running&&w.needs_review).length;
+      $("workspace-summary").textContent=[running?running+" running":"",needs?needs+(needs===1?" needs review":" need review"):""].filter(Boolean).join(" · ");
       const wsKey = JSON.stringify([p.workspace_path, wsList, state.isDesk]);
       if (wsKey !== state.lastWorkspacesKey) {
         state.lastWorkspacesKey = wsKey;
@@ -1179,7 +1187,7 @@
           $("workspace-list").innerHTML = wsList
             .map(
               (w) =>
-                `<button class="workspace-item ${w.path === p.workspace_path ? "active" : ""}" data-ws-path="${escapeHtml(w.path)}" title="${escapeHtml(w.path)}">${w.running ? dot : ""}${w.notice ? `<span class="workspace-notice">${escapeHtml(w.notice)}</span>` : ""}${escapeHtml(w.name)}</button>`
+                `<button class="workspace-item ${w.path === p.workspace_path ? "active" : ""}" data-ws-path="${escapeHtml(w.path)}" title="${escapeHtml(w.path + (w.needs_review ? " · Needs review" : ""))}">${w.running ? dot : ""}${w.notice ? `<span class="workspace-notice">${escapeHtml(w.notice)}</span>` : ""}${escapeHtml(w.name)}</button>`
             )
             .join("");
           $("workspace-list").querySelectorAll("[data-ws-path]").forEach((btn) =>
@@ -1230,7 +1238,6 @@
         renderDeskPolicy(p.desk_policy);
         $("settings-base-url").value = p.base_url || "";
         $("settings-director").value = p.director_preset || "";
-        $("settings-verify").value = p.verify_command || "";
         $("settings-model").value = p.model || "";
         $("settings-auto-commit").checked = p.auto_commit !== false;
         $("settings-key-hint").textContent = p.has_api_key ? "(key saved)" : "(optional for local)";
@@ -1278,7 +1285,9 @@
         else { $("direction-source-status").textContent="Direction changed externally. Your draft is kept; copy it before reopening to refresh."; }
       }
       if ((!state.directionOpen && typeof p.direction === "string") || state.directionRefresh || state.lastDirectionWorkspace !== p.workspace_path) {
-        $("direction-input").value = p.direction || "";
+        const input=$("direction-input");
+        input.value=p.direction||"";
+        if(state.directionRefresh&&state.directionOpen){input.setSelectionRange(0,0);input.scrollTop=0;}
         state.directionRefresh = false;
       }
       state.lastDirectionWorkspace = p.workspace_path;
@@ -1292,7 +1301,7 @@
         renderMilestones(milestones);
       }
 
-      $("btn-cancel").classList.toggle("hidden", !state.streaming);
+      $("btn-cancel").classList.toggle("hidden", !p.turn_running);
       const liveEl = $("live-activity");
       if (state.streaming && p.live_activity) {
         liveEl.classList.remove("hidden");
@@ -1375,6 +1384,7 @@
       const shouldStick = state.stickToBottom;
       const readingPosition = scroll.scrollTop;
       const root = $("transcript");
+      $("desk-empty").classList.toggle("hidden",!state.isDesk||rows.length>0||state.streaming);
 
       while (root.children.length > rows.length) {
         root.removeChild(root.lastElementChild);

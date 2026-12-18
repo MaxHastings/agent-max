@@ -73,6 +73,8 @@ fn verify(repair: bool) {
     );
     assert_eq!(git(&["rev-list", "--count", "HEAD"]).trim(), "1");
     assert_eq!(git(&["show", "HEAD:fixed"]), "yes");
+    assert!(events.iter().any(|e|matches!(e,Event::VerificationCommitted{..})));
+    assert_eq!(protocol::evidence::snapshot(work.path()).verification_current,Some(true));
     assert!(git(&["ls-files", ".pi"]).is_empty());
     assert!(!checkpoint(work.path()).exists());
 }

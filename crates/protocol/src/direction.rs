@@ -26,13 +26,14 @@ pub fn read(root: &Path) -> Option<DirectionDocument> {
     match std::fs::symlink_metadata(&authoritative) {
         Ok(_) => read_at(authoritative, true),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            read_at(root.join(LEGACY_FILE), false)
+            if root.join(".pi").symlink_metadata().is_ok_and(|m|m.is_dir()){read_at(root.join(LEGACY_FILE),false)}else{None}
         }
         Err(_) => None,
     }
 }
 
 fn read_at(path: PathBuf, authoritative: bool) -> Option<DirectionDocument> {
+    if !path.symlink_metadata().is_ok_and(|m|m.is_file()){return None;}
     let text = std::fs::read_to_string(&path).ok()?;
     (!text.trim().is_empty()).then_some(DirectionDocument {
         path,
@@ -63,6 +64,7 @@ pub struct Snapshot {pub authoritative:Option<String>,pub legacy:Option<String>}
 pub fn snapshot(root:&Path)->std::io::Result<Snapshot>{
     let authoritative=read_authoritative(root)?;
     let legacy=if authoritative.is_none(){
+        if root.join(".pi").symlink_metadata().is_ok_and(|m|!m.is_dir()){return Err(std::io::Error::other("Invalid legacy direction directory"));}
         let path=root.join(LEGACY_FILE);
         match path.symlink_metadata(){
             Ok(m) if m.is_file()=>Some(std::fs::read_to_string(path)?),
@@ -85,6 +87,7 @@ pub fn write_snapshot(root:&Path,expected:&Snapshot,text:&str)->std::io::Result<
     let path = root.join(AUTHORITATIVE_FILE);
     let tmp = root.join(format!(".direction-write-{}-{}.tmp", std::process::id(),
         std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos()));
+    let _lock=crate::lease::acquire_named(root,"direction.lock")?;
     let mut file = fs::File::create_new(&tmp)?;
     let result = (|| {
         if snapshot(root)? != *expected { return Err(Error::other("Direction changed. Review again.")); }
@@ -218,6 +221,22 @@ mod tests {
         std::fs::write(root.join(AUTHORITATIVE_FILE),"New external edit").unwrap();
         assert!(write_snapshot(&root,&snapshot_before,"Old draft").is_err());
         assert_eq!(std::fs::read_to_string(root.join(AUTHORITATIVE_FILE)).unwrap(),"New external edit");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn desk_never_reads_symlinked_direction_or_legacy_parent(){
+        let root=std::env::temp_dir().join(format!("desk-private-direction-{}",std::process::id()));
+        std::fs::create_dir_all(root.join("private")).unwrap();
+        std::fs::write(root.join("private/direction.md"),"private data").unwrap();
+        std::os::unix::fs::symlink(root.join("private/direction.md"),root.join(AUTHORITATIVE_FILE)).unwrap();
+        assert!(read(&root).is_none());
+        assert!(snapshot(&root).is_err());
+        std::fs::remove_file(root.join(AUTHORITATIVE_FILE)).unwrap();
+        std::os::unix::fs::symlink(root.join("private"),root.join(".pi")).unwrap();
+        assert!(read(&root).is_none());
+        assert!(snapshot(&root).is_err());
         std::fs::remove_dir_all(root).unwrap();
     }
 

@@ -304,9 +304,22 @@ fn wait_bounded(child: &mut Child) -> Result<ExitStatus, String> {
 /// `diff --git` header, `new file mode`, `--- /dev/null`, `+++ b/<path>`, and one hunk
 /// adding every line. Empty files get the header without a hunk, matching what git shows.
 fn whole_file_addition(root: &Path, path: &str) -> Result<String, String> {
-    let bytes = std::fs::read(root.join(path))
-        .map_err(|err| format!("failed reading untracked file {path}: {err}"))?;
-    let text = String::from_utf8_lossy(&bytes);
+    let full=root.join(path);
+    let metadata=std::fs::symlink_metadata(&full).map_err(|err|format!("failed reading untracked file {path}: {err}"))?;
+    if metadata.file_type().is_symlink(){
+        return Ok(format!("diff --git a/{path} b/{path}\nnew file mode 120000\nSymbolic link added; target not dereferenced.\n"));
+    }
+    if !metadata.is_file(){return Ok(format!("diff --git a/{path} b/{path}\nNon-regular file added; content not shown.\n"));}
+    let binary=||format!("diff --git a/{path} b/{path}\nnew file mode 100644\nBinary file added ({} bytes). Content not shown.\n",metadata.len());
+    let mut file=std::fs::File::open(full).map_err(|err|format!("failed reading untracked file {path}: {err}"))?;
+    // Git's binary heuristic starts with NUL; invalid UTF-8 is also not a textual diff.
+    // Probe only a small prefix so large binary assets never enter the review payload.
+    let mut bytes=Vec::new();
+    file.by_ref().take(8192).read_to_end(&mut bytes).map_err(|e|e.to_string())?;
+    if bytes.contains(&0)||std::str::from_utf8(&bytes).is_err_and(|e|e.error_len().is_some()){return Ok(binary());}
+    file.read_to_end(&mut bytes).map_err(|e|e.to_string())?;
+    if bytes.contains(&0){return Ok(binary());}
+    let Ok(text)=String::from_utf8(bytes)else{return Ok(binary());};
     let mut lines: Vec<&str> = text.split('\n').collect();
     if lines.last().map(|last| last.is_empty()) == Some(true) {
         lines.pop();
@@ -408,6 +421,25 @@ mod tests {
             "whole-file hunk adds every line: {}", added.diff);
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn untracked_binary_and_symlink_are_summary_only(){
+        let _guard=lock_git_tests();
+        let root=temp_dir("binary-review");
+        git_ok(&root,&["init","-q"]);
+        std::fs::write(root.join("image.png"),b"\x89PNG\r\n\0IHDR").unwrap();
+        #[cfg(unix)] std::os::unix::fs::symlink("/etc/passwd",root.join("link")).unwrap();
+        let changes=Worktree::changes(&root).unwrap();
+        let image=changes.iter().find(|c|c.path=="image.png").unwrap();
+        assert!(image.diff.contains("Binary file added"));
+        assert!(!image.diff.contains("IHDR"));
+        #[cfg(unix)]{
+            let link=changes.iter().find(|c|c.path=="link").unwrap();
+            assert!(link.diff.contains("target not dereferenced"));
+            assert!(!link.diff.contains("/etc/passwd"));
+        }
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     /// With the git binary unavailable the first invocation fails to spawn, and the call
