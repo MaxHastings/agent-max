@@ -61,12 +61,17 @@ pub fn scratch_for(spec:Option<&protocol::task_scope::VerifySpec>)->Vec<crate::g
 pub struct SavedCheck<'a>{pub command:&'a str,pub sandboxed:bool,pub scratch_outputs:&'a [crate::git::task::ScratchOutput]}
 pub fn run_saved_check(turn_id:u64,attempt:usize,check:SavedCheck<'_>,tools:&ToolRegistry,cancel:&CancelFlag,emit:&mut dyn FnMut(Event),valid:impl Fn()->bool)->Result<(bool,String,Option<protocol::revision::Revision>),HttpError>{
     let SavedCheck{command,sandboxed,scratch_outputs}=check;
+    run_check(turn_id,attempt,(command,||crate::git::task::verify_snapshot(tools.root(),command,cancel,sandboxed,scratch_outputs)),tools,cancel,emit,valid)
+}
+
+fn run_check(turn_id:u64,attempt:usize,check:(&str,impl FnOnce()->Result<(bool,String,bool),String>),tools:&ToolRegistry,cancel:&CancelFlag,emit:&mut dyn FnMut(Event),valid:impl Fn()->bool)->Result<(bool,String,Option<protocol::revision::Revision>),HttpError>{
+    let (command,execute)=check;
     if cancel.load(Ordering::SeqCst){return Err(HttpError::Cancelled);}
     if !valid(){return Err(HttpError::Policy("Saved verification authority changed.".into()));}
     let call_id=format!("verify-{turn_id}-{attempt}");
     emit(Event::ToolCall{turn_id,call_id:call_id.clone(),name:"verify".into(),input:command.into()});
     let before=protocol::revision::capture(tools.root());
-    let (passed,output,snapshot_stable)=crate::git::task::verify_snapshot(tools.root(),command,cancel,sandboxed,scratch_outputs).unwrap_or_else(|err|(false,format!("Cannot verify exact source snapshot: {err}"),false));
+    let (passed,output,snapshot_stable)=execute().unwrap_or_else(|err|(false,format!("Cannot verify exact source snapshot: {err}"),false));
     emit(Event::ToolResult{turn_id,call_id,name:"verify".into(),output:output.clone()});
     if cancel.load(Ordering::SeqCst){return Err(HttpError::Cancelled);}
     let stable=snapshot_stable&&before.is_some()&&before==protocol::revision::capture(tools.root())&&valid();
@@ -103,6 +108,9 @@ pub fn run_turn(
     }
     let mut requested_check=false;
     let mut attempt = usize::from(retained_check.is_some());
+    // A rejected declaration is not an attempted check. The exact predicate
+    // remains binding while one correction of its temporary scope is allowed.
+    let mut admission_rejected=false;
     let mut failed_at = Vec::new();
     let mut originals = std::collections::BTreeMap::new();
     let digest = |path:&str| {
@@ -268,13 +276,40 @@ pub fn run_turn(
                 continue;
             }
             if let Some(command) = &verify {
-                attempt += 1;
-                if dynamic_check {
+                let valid=||scope.is_none_or(|scope|scope.validate_authorization(tools.root()).is_ok())&&direct_guard.is_none_or(|guard|guard.validate_authority(tools.root()).is_ok());
+                let (passed,output,revision)=if dynamic_check {
+                    use crate::git::task::{PreparedVerification,VerifyPreparationError};
+                    let prepared=match PreparedVerification::prepare(tools.root(),true,&verify_scratch){
+                        Ok(prepared)=>prepared,
+                        Err(VerifyPreparationError::Scratch(reason))=>{
+                            if cancel.load(Ordering::SeqCst){return Err(HttpError::Cancelled);}
+                            if admission_rejected{return Err(HttpError::Policy(format!("Verification scratch is still inadmissible; no check executed: {reason}")));}
+                            admission_rejected=true;
+                            if attempt>0 {
+                                // Only the candidate additions are rejected. The
+                                // previously admitted predicate and scope remain.
+                                let prior=task.as_ref().and_then(|task|task.local_check()).ok_or_else(||HttpError::Policy("Missing pinned verification".into()))?;
+                                verify_scratch=scratch_for(Some(&protocol::task_scope::VerifySpec{command:prior.command.clone(),mode:protocol::task_scope::VerifyMode::Sandboxed,scratch_outputs:prior.scratch_outputs.clone()}));
+                            }
+                            messages.push(json!({"role":"user","content":format!("Verification admission rejected before command execution: {reason}. No check was executed and no verification result exists for this declaration. Copied source is immutable; declare only genuinely new temporary paths. Keep the exact command: {command}. {}",if attempt==0{"Use local_check again with this same command and corrected scratch_outputs (empty if no temporary outputs are needed)."}else{"The attempted check remains pinned; use add_check_scratch only for legitimate additional temporary outputs."})}));
+                            continue;
+                        },
+                        Err(error)=>return Err(HttpError::Policy(format!("Cannot prepare exact source verification: {}",error.message()))),
+                    };
+                    if cancel.load(Ordering::SeqCst){return Err(HttpError::Cancelled);}
+                    if !valid()||!prepared.current(tools.root()){return Err(HttpError::Policy("Verification authority or source changed before command execution.".into()));}
                     let scratch_outputs=verify_scratch.iter().map(|s|protocol::task_scope::ScratchOutput{path:s.path.clone(),kind:if s.directory{protocol::task_scope::ScratchKind::Directory}else{protocol::task_scope::ScratchKind::File}}).collect();
-                    task.as_deref_mut().ok_or_else(||HttpError::Policy("Missing task ownership".into()))?.pin_local_check(protocol::recovery::LocalCheck{command:command.clone(),scratch_outputs}).map_err(HttpError::Policy)?;
-                }
-                if let Some(task)=task.as_deref_mut(){task.checkpoint_stage("Started verify. Check its result.").map_err(HttpError::Policy)?;}
-                let (passed,output,revision)=run_saved_check(turn_id,attempt,SavedCheck{command,sandboxed:verify_sandboxed,scratch_outputs:&verify_scratch},tools,cancel,emit,||scope.is_none_or(|scope|scope.validate_authorization(tools.root()).is_ok())&&direct_guard.is_none_or(|guard|guard.validate_authority(tools.root()).is_ok()))?;
+                    let owner=task.as_deref_mut().ok_or_else(||HttpError::Policy("Missing task ownership".into()))?;
+                    owner.pin_local_check(protocol::recovery::LocalCheck{command:command.clone(),scratch_outputs}).map_err(HttpError::Policy)?;
+                    owner.checkpoint_stage("Started verify. Check its result.").map_err(HttpError::Policy)?;
+                    attempt+=1;
+                    admission_rejected=false;
+                    run_check(turn_id,attempt,(command.as_str(),||prepared.run(tools.root(),command,cancel)),tools,cancel,emit,valid)?
+                }else{
+                    attempt+=1;
+                    if let Some(task)=task.as_deref_mut(){task.checkpoint_stage("Started verify. Check its result.").map_err(HttpError::Policy)?;}
+                    run_saved_check(turn_id,attempt,SavedCheck{command,sandboxed:verify_sandboxed,scratch_outputs:&verify_scratch},tools,cancel,emit,valid)?
+                };
                 if !passed {
                     if dynamic_check&&!specs.iter().any(|s|s["function"]["name"]=="add_check_scratch"){
                         specs.retain(|s|s["function"]["name"]!="local_check");
@@ -540,9 +575,9 @@ pub fn run_turn(
                         for item in additions{if !combined.contains(&item){combined.push(item);}}
                         if combined.len()>verify_scratch.len()&&protocol::task_scope::valid_check_outputs(&combined){
                             let command=verify.clone().unwrap_or_default();
-                            task.as_deref_mut().ok_or_else(||HttpError::Policy("Missing task ownership".into()))?.pin_local_check(protocol::recovery::LocalCheck{command:command.clone(),scratch_outputs:combined.clone()}).map_err(HttpError::Policy)?;
+                            // Provisional until admission on the exact prepared source.
                             verify_scratch=scratch_for(Some(&protocol::task_scope::VerifySpec{command,mode:protocol::task_scope::VerifyMode::Sandboxed,scratch_outputs:combined}));
-                            "Additional temporary check outputs recorded. The exact attempted command is unchanged; existing input protection remains.".to_owned()
+                            "Additional temporary outputs proposed; the harness will admit them against exact copied source before pinning or executing. The attempted command is unchanged.".to_owned()
                         }else{"No scratch change: invalid, duplicate or conflicting paths.".into()}
                     }else{"No scratch change: supply exact temporary paths and their kind.".into()}
                 }else{"No scratch change: only a failed task-local confined check can add temporary outputs.".into()};
@@ -554,9 +589,13 @@ pub fn run_turn(
                 let parsed=args["command"].as_str().zip(args["purpose"].as_str()).and_then(|(command,purpose)|{let scratch_outputs=if args.get("scratch_outputs").is_some(){serde_json::from_value(args["scratch_outputs"].clone()).ok()?}else{vec![]};Some(protocol::planning::Result::Verification{command:command.into(),purpose:purpose.into(),scratch_outputs,requires_trusted:false})});
                 let output=if dynamic_check&&attempt>0{"The attempted local check is pinned. Fix the implementation to satisfy it; it cannot be replaced after a failed check. For required missing temporary output paths, use add_check_scratch.".into()}else if dynamic_check{
                     if let Some(protocol::planning::Result::Verification{command,scratch_outputs,..})=parsed.filter(|p|p.allowed(protocol::planning::Mode::Verification)){
-                        // The command is data, never a standing Verify grant.
-                        verify_scratch=scratch_for(Some(&protocol::task_scope::VerifySpec{command:command.clone(),mode:protocol::task_scope::VerifyMode::Sandboxed,scratch_outputs}));verify=Some(command);verify_sandboxed=true;
-                        "Confined local check recorded for this task. The harness will run it on exact source before committing.".to_owned()
+                        if admission_rejected&&verify.as_ref()!=Some(&command){
+                            "The rejected declaration must be corrected using the exact same command. Do not substitute another predicate.".into()
+                        }else{
+                            // The command is data, never a standing Verify grant.
+                            verify_scratch=scratch_for(Some(&protocol::task_scope::VerifySpec{command:command.clone(),mode:protocol::task_scope::VerifyMode::Sandboxed,scratch_outputs}));verify=Some(command);verify_sandboxed=true;
+                            "Confined local check proposed for this task. The harness will admit it and run it on exact source before committing.".to_owned()
+                        }
                     }else{"Invalid local check; submit an exact command and declared temporary outputs.".into()}
                 }else{"No local check recorded: this task uses its existing saved verification.".into()};
                 emit(Event::ToolResult{turn_id,call_id:call.id.clone(),name:call.name.clone(),output:output.clone()});

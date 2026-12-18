@@ -187,39 +187,65 @@ impl Isolated{
 /// exit status is not evidence that the original snapshot passed.
 #[derive(Clone,Debug,PartialEq,Eq)]
 pub struct ScratchOutput{pub path:String,pub directory:bool}
+pub struct PreparedVerification {
+    isolated:Isolated,
+    writable:Option<Vec<(PathBuf,bool)>>,
+}
+pub enum VerifyPreparationError { Snapshot(String), Scratch(String) }
+impl VerifyPreparationError {
+    pub fn message(self)->String{match self{Self::Snapshot(e)|Self::Scratch(e)=>e}}
+}
+impl PreparedVerification {
+    pub fn prepare(root:&Path,sandboxed:bool,scratch_outputs:&[ScratchOutput])->std::result::Result<Self,VerifyPreparationError>{
+        let isolated=Isolated::new(root).map_err(VerifyPreparationError::Snapshot)?;
+        let writable=if sandboxed {
+            let result=(||->Result<Vec<(PathBuf,bool)>>{
+                let mut writable=BTreeMap::new();
+                for output in scratch_outputs{
+                    let relative=output_path(&output.path).ok_or_else(||format!("Invalid verification scratch path: {}",output.path))?;
+                    exact_existing_spelling(&isolated.stage,&relative)?;
+                    let path=Path::new(&relative);
+                    // A formerly transient file may now be a committed/copied input.
+                    // It stays immutable: the old scratch declaration grants no write.
+                    if !output.directory&&isolated.inputs.contains_key(&relative){continue;}
+                    if isolated.inputs.keys().any(|input|{let input=Path::new(input);path.starts_with(input)||input.starts_with(path)}){return Err(format!("Verification scratch path overlaps copied source: {relative}"));}
+                    let full=isolated.stage.join(path);
+                    if writable.insert(full,output.directory).is_some_and(|old|old!=output.directory){return Err(format!("Conflicting verification scratch kinds: {relative}"));}
+                }
+                for (full,directory) in &writable{
+                    if !directory&&writable.keys().any(|other|other!=full&&other.starts_with(full)){return Err(format!("File scratch cannot own child paths: {}",full.display()));}
+                    // Parents contain no changed input. A declared directory is
+                    // explicitly prepared so tools need not create random temporary
+                    // siblings outside its allowed subtree. File outputs stay absent.
+                    if let Some(parent)=full.parent(){fs::create_dir_all(parent).map_err(|e|e.to_string())?;}
+                    if *directory{fs::create_dir_all(full).map_err(|e|e.to_string())?;}
+                }
+
+                Ok(writable.into_iter().collect())
+            })().map_err(VerifyPreparationError::Scratch)?;
+            Some(result)
+        }else{None};
+        Ok(Self{isolated,writable})
+    }
+    pub fn current(&self,root:&Path)->bool{self.isolated.current(root)}
+    pub fn run(self,root:&Path,command:&str,cancel:&crate::http::CancelFlag)->Result<(bool,String,bool)>{
+        if !self.current(root){return Err("Workspace changed before prepared verification started".into());}
+        if cancel.load(std::sync::atomic::Ordering::SeqCst){return Err("Verification cancelled".into());}
+        let (passed,mut output)=if let Some(writable)=&self.writable{
+            crate::tools::ToolRegistry::sandboxed_verify(root,&self.isolated.stage,&self.isolated.scratch.0,command,cancel,writable)?
+        }else{crate::tools::ToolRegistry::isolated_verify(root,&self.isolated.stage,command,cancel)?};
+        if cancel.load(std::sync::atomic::Ordering::SeqCst){return Err("Verification cancelled".into());}
+        self.isolated.reset_git()?;
+        let changed=self.isolated.inputs.iter().find(|(path,digest)|regular_hash(&self.isolated.stage,path).as_ref()!=Ok(*digest)).map(|(path,_)|path.clone());
+        let stable=changed.is_none()&&self.isolated.current(root);
+        if let Some(path)=changed{output.push_str(&format!("\nSaved Verify modified or deleted source input {path}; no changes imported and no valid pass recorded."));}
+        else if !stable{output.push_str("\nLive workspace changed during verification; no valid pass recorded.");}
+        else{output.push_str("\nSaved Verify ran in the exact source snapshot; generated artifacts discarded.");}
+        Ok((passed&&stable,output,stable))
+    }
+}
 pub fn verify_snapshot(root:&Path,command:&str,cancel:&crate::http::CancelFlag,sandboxed:bool,scratch_outputs:&[ScratchOutput])->Result<(bool,String,bool)>{
-    let isolated=Isolated::new(root)?;
-    let (passed,mut output)=if sandboxed{
-        let mut writable=BTreeMap::new();
-        for output in scratch_outputs{
-            let relative=output_path(&output.path).ok_or_else(||format!("Invalid verification scratch path: {}",output.path))?;
-            exact_existing_spelling(&isolated.stage,&relative)?;
-            let path=Path::new(&relative);
-            // A formerly transient file may now be a committed/copied input.
-            // It stays immutable: the old scratch declaration grants no write.
-            if !output.directory&&isolated.inputs.contains_key(&relative){continue;}
-            if isolated.inputs.keys().any(|input|{let input=Path::new(input);path.starts_with(input)||input.starts_with(path)}){return Err(format!("Verification scratch path overlaps copied source: {relative}"));}
-            let full=isolated.stage.join(path);
-            if writable.insert(full,output.directory).is_some_and(|old|old!=output.directory){return Err(format!("Conflicting verification scratch kinds: {relative}"));}
-        }
-        for (full,directory) in &writable{
-            if !directory&&writable.keys().any(|other|other!=full&&other.starts_with(full)){return Err(format!("File scratch cannot own child paths: {}",full.display()));}
-            // Parents contain no changed input. A declared directory is
-            // explicitly prepared so tools need not create random temporary
-            // siblings outside its allowed subtree. File outputs stay absent.
-            if let Some(parent)=full.parent(){fs::create_dir_all(parent).map_err(|e|e.to_string())?;}
-            if *directory{fs::create_dir_all(full).map_err(|e|e.to_string())?;}
-        }
-        crate::tools::ToolRegistry::sandboxed_verify(root,&isolated.stage,&isolated.scratch.0,command,cancel,&writable.into_iter().collect::<Vec<_>>())?
-    }else{crate::tools::ToolRegistry::isolated_verify(root,&isolated.stage,command,cancel)?};
-    if cancel.load(std::sync::atomic::Ordering::SeqCst){return Err("Verification cancelled".into());}
-    isolated.reset_git()?;
-    let changed=isolated.inputs.iter().find(|(path,digest)|regular_hash(&isolated.stage,path).as_ref()!=Ok(*digest)).map(|(path,_)|path.clone());
-    let stable=changed.is_none()&&isolated.current(root);
-    if let Some(path)=changed{output.push_str(&format!("\nSaved Verify modified or deleted source input {path}; no changes imported and no valid pass recorded."));}
-    else if !stable{output.push_str("\nLive workspace changed during verification; no valid pass recorded.");}
-    else{output.push_str("\nSaved Verify ran in the exact source snapshot; generated artifacts discarded.");}
-    Ok((passed&&stable,output,stable))
+    PreparedVerification::prepare(root,sandboxed,scratch_outputs).map_err(VerifyPreparationError::message)?.run(root,command,cancel)
 }
 
 pub struct Task {

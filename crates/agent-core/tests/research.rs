@@ -599,3 +599,61 @@ fn nested_research_distinguishes_git_filename_metadata_dirty_truth_and_filtered_
     }
     assert!(!events.iter().any(|e|matches!(e,Event::FilesChanged{..}|Event::DeskEffectRequested{..})));
 }
+
+#[test]
+fn rejected_initial_scratch_can_correct_same_predicate_without_pinning_invalid_scope() {
+    use protocol::desk::{DirectTaskGuard,TaskAuthority};
+    let (home,_workspace,_desk,root)=fixture("scratch-admission");
+    let guard=DirectTaskGuard{workspace:root.display().to_string(),direction:None,revision:protocol::revision::capture(&root).unwrap(),named_paths:vec![]};
+    let request=Request::RunDeskTask{proposal_id:"scratch-admission".into(),action:protocol::desk::DispatchAction::Complete,title:"Check actual script".into(),description:"Create and execute an offline check".into(),authority:TaskAuthority::Foreground{guard}};
+    let observed_root=root.clone();
+    let server=MockServer::start_with_hook(vec![
+        Reply{text:None,tool_call:Some(("write",r#"{"path":".verify/check_bookshelf.py","content":"assert 2 + 2 == 4\nprint('verified')\n"}"#))},
+        Reply{text:None,tool_call:Some(("local_check",r#"{"command":"python3 -B .verify/check_bookshelf.py","purpose":"Run actual source test","scratch_outputs":[{"path":".verify","kind":"directory"}]}"#))},
+        Reply{text:Some("Done."),tool_call:None},
+        Reply{text:None,tool_call:Some(("local_check",r#"{"command":"true","purpose":"Bypass admission"}"#))},
+        Reply{text:None,tool_call:Some(("local_check",r#"{"command":"python3 -B .verify/check_bookshelf.py","purpose":"Run actual source test","scratch_outputs":[]}"#))},
+        Reply{text:Some("Finished."),tool_call:None},
+    ],false,move|i|{
+        if i==3 {
+            let (_,pending)=protocol::recovery::sole_pending(&observed_root).unwrap().unwrap();
+            assert!(pending.local_check.is_none(),"inadmissible scope must not be pinned");
+        }
+    });
+    let (events,_,_)=run_stdin_with_env(&root,&server.base_url,&[serde_json::to_string(&request).unwrap(),r#"{"type":"shutdown"}"#.into()],&[("HOME",home.path().display().to_string())]);
+    assert!(events.iter().any(|e|matches!(e,Event::ToolResult{name,output,..}if name=="local_check"&&output.contains("same command"))));
+    let attempts:Vec<_>=events.iter().filter_map(|e|if let Event::VerificationObserved{command,passed,..}=e{Some((command.as_str(),*passed))}else{None}).collect();
+    assert_eq!(attempts,vec![("python3 -B .verify/check_bookshelf.py",true)],"{events:?}");
+    assert!(events.iter().any(|e|matches!(e,Event::VerificationCommitted{..})));
+    assert!(!protocol::recovery::has_unresolved(&root));
+}
+
+#[test]
+fn rejected_scratch_addition_preserves_previously_admitted_check_scope() {
+    use protocol::desk::{DirectTaskGuard,TaskAuthority};
+    let (home,_workspace,_desk,root)=fixture("scratch-add-admission");
+    let guard=DirectTaskGuard{workspace:root.display().to_string(),direction:None,revision:protocol::revision::capture(&root).unwrap(),named_paths:vec![]};
+    let request=Request::RunDeskTask{proposal_id:"scratch-add-admission".into(),action:protocol::desk::DispatchAction::Complete,title:"Check actual edits".into(),description:"Verify current code and generate disposable output".into(),authority:TaskAuthority::Foreground{guard}};
+    let observed_root=root.clone();
+    let command="touch generated.tmp && grep -q corrected src/lib.rs";
+    let server=MockServer::start_with_hook(vec![
+        Reply{text:None,tool_call:Some(("write",r#"{"path":"src/lib.rs","content":"corrected"}"#))},
+        Reply{text:None,tool_call:Some(("local_check",r#"{"command":"touch generated.tmp && grep -q corrected src/lib.rs","purpose":"Check actual result"}"#))},
+        Reply{text:Some("Done."),tool_call:None},
+        Reply{text:None,tool_call:Some(("add_check_scratch",r#"{"scratch_outputs":[{"path":"src","kind":"directory"}]}"#))},
+        Reply{text:Some("Done."),tool_call:None},
+        Reply{text:None,tool_call:Some(("add_check_scratch",r#"{"scratch_outputs":[{"path":"generated.tmp","kind":"file"}]}"#))},
+        Reply{text:Some("Done."),tool_call:None},
+    ],false,move|i|{
+        if i==5 {
+            let (_,pending)=protocol::recovery::sole_pending(&observed_root).unwrap().unwrap();
+            let check=pending.local_check.unwrap();assert_eq!(check.command,command);assert!(check.scratch_outputs.is_empty());
+        }
+    });
+    let (events,_,_)=run_stdin_with_env(&root,&server.base_url,&[serde_json::to_string(&request).unwrap(),r#"{"type":"shutdown"}"#.into()],&[("HOME",home.path().display().to_string())]);
+    let attempts:Vec<_>=events.iter().filter_map(|e|if let Event::VerificationObserved{command,passed,..}=e{Some((command.as_str(),*passed))}else{None}).collect();
+    assert_eq!(attempts,vec![(command,false),(command,true)],"{events:?}");
+    assert!(events.iter().any(|e|matches!(e,Event::VerificationCommitted{..})));
+    assert!(!root.join("generated.tmp").exists());
+    assert!(!protocol::recovery::has_unresolved(&root));
+}
