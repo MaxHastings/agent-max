@@ -234,12 +234,21 @@ fn initial_outcome_does_not_rebase_accepted_revision(){
     assert!(pinned_initial_basis(&root,before.direction.authoritative.as_deref(),Some(&before.revision)).is_none());
     std::fs::remove_dir_all(root).unwrap();
 }
-pub(super) fn begin_objective(state:&mut WorkspaceRuntime,id:&str,goal:&str,editable_paths:Vec<String>,bounded_outcome:bool,expected_direction:Option<&str>,expected_revision:Option<&protocol::revision::Revision>)->bool{
+#[allow(clippy::too_many_arguments)]
+pub(super) fn begin_objective(state:&mut WorkspaceRuntime,id:&str,goal:&str,editable_paths:Vec<String>,bounded_outcome:bool,expected_direction:Option<&str>,expected_revision:Option<&protocol::revision::Revision>,resume:Option<&crate::desk_lifecycle::ResumeCandidate>)->bool{
     let Some(root)=state.workspace.as_ref()else{return false};
-    if protocol::desk::root().is_none_or(|desk|protocol::action_history::read_objectives(&desk).map_or(true,|items|items.iter().any(|o|o.stage.active()&&Path::new(&o.workspace)==root)))||protocol::recovery::has_unresolved(root)||(!editable_paths.is_empty()&&protocol::task_scope::validate_paths(root,&editable_paths).is_err()){return false;}
+    if protocol::desk::root().is_none_or(|desk|protocol::action_history::read_objectives(&desk).map_or(true,|items|items.iter().any(|o|o.stage.active()&&Path::new(&o.workspace)==root)))||(resume.is_none()&&protocol::recovery::has_unresolved(root))||(!editable_paths.is_empty()&&protocol::task_scope::validate_paths(root,&editable_paths).is_err()){return false;}
     let Some(basis)=pinned_initial_basis(root,expected_direction,expected_revision)else{return false};
     state.auto=AutoState{active:true,step:1,foreground:true,desk_id:Some(id.into()),objective:Some(Objective{id:id.into(),workspace:root.to_string_lossy().into_owned(),goal:goal.into(),bounded_outcome,queued_after:None,editable_paths,basis,stage:ObjectiveStage::Planning,step:1,detail:"Starting project objective".into(),previous_turn:None,previous_session:None,verified_milestone:None,seen_work:vec![]}),..Default::default()};
-    if bounded_outcome {
+    if let Some(resume)=resume {
+        let Some(o)=state.auto.objective.as_mut()else{return false;};
+        let guard=protocol::desk::DirectTaskGuard{workspace:o.workspace.clone(),direction:o.basis.direction.authoritative.clone(),revision:o.basis.revision.clone(),named_paths:o.editable_paths.clone()};
+        o.stage=ObjectiveStage::Recovering;o.detail="Continuing exact preserved work with your new request".into();
+        let task_goal=format!("Previous interrupted objective (context; do not repeat completed steps): {}\nCurrent user-requested outcome or amendment (takes precedence on explicit changes): {goal}\nInspect existing partial work and continue only the authorized outcome and paths.",resume.prior_goal);
+        let queued=o.basis.current(root)&&objective_checkpoint(o)&&state.agent.as_ref().is_some_and(|h|h.resume_desk_task(id,&resume.pending_session,&resume.task_id,"Continued requested outcome",&task_goal,guard));
+        if !queued{stop_objective(state,ObjectiveStage::Paused,"Could not resume the exact preserved work; nothing new was started.");return false;}
+        state.dispatch_pending=true;
+    }else if bounded_outcome {
         let Some(o)=state.auto.objective.as_mut()else{return false;};
         let direction=o.basis.direction.authoritative.as_deref().or(o.basis.direction.legacy.as_deref()).unwrap_or("");
         if protocol::task_scope::verify_spec(direction).is_none()&&!matches!(protocol::milestones::named_section_bounds(direction,"## Verify Command"),Ok(None)){

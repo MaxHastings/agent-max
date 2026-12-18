@@ -81,6 +81,9 @@ impl Agent {
     pub fn start_linked_planning(&self,proposal_id:&str,action:protocol::desk::DispatchAction,prompt:&str,mode:protocol::planning::Mode)->bool{self.requests.send(Request::StartDeskDiscovery{proposal_id:proposal_id.into(),action,prompt:prompt.into(),mode}).is_ok()}
     pub fn resume_verified_task(&self,id:&str,pending_session:&str,task_id:&str,basis:protocol::action_history::DiscoveryBasis)->bool{self.requests.send(Request::ResumeVerifiedTask{proposal_id:id.into(),pending_session:pending_session.into(),task_id:task_id.into(),basis}).is_ok()}
     pub fn run_verification(&self,id:&str,basis:protocol::action_history::DiscoveryBasis,advance_after_pass:bool)->bool{self.requests.send(Request::RunVerification{proposal_id:id.into(),basis,advance_after_pass}).is_ok()}
+    pub fn resume_desk_task(&self,proposal_id:&str,pending_session:&str,task_id:&str,title:&str,description:&str,guard:protocol::desk::DirectTaskGuard)->bool{
+        self.requests.send(Request::ResumeDeskTask{proposal_id:proposal_id.into(),pending_session:pending_session.into(),task_id:task_id.into(),title:title.into(),description:description.into(),guard}).is_ok()
+    }
     pub fn run_desk_task(&self,proposal_id:&str,action:protocol::desk::DispatchAction,title:&str,description:&str,authority:protocol::desk::TaskAuthority)->bool{
         self.requests.send(Request::RunDeskTask{proposal_id:proposal_id.into(),action,title:title.into(),description:description.into(),authority}).is_ok()
     }
