@@ -429,7 +429,7 @@ pub fn run_turn(
                 } else if foreground_action && (!interactive_desk || invocation_id.is_none() || untrusted_read) {
                     "Local actions require an active human turn before inspecting untrusted source or worker text. No action was performed.".into()
                 } else if let Some(refusal)=refusal {
-                    refusal.into()
+                    refusal
                 } else if call.name=="stop_workspace" {
                     let target=args["workspace"].as_str();
                     if let Some(active)=desk_active_work.iter().find(|work|Some(work.workspace.as_str())==target).cloned() {
