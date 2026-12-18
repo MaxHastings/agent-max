@@ -223,6 +223,39 @@ pub(super) fn execute(
         return "Not dispatched: workspace needs interrupted-task recovery review.".into();
     }
     match proposal {
+        Proposal::CreateWorkspace {
+            ref workspace,
+            start_build,
+            ..
+        } => {
+            let target = match protocol::desk::create_workspace(&proposal) {
+                Ok(target) => target,
+                Err(error) => return format!("Not created: {error}"),
+            };
+            let ivars = delegate.ivars();
+            let mut state = ivars.state.borrow_mut();
+            let registration =
+                persistence::register_new_workspace(&mut state.recent_workspaces, &target);
+            drop(state);
+            if let Err(error) = registration {
+                return format!(
+                    "Created {workspace}, but could not register it: {error}. Open it manually."
+                );
+            }
+            if start_build {
+                let request = Proposal::Dispatch {
+                    workspace: workspace.clone(),
+                    action: DispatchAction::Build,
+                    prompt: None,
+                    expected_direction: None,
+                    expected_revision: None,
+                };
+                let outcome = execute(delegate, request, &target, id, None);
+                format!("Created and registered {workspace}. {outcome}")
+            } else {
+                format!("Created and registered {workspace}; Git initialized and Direction saved.")
+            }
+        }
         Proposal::SelfUpdate { .. } => self_update::prepare(delegate, target),
         Proposal::Direction {
             content,

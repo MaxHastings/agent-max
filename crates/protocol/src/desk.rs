@@ -1,6 +1,6 @@
 //! Desk workspace identity and no-op proposal validation shared by the worker and GUI.
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 
 pub fn root() -> Option<PathBuf> {
@@ -61,11 +61,17 @@ pub fn is_agent_max_workspace(path: &Path) -> bool {
                 && path.join("crates/gui/Cargo.toml").is_file()
         })
 }
-pub fn registered_workspace(path:&Path)->bool{
-    let Some(home)=std::env::var_os("HOME")else{return false;};
-    let list:Vec<String>=std::fs::read_to_string(PathBuf::from(home).join(".pi/workspaces.json")).ok()
-        .and_then(|s|serde_json::from_str(&s).ok()).unwrap_or_default();
-    list.iter().any(|p|PathBuf::from(p).canonicalize().ok().as_deref()==Some(path))
+pub fn registered_workspace(path: &Path) -> bool {
+    let Some(home) = std::env::var_os("HOME") else {
+        return false;
+    };
+    let list: Vec<String> =
+        std::fs::read_to_string(PathBuf::from(home).join(".pi/workspaces.json"))
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default();
+    list.iter()
+        .any(|p| PathBuf::from(p).canonicalize().ok().as_deref() == Some(path))
 }
 pub fn known_workspaces() -> Vec<PathBuf> {
     let Some(home) = std::env::var_os("HOME") else {
@@ -117,6 +123,11 @@ impl DispatchAction {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Proposal {
+    CreateWorkspace {
+        workspace: String,
+        direction: String,
+        start_build: bool,
+    },
     Direction {
         workspace: String,
         content: String,
@@ -143,7 +154,8 @@ pub enum Proposal {
 impl Proposal {
     pub fn workspace(&self) -> &str {
         match self {
-            Self::Direction { workspace, .. }
+            Self::CreateWorkspace { workspace, .. }
+            | Self::Direction { workspace, .. }
             | Self::Dispatch { workspace, .. }
             | Self::SelfUpdate { workspace, .. } => workspace,
         }
@@ -152,6 +164,16 @@ impl Proposal {
     /// Revalidate the exact canonical target when the human approves.
     pub fn target(&self) -> Result<PathBuf, String> {
         let path = PathBuf::from(self.workspace());
+        if matches!(self, Self::CreateWorkspace { .. }) {
+            let name = path
+                .file_name()
+                .and_then(|p| p.to_str())
+                .ok_or("Invalid workspace name")?;
+            let candidate = new_workspace_target(name)?;
+            return (candidate == path)
+                .then_some(candidate)
+                .ok_or_else(|| "Workspace destination changed. Review again.".into());
+        }
         if known_workspaces().contains(&path) {
             Ok(path)
         } else {
@@ -190,9 +212,94 @@ impl Proposal {
     }
 }
 
+/// A new workspace is always an immediate child of the actual Documents folder.
+/// The proposal contains the absolute, canonical destination the operator sees.
+pub fn new_workspace_target(name: &str) -> Result<PathBuf, String> {
+    let home = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .ok_or("No home directory")?;
+    new_workspace_target_in(&home, name)
+}
+fn new_workspace_target_in(home: &Path, name: &str) -> Result<PathBuf, String> {
+    if name.is_empty()
+        || name != name.trim()
+        || name.starts_with('.')
+        || name.contains(['/', '\\', ':'])
+        || name.chars().any(char::is_control)
+    {
+        return Err("Choose a single visible folder name without path separators.".into());
+    }
+    let docs = home.join("Documents");
+    if !docs.symlink_metadata().is_ok_and(|m| m.is_dir()) {
+        return Err("Documents must be an existing real folder.".into());
+    }
+    let docs = docs.canonicalize().map_err(|_| "Documents unavailable")?;
+    let path = docs.join(name);
+    match path.symlink_metadata() {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(path),
+        _ => Err("That workspace destination already exists. Choose a different name or open it manually.".into()),
+    }
+}
+/// Fixed filesystem bootstrap; no shell, no overwrite, no automatic deletion.
+/// If bootstrap fails after mkdir, leave the folder for explicit recovery.
+pub fn create_workspace(proposal: &Proposal) -> Result<PathBuf, String> {
+    let Proposal::CreateWorkspace { direction, .. } = proposal else {
+        return Err("Not a workspace creation proposal".into());
+    };
+    if direction.trim().is_empty() {
+        return Err("An initial project direction is required.".into());
+    }
+    let target = proposal.target()?;
+    bootstrap_new_workspace(&target, direction)?;
+    Ok(target)
+}
+fn bootstrap_new_workspace(target: &Path, direction: &str) -> Result<(), String> {
+    std::fs::create_dir(target)
+        .map_err(|e| format!("Could not exclusively create workspace: {e}"))?;
+    let init = std::process::Command::new("git")
+        .args(["init", "--quiet", "--initial-branch=main", "--template="])
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_INDEX_FILE")
+        .current_dir(target)
+        .output();
+    if !init.is_ok_and(|out| out.status.success()) {
+        return Err(format!(
+            "Folder created at {}; Git initialization failed. Open it manually to recover.",
+            target.display()
+        ));
+    }
+    crate::direction::write_snapshot(
+        target,
+        &crate::direction::Snapshot {
+            authoritative: None,
+            legacy: None,
+        },
+        direction,
+    )
+    .map_err(|e| {
+        format!(
+            "Git folder created at {}; Direction was not saved: {e}. Open it manually to recover.",
+            target.display()
+        )
+    })?;
+    let ignore = target.join(".gitignore");
+    use std::io::Write;
+    std::fs::OpenOptions::new().write(true).create_new(true).open(ignore).and_then(|mut f|f.write_all(b"/.pi/\n"))
+        .map_err(|e|format!("Workspace and Direction created at {}; could not save the initial ignore file: {e}. Open it manually to recover.",target.display()))?;
+    Ok(())
+}
+
+pub fn reaction_emoji(args:&Value)->Option<&str>{
+    let emoji=args["emoji"].as_str()?;
+    matches!(emoji,"👍"|"❤️"|"😂"|"🎉"|"🙌"|"🙂").then_some(emoji)
+}
+
 pub fn tool_specs() -> Vec<Value> {
     let workspace = json!({"type":"string","description":"Exact absolute workspace path from the observed status list."});
     vec![
+        json!({"type":"function","function":{"name":"react","description":"Acknowledge the current user's message with one emoji instead of a text reply, only when that is the complete conversational response (e.g. thanks or a joke). Never use to approve, confirm work, answer a question, or substitute for a needed reply. Use as the only tool call.","parameters":{"type":"object","properties":{"emoji":{"type":"string","enum":["👍","❤️","😂","🎉","🙌","🙂"]}},"required":["emoji"],"additionalProperties":false}}}),
+        json!({"type":"function","function":{"name":"propose_workspace_create","description":"After the user wants a new project, propose a NEW folder directly under their Documents, initialize an empty Git repository, save initial PROJECT_DIRECTION.md, register it and optionally start read-only Build. No changes happen until one explicit approval. Do not use for existing folders.","parameters":{"type":"object","properties":{"name":{"type":"string","description":"Single new folder name, not a path"},"direction":{"type":"string","description":"Exact initial PROJECT_DIRECTION.md, concise goal; include a Verify Command only when known, not invented"},"start_build":{"type":"boolean","description":"Whether to immediately begin read-only Build discovery after approval"}},"required":["name","direction","start_build"],"additionalProperties":false}}}),
         json!({"type":"function","function":{"name":"propose_self_update","description":"Propose preparing a verified candidate of Agent Max from the known Agent Max source workspace. Does not build, replace or restart anything. The operator must approve the candidate build and explicitly install the verified result.","parameters":{"type":"object","properties":{"workspace":workspace},"required":["workspace"],"additionalProperties":false}}}),
         json!({"type":"function","function":{"name":"workspace_history","description":"Read observed historical Git/check outcomes and approved/rejected Desk decisions for a known workspace. Optional evidence_id fetches one full recorded observation.","parameters":{"type":"object","properties":{"workspace":workspace,"evidence_id":{"type":"integer"}},"required":["workspace"],"additionalProperties":false}}}),
         json!({"type":"function","function":{"name":"inspect_workspace","description":"Read only the current Git facts, direction and actual historical verification evidence of a known workspace. No source files, secrets, edits or commands.","parameters":{"type":"object","properties":{"workspace":workspace},"required":["workspace"],"additionalProperties":false}}}),
@@ -209,6 +316,16 @@ pub fn proposal_from_tool(name: &str, args: &Value) -> Result<Proposal, String> 
             .map(str::to_owned)
             .ok_or_else(|| format!("Missing {key}"))
     };
+    if name == "propose_workspace_create" {
+        let workspace = new_workspace_target(&field("name")?)?
+            .to_string_lossy()
+            .into_owned();
+        return Ok(Proposal::CreateWorkspace {
+            workspace,
+            direction: field("direction")?,
+            start_build: args["start_build"].as_bool().ok_or("Missing start_build")?,
+        });
+    }
     let raw = field("workspace")?;
     let target = PathBuf::from(&raw)
         .canonicalize()
@@ -418,4 +535,50 @@ fn direct_review_requires_one_named_known_workspace() {
     assert!(direct_read_only("Investigate unknown", &known).is_none());
     let duplicate = vec![PathBuf::from("/one/Gather"), PathBuf::from("/two/Gather")];
     assert!(direct_read_only("Review Gather", &duplicate).is_none());
+}
+
+#[test]
+fn workspace_creation_is_exclusive_and_never_follows_existing_paths() {
+    let home = std::env::temp_dir().join(format!(
+        "desk-create-{}-{}",
+        std::process::id(),
+        crate::evidence::timestamp()
+    ));
+    std::fs::create_dir_all(home.join("Documents")).unwrap();
+    let target = new_workspace_target_in(&home, "A new project").unwrap();
+    for name in [
+        "../outside",
+        "/absolute",
+        ".",
+        "..",
+        ".hidden",
+        "nested/name",
+        "bad\\name",
+        " name",
+    ] {
+        assert!(new_workspace_target_in(&home, name).is_err(), "{name}");
+    }
+    let dir = "## Goal\nBuild a new project.\n";
+    bootstrap_new_workspace(&target, dir).unwrap();
+    assert!(target.join(".git").is_dir());
+    assert_eq!(
+        std::fs::read_to_string(target.join("PROJECT_DIRECTION.md")).unwrap(),
+        dir
+    );
+    assert_eq!(
+        std::fs::read_to_string(target.join(".gitignore")).unwrap(),
+        "/.pi/\n"
+    );
+    assert!(new_workspace_target_in(&home, "A new project").is_err());
+    assert!(bootstrap_new_workspace(&target, "Not allowed").is_err());
+    assert_eq!(
+        std::fs::read_to_string(target.join("PROJECT_DIRECTION.md")).unwrap(),
+        dir
+    );
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(home.join("outside"), home.join("Documents/Link")).unwrap();
+        assert!(new_workspace_target_in(&home, "Link").is_err());
+    }
+    std::fs::remove_dir_all(home).unwrap();
 }

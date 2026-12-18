@@ -283,6 +283,7 @@ define_class!(
                 }
                 match std::env::var("AGENT_MAX_SMOKE").as_deref(){
                     Ok("first-launch")=>evaluate(self,include_str!("ui/smoke-first-launch.js")),
+                    Ok("create-workspace")=>{if std::env::var("AGENT_MAX_CREATE_RESUME").as_deref()==Ok("yes"){evaluate(self,"window.createResume=true;");}evaluate(self,include_str!("ui/smoke-create.js"));},
                     Ok("dogfood")=>{if std::env::var("AGENT_MAX_DOGFOOD_PHASE").as_deref()==Ok("resume"){evaluate(self,"window.dogfoodResume=true");}evaluate(self,include_str!("ui/smoke-dogfood.js"));},
                     _=>evaluate(self,include_str!("ui/smoke.js")),
                 }
@@ -710,7 +711,7 @@ fn handle_ui_message(delegate: &AppDelegate, msg: &Value) {
             if prompt.is_empty() {
                 return;
             }
-            if desk_lifecycle::direct_request(delegate,&prompt){paint(delegate);return;}
+            if desk_confirmation(delegate,&prompt)||desk_lifecycle::direct_request(delegate,&prompt){paint(delegate);return;}
             let prompt = if ivars.state.borrow().workspace.as_deref().is_some_and(protocol::desk::is_desk) { desk_chat_prompt(delegate, &prompt) } else {prompt};
             let mut state = ivars.state.borrow_mut();
             if state.new_thread_pending || state.streaming_turn.is_some() || state.dispatch_pending { return; }
@@ -1522,34 +1523,53 @@ fn desk_chat_prompt(delegate: &AppDelegate, prompt: &str) -> String {
     format!("{prompt}{}{}\n{facts}", protocol::desk::CONTEXT_MARKER, if statuses.is_empty() { "No known workspaces.".into() } else { statuses.join("\n") })
 }
 
-fn decide_desk_proposal(delegate: &AppDelegate, id: &str, approved: bool) {
+/// Plain confirmations bind only to the one unresolved proposal in the most
+/// recent turn. Ambiguous or stale affirmatives never grant model permissions.
+fn desk_confirmation(delegate:&AppDelegate,prompt:&str)->bool{
+    let ok=matches!(prompt.trim().trim_end_matches(['.','!']).to_ascii_lowercase().as_str(),"yes"|"go ahead"|"do it"|"approved"|"approve"|"sounds good"|"yes please"|"please do");
+    if !ok{return false;}
+    let ivars=delegate.ivars(); let state=ivars.state.borrow();
+    if !state.workspace.as_deref().is_some_and(protocol::desk::is_desk)||state.streaming_turn.is_some()||state.dispatch_pending||state.new_thread_pending{return false;}
+    let Some(agent)=state.agent.clone() else{return false;};
+    let rows=state.transcript.rows();
+    let pending:Vec<_>=rows.iter().enumerate().filter_map(|(i,row)|match row{transcript::Row::DeskProposal{proposal_id,outcome:None,..}=>Some((i,proposal_id.clone())),_=>None}).collect();
+    if pending.is_empty(){return false;}
+    let last_prompt=rows.iter().rposition(|row|matches!(row,transcript::Row::Prompt(_)));
+    let id=if pending.len()==1&&last_prompt.is_some_and(|i|pending[0].0>i){Some(pending[0].1.clone())}else{None};
+    drop(state);
+    let message=if let Some(id)=id{decide_desk_proposal(delegate,&id,true).unwrap_or_else(||"I couldn't safely confirm that action. Review the proposal and try again.".into())}else{"Which pending proposal do you want to approve? Select the exact action; I haven't started anything.".into()};
+    ivars.state.borrow_mut().dispatch_pending=agent.record_desk_receipt(prompt,message);true
+}
+
+fn decide_desk_proposal(delegate: &AppDelegate, id: &str, approved: bool) -> Option<String> {
     let ivars=delegate.ivars();
     let state=ivars.state.borrow();
-    let (Some(root),Some(session_id))=(state.workspace.clone(),state.active_session.clone()) else{return;};
-    if !protocol::desk::is_desk(&root)||state.streaming_turn.is_some()||state.new_thread_pending{return;}
+    let (Some(root),Some(session_id))=(state.workspace.clone(),state.active_session.clone()) else{return None;};
+    if !protocol::desk::is_desk(&root)||state.streaming_turn.is_some()||state.new_thread_pending{return None;}
     let proposal=state.transcript.rows().iter().find_map(|row|match row{
         transcript::Row::DeskProposal{proposal_id,proposal,outcome:None,..} if proposal_id==id=>Some(proposal.clone()),
         _=>None,
     });
-    let Some(proposal)=proposal else{return;};
+    let proposal=proposal?;
     drop(state);
     let target=if approved {
         match proposal.target(){
             Ok(target) if !desk_lifecycle::target_busy(delegate,&target)=>target,
-            Ok(_)=>{ivars.state.borrow_mut().status=Some("Workspace is busy. Review after it finishes.".into());return;}
-            Err(e)=>{ivars.state.borrow_mut().status=Some(e);return;}
+            Ok(_)=>{ivars.state.borrow_mut().status=Some("Workspace is busy. Review after it finishes.".into());return None;}
+            Err(e)=>{ivars.state.borrow_mut().status=Some(e);return None;}
         }
     }else{PathBuf::new()};
     let receipt=Event::DeskDecision{proposal_id:id.into(),outcome:if approved{"Approved — result not yet confirmed".into()}else{"Declined".into()}};
     if let Err(e)=desk_lifecycle::update_desk_receipt(delegate,&root,&session_id,&receipt,&proposal){
-        ivars.state.borrow_mut().status=Some(format!("Could not record Desk decision: {e}"));return;
+        ivars.state.borrow_mut().status=Some(format!("Could not record Desk decision: {e}"));return None;
     }
-    if !approved{return;}
+    if !approved{return Some("Declined.".into());}
     let outcome=desk_lifecycle::execute(delegate,proposal.clone(),&target,id,None);
-    let result=Event::DeskDecision{proposal_id:id.into(),outcome};
+    let result=Event::DeskDecision{proposal_id:id.into(),outcome:outcome.clone()};
     if let Err(e)=desk_lifecycle::update_desk_receipt(delegate,&root,&session_id,&result,&proposal){
         ivars.state.borrow_mut().status=Some(format!("Action receipt could not be saved: {e}"));
     }
+    Some(outcome)
 }
 
 fn active_milestone_summary(state: &WorkspaceRuntime) -> Option<String> {

@@ -41,6 +41,11 @@ cargo build -p agent-core && cargo test --workspace && cargo clippy --workspace 
 - Build and verify a candidate separately, approve a deterministic update handoff, relaunch with preserved Desk/pending-work state, retain a known-good rollback.
 - Exit criteria: real packaged health and restart test, successful candidate and failed startup both exercised in isolated profiles.
 
-### Milestone 14 (CURRENT): Cohesive Native UX & Release
+### Milestone 14 (DONE): Cohesive Native UX & Release
 - Review packaged Desk, workspace and outcome/decision surfaces with screenshots and realistic workflows; remove avoidable friction, improve hierarchy, accessible responsive behavior and history continuity.
 - Exit criteria: real WKWebView gates for regressions, package and installed entry point verified, one v0.4.0 release after all milestones.
+
+### Milestone 15 (CURRENT): Conversation-first Desk workspace creation
+- Create a named new Git workspace directly under Documents from an approved Desk proposal; save one Direction, register once, optionally start read-only Build, remain in Desk.
+- Compact inline action summaries, exact conversational confirmation and attached non-authorizing reactions; no redundant approvals.
+- Exit criteria: isolated native packaged creation/reopen, collision/traversal/symlink refusal, ambiguous approval refusal, emoji replay, all earlier native and release gates.

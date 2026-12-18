@@ -35,7 +35,7 @@ fn desk_tools_propose_without_writing_or_dispatching() {
     assert!(events.iter().any(|e| matches!(e, Event::ToolResult{name,output,..} if name == "exec" && output.starts_with("error:"))));
     let request = request_from(&mut server);
     let names: Vec<_> = request["tools"].as_array().unwrap().iter().map(|t| t["function"]["name"].as_str().unwrap()).collect();
-    assert_eq!(names, ["propose_self_update","workspace_history","inspect_workspace","propose_direction_update","propose_workspace_dispatch"]);
+    assert_eq!(names, ["react","propose_workspace_create","propose_self_update","workspace_history","inspect_workspace","propose_direction_update","propose_workspace_dispatch"]);
     assert!(desk.join("sessions").is_dir());
     assert!(!desk.join(".pi/sessions").exists());
 }
@@ -99,4 +99,16 @@ fn revoking_a_standing_grant_stops_the_next_worker_action(){
     assert!(!root.join("src/second.rs").exists());
     assert!(events.iter().any(|e|matches!(e,Event::TurnFailed{error,..}if error.contains("revoked"))));
     assert!(!events.iter().any(|e|matches!(e,Event::VerificationObserved{..})));
+}
+
+#[test]
+fn desk_reaction_is_one_terminal_message_and_not_authorization(){
+    let home=TempWorkspace::new("react-home");let desk=home.path().join(".pi/desk");std::fs::create_dir_all(&desk).unwrap();
+    let server=MockServer::start(vec![Reply{text:None,tool_call:Some(("react",r#"{"emoji":"❤️"}"#))}],false);
+    let lines=[serde_json::to_string(&Request::StartTurn{prompt:"Thanks!".into()}).unwrap(),r#"{"type":"shutdown"}"#.into()];
+    let (events,code,_)=run_stdin_with_env(&desk,&server.base_url,&lines,&[("HOME",home.path().display().to_string())]);
+    assert_eq!(code,Some(0));assert_eq!(events.iter().filter(|e|matches!(e,Event::DeskReaction{emoji,..}if emoji=="❤️")).count(),1);
+    assert!(!events.iter().any(|e|matches!(e,Event::AssistantDelta{..}|Event::DeskProposal{..}|Event::DeskDecision{..})));
+    assert!(events.iter().any(|e|matches!(e,Event::TurnCompleted{..})));
+    assert!(protocol::desk::reaction_emoji(&serde_json::json!({"emoji":"<script>"})).is_none());
 }

@@ -124,6 +124,14 @@ fn main() {
         let scope=match &request {Request::RunScopedTask{scope,..}=>Some(scope.clone()),_=>None};
         let autonomous = matches!(request, Request::RunApprovedTask { .. } | Request::RunScopedTask { .. });
         match request {
+            Request::RecordDeskReceipt{prompt,message}=>{
+                if !std::env::current_dir().ok().is_some_and(|p|protocol::desk::is_desk(&p)){continue;}
+                let turn_id=next_turn_id;next_turn_id+=1;
+                for event in [Event::TurnStarted{turn_id,prompt:prompt.clone()},Event::AssistantDelta{turn_id,text:message.clone()},Event::TurnCompleted{turn_id}]{
+                    if !write_event(&mut stdout,&mut event_log,&event){std::process::exit(1);}
+                }
+                history.push(json!({"role":"user","content":prompt}));history.push(json!({"role":"assistant","content":message}));
+            }
             Request::RecordDeskDirect{prompt,proposal_id,proposal,outcome}=>{
                 let turn_id=next_turn_id;next_turn_id+=1;
                 if !std::env::current_dir().ok().is_some_and(|p|protocol::desk::is_desk(&p)){continue;}
@@ -1177,6 +1185,7 @@ fn rebuild_history(lines: &[String]) -> Vec<Value> {
                 turn = Some(TurnReplay { text: String::new(), calls: Vec::new(), messages: Vec::new() });
                 history.push(json!({ "role": "user", "content": prompt }));
             }
+            Event::DeskReaction { emoji, .. } => {if let Some(current)=turn.as_mut(){current.text.push_str(&emoji);}},
             Event::AssistantDelta { text, .. } => {
                 if let Some(current) = turn.as_mut() {
                     current.text.push_str(&text);

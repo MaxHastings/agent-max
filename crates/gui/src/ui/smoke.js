@@ -345,7 +345,7 @@
     await wait("durable Desk history in a fresh thread",()=>find("#transcript").textContent.includes("Beta history is grounded")&&find("#btn-cancel").classList.contains("hidden"));
     find("#prompt-input").value="Investigate beta reconnect problems";
     click("#btn-send");
-    await wait("direct authorized review",()=>find("#transcript").textContent.includes("You can keep chatting here")&&find('#transcript .desk-proposal .dc-resolved'));
+    await wait("direct authorized review",()=>find("#transcript").textContent.includes("You can keep chatting here"));
     if(find('#transcript .desk-proposal [data-action="desk-approve"]'))throw new Error("direct read-only instruction required redundant approval");
     await wait("direct worker done",()=>!find('[data-ws-path$="/beta"] .activity-dot'));
     window.piApp.attachImages([deskScreenshot]);

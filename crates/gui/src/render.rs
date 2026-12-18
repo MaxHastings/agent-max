@@ -113,6 +113,17 @@ pub fn render_rows(
 
     let mut i = 0;
     while i < rows.len() {
+        if matches!(&rows[i],transcript::Row::Prompt(_)) {
+            let end=rows[i+1..].iter().position(|r|matches!(r,transcript::Row::Prompt(_))).map_or(rows.len(),|next|i+1+next);
+            if let Some(emoji)=rows[i+1..end].iter().find_map(|r|if let transcript::Row::DeskReaction(emoji)=r{Some(emoji)}else{None}) {
+                flush_group(&mut group,group_start_idx,false,&mut out);
+                if let Some(mut row)=render_row(i,&rows[i],false){
+                    row["html"]=json!(format!("{}<span class=\"desk-reaction\" title=\"Agent Max reacted\">{}</span>",row["html"].as_str().unwrap_or(""),escape_html(emoji)));
+                    row["sig"]=json!(format!("reaction:{i}:{emoji}"));out.push(row);
+                }
+                i=end;continue;
+            }
+        }
         if matches!(&rows[i],transcript::Row::Prompt(text)if text.starts_with("Desk review ·")){
             let end=rows[i+1..].iter().position(|row|matches!(row,transcript::Row::Prompt(_))).map_or(rows.len(),|next|i+1+next);
             if !rows[i+1..end].iter().any(|row|matches!(row,transcript::Row::DeskProposal{..}|transcript::Row::Failure{..}|transcript::Row::Cancelled)){
@@ -417,7 +428,13 @@ fn render_row(idx: usize, row: &transcript::Row, strip_decision: bool) -> Option
             })
         }
         transcript::Row::DeskProposal { proposal_id, proposal, outcome } => {
+            // A directly authorized read-only request already has a complete conversational receipt.
+            if proposal_id.starts_with("direct-") && outcome.is_some(){return None;}
             let (title, detail) = match proposal {
+                protocol::desk::Proposal::CreateWorkspace { workspace, direction, start_build } => (
+                    "Create new workspace".to_string(),
+                    format!("<div class=\"dc-option-detail\"><strong>New folder</strong><br><code>{}</code><br>Initialize Git, save Direction, and register this workspace. {} Existing folders will not be changed.</div><details{}><summary>Initial project direction</summary><pre class=\"roadmap-preview\">{}</pre></details>",escape_html(workspace),if *start_build {"Start read-only Build afterward."} else {"No investigation will start."},if outcome.is_none(){" open"}else{""},escape_html(direction))
+                ),
                 protocol::desk::Proposal::SelfUpdate{..}=>(
                     "Prepare a verified Agent Max update".to_string(),
                     r#"<div class="dc-option-detail">Build, workspace tests, Clippy, release build and real packaged smoke. Installing requires separate approval.</div>"#.to_string(),
@@ -439,14 +456,15 @@ fn render_row(idx: usize, row: &transcript::Row, strip_decision: bool) -> Option
             };
             let footer = match outcome {
                 Some(outcome) => format!("<div class=\"dc-resolved\">{}</div>", escape_html(outcome)),
-                None => format!("<div class=\"dc-actions\"><button class=\"btn-primary btn-sm\" data-action=\"desk-approve\" data-proposal-id=\"{}\">Approve</button><button class=\"btn-ghost btn-sm\" data-action=\"desk-decline\" data-proposal-id=\"{}\">Decline</button></div>", escape_html(proposal_id), escape_html(proposal_id)),
+                None => format!("<div class=\"dc-actions\"><button class=\"btn-ghost btn-sm\" data-action=\"desk-approve\" data-proposal-id=\"{}\">Approve</button><button class=\"btn-ghost btn-sm\" data-action=\"desk-decline\" data-proposal-id=\"{}\">Decline</button></div>", escape_html(proposal_id), escape_html(proposal_id)),
             };
             let name=std::path::Path::new(proposal.workspace()).file_name().and_then(|name|name.to_str()).unwrap_or(proposal.workspace());
             json!({"kind":"desk-proposal","sig":format!("desk:{proposal_id}:{outcome:?}"),"html":format!(
-                "<div class=\"decision-card\"><div class=\"dc-kicker\" title=\"{}\">Desk · {}</div><div class=\"dc-question\">{}</div>{detail}{footer}</div>",
+                "<div class=\"desk-action\"><div class=\"desk-action-title\"><span title=\"{}\">{}</span> · {}</div>{detail}{footer}</div>",
                 escape_html(proposal.workspace()),escape_html(name),escape_html(&title))
             })
         },
+        transcript::Row::DeskReaction(_) => return None,
         transcript::Row::Failure { error } => json!({
             "kind": "failure",
             "sig": format!("f:{idx}:{}", error.len()),

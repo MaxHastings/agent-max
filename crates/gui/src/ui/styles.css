@@ -1442,3 +1442,13 @@ html, body {
 }
 
 .roadmap-preview { white-space:pre-wrap; overflow-wrap:anywhere; font:inherit; color:var(--text); background:var(--bg); border:1px solid var(--border); border-radius:7px; padding:12px; margin:10px 0; max-height:280px; overflow-y:auto; }
+
+/* Desk is conversation-first: compact action summaries, not workspace Decision Cards. */
+.desk-action { padding: 8px 12px; border-left: 2px solid var(--border-strong); margin: 4px 0 8px; color: var(--text-muted); font-size: 13px; }
+.desk-action-title { color: var(--text); font-weight: 600; overflow-wrap: anywhere; }
+.desk-action .dc-actions { margin-top: 6px; }
+.desk-action .dc-resolved { margin-top: 3px; padding: 0; font-size: 12px; }
+.desk-action details { margin-top: 4px; }
+.desk-action pre { max-height: 220px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; }
+
+.desk-reaction { display:inline-block; margin-left:8px; padding:1px 5px; border-radius:10px; background:var(--bg-elevated); font-size:14px; vertical-align:middle; }

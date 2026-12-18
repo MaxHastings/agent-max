@@ -35,6 +35,7 @@ pub enum Row {
     /// A task the model proposed, shown as an Accept/Decline Decision Card.
     Proposal { turn_id: u64, title: String, description: String, decision: Option<Decision> },
     DeskProposal { proposal_id: String, proposal: protocol::desk::Proposal, outcome: Option<String> },
+    DeskReaction(String),
     /// The workspace's saved direction, reported by the agent at launch and after
     /// the operator sets a new one.
     Direction(String),
@@ -58,13 +59,15 @@ pub enum Decision {
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Transcript {
     rows: Vec<Row>,
+    last_prompt_turn: Option<u64>,
 }
 
 impl Transcript {
     /// Fold one agent event into the transcript.
     pub fn apply(&mut self, event: &Event) {
         match event {
-            Event::TurnStarted { prompt, .. } => self.rows.push(Row::Prompt(prompt.clone())),
+            Event::TurnStarted { prompt, turn_id } => {self.last_prompt_turn=Some(*turn_id);self.rows.push(Row::Prompt(prompt.clone()));},
+            Event::DeskReaction{turn_id,emoji}=>{if self.last_prompt_turn==Some(*turn_id)&&protocol::desk::reaction_emoji(&serde_json::json!({"emoji":emoji})).is_some(){self.rows.push(Row::DeskReaction(emoji.clone()));self.last_prompt_turn=None;}},
 
             Event::AssistantDelta { text, .. } => match self.rows.last_mut() {
                 // Keep streaming one assistant message in a single row.
@@ -78,12 +81,12 @@ impl Transcript {
             },
 
             Event::ToolCall { name, input, .. } => {
-                if matches!(name.as_str(), "propose_direction_update" | "propose_workspace_dispatch") { return; }
+                if matches!(name.as_str(), "propose_direction_update" | "propose_workspace_dispatch" | "propose_workspace_create" | "react") { return; }
                 self.rows.push(Row::ToolCall { name: name.clone(), input: input.clone() });
             }
 
             Event::ToolResult { name, output, .. } => {
-                if matches!(name.as_str(), "propose_direction_update" | "propose_workspace_dispatch") { return; }
+                if matches!(name.as_str(), "propose_direction_update" | "propose_workspace_dispatch" | "propose_workspace_create" | "react") { return; }
                 self.rows.push(Row::ToolResult { name: name.clone(), output: output.clone() });
             }
 
@@ -130,7 +133,7 @@ impl Transcript {
             // The changed-files report is the window's status line, not a row.
             Event::FilesChanged { .. } => {},
 
-            Event::TurnCompleted { .. } => {}
+            Event::TurnCompleted { turn_id } => {if self.last_prompt_turn==Some(*turn_id){self.last_prompt_turn=None;}}
 
             // A session switch carries nothing to show: the window clears the
             // transcript itself when it sees this event.

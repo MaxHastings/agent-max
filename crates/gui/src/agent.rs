@@ -36,6 +36,9 @@ pub struct Agent {
 }
 
 impl Agent {
+    pub fn record_desk_receipt(&self,prompt:&str,message:String)->bool{
+        self.requests.send(Request::RecordDeskReceipt{prompt:prompt.into(),message}).is_ok()
+    }
     pub fn record_desk_direct(&self,prompt:&str,proposal_id:&str,proposal:protocol::desk::Proposal,outcome:String)->bool{
         self.requests.send(Request::RecordDeskDirect{prompt:prompt.into(),proposal_id:proposal_id.into(),proposal,outcome}).is_ok()
     }

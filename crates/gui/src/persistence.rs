@@ -44,6 +44,22 @@ pub fn record_recent_workspace(list: &mut Vec<PathBuf>, dir: &Path) {
     }
 }
 
+/// Register a newly created folder without replacing or losing unavailable entries.
+/// A failure is reported to the caller rather than claiming registration succeeded.
+pub fn register_new_workspace(list:&mut Vec<PathBuf>, dir:&Path)->std::io::Result<()> {
+    use std::io::Write;
+    let path=pi_home_file("workspaces.json").ok_or_else(||std::io::Error::other("No home directory"))?;
+    let parent=path.parent().ok_or_else(||std::io::Error::other("Missing registry directory"))?;
+    std::fs::create_dir_all(parent)?;
+    let mut stored:Vec<String>=match std::fs::read_to_string(&path){Ok(text)=>serde_json::from_str(&text).map_err(std::io::Error::other)?,Err(e) if e.kind()==std::io::ErrorKind::NotFound=>vec![],Err(e)=>return Err(e)};
+    stored.retain(|p|PathBuf::from(p).canonicalize().ok().as_deref()!=Some(dir));
+    stored.insert(0,dir.display().to_string());
+    let temp=parent.join(format!(".workspaces-{}-{}.tmp",std::process::id(),protocol::evidence::timestamp()));
+    let result=(||{let mut file=std::fs::OpenOptions::new().write(true).create_new(true).open(&temp)?;file.write_all(serde_json::to_string_pretty(&stored).map_err(std::io::Error::other)?.as_bytes())?;file.sync_all()?;std::fs::rename(&temp,&path)})();
+    if result.is_err(){let _=std::fs::remove_file(&temp);return result;}
+    list.retain(|p|p!=dir);list.insert(0,dir.to_owned());Ok(())
+}
+
 pub fn load_provider_presets() -> Vec<(String, String, String, Option<String>)> {
     let Some(path) = pi_home_file("presets.json") else {
         return Vec::new();

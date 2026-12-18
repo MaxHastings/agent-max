@@ -23,6 +23,7 @@ pub enum Request {
     /// Ask the agent to run one turn against a user prompt.
     StartTurn { prompt: String },
     RecordDeskDirect {prompt:String,proposal_id:String,proposal:desk::Proposal,outcome:String},
+    RecordDeskReceipt {prompt:String,message:String},
     /// Ask the agent to run one turn with attached image data URLs (e.g. pasted screenshots).
     StartTurnWithImages { prompt: String, images: Vec<String> },
     /// Run a read-only discovery turn (Build/Maintain/Auto/Decision follow-up).
@@ -158,6 +159,8 @@ pub enum Event {
     DeskProposal { turn_id: u64, proposal_id: String, proposal: desk::Proposal },
     /// Durable receipt: recorded before effects, and again with the observed outcome.
     DeskDecision { proposal_id: String, outcome: String },
+    /// One non-authorizing acknowledgement attached to this exact user turn.
+    DeskReaction { turn_id: u64, emoji: String },
     DeskDispatchLinked { proposal_id: String, action: desk::DispatchAction, turn_id: u64, session_id: String },
     /// Files one turn changed in the workspace (successful `write` calls), so the
     /// GUI can report them once the turn is over.
