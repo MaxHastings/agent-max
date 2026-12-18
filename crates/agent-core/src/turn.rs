@@ -91,7 +91,7 @@ pub fn run_turn(
     // Snapshot the gate before any model edits to the direction file.
     let mut verify = if let Some(scope)=scope {
         Some(scope.validate_authorization(tools.root()).map_err(HttpError::Policy)?)
-    }else{approved.then(crate::direction::verify_command).flatten()};
+    }else if direct_guard.is_some(){verify_spec.as_ref().map(|s|s.command.clone())}else{approved.then(crate::direction::verify_command).flatten()};
 
     let dynamic_check=approved&&direct_guard.is_some()&&verify.is_none()&&direction_at_start.as_ref().is_some_and(|s|matches!(protocol::milestones::named_section_bounds(s.authoritative.as_deref().or(s.legacy.as_deref()).unwrap_or(""),"## Verify Command"),Ok(None)));
     let mut requested_check=false;

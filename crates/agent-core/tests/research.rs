@@ -384,6 +384,8 @@ fn desk_symbol_search_matches_definition_and_reference_not_prefixes() {
 #[test]
 fn direct_outcome_can_verify_new_work_without_saved_project_check() {
     let (home,_workspace,_desk,root)=fixture("direct-local-check");
+    fs::create_dir_all(root.join(".pi")).unwrap();
+    fs::write(root.join(".pi/settings.json"),r#"{"verify_command":"false"}"#).unwrap();
     let guard=protocol::desk::DirectTaskGuard{workspace:root.display().to_string(),direction:None,revision:protocol::revision::capture(&root).unwrap(),named_paths:vec!["src/lib.rs".into()]};
     let mut server=MockServer::start(vec![
         Reply{text:None,tool_call:Some(("write",r#"{"path":"src/lib.rs","content":"pub fn retry_count(n:u32)->u32 {n}"}"#))},
@@ -395,7 +397,7 @@ fn direct_outcome_can_verify_new_work_without_saved_project_check() {
     let (events,code,_)=run_stdin_with_env(&root,&server.base_url,&[serde_json::to_string(&request).unwrap(),r#"{"type":"shutdown"}"#.into()],&[("HOME",home.path().display().to_string())]);
     assert_eq!(code,Some(0));
     assert!(request_from(&mut server)["tools"].to_string().contains("\"name\":\"local_check\""));
-    assert!(events.iter().any(|e|matches!(e,Event::VerificationObserved{passed:true,..})));
+    assert!(events.iter().any(|e|matches!(e,Event::VerificationObserved{command,passed:true,..}if command=="grep -Fq '{n}' src/lib.rs")));
     assert!(events.iter().any(|e|matches!(e,Event::VerificationCommitted{..})));
     assert!(!root.join("PROJECT_DIRECTION.md").exists());
     assert!(!events.iter().any(|e|matches!(e,Event::ApprovalRequest{..})));

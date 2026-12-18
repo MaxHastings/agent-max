@@ -102,7 +102,7 @@
       if(running('PixelGarden')||!noCards())throw Error('wrong target or approval');
       await send('wait actually stop StickerTimer for now lol i wanna think about PixelGarden instead. what would make the garden cute');
       await wait('mixed request exact Stop receipt',()=>text().includes('StickerTimer: Stop requested'));
-      await wait('targeted Auto stopped',()=>!running('StickerTimer')&&text().includes('Auto stopped'));
+      await wait('targeted Auto stopped',()=>!running('StickerTimer')&&text().includes('Stopped at your request.'));
       if(running('PixelGarden')||!noCards())throw Error('garden changed or approval');
       await send('nvm leave it for now. whats the auto thing even do? do u just decide stuff for me');
       if(!noCards()||running('StickerTimer')||running('PixelGarden'))throw Error('explanation changed work');
