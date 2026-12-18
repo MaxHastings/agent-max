@@ -30,7 +30,8 @@ pub(super) struct Control {
     outcomes_initialized:bool,
     delivered_outcomes:std::collections::HashSet<String>,
     outcome_retry:Option<std::time::Instant>,
-    last_objective_check:Option<std::time::Instant>,
+    objectives_initialized:bool,
+    objective_retry:Option<std::time::Instant>,
 }
 impl Control {
     pub fn load(&mut self, root: &Path) {
@@ -1150,7 +1151,7 @@ fn interrupted_verified_transition_reconciles_only_exact_persisted_direction(){
 fn plan_needs_decision(run:&protocol::action_history::Run,events:&[Event])->bool{linked_plan(run,events).is_some_and(|p|p.choices().is_some()||matches!(p,LinkedPlan::Typed(protocol::planning::Result::Advance{..})))}
 fn resume_objectives(delegate:&AppDelegate,root:&Path)->bool{
     use protocol::action_history::{ObjectiveStage,RunPhase};
-    {let mut c=delegate.ivars().desk_control.borrow_mut();if c.last_objective_check.is_some_and(|t|t.elapsed()<std::time::Duration::from_secs(2)){return false;}c.last_objective_check=Some(std::time::Instant::now());}
+    {let mut c=delegate.ivars().desk_control.borrow_mut();if c.objectives_initialized&&!c.objective_retry.is_some_and(|t|t<=std::time::Instant::now()){return false;}c.objectives_initialized=true;c.objective_retry=None;}
     let mut changed=false;
     let Ok(objectives)=protocol::action_history::read_objectives(root)else{return false;};
     let mut counts=std::collections::HashMap::new();
@@ -1158,10 +1159,13 @@ fn resume_objectives(delegate:&AppDelegate,root:&Path)->bool{
     for mut o in objectives.into_iter().filter(|o|o.stage.active()){
         if counts.get(&o.workspace).copied().unwrap_or_default()!=1 {o.stage=ObjectiveStage::Paused;o.detail="Conflicting durable objectives for the same workspace; review before resuming.".into();if protocol::action_history::record_objective(root,&o).is_ok(){delegate.ivars().desk_control.borrow_mut().outcome_retry=Some(std::time::Instant::now());changed=true;}continue;}
         let workspace=PathBuf::from(&o.workspace);
-        if target_busy(delegate,&workspace){continue;}
+        if target_busy(delegate,&workspace){
+            if !desk_runtime(delegate,&workspace,|r|r.auto.objective.as_ref().is_some_and(|active|active.id==o.id)).unwrap_or(false){delegate.ivars().desk_control.borrow_mut().objective_retry=Some(std::time::Instant::now()+std::time::Duration::from_secs(2));}
+            continue;
+        }
         // A live worker owned by another process may still be writing its terminal result.
         let own_worker=desk_runtime(delegate,&workspace,|r|r.agent.is_some()).unwrap_or(false);
-        if !own_worker&&protocol::lease::acquire(&workspace).is_err(){continue;}
+        if !own_worker&&protocol::lease::acquire(&workspace).is_err(){delegate.ivars().desk_control.borrow_mut().objective_retry=Some(std::time::Instant::now()+std::time::Duration::from_secs(2));continue;}
         let run=workflow::latest_objective_run(&o);
         let can_resume=run.as_ref().is_some_and(|r|r.phase==RunPhase::Finished&&session::latest_session(&workspace).as_deref()==Some(r.session.as_str()))
             &&protocol::desk::known_workspaces().contains(&workspace);
