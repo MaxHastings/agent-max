@@ -22,6 +22,7 @@
     await wait("provider", () => find("#config-pill").textContent === "smoke-builder");
     click("#btn-settings");
     if (find("#settings-model").value !== "smoke-builder") throw new Error("settings");
+    await capture("settings");
     find("#settings-director").value = "Director";
     click("#btn-settings-save");
     click("#btn-attach");
@@ -74,6 +75,7 @@
     await wait("tree", () => find('[data-file-path="sample.rs"]'));
     click('[data-file-path="sample.rs"]');
     await wait("read file", () => find("#files-viewer-body").innerText.includes("fn sample"));
+    await capture("files");
     click("#tab-chat");
     await wait("second worker completed", () => find('[data-ws-path$="/beta"] .workspace-notice'));
     const shortcut = key => document.dispatchEvent(new KeyboardEvent("keydown", { metaKey: true, key, bubbles: true }));

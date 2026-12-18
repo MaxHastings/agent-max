@@ -606,7 +606,7 @@ fn handle_ui_message(delegate: &AppDelegate, msg: &Value) {
         }
         "smoke_snapshot" if std::env::var_os("AGENT_MAX_SMOKE").is_some() => {
             if let (Some(dir),Some(view),Some(name))=(std::env::var_os("AGENT_MAX_SMOKE_SCREENSHOT_DIR"),ivars.webview.get(),msg["name"].as_str()){
-                if ["desk","workspace","review","narrow"].contains(&name){
+                if ["desk","workspace","review","narrow","files","settings"].contains(&name){
                     let path=PathBuf::from(dir).join(format!("{name}.tiff"));
                     let view_ref=view.clone();let name=name.to_owned();
                     let block=block2::RcBlock::new(move|image:*mut objc2_app_kit::NSImage,_error:*mut objc2_foundation::NSError|{
