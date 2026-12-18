@@ -143,12 +143,13 @@ fn authoritative_failing_gate_overrides_stale_preferences_and_blocks_commit() {
 }
 
 #[test]
-fn identical_failure_without_changes_pauses() {
+fn identical_failed_basis_pauses_despite_different_disposable_paths() {
     let work = TempWorkspace::new("stall");
     assert!(Command::new("git").args(["init","-q"]).current_dir(work.path()).status().unwrap().success());
     std::fs::write(
         work.path().join("PROJECT_DIRECTION.md"),
-        "## Verify Command\nfalse",
+        r#"## Verify Command
+printf '%s\n' "$PWD"; false"#,
     )
     .unwrap();
     let server = MockServer::start(
@@ -169,6 +170,8 @@ fn identical_failure_without_changes_pauses() {
             description: "check".into(),
         }],
     );
+    let outputs=events.iter().filter_map(|e|match e{Event::ToolResult{name,output,..}if name=="verify"=>Some(output),_=>None}).collect::<Vec<_>>();
+    assert_eq!(outputs.len(),2);assert_ne!(outputs[0],outputs[1],"disposable paths should differ");
     assert!(events.iter().any(|e|matches!(e,Event::TurnFailed{error,..} if error.contains("without observed progress"))),"{events:?}");
 }
 

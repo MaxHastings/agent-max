@@ -100,6 +100,28 @@ pub fn sole_pending(root: &Path) -> io::Result<Option<(String, Pending)>> {
     Ok(found)
 }
 
+/// The exact interrupted local objective whose retained edits would be adopted
+/// by a new request. This is proposed-effect data, never authority on its own.
+#[derive(Debug,Clone,PartialEq,Eq,Serialize,Deserialize)]
+pub struct ForegroundContinuation {
+    pub pending_session:String,
+    pub task_id:String,
+    pub prior_goal:String,
+    pub owned_paths:Vec<String>,
+    pub prior_scope:Vec<String>,
+}
+pub fn foreground_continuation(desk:&Path,target:&Path)->Option<ForegroundContinuation>{
+    let (pending_session,pending)=sole_pending(target).ok().flatten()?;
+    let task_id=pending.task_id.as_ref()?;
+    let ownership=pending.ownership.as_ref()?;
+    if !pending.check_history_complete||!matches!(pending.authority,Some(crate::desk::TaskAuthority::Foreground{..}))||pending.direction.as_ref()!=crate::direction::snapshot(target).ok().as_ref()||ownership.conflict.is_some(){return None;}
+    let workspace=target.to_string_lossy();
+    let original=crate::action_history::read_objectives(desk).ok()?.into_iter().find(|o|o.id==*task_id&&o.workspace==workspace&&matches!(o.stage,crate::action_history::ObjectiveStage::Paused|crate::action_history::ObjectiveStage::Cancelled))?;
+    let run=crate::action_history::runs(desk).into_iter().rev().find(|r|r.proposal_id==*task_id&&r.workspace==workspace)?;
+    if !run.phase.terminal()||run.verified_commit(){return None;}
+    Some(ForegroundContinuation{pending_session,task_id:task_id.clone(),prior_goal:original.goal,owned_paths:ownership.owned.keys().cloned().collect(),prior_scope:original.editable_paths})
+}
+
 pub fn has_unresolved(root:&Path)->bool{
     !matches!(sole_pending(root), Ok(None))
 }

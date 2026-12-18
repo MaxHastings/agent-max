@@ -441,19 +441,7 @@ pub(super) fn update_desk_receipt(
     });
     Ok(())
 }
-#[derive(Clone)]
-pub(super) struct ResumeCandidate {pub pending_session:String,pub task_id:String,pub prior_goal:String}
-
-fn interrupted_objective(root:&Path,target:&Path)->Option<ResumeCandidate>{
-    let (pending_session,pending)=protocol::recovery::sole_pending(target).ok().flatten()?;
-    let task_id=pending.task_id.as_ref()?;
-    if !pending.check_history_complete||!matches!(pending.authority,Some(protocol::desk::TaskAuthority::Foreground{..}))||pending.direction.as_ref()!=protocol::direction::snapshot(target).ok().as_ref()||pending.ownership.as_ref().is_none_or(|m|m.conflict.is_some()){return None;}
-    let workspace=target.to_string_lossy();
-    let original=protocol::action_history::read_objectives(root).ok()?.into_iter().find(|o|o.id==*task_id&&o.workspace==workspace&&matches!(o.stage,protocol::action_history::ObjectiveStage::Paused|protocol::action_history::ObjectiveStage::Cancelled))?;
-    let run=protocol::action_history::runs(root).into_iter().rev().find(|r|r.proposal_id==*task_id&&r.workspace==workspace)?;
-    if !run.phase.terminal()||run.verified_commit(){return None;}
-    Some(ResumeCandidate{pending_session,task_id:task_id.clone(),prior_goal:original.goal})
-}
+pub(super) type ResumeCandidate=protocol::recovery::ForegroundContinuation;
 
 pub(super) enum Authority{Foreground{paths:Vec<String>,create_objective:Option<String>,bounded_outcome:bool,resume:Option<ResumeCandidate>},Reviewed,Standing(Box<Option<protocol::task_scope::Scope>>)}
 pub(super) fn execute(
@@ -970,12 +958,14 @@ fn foreground_proposal_allowed(proposal:&Proposal)->bool{
     }
 }
 fn execute_foreground_proposal(delegate:&AppDelegate,root:&Path,session:&str,id:&str,proposal:Proposal,authority:Authority)->String{
-    let Authority::Foreground{paths:editable_paths,create_objective,bounded_outcome,..}=authority else{return "No foreground capability.".into()};
+    let Authority::Foreground{paths:editable_paths,create_objective,bounded_outcome,resume}=authority else{return "No foreground capability.".into()};
     if protocol::action_history::decisions(root).iter().any(|d|d.proposal_id==id){return "No second action started: this exact request already has a receipt.".into();}
     let target=proposal.target();
-    let resume=if matches!(proposal,Proposal::Dispatch{action:DispatchAction::Complete,..}){
-        target.as_ref().ok().filter(|p|!target_busy(delegate,p)).and_then(|p|interrupted_objective(root,p))
-    }else{None};
+    if let Some(candidate)=&resume{
+        if !matches!(&proposal,Proposal::Dispatch{action:DispatchAction::Complete,..})||!target.as_ref().ok().is_some_and(|p|!target_busy(delegate,p)&&protocol::recovery::foreground_continuation(root,p).as_ref()==Some(candidate)){
+            return "Not dispatched: the exact interrupted work changed. Existing edits remain preserved.".into();
+        }
+    }
     let continuation_of=resume.as_ref().map(|r|r.task_id.clone());
     let record=|outcome:String|protocol::action_history::Decision{proposal_id:id.into(),workspace:proposal.workspace().into(),session:session.into(),proposal:proposal.clone(),outcome,at:protocol::evidence::now(),notify:true,continuation_of:continuation_of.clone(),editable_paths:editable_paths.clone()};
     let outcome=if let Ok(target)=target {
@@ -1041,9 +1031,9 @@ pub(super) fn apply_foreground_action(delegate:&AppDelegate)->bool{
                 execute_foreground_proposal(delegate,&root,&session,&id,proposal,Authority::Foreground{paths:vec![],create_objective:None,bounded_outcome:false,resume:None})
             }else{"Milestone not saved: invalid or duplicate milestone.".into()}
         },
-        ForegroundEffect::Proposal{proposal,editable_paths,start_objective,bounded_outcome}=>{
+        ForegroundEffect::Proposal{proposal,editable_paths,start_objective,bounded_outcome,continuation}=>{
             if !foreground_proposal_allowed(&proposal)||start_objective.as_ref().is_some_and(|goal|goal.trim().is_empty()||!matches!(proposal.as_ref(),Proposal::CreateWorkspace{start_build:false,..}))||!editable_paths.is_empty()&&!matches!(proposal.as_ref(),Proposal::Dispatch{action:DispatchAction::Task|DispatchAction::Complete,..}){"No action performed: that effect is outside the foreground capability.".into()}
-            else{execute_foreground_proposal(delegate,&root,&session,&id,*proposal,Authority::Foreground{paths:editable_paths,create_objective:start_objective,bounded_outcome,resume:None})}
+            else{execute_foreground_proposal(delegate,&root,&session,&id,*proposal,Authority::Foreground{paths:editable_paths,create_objective:start_objective,bounded_outcome,resume:continuation})}
         },
     }};
     let event=Event::DeskDecision{proposal_id:id.clone(),outcome:result.clone()};

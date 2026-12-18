@@ -103,7 +103,7 @@ pub fn run_turn(
     }
     let mut requested_check=false;
     let mut attempt = usize::from(retained_check.is_some());
-    let mut failed_at = std::collections::HashSet::new();
+    let mut failed_at = Vec::new();
     let mut originals = std::collections::BTreeMap::new();
     let digest = |path:&str| {
         use std::hash::{Hash,Hasher,DefaultHasher};
@@ -273,16 +273,21 @@ pub fn run_turn(
                     task.as_deref_mut().ok_or_else(||HttpError::Policy("Missing task ownership".into()))?.pin_local_check(protocol::recovery::LocalCheck{command:command.clone(),scratch_outputs}).map_err(HttpError::Policy)?;
                 }
                 if let Some(task)=task.as_deref_mut(){task.checkpoint_stage("Started verify. Check its result.").map_err(HttpError::Policy)?;}
-                let (passed,output,_)=run_saved_check(turn_id,attempt,SavedCheck{command,sandboxed:verify_sandboxed,scratch_outputs:&verify_scratch},tools,cancel,emit,||scope.is_none_or(|scope|scope.validate_authorization(tools.root()).is_ok())&&direct_guard.is_none_or(|guard|guard.validate_authority(tools.root()).is_ok()))?;
+                let (passed,output,revision)=run_saved_check(turn_id,attempt,SavedCheck{command,sandboxed:verify_sandboxed,scratch_outputs:&verify_scratch},tools,cancel,emit,||scope.is_none_or(|scope|scope.validate_authorization(tools.root()).is_ok())&&direct_guard.is_none_or(|guard|guard.validate_authority(tools.root()).is_ok()))?;
                 if !passed {
                     if dynamic_check&&!specs.iter().any(|s|s["function"]["name"]=="add_check_scratch"){
                         specs.retain(|s|s["function"]["name"]!="local_check");
                         specs.push(json!({"type":"function","function":{"name":"add_check_scratch","description":"Declare missing temporary output files/directories after the pinned task-local check failed because a generated artifact had no scratch permission. The exact attempted command is retained unchanged; existing source remains immutable, outputs are discarded, no external writes. Add only actual required temporary paths, not source inputs. If the check failed because of code, fix the code instead.","parameters":{"type":"object","properties":{"scratch_outputs":{"type":"array","items":{"type":"object","properties":{"path":{"type":"string"},"kind":{"type":"string","enum":["file","directory"]}},"required":["path","kind"]}}},"required":["scratch_outputs"],"additionalProperties":false}}}));
                     }
-                    let snapshot:Vec<_>=originals.keys().map(|p:&String| (p.clone(),digest(p))).collect();
-                    if !failed_at.insert((output.clone(),snapshot)) {
-                        return Err(HttpError::Stalled);
-                    }
+                    // Temporary source-copy paths, timestamps and diagnostics can
+                    // change without any actual change to what is being checked.
+                    // Permit one retry of a failing exact basis; only a changed
+                    // source revision or a legitimate scratch amendment is progress.
+                    let mut scratch=verify_scratch.clone();
+                    scratch.sort_by(|a,b|a.path.cmp(&b.path).then(a.directory.cmp(&b.directory)));
+                    let basis=(revision,command.clone(),verify_sandboxed,scratch);
+                    if failed_at.contains(&basis) {return Err(HttpError::Stalled);}
+                    failed_at.push(basis);
                     messages.push(json!({
                         "role": "user",
                         "content": format!("Original task: {prompt}\nVerification failed: {command}\n{output}\nFix the cause. The harness will rerun verification before committing.{}",if dynamic_check{" The command is pinned; if a required temporary artifact was denied, use add_check_scratch to declare the exact missing path without replacing the command."}else{""})
@@ -370,6 +375,9 @@ pub fn run_turn(
                     "answer_decision"=>args["job_id"].as_str().is_some_and(|id|!id.is_empty())&&serde_json::from_value::<Vec<protocol::desk::ChoiceAnswer>>(args["answers"].clone()).is_ok(),
                     _=>proposal.as_ref().is_some_and(Result::is_ok),
                 };
+                let continuation=if call.name=="work_on_project"{
+                    proposal.as_ref().and_then(|p|p.as_ref().ok()).and_then(|p|protocol::desk::root().and_then(|desk|protocol::recovery::foreground_continuation(&desk,std::path::Path::new(p.workspace()))))
+                }else{None};
                 let mut refusal=None;
                 if eligible&&valid_candidate&&!matches!(call.name.as_str(),"plan_project"|"stop_workspace") {
                     if semantic_denied {refusal=Some("No action performed: this turn's proposed effect lacked clear conversational authorization. Answer conversationally; do not retry or ask for routine approval.");}
@@ -382,7 +390,8 @@ pub fn run_turn(
                             "answer_decision"=>&["job_id","answers"],
                             _=>&["job_id"],
                         };
-                        let action=Value::Object(keys.iter().filter_map(|key|args.get(*key).map(|value|((*key).to_owned(),value.clone()))).collect());
+                        let mut action=Value::Object(keys.iter().filter_map(|key|args.get(*key).map(|value|((*key).to_owned(),value.clone()))).collect());
+                        if let Some(candidate)=&continuation{action["retained_interrupted_work"]=json!(candidate);}
                         let result=crate::desk_intent::authorize(desk_dialogue,visible_prompt,&call.name,&action,budget,client,cancel);
                         let judgment=foreground_result(result,messages,round_start)?;
                         if let Some(completion)=judgment.completion {
@@ -446,7 +455,7 @@ pub fn run_turn(
                             let effect=if call.name=="append_milestone" {
                                 let protocol::desk::Proposal::Direction{workspace,expected,expected_legacy,..}=proposal else{unreachable!()};
                                 protocol::desk::ForegroundEffect::AppendMilestone{workspace,title:args["title"].as_str().unwrap_or_default().into(),exit_criteria:args["exit_criteria"].as_str().unwrap_or_default().into(),expected:protocol::direction::Snapshot{authoritative:expected,legacy:expected_legacy}}
-                            }else{protocol::desk::ForegroundEffect::Proposal{proposal:Box::new(proposal),bounded_outcome:matches!(call.name.as_str(),"work_on_project"|"create_workspace")&&args["whole_roadmap"].as_bool()!=Some(true),start_objective:(call.name=="create_workspace").then(||args["objective"].as_str().map(str::trim).filter(|s|!s.is_empty()).map(str::to_owned)).flatten(),editable_paths:if args.get("editable_paths").is_some(){match serde_json::from_value(args["editable_paths"].clone()){Ok(paths)=>paths,Err(_)=>vec![String::new()]}}else{vec![]}}};
+                            }else{protocol::desk::ForegroundEffect::Proposal{proposal:Box::new(proposal),bounded_outcome:matches!(call.name.as_str(),"work_on_project"|"create_workspace")&&args["whole_roadmap"].as_bool()!=Some(true),start_objective:(call.name=="create_workspace").then(||args["objective"].as_str().map(str::trim).filter(|s|!s.is_empty()).map(str::to_owned)).flatten(),editable_paths:if args.get("editable_paths").is_some(){match serde_json::from_value(args["editable_paths"].clone()){Ok(paths)=>paths,Err(_)=>vec![String::new()]}}else{vec![]},continuation}};
                             emit(Event::DeskEffectRequested{turn_id,proposal_id:proposal_id.clone(),effect,invocation_id:invocation_id.unwrap_or_default().into(),deadline_ms:deadline});
                             foreground_result(host_action(&proposal_id,deadline),messages,round_start)?
                         },

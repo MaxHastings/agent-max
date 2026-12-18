@@ -41,7 +41,13 @@ class Provider(http.server.BaseHTTPRequestHandler):
   delta={'content':'Okay.'}
   call=None
   if 'Independently decide whether the actual current human message' in system:
-   delta={'content':'{"decision":"allow"}'}
+   decision='allow'
+   if a.bounded_resume:
+    judged=json.loads(prompt)
+    if judged['current_human']=='Add a separate polish marker to LegacyJournal; leave the old retry work paused.':
+     assert judged['proposed_effect']['arguments']['retained_interrupted_work']['owned_paths']==['src/lib.rs']
+     decision='clarify'
+   delta={'content':json.dumps({'decision':decision})}
   elif workspace=='Desk':
    if last['role']=='tool':delta={'content':'Understood.'}
    elif prompt=='hello':assert 'Observed Desk workspace status' not in prompt and str(home/'Documents/AlphaKit') not in str(messages);delta={'content':'Hi!'}
@@ -51,6 +57,8 @@ class Provider(http.server.BaseHTTPRequestHandler):
    elif prompt=='yes':call=('create_workspace',{'name':'LocalJournal','direction':'A local journaling app','start_build':False})
    elif prompt in ('Fix the agreed LegacyJournal retry bug','Make retry count identity now, nothing else','Add a comment to retry_count only'):
     call=('work_on_project',{'workspace':str(home/'Documents/LegacyJournal'),'outcome':('Add an identity comment to src/lib.rs.' if prompt.startswith('Add a comment') else 'Write src/lib.rs so retry_count returns n unchanged.'),'editable_paths':['src/lib.rs']})
+   elif prompt=='Add a separate polish marker to LegacyJournal; leave the old retry work paused.':
+    call=('work_on_project',{'workspace':str(home/'Documents/LegacyJournal'),'outcome':'Write polish.txt separately; leave prior retry task paused.'})
    elif prompt=='Organize LegacyJournal direction':
     call=('plan_project',{'workspace':str(home/'Documents/LegacyJournal')})
    elif prompt=='Not yet':delta={'content':'Okay, no access granted.'}
@@ -171,7 +179,7 @@ with tempfile.TemporaryDirectory(prefix='desk-core-smoke-') as tmp,http.server.T
  elif a.objective_trusted_check and not a.sequence_file:env['AGENT_MAX_QA_SEQUENCE']=json.dumps([{'prompt':'Create LegacyJournal','waitText':'Exact command:','waitStopped':'LegacyJournal'},'Not yet','Status?','Yes, use that exact check',{'trustedDecision':'allow','waitText':'All agreed milestones are marked done'},{'repeatTrustedDecision':True}])
  elif a.objective_no_verify and not a.sequence_file:env['AGENT_MAX_QA_SEQUENCE']=json.dumps([{'prompt':'Create LegacyJournal','waitText':'All agreed milestones are marked done'}])
  if a.objective_existing and not a.sequence_file:env['AGENT_MAX_QA_SEQUENCE']=json.dumps([{'prompt':'Finish LegacyJournal','waitText':'No implementation was needed; review its acceptance evidence'}])
- if a.bounded_resume:env['AGENT_MAX_QA_SEQUENCE']=json.dumps([{'prompt':'Make retry count identity now, nothing else','waitRunning':'LegacyJournal'},{'prompt':'Stop LegacyJournal','waitText':'Stopped at your request.','waitStopped':'LegacyJournal'},{'prompt':'Add a comment to retry_count only','waitText':'Requested outcome implemented','waitStopped':'LegacyJournal'}])
+ if a.bounded_resume:env['AGENT_MAX_QA_SEQUENCE']=json.dumps([{'prompt':'Make retry count identity now, nothing else','waitRunning':'LegacyJournal'},{'prompt':'Stop LegacyJournal','waitText':'Stopped at your request.','waitStopped':'LegacyJournal'},'Add a separate polish marker to LegacyJournal; leave the old retry work paused.',{'prompt':'Add a comment to retry_count only','waitText':'Requested outcome implemented','waitStopped':'LegacyJournal'}])
  elif a.bounded_work:env['AGENT_MAX_QA_SEQUENCE']=json.dumps([{'prompt':'Make retry count identity now, nothing else',**({'waitRunning':'LegacyJournal'} if a.bounded_queue else {'waitText':'Requested outcome implemented','waitStopped':'LegacyJournal'})},{'prompt':'Add a comment to retry_count only','waitText':'Requested outcome implemented','waitOccurrences':2,'waitStopped':'LegacyJournal'}])
  if a.sequence_file:env['AGENT_MAX_QA_SEQUENCE']=json.dumps(json.loads(a.sequence_file.read_text()))
  if a.interactive_feed:env['AGENT_MAX_QA_FEED']=str(a.interactive_feed.resolve())
@@ -189,7 +197,9 @@ with tempfile.TemporaryDirectory(prefix='desk-core-smoke-') as tmp,http.server.T
   if a.bounded_resume:
    decisions=[json.loads(l) for l in (home/'.pi/desk/decisions.ndjson').read_text().splitlines()]
    cancelled=[o for o in latest.values() if o['stage']=='cancelled'];completed=[o for o in latest.values() if o['stage']=='completed']
-   gates.update({'two_requested_outcomes':len(latest)==2 and len(cancelled)==len(completed)==1,'exact_two_verified_commits':sum(e['type']=='verification_committed' for e in events)==1,'edited_only_requested':git(journal,'diff','HEAD~1','HEAD','--name-only')=='src/lib.rs' and (journal/'src/lib.rs').read_text().startswith('// Identity retry'),'durable_continuation':len(cancelled)==len(completed)==1 and any(d.get('continuation_of')==cancelled[0]['id'] and d['proposal_id']==completed[0]['id'] for d in decisions),'cancelled_after_owned_write':any(e['type']=='turn_cancelled' for e in events) and any(e['type']=='tool_result' and e.get('name')=='write' for e in events),'checkpoint_cleared':not any((journal/'.pi/sessions').glob('*/pending.json'))})
+   judged=[json.loads(r['messages'][-1]['content']) for r in requests if 'Independently decide whether the actual current human message' in r['messages'][0]['content']]
+   retained=[v['proposed_effect']['arguments'].get('retained_interrupted_work') for v in judged if v['current_human'] in ('Add a separate polish marker to LegacyJournal; leave the old retry work paused.','Add a comment to retry_count only')]
+   gates.update({'interrupted_scope_judged_before_effect':len(retained)==2 and bool(cancelled) and all(v and v['task_id']==cancelled[0]['id'] and v['owned_paths']==['src/lib.rs'] for v in retained),'unrelated_request_not_dispatched':not (journal/'polish.txt').exists() and not any(e['type']=='desk_effect_requested' and e['turn_id']==3 for e in desk_events),'two_requested_outcomes':len(latest)==2 and len(cancelled)==len(completed)==1,'exact_two_verified_commits':sum(e['type']=='verification_committed' for e in events)==1,'edited_only_requested':git(journal,'diff','HEAD~1','HEAD','--name-only')=='src/lib.rs' and (journal/'src/lib.rs').read_text().startswith('// Identity retry'),'durable_continuation':len(cancelled)==len(completed)==1 and any(d.get('continuation_of')==cancelled[0]['id'] and d['proposal_id']==completed[0]['id'] for d in decisions),'cancelled_after_owned_write':any(e['type']=='turn_cancelled' for e in events) and any(e['type']=='tool_result' and e.get('name')=='write' for e in events),'checkpoint_cleared':not any((journal/'.pi/sessions').glob('*/pending.json'))})
   a.evidence_dir.mkdir(parents=True,exist_ok=True);(a.evidence_dir/'report.json').write_text(json.dumps({'gates':gates,'requests':requests,'worker_events':events,'desk_events':desk_events,'objectives':latest,'stdout':first.stdout,'stderr':first.stderr},indent=2));print(gates);raise SystemExit(0 if all(gates.values()) else 1)
  if a.objective_novice:
   journal=docs/'LegacyJournal'
