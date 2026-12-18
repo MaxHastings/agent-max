@@ -10,7 +10,6 @@ pub enum Mode {
     Roadmap,
     DecisionOnly,
     Verification,
-    Outcome,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -38,7 +37,6 @@ pub enum Result {
     Roadmap { draft: RoadmapDraft },
     Choice { questions: Vec<Choice> },
     Advance { evidence: String },
-    OutcomeReady { evidence: String },
     Verification { command:String, purpose:String, #[serde(default)] scratch_outputs:Vec<crate::task_scope::ScratchOutput>, #[serde(default)] requires_trusted:bool },
     NoWork { summary: String },
 }
@@ -54,7 +52,7 @@ impl Result {
         let nonempty = |s: &str| !s.trim().is_empty();
         match self {
             Self::Work { title, description } => {
-                matches!(mode,Mode::Work|Mode::Outcome) && nonempty(title) && nonempty(description)
+                mode == Mode::Work && nonempty(title) && nonempty(description)
             }
             Self::Roadmap { draft } => mode == Mode::Roadmap && draft.render().is_some(),
             Self::Choice { questions } => {
@@ -75,7 +73,6 @@ impl Result {
                                 .all(|(i, o)| !q.options[..i].iter().any(|p| p.label == o.label))
                     })
             }
-            Self::OutcomeReady { evidence } => mode == Mode::Outcome && nonempty(evidence),
             Self::Advance { evidence } => mode == Mode::Work && nonempty(evidence),
             Self::Verification{command,purpose,scratch_outputs,requires_trusted}=>mode==Mode::Verification&&crate::task_scope::valid_planned_check(command)&&nonempty(purpose)&&crate::task_scope::valid_check_outputs(scratch_outputs)&&(!requires_trusted||scratch_outputs.is_empty()),
             Self::NoWork { summary } => nonempty(summary),
@@ -102,10 +99,7 @@ mod tests {
                 }],
             },
         };
-        assert!(work.allowed(Mode::Work) && work.allowed(Mode::Outcome));
-        let ready=Result::OutcomeReady{evidence:"Observed actual implementation".into()};
-        assert!(ready.allowed(Mode::Outcome)&&!ready.allowed(Mode::Work)&&!ready.allowed(Mode::Roadmap));
-        assert!(!Result::Advance{evidence:"ready".into()}.allowed(Mode::Outcome));
+        assert!(work.allowed(Mode::Work));
         assert!(!work.allowed(Mode::Roadmap) && !work.allowed(Mode::DecisionOnly));
         assert!(
             draft.allowed(Mode::Roadmap)

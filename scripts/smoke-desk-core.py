@@ -86,7 +86,6 @@ class Provider(http.server.BaseHTTPRequestHandler):
   elif workspace=='LegacyJournal':
    if fresh_scaffold and last['role']=='tool' and last.get('tool_call_id','').startswith('scaffold-'):
     call=('write',{'path':'src/lib.rs','content':'pub fn retry_count(n:u32)->u32 {n}\n#[cfg(test)] mod tests { #[test] fn identity(){assert_eq!(super::retry_count(9),9);} }\n'})
-   elif last['role']=='tool' and last.get('tool_call_id','').startswith('outcome-read-'):call=('complete_outcome',{'evidence':'The reviewed implementation matches the requested outcome and the saved check passed.'})
    elif last['role']=='tool':delta={'content':'Recorded.'}
    elif 'no canonical roadmap' in prompt:
     if a.objective_stop:time.sleep(5)
@@ -95,12 +94,9 @@ class Provider(http.server.BaseHTTPRequestHandler):
     call=('propose_roadmap',{'context':'Preserve local-first scope','milestones':[{'title':'Working library','exit_criteria':'retry_count(9) returns 9 and the Rust unit test passes.'}] if a.objective_no_verify else [{'title':'Working core','detail':'Fix retry count','exit_criteria':'saved check passes'},{'title':'Polish','exit_criteria':'ready for use'}]})
    elif 'Plan the local verification check' in prompt:
     call=('propose_verification',{'command':'cargo test --offline','purpose':'Run the agreed identity unit test with installed dependencies.','requires_trusted':True} if a.objective_trusted_check else {'command':'cargo test --offline','purpose':'Run the agreed identity unit test locally.','scratch_outputs':[{'path':'target','kind':'directory'},{'path':'Cargo.lock','kind':'file'}]})
-   elif 'Inspect actual source read-only and plan the exact requested outcome' in prompt:
-    auto_discovery+=1
-    if a.bounded_queue and auto_discovery==1:time.sleep(4)
-    if (auto_discovery%2)==1:call=('propose_task',{'title':'Add comment' if 'Add an identity comment' in prompt else 'Fix identity','description':'Write src/lib.rs with identity and comment.' if 'Add an identity comment' in prompt else 'Write src/lib.rs to return n unchanged.'})
-    else:call=('read',{'path':'src/lib.rs'})
-   elif a.bounded_work and 'Add comment' in prompt:call=('write',{'path':'src/lib.rs','content':'// Identity retry\npub fn retry_count(n:u32)->u32 {n}\n'})
+   elif 'Requested outcome:' in prompt:
+    if a.bounded_queue and 'Add an identity comment' not in prompt:time.sleep(4)
+    call=('write',{'path':'src/lib.rs','content':('// Identity retry\n' if 'Add an identity comment' in prompt else '')+'pub fn retry_count(n:u32)->u32 {n}\n'})
    elif 'Build the next step for this workspace' in prompt:call=('propose_advance',{'evidence':'Identity behavior already implemented and the saved check passed.'})
    elif 'Run the auto direction loop' in prompt:
     auto_discovery+=1
@@ -123,7 +119,7 @@ class Provider(http.server.BaseHTTPRequestHandler):
    else:call=('write',{'path':'src/lib.rs','content':'pub fn retry_count(n:u32)->u32 {n}\n'})
   else:raise AssertionError('Wrong target BetaKit started')
   if call:
-   name,args=call;id=('outcome-read-' if name=='read' and workspace=='LegacyJournal' else 'scaffold-' if fresh_scaffold and name=='exec' else 'auto-proposal-' if name=='propose_task' else 'call-')+str(len(requests))
+   name,args=call;id=('scaffold-' if fresh_scaffold and name=='exec' else 'auto-proposal-' if name=='propose_task' else 'call-')+str(len(requests))
    delta={'tool_calls':[{'index':0,'id':id,'type':'function','function':{'name':name,'arguments':json.dumps(args)}}]}
   self.send_response(200);self.send_header('Content-Type','text/event-stream');self.end_headers()
   self.wfile.write(f'data: {json.dumps({"choices":[{"delta":delta,"finish_reason":"tool_calls" if call else "stop"}]})}\n\ndata: [DONE]\n\n'.encode());self.wfile.flush()
@@ -164,7 +160,7 @@ with tempfile.TemporaryDirectory(prefix='desk-core-smoke-') as tmp,http.server.T
  elif a.objective_trusted_check and not a.sequence_file:env['AGENT_MAX_QA_SEQUENCE']=json.dumps([{'prompt':'Create LegacyJournal','waitText':'Exact command:','waitStopped':'LegacyJournal'},'Not yet','Status?','Yes, use that exact check',{'trustedDecision':'allow','waitText':'All agreed milestones are marked done'},{'repeatTrustedDecision':True}])
  elif a.objective_no_verify and not a.sequence_file:env['AGENT_MAX_QA_SEQUENCE']=json.dumps([{'prompt':'Create LegacyJournal','waitText':'All agreed milestones are marked done'}])
  if a.objective_existing and not a.sequence_file:env['AGENT_MAX_QA_SEQUENCE']=json.dumps([{'prompt':'Finish LegacyJournal','waitText':'No implementation was needed; review its acceptance evidence'}])
- if a.bounded_work:env['AGENT_MAX_QA_SEQUENCE']=json.dumps([{'prompt':'Make retry count identity now, nothing else',**({'waitRunning':'LegacyJournal'} if a.bounded_queue else {'waitText':'Requested outcome is ready','waitStopped':'LegacyJournal'})},{'prompt':'Add a comment to retry_count only','waitText':'Requested outcome is ready','waitOccurrences':2,'waitStopped':'LegacyJournal'}])
+ if a.bounded_work:env['AGENT_MAX_QA_SEQUENCE']=json.dumps([{'prompt':'Make retry count identity now, nothing else',**({'waitRunning':'LegacyJournal'} if a.bounded_queue else {'waitText':'Requested outcome implemented','waitStopped':'LegacyJournal'})},{'prompt':'Add a comment to retry_count only','waitText':'Requested outcome implemented','waitOccurrences':2,'waitStopped':'LegacyJournal'}])
  if a.sequence_file:env['AGENT_MAX_QA_SEQUENCE']=json.dumps(json.loads(a.sequence_file.read_text()))
  if a.interactive_feed:env['AGENT_MAX_QA_FEED']=str(a.interactive_feed.resolve())
  first=subprocess.run([a.bundle/'Contents/MacOS/Agent Max'],cwd=home,env=env,capture_output=True,text=True,timeout=600 if a.interactive_feed else 120)
@@ -249,7 +245,7 @@ with tempfile.TemporaryDirectory(prefix='desk-core-smoke-') as tmp,http.server.T
   journal=docs/'LegacyJournal';actual=(journal/'PROJECT_DIRECTION.md').read_text()
   events=[json.loads(l) for f in (journal/'.pi/sessions').glob('*/events.ndjson') for l in f.read_text().splitlines()]
   desk_events=[json.loads(l) for f in (home/'.pi/desk/sessions').glob('*/events.ndjson') for l in f.read_text().splitlines()]
-  gates={'native_exit':first.returncode==0,'legacy_preserved':actual.startswith(legacy_direction),'verified_transition':'### Milestone 1 (DONE): Working core' in actual,'exactly_three_actual_checks':sum(e['type']=='verification_observed' and e['passed'] for e in events)==3,'exactly_one_advanced_event':sum(e['type']=='milestone_advanced' for e in events)==1,'single_code_commit':git(journal,'rev-list','--count','HEAD')=='2' and git(journal,'show','--format=','--name-only','HEAD')=='src/lib.rs','untracked_preserved':'?? pre-existing.txt' in git(journal,'status','--porcelain'),'unrelated_untouched':not git(docs/'BetaKit','status','--porcelain'),'durable_verified_advance_receipt':sum(e['type']=='desk_job_outcome' and 'Saved verification passed; milestone advanced' in e['message'] for e in desk_events)==1}
+  gates={'native_exit':first.returncode==0,'legacy_preserved':actual.startswith(legacy_direction),'verified_transition':'### Milestone 1 (DONE): Working core' in actual,'exactly_two_actual_checks':sum(e['type']=='verification_observed' and e['passed'] for e in events)==2,'exactly_one_advanced_event':sum(e['type']=='milestone_advanced' for e in events)==1,'single_code_commit':git(journal,'rev-list','--count','HEAD')=='2' and git(journal,'show','--format=','--name-only','HEAD')=='src/lib.rs','untracked_preserved':'?? pre-existing.txt' in git(journal,'status','--porcelain'),'unrelated_untouched':not git(docs/'BetaKit','status','--porcelain'),'durable_verified_advance_receipt':sum(e['type']=='desk_job_outcome' and 'Saved verification passed; milestone advanced' in e['message'] for e in desk_events)==1}
   a.evidence_dir.mkdir(parents=True,exist_ok=True);(a.evidence_dir/'report.json').write_text(json.dumps({'gates':gates,'requests':requests,'worker_events':events,'desk_events':desk_events,'stdout':first.stdout,'stderr':first.stderr},indent=2));print(gates);raise SystemExit(0 if all(gates.values()) else 1)
  if a.legacy_workspace:
   journal=docs/'LegacyJournal';actual=(journal/'PROJECT_DIRECTION.md').read_text()
@@ -264,7 +260,7 @@ with tempfile.TemporaryDirectory(prefix='desk-core-smoke-') as tmp,http.server.T
   outcomes=[(sid,e) for sid,es in events.items() for e in es if e['type']=='desk_job_outcome']
   all_events=[e for es in events.values() for e in es]
   actual=(journal/'PROJECT_DIRECTION.md').read_text()
-  gates={'first_exit':first.returncode==0,'reopen_exit':second.returncode==0,'legacy_prose_prefix_preserved':actual.startswith(legacy_direction),'verify_preserved':actual.count('## Verify Command')==1 and '`./verify.sh`' in actual,'canonical_plan_advanced':'### Milestone 1 (DONE): Working core' in actual and '### Milestone 2 (CURRENT): Polish' in actual,'one_verified_commit':git(journal,'rev-list','--count','HEAD')=='2' and git(journal,'show','--format=','--name-only','HEAD')=='src/lib.rs','untracked_preserved':(journal/'pre-existing.txt').read_text()=='user-owned untracked data, do not adopt\n' and '?? pre-existing.txt' in git(journal,'status','--porcelain'),'unrelated_project_untouched':git(docs/'BetaKit','rev-list','--count','HEAD')=='1' and not git(docs/'BetaKit','status','--porcelain'),'typed_roadmap_notice':sum('Roadmap ready for review' in e['message'] for _,e in outcomes)==1,'bounded_terminal':sum('Requested outcome is ready' in e['message'] and '1 verified implementation step(s)' in e['message'] for _,e in outcomes)==1}
+  gates={'first_exit':first.returncode==0,'reopen_exit':second.returncode==0,'legacy_prose_prefix_preserved':actual.startswith(legacy_direction),'verify_preserved':actual.count('## Verify Command')==1 and '`./verify.sh`' in actual,'canonical_plan_advanced':'### Milestone 1 (DONE): Working core' in actual and '### Milestone 2 (CURRENT): Polish' in actual,'one_verified_commit':git(journal,'rev-list','--count','HEAD')=='2' and git(journal,'show','--format=','--name-only','HEAD')=='src/lib.rs','untracked_preserved':(journal/'pre-existing.txt').read_text()=='user-owned untracked data, do not adopt\n' and '?? pre-existing.txt' in git(journal,'status','--porcelain'),'unrelated_project_untouched':git(docs/'BetaKit','rev-list','--count','HEAD')=='1' and not git(docs/'BetaKit','status','--porcelain'),'typed_roadmap_notice':sum('Roadmap ready for review' in e['message'] for _,e in outcomes)==1,'bounded_terminal':sum('Requested outcome implemented' in e['message'] and '1 verified implementation step(s)' in e['message'] for _,e in outcomes)==1}
   a.evidence_dir.mkdir(parents=True,exist_ok=True);(a.evidence_dir/'report.json').write_text(json.dumps({'gates':gates,'outcomes':outcomes,'events':events,'requests':requests,'first':{'stdout':first.stdout,'stderr':first.stderr},'second':{'stdout':second.stdout,'stderr':second.stderr}},indent=2));print(gates);raise SystemExit(0 if all(gates.values()) else 1)
  project=next((p for p in docs.iterdir() if p.name not in ('AlphaKit','BetaKit')),docs/'LocalJournal') if a.live else docs/'LocalJournal'
  desk_sessions=list((home/'.pi/desk/sessions').glob('*/events.ndjson'))

@@ -380,3 +380,23 @@ fn desk_symbol_search_matches_definition_and_reference_not_prefixes() {
     let citations:Vec<_>=output["data"]["matches"].as_array().unwrap().iter().map(|m|m["citation"].as_str().unwrap()).collect();
     assert_eq!(citations,["src/lib.rs:1","src/lib.rs:3","src/lib.rs:4"]);
 }
+
+#[test]
+fn direct_outcome_can_verify_new_work_without_saved_project_check() {
+    let (home,_workspace,_desk,root)=fixture("direct-local-check");
+    let guard=protocol::desk::DirectTaskGuard{workspace:root.display().to_string(),direction:None,revision:protocol::revision::capture(&root).unwrap(),named_paths:vec!["src/lib.rs".into()]};
+    let mut server=MockServer::start(vec![
+        Reply{text:None,tool_call:Some(("write",r#"{"path":"src/lib.rs","content":"pub fn retry_count(n:u32)->u32 {n}"}"#))},
+        Reply{text:Some("Implementation done."),tool_call:None},
+        Reply{text:None,tool_call:Some(("local_check",r#"{"command":"grep -Fq '{n}' src/lib.rs","purpose":"Confirm identity implementation"}"#))},
+        Reply{text:Some("Ready."),tool_call:None},
+    ],false);
+    let request=Request::RunDeskTask{proposal_id:"direct-check".into(),action:protocol::desk::DispatchAction::Complete,title:"Requested outcome".into(),description:"Fix the identity behavior.".into(),authority:protocol::desk::TaskAuthority::Foreground{guard}};
+    let (events,code,_)=run_stdin_with_env(&root,&server.base_url,&[serde_json::to_string(&request).unwrap(),r#"{"type":"shutdown"}"#.into()],&[("HOME",home.path().display().to_string())]);
+    assert_eq!(code,Some(0));
+    assert!(request_from(&mut server)["tools"].to_string().contains("\"name\":\"local_check\""));
+    assert!(events.iter().any(|e|matches!(e,Event::VerificationObserved{passed:true,..})));
+    assert!(events.iter().any(|e|matches!(e,Event::VerificationCommitted{..})));
+    assert!(!root.join("PROJECT_DIRECTION.md").exists());
+    assert!(!events.iter().any(|e|matches!(e,Event::ApprovalRequest{..})));
+}

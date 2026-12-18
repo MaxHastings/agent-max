@@ -49,7 +49,7 @@
     }
     if(window.coreLegacy==='reverify'){
       await send('Fix the agreed LegacyJournal retry bug');
-      await wait('verified original fix',()=>text().includes('Requested outcome is ready')&&!running('LegacyJournal'));
+      await wait('verified original fix',()=>text().includes('Requested outcome implemented')&&!running('LegacyJournal'));
       await send('Organize LegacyJournal direction');
       await wait('new typed roadmap',()=>text().includes('Roadmap ready for review')&&!running('LegacyJournal'));
       await send('Save that roadmap');
@@ -80,7 +80,7 @@
       await send('Save that roadmap');
       await wait('existing verify retained',()=>text().includes('Roadmap saved with the existing trusted Verify command'));
       await send('Fix the agreed LegacyJournal retry bug');
-      await wait('legacy scoped work verified terminal',()=>text().includes('Requested outcome is ready')&&!running('LegacyJournal'));
+      await wait('legacy scoped work verified terminal',()=>text().includes('Requested outcome implemented')&&!running('LegacyJournal'));
       await send('Review current LegacyJournal milestone');
       await wait('typed milestone review',()=>text().includes('Milestone ready for transition review')&&!running('LegacyJournal'));
       await send('Advance that milestone');

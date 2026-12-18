@@ -86,13 +86,15 @@ pub fn run_turn(
     let approved = task.is_some();
     let mut direction_at_start=(!tools.is_desk()).then(||protocol::direction::snapshot(tools.root()).ok()).flatten();
     let verify_spec=direction_at_start.as_ref().and_then(|snapshot|snapshot.authoritative.as_deref().or(snapshot.legacy.as_deref())).and_then(protocol::task_scope::verify_spec);
-    let verify_sandboxed=verify_spec.as_ref().is_some_and(|spec|spec.mode==protocol::task_scope::VerifyMode::Sandboxed);
-    let verify_scratch=scratch_for(verify_spec.as_ref());
+    let mut verify_sandboxed=verify_spec.as_ref().is_some_and(|spec|spec.mode==protocol::task_scope::VerifyMode::Sandboxed);
+    let mut verify_scratch=scratch_for(verify_spec.as_ref());
     // Snapshot the gate before any model edits to the direction file.
-    let verify = if let Some(scope)=scope {
+    let mut verify = if let Some(scope)=scope {
         Some(scope.validate_authorization(tools.root()).map_err(HttpError::Policy)?)
     }else{approved.then(crate::direction::verify_command).flatten()};
 
+    let dynamic_check=approved&&direct_guard.is_some()&&verify.is_none()&&direction_at_start.as_ref().is_some_and(|s|matches!(protocol::milestones::named_section_bounds(s.authoritative.as_deref().or(s.legacy.as_deref()).unwrap_or(""),"## Verify Command"),Ok(None)));
+    let mut requested_check=false;
     let mut attempt = 0;
     let mut failed_at = std::collections::HashSet::new();
     let mut originals = std::collections::BTreeMap::new();
@@ -109,7 +111,7 @@ pub fn run_turn(
     // when the history has none, and refresh it otherwise so a changed or resumed
     // direction reaches the model on the next turn.
     let scoped_note=scope.map(|s|format!("\nStanding authorization is restricted to editable paths {:?}. No model shell commands; the harness runs its saved verification. Stop if other actions are needed.",s.editable_paths))
-        .or_else(||direct_guard.map(|_|"\nDirect task authorization permits confined source edits and disposable isolated shell outputs within approved paths, not live shell or Direction changes. The harness runs saved verification.".into())).unwrap_or_default();
+        .or_else(||direct_guard.map(|_|"\nDirect task authorization permits confined source edits and disposable isolated shell outputs within approved paths, not live shell or Direction changes. The harness runs saved verification. If no saved check exists, use local_check to specify an exact confined check of the actual requested result; the harness runs it before committing.".into())).unwrap_or_default();
     let system = json!({
         "role": "system",
         "content": format!("{}{scoped_note}",system_prompt_for(tools, direction_with_milestone().as_deref(), read_only)),
@@ -149,7 +151,6 @@ pub fn run_turn(
     let mut desk_seen = std::collections::HashSet::new();
     let mut desk_attempts = std::collections::HashSet::new();
     let mut submitted_plan=false;
-    let mut inspected_outcome_source=false;
     // The permitted tool set belongs to this turn's actual authority/phase.
     // An executing task is not a discovery round and cannot propose another task.
     let mut specs = tools.specs_for(read_only);
@@ -162,9 +163,10 @@ pub fn run_turn(
     }}}
     if let Some(mode)=planning_mode {
         use protocol::planning::Mode;
-        if !matches!(mode,Mode::Work|Mode::Outcome) {specs.retain(|spec|spec["function"]["name"]!="propose_task");}
+        if mode!=Mode::Work {specs.retain(|spec|spec["function"]["name"]!="propose_task");}
         specs.extend(planning_specs(mode));
     }
+    if dynamic_check {specs.push(json!({"type":"function","function":{"name":"local_check","description":"Specify an exact confined local check of the actual implementation and requested behavior. The harness runs it in an immutable source snapshot with cwd at its root before any commit, and reports failures for correction. No network or external writes. Declare temporary files or directories if needed; existing inputs cannot change. This check applies only to this task, not future project authority.","parameters":{"type":"object","properties":{"command":{"type":"string"},"purpose":{"type":"string"},"scratch_outputs":{"type":"array","items":{"type":"object","properties":{"path":{"type":"string"},"kind":{"type":"string","enum":["file","directory"]}},"required":["path","kind"]}}},"required":["command","purpose"],"additionalProperties":false}}}));}
     let mut budget = limits.budget(client.model(),byte_budget);
     loop {
         // The provider only reads a window of the history: whole oldest turns fall away
@@ -230,6 +232,12 @@ pub fn run_turn(
             }
             if let Some(scope)=scope{scope.validate_authorization(tools.root()).map_err(HttpError::Policy)?;}
             if let Some(guard)=direct_guard{guard.validate_authority(tools.root()).map_err(HttpError::Policy)?;}
+            if dynamic_check&&verify.is_none()&&!changed_files.is_empty(){
+                if requested_check{return Err(HttpError::Policy("No confined local check was supplied for the changed outcome; edits are preserved for review.".into()));}
+                requested_check=true;
+                messages.push(json!({"role":"user","content":"The harness cannot commit changed files without an actual check. Use local_check with the exact command that tests the requested behavior; it runs from a disposable source snapshot. No additional permission is needed for this confined check."}));
+                continue;
+            }
             if let Some(command) = &verify {
                 attempt += 1;
                 if let Some(task)=task.as_deref_mut(){task.checkpoint_stage("Started verify. Check its result.").map_err(HttpError::Policy)?;}
@@ -416,25 +424,37 @@ pub fn run_turn(
                 continue;
             }
 
-            if matches!(call.name.as_str(),"propose_task"|"propose_roadmap"|"ask_choices"|"propose_advance"|"complete_outcome"|"propose_verification"|"finish_discovery"){
+            if call.name=="local_check"{
+                let args=call.arguments_value();
+                let parsed=args["command"].as_str().zip(args["purpose"].as_str()).and_then(|(command,purpose)|{let scratch_outputs=if args.get("scratch_outputs").is_some(){serde_json::from_value(args["scratch_outputs"].clone()).ok()?}else{vec![]};Some(protocol::planning::Result::Verification{command:command.into(),purpose:purpose.into(),scratch_outputs,requires_trusted:false})});
+                let output=if dynamic_check{
+                    if let Some(protocol::planning::Result::Verification{command,scratch_outputs,..})=parsed.filter(|p|p.allowed(protocol::planning::Mode::Verification)){
+                        // The command is data, never a standing Verify grant.
+                        verify_scratch=scratch_for(Some(&protocol::task_scope::VerifySpec{command:command.clone(),mode:protocol::task_scope::VerifyMode::Sandboxed,scratch_outputs}));verify=Some(command);verify_sandboxed=true;
+                        "Confined local check recorded for this task. The harness will run it on exact source before committing.".to_owned()
+                    }else{"Invalid local check; submit an exact command and declared temporary outputs.".into()}
+                }else{"No local check recorded: this task uses its existing saved verification.".into()};
+                emit(Event::ToolResult{turn_id,call_id:call.id.clone(),name:call.name.clone(),output:output.clone()});
+                messages.push(json!({"role":"tool","tool_call_id":call.id,"content":output}));continue;
+            }
+            if matches!(call.name.as_str(),"propose_task"|"propose_roadmap"|"ask_choices"|"propose_advance"|"propose_verification"|"finish_discovery"){
                 let args=call.arguments_value();
                 use protocol::planning::{Mode,Result as Plan};
                 let result=match call.name.as_str(){
                     "propose_task"=>proposal_of(&args).map(|(title,description)|Plan::Work{title,description}),
                     "propose_roadmap"=>serde_json::from_value(args.clone()).ok().map(|draft|Plan::Roadmap{draft}),
                     "ask_choices"=>serde_json::from_value(args["questions"].clone()).ok().map(|questions|Plan::Choice{questions}),
-                    "complete_outcome"=>args["evidence"].as_str().map(|s|Plan::OutcomeReady{evidence:s.into()}),
                     "propose_advance"=>args["evidence"].as_str().map(|s|Plan::Advance{evidence:s.into()}),
                     "propose_verification"=>args["command"].as_str().zip(args["purpose"].as_str()).and_then(|(command,purpose)|{let scratch_outputs=if args.get("scratch_outputs").is_some(){serde_json::from_value(args["scratch_outputs"].clone()).ok()?}else{vec![]};Some(Plan::Verification{command:command.into(),purpose:purpose.into(),scratch_outputs,requires_trusted:args["requires_trusted"].as_bool().unwrap_or(false)})}),
                     "finish_discovery"=>args["summary"].as_str().map(|s|Plan::NoWork{summary:s.into()}),
                     _=>None,
                 };
-                let result=result.filter(|r|r.allowed(planning_mode.unwrap_or(Mode::Work)) && (planning_mode.is_some()||matches!(r,Plan::Work{..})) && !approved && !submitted_plan && (!matches!(r,Plan::OutcomeReady{..})||inspected_outcome_source));
+                let result=result.filter(|r|r.allowed(planning_mode.unwrap_or(Mode::Work)) && (planning_mode.is_some()||matches!(r,Plan::Work{..})) && !approved && !submitted_plan);
                 let output=if let Some(result)=result{
                     submitted_plan=true;
                     emit(Event::PlanningResult{turn_id,result});
                     "Typed planning result recorded for review; no changes made.".to_owned()
-                }else if call.name=="complete_outcome"&&!inspected_outcome_source{"No completion recorded: inspect actual current source or relevant tests before reporting readiness.".into()}else if approved{"Task already executing; planning another task is not permitted.".into()}else{"No proposal recorded: result is invalid or not permitted in this planning mode.".into()};
+                }else if submitted_plan{"One typed planning result is already recorded; no second result was accepted.".into()}else if approved{"Task already executing; planning another task is not permitted.".into()}else{"No proposal recorded: result is invalid or not permitted in this planning mode.".into()};
                 emit(Event::ToolResult{turn_id,call_id:call.id.clone(),name:call.name.clone(),output:output.clone()});
                 messages.push(json!({"role":"tool","tool_call_id":call.id,"content":output}));
                 continue;
@@ -527,10 +547,6 @@ pub fn run_turn(
                 ToolOutcome::new(if scope.is_some() {"Denied: standing permission only allows the approved paths and harness-owned Verify Command.".into()} else if direct_guard.is_some(){"Denied: direct Desk tasks can use root-confined typed edits and isolated command outputs within approved paths, not live shell or Direction writes.".into()} else {DENIED_OUTPUT.to_string()})
             };
 
-            if planning_mode==Some(protocol::planning::Mode::Outcome) && matches!(call.name.as_str(),"read"|"grep") && !outcome.output.trim().is_empty() && !outcome.output.starts_with("error:") {
-                let inspected=call.arguments_value()["path"].as_str().unwrap_or_default().to_owned();
-                if !inspected.eq_ignore_ascii_case(protocol::direction::AUTHORITATIVE_FILE) {inspected_outcome_source=true;}
-            }
             // Persist completed typed writes before observing a concurrent Stop;
             // a cancelled reply must not erase ownership of an actual change.
             if (call.name == "write" && outcome.output.starts_with("wrote "))
@@ -562,6 +578,14 @@ pub fn run_turn(
 
 
         }
+        // A typed planning result is a terminal host transition, not another
+        // conversation turn for the worker to retry competing result tools.
+        if planning_mode.is_some()&&submitted_plan {
+            check_cancelled(cancel,messages,round_start)?;
+            report_usage(emit,&completion,usage_rounds.as_deref(),limits,client.model());
+            emit(Event::TurnCompleted{turn_id});
+            return Ok(());
+        }
 
     }
 
@@ -587,7 +611,6 @@ fn planning_specs(mode:protocol::planning::Mode)->Vec<Value>{
     if mode==Mode::Roadmap{specs.push(json!({"type":"function","function":{"name":"propose_roadmap","description":"Propose an ordered project roadmap based on agreed scope. Each milestone is a meaningful usable outcome; combine supporting implementation and testing steps rather than separate scaffold/check/commit bookkeeping milestones. A small project may need only one. Rust owns numbering and status. Checks are planned separately; no file writes. Include agreed product decisions in context.","parameters":{"type":"object","properties":{"context":{"type":"string"},"milestones":{"type":"array","items":{"type":"object","properties":{"title":{"type":"string"},"detail":{"type":"string"},"exit_criteria":{"type":"string"}},"required":["title","exit_criteria"]}}},"required":["milestones"]}}}));}
     else if mode==Mode::Verification{specs.push(json!({"type":"function","function":{"name":"propose_verification","description":"Plan a local executable check of the agreed project criteria. The harness already creates the disposable exact source snapshot and sets the command working directory to its root. It owns copying and cleanup. Specify only the ordinary check command; original inputs cannot change, only explicitly declared scratch_outputs may be generated, no network/external writes. List every expected temporary file or directory. If check truly requires broader normal-account access, set requires_trusted=true and omit scratch_outputs; the human must explicitly approve that exact command. Do not choose new product direction.","parameters":{"type":"object","properties":{"command":{"type":"string","description":"One ordinary exact shell command, executed by the harness with cwd already set to the prepared copied project root. Use relative paths; do not copy the live project, create another snapshot or wrap the executor."},"purpose":{"type":"string","description":"Plain explanation of the criteria exercised"},"scratch_outputs":{"type":"array","items":{"type":"object","properties":{"path":{"type":"string","description":"Exact workspace-relative temporary output path"},"kind":{"type":"string","enum":["file","directory"]}},"required":["path","kind"],"additionalProperties":false},"description":"Exact temporary files/directories needed by the check. Existing inputs cannot be rewritten; all new outputs discarded after the check."},"requires_trusted":{"type":"boolean","description":"Only true if broader normal-account access is needed and requires explicit human agreement."}},"required":["command","purpose"],"additionalProperties":false}}}));}
     else if mode==Mode::Work{specs.push(json!({"type":"function","function":{"name":"propose_advance","description":"If actual evidence shows the CURRENT milestone is satisfied, request human review before advancing.","parameters":{"type":"object","properties":{"evidence":{"type":"string"}},"required":["evidence"]}}}));}
-    else if mode==Mode::Outcome{specs.push(json!({"type":"function","function":{"name":"complete_outcome","description":"Report that actual current source and relevant tests satisfy the specifically requested outcome; cite exact evidence. The harness runs the saved verification before recording completion. Does not advance or alter the project roadmap.","parameters":{"type":"object","properties":{"evidence":{"type":"string"}},"required":["evidence"]}}}));}
     specs
 }
 fn foreground_result<T>(result:Result<T,HttpError>,messages:&mut Vec<Value>,round_start:usize)->Result<T,HttpError>{
