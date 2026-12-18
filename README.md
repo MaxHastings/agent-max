@@ -86,6 +86,7 @@ open "target/release/Agent Max.app"
 - [Architecture and operations](docs/architecture.md)
 - [Project workflow and verification](docs/workflow-core.md)
 - [Foreground Desk capabilities](docs/desk-foreground.md)
+- [Lifecycle audit and release testing](docs/desk-lifecycle-audit.md)
 - [Release notes](https://github.com/MaxHastings/agent-max/releases)
 
 ## License
