@@ -741,7 +741,7 @@ fn latest_report(desk: &Path, workspace: &Path) -> Option<Value> {
 /// Compact host facts for current status. Worker prose and earlier verified
 /// commits are not evidence that a later dirty/failed request passed.
 pub fn current_work_state(desk:&Path,workspace:&Path,current:Option<&protocol::revision::Revision>,unresolved:bool)->Value{
-    let runs=protocol::action_history::runs(desk);
+    let Ok(runs)=protocol::action_history::read_runs(desk)else{return json!({"linked_outcome":null,"last_verified_commit":null,"pending_recovery":unresolved,"host_status":"Execution journal is unreadable; no current verification or completion claim can be made."});};
     let latest=runs.iter().rev().find(|r|Path::new(&r.workspace)==workspace);
     let last_verified=runs.iter().rev().find(|r|Path::new(&r.workspace)==workspace&&r.verified_commit());
     let linked=latest.map_or(Value::Null,|r|{

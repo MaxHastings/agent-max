@@ -209,7 +209,7 @@ fn owned_discovery(root:&Path,desk_session:&str,job_id:&str)->Option<(protocol::
     let target=Path::new(&run.workspace);
     if !protocol::desk::known_workspaces().contains(&target.to_path_buf())||protocol::recovery::has_unresolved(target)||session::latest_session(target).as_deref()!=Some(run.session.as_str()){return None;}
     if !run.discovery_basis.as_ref().is_some_and(|b|b.current(target)){return None;}
-    let events=session::session_events(target,&run.session)?;
+    let events=session::strict_session_events(target,&run.session)?;
     if events.iter().rev().find_map(|e|if let Event::TurnStarted{turn_id,..}=e{Some(*turn_id)}else{None})!=Some(run.turn){return None;}
     let plan=linked_plan(&run,&events)?;
     Some((run,plan))
@@ -877,8 +877,7 @@ fn deliver_job_outcomes(delegate:&AppDelegate,root:&Path)->bool{
     let mut dispatched=std::collections::BTreeSet::new();
     let Ok(decisions)=protocol::action_history::read_decisions(root)else{return false;};
     for d in decisions{if d.notify&&(d.outcome.starts_with("Dispatched ")||d.outcome.contains(". Dispatched ")){dispatched.insert(d.proposal_id.clone());}latest.insert(d.proposal_id.clone(),d);}
-    let runs=protocol::action_history::runs(root);
-    let objectives=protocol::action_history::objectives(root);
+    let (Ok(runs),Ok(objectives))=(protocol::action_history::read_runs(root),protocol::action_history::read_objectives(root))else{return false;};
     let mut dirty=false;
     for (id,d) in latest {
         // Restore an exact missing foreground chat receipt from the durable
