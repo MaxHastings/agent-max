@@ -8,6 +8,7 @@ version = "0.1.0"
 dependencies = [
  "bytes",
  "futures-util",
+ "libc",
  "portable-pty",
  "protocol",
  "reqwest",

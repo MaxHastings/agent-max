@@ -296,6 +296,8 @@ define_class!(
                         } else { evaluate(self,"window.webkit.messageHandlers.pi.postMessage(JSON.stringify({kind:'smoke_result',error:'missing sidebar persistence fixture'}));"); }
                     },
                     Ok("first-launch")=>evaluate(self,include_str!("ui/smoke-first-launch.js")),
+                    Ok("first-session")=>evaluate(self,include_str!("ui/smoke-first-session.js")),
+                    Ok("queued-direction")=>evaluate(self,include_str!("ui/smoke-queued-direction.js")),
                     Ok("create-workspace")=>{if std::env::var("AGENT_MAX_CREATE_RESUME").as_deref()==Ok("yes"){evaluate(self,"window.createResume=true;");}evaluate(self,include_str!("ui/smoke-create.js"));},
                     Ok("dogfood")=>{if std::env::var("AGENT_MAX_DOGFOOD_PHASE").as_deref()==Ok("resume"){evaluate(self,"window.dogfoodResume=true");}evaluate(self,include_str!("ui/smoke-dogfood.js"));},
                     _=>evaluate(self,include_str!("ui/smoke.js")),
@@ -617,7 +619,7 @@ fn handle_ui_message(delegate: &AppDelegate, msg: &Value) {
         "install_update"=>self_update::install(delegate,&msg["drafts"]),
         "update_drafts_restored"=>{if self_update::draft_ack(delegate,msg){ivars.state.borrow_mut().update_drafts_restored=true;}},
         "attach_images" => attach_images(delegate),
-        "dogfood_summary" if std::env::var("AGENT_MAX_SMOKE").as_deref()==Ok("dogfood") => {println!("Dogfood summary: {}",msg["summary"]);},
+        "dogfood_summary" if matches!(std::env::var("AGENT_MAX_SMOKE").as_deref(),Ok("dogfood"|"first-session")) => {println!("Dogfood summary: {}",msg["summary"]);},
         "smoke_resize" if std::env::var_os("AGENT_MAX_SMOKE").is_some() => {
             if let Some(window)=ivars.window.get(){window.setContentSize(if msg["wide"]==true{NSSize::new(1180.0,780.0)}else{NSSize::new(760.0,620.0)});}
         }
@@ -670,7 +672,11 @@ fn handle_ui_message(delegate: &AppDelegate, msg: &Value) {
         }
         "desk_decision" => {
             let id = msg["proposal_id"].as_str().unwrap_or("");
-            decide_desk_proposal(delegate, id, msg["approved"] == true);
+            let approved=msg["approved"] == true;
+            if let Some(outcome)=decide_desk_proposal(delegate,id,approved){
+                let mut state=ivars.state.borrow_mut();
+                if let Some(agent)=state.agent.clone(){state.dispatch_pending=agent.record_desk_receipt(if approved{"Approved."}else{"Declined."},outcome);}
+            }
             paint(delegate);
             return;
         }
@@ -1550,16 +1556,25 @@ fn desk_chat_prompt(delegate: &AppDelegate, prompt: &str) -> String {
             else { r.notice.unwrap_or("Idle") }
         });
         let milestone = protocol::milestones::read_from(path).and_then(|p| milestone_summary(p.active())).unwrap_or_else(|| "no active milestone".into());
+        let active_identity=runtime.and_then(|r|r.active_session.as_ref().map(|session|format!(" | Current runtime session {session}, turn {:?}",r.streaming_turn))).unwrap_or_default();
+        let running=runtime.is_some_and(|r|r.dispatch_pending||r.streaming_turn.is_some()||r.auto.active);
         let path = path.display().to_string();
-        format!("- {path} | {status} | {milestone}{}{}", outcomes.get(path.as_str()).map(|s| format!(" | Latest Desk receipt: {s}")).unwrap_or_default(),
-            runs.get(path.as_str()).map(|r|format!(" | Linked {} {} (session {}, turn {}, check {:?}, commit {:?})",r.action.label(),r.phase,r.session,r.turn,r.check,r.commit)).unwrap_or_default())
+        format!("- {path} | {status} | {milestone}{active_identity}{}{}", outcomes.get(path.as_str()).map(|s| format!(" | Latest Desk receipt: {s}")).unwrap_or_default(),
+            runs.get(path.as_str()).map(|r|format!(" | {}linked {} {} (session {}, turn {}, check {:?}, commit {:?})",if running&&r.phase=="finished"{"Historical "}else{"Latest "},r.action.label(),r.phase,r.session,r.turn,r.check,r.commit)).unwrap_or_default())
     }).collect();
     let evidence = delegate.ivars().evidence.borrow();
     let facts = evidence.latest.iter().filter(|r|protocol::desk::known_workspaces().iter().any(|p|p.as_os_str()==r.workspace.as_str())).map(|r| {
         let s = &r.snapshot;
-        format!("Evidence #{} for {} observed at {}: branch={:?}, HEAD={:?}, dirty={:?}, recent commits={:?}, most recent actual verification={:?}. The check refers to its historical turn, not necessarily current HEAD.", r.id, r.workspace, r.at, s.branch, s.head, s.dirty, s.commits, s.verification)
+        format!("Evidence #{} for {} observed at {}: branch={:?}, HEAD={:?}, dirty={:?}, recent commits={:?}, local tags at HEAD={:?}, recent local tags={:?}, most recent actual verification={:?}. Local tags do not prove a hosted release; the check refers to its historical turn, not necessarily current HEAD.", r.id, r.workspace, r.at, s.branch, s.head, s.dirty, s.commits, s.tags_at_head, s.recent_tags, s.verification)
     }).collect::<Vec<_>>().join("\n");
-    format!("{prompt}{}{}\n{facts}", protocol::desk::CONTEXT_MARKER, if statuses.is_empty() { "No known workspaces.".into() } else { statuses.join("\n") })
+    let app_version=running_bundle_version();
+    format!("{prompt}{}Agent Max running bundle: {app_version}. Current runtime status is authoritative; linked historical receipts are not live status.\n{}\n{facts}", protocol::desk::CONTEXT_MARKER, if statuses.is_empty() { "No known workspaces.".into() } else { statuses.join("\n") })
+}
+
+fn running_bundle_version()->&'static str{
+    static VERSION:std::sync::OnceLock<String>=std::sync::OnceLock::new();
+    VERSION.get_or_init(||{let Some(plist)=std::env::current_exe().ok().and_then(|p|p.parent()?.parent().map(|p|p.join("Info.plist"))).filter(|p|p.is_file())else{return "unbundled development build".into();};
+        std::process::Command::new("/usr/libexec/PlistBuddy").args(["-c","Print CFBundleShortVersionString"]).arg(plist).output().ok().filter(|o|o.status.success()).map(|o|String::from_utf8_lossy(&o.stdout).trim().to_owned()).unwrap_or_else(||"version unavailable".into())}).as_str()
 }
 
 /// Plain confirmations bind only to the one unresolved proposal in the most
@@ -1593,16 +1608,18 @@ fn decide_desk_proposal(delegate: &AppDelegate, id: &str, approved: bool) -> Opt
     drop(state);
     let target=if approved {
         match proposal.target(){
-            Ok(target) if !desk_lifecycle::target_busy(delegate,&target)=>target,
-            Ok(_)=>{ivars.state.borrow_mut().status=Some("Workspace is busy. Review after it finishes.".into());return None;}
-            Err(e)=>{ivars.state.borrow_mut().status=Some(e);return None;}
+            Ok(target) if !desk_lifecycle::target_busy(delegate,&target)||matches!(proposal,protocol::desk::Proposal::Direction{..})=>target,
+            Ok(_)=>{let reason="Not started: that workspace is already running. No second task was started.";ivars.state.borrow_mut().status=Some(reason.into());return Some(reason.into());}
+            Err(e)=>{ivars.state.borrow_mut().status=Some(e.clone());return Some(format!("Not applied: {e}"));}
         }
     }else{PathBuf::new()};
-    let receipt=Event::DeskDecision{proposal_id:id.into(),outcome:if approved{"Approved — result not yet confirmed".into()}else{"Declined".into()}};
+    let queue=approved&&matches!(proposal,protocol::desk::Proposal::Direction{..})&&(desk_lifecycle::target_busy(delegate,&target)||protocol::recovery::has_unresolved(&target));
+    let receipt=Event::DeskDecision{proposal_id:id.into(),outcome:if queue{protocol::desk::QUEUED_DIRECTION.into()}else if approved{"Approved — result not yet confirmed".into()}else{"Declined".into()}};
     if let Err(e)=desk_lifecycle::update_desk_receipt(delegate,&root,&session_id,&receipt,&proposal){
         ivars.state.borrow_mut().status=Some(format!("Could not record Desk decision: {e}"));return None;
     }
     if !approved{return Some("Declined.".into());}
+    if queue{return Some(protocol::desk::QUEUED_DIRECTION.into());}
     let outcome=desk_lifecycle::execute(delegate,proposal.clone(),&target,id,None);
     let result=Event::DeskDecision{proposal_id:id.into(),outcome:outcome.clone()};
     if let Err(e)=desk_lifecycle::update_desk_receipt(delegate,&root,&session_id,&result,&proposal){

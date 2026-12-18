@@ -45,6 +45,7 @@ mod limits;
 mod llm;
 mod pricing;
 mod tools;
+mod research;
 mod settings;
 mod turn;
 mod terminal;
@@ -135,7 +136,7 @@ fn main() {
             Request::RecordDeskDirect{prompt,proposal_id,proposal,outcome}=>{
                 let turn_id=next_turn_id;next_turn_id+=1;
                 if !std::env::current_dir().ok().is_some_and(|p|protocol::desk::is_desk(&p)){continue;}
-                let message=if outcome.starts_with("Dispatched") {format!("{outcome}. You can keep chatting here while the workspace reviews it.")}else{outcome.clone()};
+                let message=if outcome.starts_with("Dispatched") {format!("{outcome}. You can keep chatting here while it works.")}else{outcome.clone()};
                 for event in [Event::TurnStarted{turn_id,prompt:prompt.clone()},Event::DeskProposal{turn_id,proposal_id:proposal_id.clone(),proposal},
                     Event::DeskDecision{proposal_id,outcome},Event::AssistantDelta{turn_id,text:message.clone()},Event::TurnCompleted{turn_id}]{
                     if !write_event(&mut stdout,&mut event_log,&event){std::process::exit(1);}

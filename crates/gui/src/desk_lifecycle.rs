@@ -17,6 +17,7 @@ pub(super) struct Control {
     loaded: bool,
     pub policy: Policy,
     pub review: ReviewState,
+    last_queue_check: Option<std::time::Instant>,
 }
 impl Control {
     pub fn load(&mut self, root: &Path) {
@@ -123,8 +124,25 @@ pub(super) fn direct_request(delegate: &AppDelegate, prompt: &str) -> bool {
     if !protocol::desk::is_desk(&root) || busy(&state) {
         return false;
     }
-    let Some(proposal) =
-        protocol::desk::direct_read_only(prompt, &protocol::desk::known_workspaces())
+    let known = protocol::desk::known_workspaces();
+    let followup = if protocol::desk::is_direction_followup(prompt) {
+        // Only the immediately preceding conversation action can supply authority.
+        let rows = state.transcript.rows();
+        let last_prompt = rows.iter().rposition(|row| matches!(row, transcript::Row::Prompt(_)));
+        // Approval receipts can be their own short turn; the last proposal must
+        // still be an actual dispatched Task in the same conversation.
+        let last = rows.iter().rposition(|row| matches!(row, transcript::Row::DeskProposal { .. }));
+        last.and_then(|i| {
+            let transcript::Row::DeskProposal { proposal, outcome: Some(outcome), .. } = &rows[i] else {return None;};
+            if !outcome.starts_with("Dispatched Task") {return None;}
+            if last_prompt.is_some_and(|p| p > i && !matches!(&rows[p], transcript::Row::Prompt(s) if s == "yes" || s == "go ahead" || s == "do it" || s == "Approved.")) {
+                return None;
+            }
+            protocol::desk::direction_for_task(proposal)
+        })
+    } else { None };
+    let Some(proposal) = followup.or_else(|| protocol::desk::direct_task(prompt, &known))
+        .or_else(|| protocol::desk::direct_read_only(prompt, &known))
     else {
         return false;
     };
@@ -145,11 +163,15 @@ pub(super) fn direct_request(delegate: &AppDelegate, prompt: &str) -> bool {
         outcome,
         at: protocol::evidence::now(),
     };
-    let outcome = if target_busy(delegate, &target) {
-        "Workspace is already busy; no second review was started.".into()
+    let queue = matches!(proposal, Proposal::Direction { .. })
+        && (target_busy(delegate, &target) || protocol::recovery::has_unresolved(&target));
+    let outcome = if queue {
+        protocol::desk::QUEUED_DIRECTION.into()
+    } else if target_busy(delegate, &target) {
+        "Workspace is already busy; no second action was started.".into()
     } else if protocol::action_history::record_decision(
         &root,
-        &record("Direct user request authorized a read-only review; dispatch not confirmed".into()),
+        &record("Direct user request authorized this exact action; dispatch not confirmed".into()),
     )
     .is_ok()
     {
@@ -157,7 +179,11 @@ pub(super) fn direct_request(delegate: &AppDelegate, prompt: &str) -> bool {
     } else {
         "Could not record the direct request; no review was started.".into()
     };
-    let _ = protocol::action_history::record_decision(&root, &record(outcome.clone()));
+    let outcome = match protocol::action_history::record_decision(&root, &record(outcome.clone())) {
+        Ok(()) => outcome,
+        Err(error) if queue => format!("Could not queue Direction: {error}"),
+        Err(error) => format!("{outcome}; receipt could not be recorded: {error}"),
+    };
     let mut state = ivars.state.borrow_mut();
     state.dispatch_pending = agent.record_desk_direct(prompt, &id, proposal, outcome);
     if !state.dispatch_pending {
@@ -262,26 +288,28 @@ pub(super) fn execute(
             expected,
             expected_legacy,
             ..
-        } => match protocol::direction::write_snapshot(
-            target,
-            &protocol::direction::Snapshot {
-                authoritative: expected,
-                legacy: expected_legacy,
-            },
-            &content,
-        ) {
-            Ok(()) => {
-                desk_runtime(delegate, target, |runtime| {
-                    runtime.direction = content;
-                    runtime.status = Some("Direction updated by approved Desk proposal".into());
-                    if let Some(handle) = &runtime.agent {
-                        handle.list_changes();
-                    }
-                });
-                "Direction saved to PROJECT_DIRECTION.md".into()
+        } => {
+            match protocol::direction::write_snapshot(
+                target,
+                &protocol::direction::Snapshot {
+                    authoritative: expected,
+                    legacy: expected_legacy,
+                },
+                &content,
+            ) {
+                Ok(()) => {
+                    desk_runtime(delegate, target, |runtime| {
+                        runtime.direction = content;
+                        runtime.status = Some("Direction updated by approved Desk proposal".into());
+                        if let Some(handle) = &runtime.agent {
+                            handle.list_changes();
+                        }
+                    });
+                    "Direction saved to PROJECT_DIRECTION.md".into()
+                }
+                Err(e) => format!("Not saved: {e}"),
             }
-            Err(e) => format!("Not saved: {e}"),
-        },
+        }
         Proposal::Dispatch { action, prompt, .. } => {
             if desk_runtime(delegate, target, |_| ()).is_none() {
                 let mut transcript = transcript::Transcript::default();
@@ -445,10 +473,65 @@ fn finish_review(
         let _ = update_desk_receipt(delegate, root, &run.session, &result, &proposal);
     }
 }
+/// Replay durable approved Direction writes exactly once after the target is idle.
+/// A changed document is a refusal, never a silent overwrite. No model call.
+fn apply_queued_directions(delegate: &AppDelegate, root: &Path) -> bool {
+    {
+        let mut control = delegate.ivars().desk_control.borrow_mut();
+        if control
+            .last_queue_check
+            .is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(1))
+        {
+            return false;
+        }
+        control.last_queue_check = Some(std::time::Instant::now());
+    }
+    if desk_runtime(delegate, root, |r| busy(r)).unwrap_or(false) {
+        return false;
+    }
+    let mut changed = false;
+    for item in protocol::action_history::queued_directions(root) {
+        let Proposal::Direction { content, .. } = &item.proposal else {
+            continue;
+        };
+        let outcome = match item.proposal.target() {
+            Ok(target) => {
+                if target_busy(delegate, &target) || protocol::recovery::has_unresolved(&target) {
+                    continue;
+                }
+                if protocol::direction::read_authoritative(&target)
+                    .ok()
+                    .flatten()
+                    .as_deref()
+                    == Some(content)
+                {
+                    "Direction saved to PROJECT_DIRECTION.md (already exact approved bytes).".into()
+                } else {
+                    execute(
+                        delegate,
+                        item.proposal.clone(),
+                        &target,
+                        &item.proposal_id,
+                        None,
+                    )
+                }
+            }
+            Err(error) => format!("Queued Direction not saved: {error}"),
+        };
+        let event = Event::DeskDecision {
+            proposal_id: item.proposal_id.clone(),
+            outcome,
+        };
+        let _ = update_desk_receipt(delegate, root, &item.session, &event, &item.proposal);
+        changed = true;
+    }
+    changed
+}
 pub(super) fn tick(delegate: &AppDelegate, focused: bool) -> bool {
     let Some(root) = protocol::desk::root().and_then(|p| p.canonicalize().ok()) else {
         return false;
     };
+    let queued_changed = apply_queued_directions(delegate, &root);
     let ivars = delegate.ivars();
     // Complete a scheduled review even if the user has switched to another workspace.
     let completed = desk_runtime(delegate, &root, |r| {
@@ -474,7 +557,7 @@ pub(super) fn tick(delegate: &AppDelegate, focused: bool) -> bool {
         Some((run, proposals))
     })
     .flatten();
-    let mut dirty = false;
+    let mut dirty = queued_changed;
     if let Some((run, proposals)) = completed {
         let rows = run.rows;
         let failed = run.failed;

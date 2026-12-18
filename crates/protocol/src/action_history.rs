@@ -82,6 +82,21 @@ pub fn decisions(root: &Path) -> Vec<Decision> {
 pub fn runs(root: &Path) -> Vec<Run> {
     read(root, "runs.ndjson")
 }
+/// Latest durable outcome wins for each proposal; queued authorization survives
+/// deleting a conversation or restarting the GUI.
+pub fn queued_directions(root: &Path) -> Vec<Decision> {
+    let mut latest = std::collections::BTreeMap::new();
+    for item in decisions(root) {
+        latest.insert(item.proposal_id.clone(), item);
+    }
+    latest
+        .into_values()
+        .filter(|d| {
+            d.outcome == crate::desk::QUEUED_DIRECTION
+                && matches!(d.proposal, Proposal::Direction { .. })
+        })
+        .collect()
+}
 pub fn workspace_history(
     root: &Path,
     workspace: &Path,
@@ -101,4 +116,59 @@ pub fn workspace_history(
         .filter(|r| r.workspace == workspace)
         .collect::<Vec<_>>();
     serde_json::json!({"observations":evidence,"human_or_standing_decisions":decisions,"actual_linked_runs":runs})
+}
+
+#[test]
+fn queued_direction_survives_restart_and_stale_document_refuses_overwrite() {
+    let root = std::env::temp_dir().join(format!(
+        "desk-queue-{}-{}",
+        std::process::id(),
+        crate::evidence::timestamp()
+    ));
+    let desk = root.join("desk");
+    let workspace = root.join("workspace");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let original = "## Goal\nOriginal";
+    std::fs::write(
+        workspace.join(crate::direction::AUTHORITATIVE_FILE),
+        original,
+    )
+    .unwrap();
+    let expected = crate::direction::snapshot(&workspace).unwrap();
+    let approved = "## Goal\nApproved later";
+    let proposal = Proposal::Direction {
+        workspace: workspace.display().to_string(),
+        content: approved.into(),
+        summary: "approved".into(),
+        expected: expected.authoritative.clone(),
+        expected_legacy: expected.legacy.clone(),
+    };
+    let mut decision = Decision {
+        proposal_id: "q1".into(),
+        workspace: workspace.display().to_string(),
+        session: "chat".into(),
+        proposal,
+        outcome: crate::desk::QUEUED_DIRECTION.into(),
+        at: 1,
+    };
+    record_decision(&desk, &decision).unwrap();
+    assert_eq!(queued_directions(&desk), vec![decision.clone()]); // a fresh reader sees authorization
+    assert_eq!(
+        crate::direction::read_authoritative(&workspace)
+            .unwrap()
+            .as_deref(),
+        Some(original)
+    );
+    crate::direction::write_snapshot(&workspace, &expected, "Independent worker edit").unwrap();
+    assert!(crate::direction::write_snapshot(&workspace, &expected, approved).is_err());
+    assert_eq!(
+        crate::direction::read_authoritative(&workspace)
+            .unwrap()
+            .as_deref(),
+        Some("Independent worker edit")
+    );
+    decision.outcome = "Not saved: Direction changed. Review again.".into();
+    record_decision(&desk, &decision).unwrap();
+    assert!(queued_directions(&desk).is_empty());
+    std::fs::remove_dir_all(root).unwrap();
 }

@@ -187,6 +187,7 @@ fn row_kind(row: &Row) -> &'static str {
         Row::Proposal { .. } => "proposal",
         Row::DeskProposal { .. } => "desk-proposal",
         Row::DeskReaction(_) => "desk-reaction",
+        Row::DeskOutcome(_) => "desk-outcome",
         Row::Direction(_) => "direction",
     }
 }
@@ -230,6 +231,7 @@ pub fn row_html(row: &Row) -> String {
             }),
             decision.map(answer_label)
         ),
+        Row::DeskOutcome(text)=>format!("<p class=\"desk-outcome\">{}</p>",escaped(text)),
         Row::DeskReaction(emoji) => format!("<span class=\"desk-reaction\">{}</span>",escaped(emoji)),
         Row::DeskProposal { proposal, outcome, .. } => format!("<p class=\"proposal\">Desk proposal for {}: {}</p>", escaped(proposal.workspace()), escaped(outcome.as_deref().unwrap_or("Pending approval"))),
         Row::Direction(text) => format!("<p class=\"direction\">direction {}</p>", escaped(text)),
@@ -384,6 +386,7 @@ pub fn row_text(row: &Row) -> String {
             None => format!("proposal: {title} — {description}"),
         },
         Row::DeskReaction(emoji) => emoji.clone(),
+        Row::DeskOutcome(text)=>text.clone(),
         Row::DeskProposal { proposal, outcome, .. } => format!("Desk proposal for {}: {}", proposal.workspace(), outcome.as_deref().unwrap_or("Pending approval")),
         Row::Direction(text) => format!("direction {text}"),
     }

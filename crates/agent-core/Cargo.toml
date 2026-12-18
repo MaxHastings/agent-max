@@ -16,3 +16,6 @@ reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"
 similar = { version = "2.7", default-features = false, features = ["text"] }
 tokio = { version = "1", features = ["rt", "net", "time"] }
 portable-pty = "0.8"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

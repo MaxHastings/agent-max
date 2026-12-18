@@ -1501,8 +1501,8 @@ html, body {
 
 .desk-section { margin-bottom: 6px; }
 .desk-item { display:flex; align-items:center; gap:8px; width:100%; }
- .desk-avatar { width:22px;height:22px;object-fit:cover;border-radius:50%;flex-shrink:0; }
-.desk-topbar .desk-avatar { width:25px;height:25px; }
+ .desk-avatar { width:28px;height:28px;object-fit:cover;border-radius:50%;flex-shrink:0; }
+.desk-topbar .desk-avatar { width:36px;height:36px; }
 .desk-topbar { display:inline-flex;align-items:center;gap:8px; }
 .desk-topbar small { font-weight:400;color:var(--text-dim);margin-left:4px; }
 .desk-empty .desk-portrait { width:58px;height:58px;display:block;margin:0 auto 12px; }
@@ -1552,3 +1552,5 @@ html, body {
 .desk-action pre { max-height: 220px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; }
 
 .desk-reaction { display:inline-block; margin-left:8px; padding:1px 5px; border-radius:10px; background:var(--bg-elevated); font-size:14px; vertical-align:middle; }
+
+.row.desk-outcome {color:var(--text-muted);font-size:13px;padding:5px 0;}

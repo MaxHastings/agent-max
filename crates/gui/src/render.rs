@@ -465,6 +465,7 @@ fn render_row(idx: usize, row: &transcript::Row, strip_decision: bool) -> Option
             })
         },
         transcript::Row::DeskReaction(_) => return None,
+        transcript::Row::DeskOutcome(text)=>json!({"kind":"desk-outcome","sig":format!("outcome:{idx}:{}",text.len()),"html":escape_html(text)}),
         transcript::Row::Failure { error } => json!({
             "kind": "failure",
             "sig": format!("f:{idx}:{}", error.len()),

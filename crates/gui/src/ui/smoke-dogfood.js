@@ -57,7 +57,7 @@
     await wait("Direction saved",()=>q("#status-text").textContent.includes("Approved roadmap saved"));
     record("direction",doc.slice(0,1600));
     await desk();
-    q("#prompt-input").value="Investigate retry-kit retry count off-by-one";
+    q("#prompt-input").value="Maintain retry-kit retry count off-by-one";
     click("#btn-send");
     await wait("Direct review sent",()=>text().includes("You can keep chatting here"));
     const direct=[...document.querySelectorAll(".desk-proposal")].at(-1);

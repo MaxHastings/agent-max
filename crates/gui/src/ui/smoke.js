@@ -336,14 +336,14 @@
     await wait("Desk proposal completes", () => find("#btn-cancel").classList.contains("hidden"));
     if (find("#transcript").textContent.includes("Observed Desk workspace status")) throw new Error("Desk leaked context into user transcript");
     click('.desk-proposal [data-action="desk-approve"]');
-    await wait("Desk direction approved", () => find(".desk-proposal .dc-resolved")?.textContent.includes("Direction saved"));
+    await wait("Desk direction approved", () => find(".desk-proposal .dc-resolved")?.textContent.includes("Direction saved")&&find("#btn-cancel").classList.contains("hidden")&&!find("#btn-send").disabled);
     find("#prompt-input").value = "Dispatch beta Maintain";
     click("#btn-send");
     await wait("Desk dispatch proposal", () => document.querySelectorAll(".desk-proposal").length === 2 && find('.desk-proposal [data-action="desk-approve"]'));
     await wait("Desk dispatch proposal completes", () => find("#btn-cancel").classList.contains("hidden"));
     click('.desk-proposal [data-action="desk-approve"]');
     await wait("background dispatch while in Desk", () => find("#workspace-name").textContent === "Desk" && find('[data-ws-path$="/beta"] .activity-dot'));
-    await wait("dispatch receipt", () => [...document.querySelectorAll(".desk-proposal .dc-resolved")].some(el => el.textContent.includes("Dispatched Maintain")));
+    await wait("dispatch receipt", () => [...document.querySelectorAll(".desk-proposal .dc-resolved")].some(el => el.textContent.includes("Dispatched Maintain"))&&find("#btn-cancel").classList.contains("hidden")&&!find("#btn-send").disabled);
     await wait("dispatched worker completes", () => !find('[data-ws-path$="/beta"] .activity-dot'));
     click('[data-ws-path$="/beta"]');
     await wait("dispatched worker visible", () => find("#workspace-name").textContent === "beta" && find("#transcript").textContent.includes("Maintain"));
@@ -380,7 +380,7 @@
     find("#prompt-input").value="Learn from beta history";
     click("#btn-send");
     await wait("durable Desk history in a fresh thread",()=>find("#transcript").textContent.includes("Beta history is grounded")&&find("#btn-cancel").classList.contains("hidden"));
-    find("#prompt-input").value="Investigate beta reconnect problems";
+    find("#prompt-input").value="Maintain beta reconnect problems";
     click("#btn-send");
     await wait("direct authorized review",()=>find("#transcript").textContent.includes("You can keep chatting here"));
     if(find('#transcript .desk-proposal [data-action="desk-approve"]'))throw new Error("direct read-only instruction required redundant approval");

@@ -369,6 +369,15 @@ impl ToolRegistry {
         }
     }
 
+    /// Direction is shared between Desk and the workspace worker. The caller pins
+    /// the document it began with; all structured model edits use the same CAS.
+    pub(crate) fn write_direction(&self,expected:&protocol::direction::Snapshot,name:&str,args:&Value)->Result<ToolOutcome,String>{
+        let old=expected.authoritative.as_deref();
+        let updated=if name=="edit"{let previous=old.ok_or("Direction did not exist at turn start")?;let old_text=required_str(args,"old_text")?;let new_text=args["new_text"].as_str().ok_or("Missing new_text")?;if previous.matches(&old_text).count()!=1{return Err("Direction edit must match exactly once".into());}previous.replacen(&old_text,new_text,1)}else{args["content"].as_str().ok_or("Missing content")?.to_owned()};
+        protocol::direction::write_snapshot(&self.root,expected,&updated).map_err(|e|format!("Direction not changed: {e}. Re-read the current approved Direction before another turn."))?;
+        Ok(ToolOutcome{output:if name=="edit"{"edited PROJECT_DIRECTION.md".into()}else{format!("wrote {} bytes to PROJECT_DIRECTION.md",updated.len())},diff:old.and_then(|previous|unified_diff("PROJECT_DIRECTION.md",previous,&updated))})
+    }
+
     fn edit(&self, path: &str, old_text: &str, new_text: &str) -> Result<ToolOutcome, String> {
         let path = self.resolve(path)?;
         let relative = self.display(&path);

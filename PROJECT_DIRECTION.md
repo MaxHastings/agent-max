@@ -49,3 +49,8 @@ cargo build -p agent-core && cargo test --workspace && cargo clippy --workspace 
 - Create a named new Git workspace directly under Documents from an approved Desk proposal; save one Direction, register once, optionally start read-only Build, remain in Desk.
 - Compact inline action summaries, exact conversational confirmation and attached non-authorizing reactions; no redundant approvals.
 - Exit criteria: isolated native packaged creation/reopen, collision/traversal/symlink refusal, ambiguous approval refusal, emoji replay, all earlier native and release gates.
+
+### Milestone 16 (CURRENT): Desk source-grounded collaboration
+- Reproduce first-session friction: answer from actual source and recent diffs without asking permission to research; optional isolated read-only investigator reuses configured Builder, returns cited findings only. Verify actual local tag/running bundle and reconcile current runtime status with historical worker report.
+- Preserve informed task control: exact explicit user dispatch, truthful conversational receipt, safe same-Verify Direction update while running, shared structured-write CAS.
+- Exit criteria: first-session packaged replay, direct/independent research and privacy boundary regression, live local model replay when idle, no changes to active user checkout or deployment before review.

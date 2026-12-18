@@ -59,8 +59,16 @@ impl Settings {
     /// with each `AGENT_*` variable behind it.
     pub fn load() -> Self {
         let workspace = read_file();
+        Self::from_files(workspace)
+    }
+    pub fn load_for(root:&Path)->Result<Self,String>{
+        let dir=root.join(".pi");let path=dir.join("settings.json");
+        if dir.symlink_metadata().is_ok_and(|m|!m.is_dir())||path.symlink_metadata().is_ok_and(|m|!m.is_file()){return Err("Research provider settings must be regular workspace files".into());}
+        Ok(Self::from_files(read_file_at(&path)))
+    }
+    pub fn same_provider(&self, other:&Self)->bool{self.base_url==other.base_url&&self.model==other.model&&self.api_key==other.api_key}
+    fn from_files(workspace:FileSettings)->Self{
         let global = read_global_file();
-
         Settings {
             base_url: pick(workspace.base_url.as_deref(), "AGENT_BASE_URL")
                 .or(global.base_url),

@@ -36,6 +36,7 @@ pub enum Row {
     Proposal { turn_id: u64, title: String, description: String, decision: Option<Decision> },
     DeskProposal { proposal_id: String, proposal: protocol::desk::Proposal, outcome: Option<String> },
     DeskReaction(String),
+    DeskOutcome(String),
     /// The workspace's saved direction, reported by the agent at launch and after
     /// the operator sets a new one.
     Direction(String),
@@ -119,11 +120,13 @@ impl Transcript {
                 proposal_id: proposal_id.clone(), proposal: proposal.clone(), outcome: None,
             }),
             Event::DeskDecision { proposal_id, outcome } => {
+                let mut completed_queue=false;
                 for row in &mut self.rows {
                     if let Row::DeskProposal { proposal_id: id, outcome: result, .. } = row {
-                        if id == proposal_id { *result = Some(outcome.clone()); }
+                        if id == proposal_id {completed_queue=result.as_deref()==Some(protocol::desk::QUEUED_DIRECTION)&&outcome!=protocol::desk::QUEUED_DIRECTION;*result = Some(outcome.clone());}
                     }
                 }
+                if completed_queue{self.rows.push(Row::DeskOutcome(outcome.clone()));}
             }
 
             // The saved direction gets its own row so the window shows the direction

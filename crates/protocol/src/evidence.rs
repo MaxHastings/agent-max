@@ -16,6 +16,10 @@ pub struct Snapshot {
     pub branch: Option<String>,
     pub dirty: Option<bool>,
     pub commits: Vec<String>,
+    #[serde(default)]
+    pub tags_at_head: Vec<String>,
+    #[serde(default)]
+    pub recent_tags: Vec<String>,
     pub diff_stat: Option<String>,
     pub changed_paths: Option<String>,
     pub direction: Option<String>,
@@ -215,6 +219,8 @@ pub fn snapshot(path: &Path) -> Snapshot {
         commits: git(path, &["log", "-5", "--format=%h %s"])
             .map(|s| s.lines().map(str::to_owned).collect())
             .unwrap_or_default(),
+        tags_at_head: git(path,&["tag","--points-at","HEAD"]).map(|s|s.lines().map(str::to_owned).collect()).unwrap_or_default(),
+        recent_tags: git(path,&["tag","--list","--sort=-version:refname"]).map(|s|s.lines().take(5).map(str::to_owned).collect()).unwrap_or_default(),
         diff_stat: git(
             path,
             &[

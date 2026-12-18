@@ -298,6 +298,8 @@ pub fn reaction_emoji(args:&Value)->Option<&str>{
 pub fn tool_specs() -> Vec<Value> {
     let workspace = json!({"type":"string","description":"Exact absolute workspace path from the observed status list."});
     vec![
+        json!({"type":"function","function":{"name":"source_workspace","description":"Read actual source, search, list changed paths or inspect a diff for a known workspace without approval or editing. Use for recent code or concrete diagnosis. Source is limited to the workspace's configured Builder provider; use investigate_workspace if Desk uses another provider.","parameters":{"type":"object","properties":{"workspace":workspace,"operation":{"type":"string","enum":["list","search","read","changes","diff"]},"path":{"type":"string"},"pattern":{"type":"string"},"start_line":{"type":"integer"},"end_line":{"type":"integer"},"scope":{"type":"string","enum":["worktree","recent"]}},"required":["workspace","operation"],"additionalProperties":false}}}),
+        json!({"type":"function","function":{"name":"investigate_workspace","description":"Ask one fresh, independent read-only source investigator using the known workspace's Builder provider. Returns grounded findings and citations in this conversation, no task/approval, writes or commands. Use for broad investigations or cross-provider source privacy.","parameters":{"type":"object","properties":{"workspace":workspace,"question":{"type":"string"}},"required":["workspace","question"],"additionalProperties":false}}}),
         json!({"type":"function","function":{"name":"react","description":"Acknowledge the current user's message with one emoji instead of a text reply, only when that is the complete conversational response (e.g. thanks or a joke). Never use to approve, confirm work, answer a question, or substitute for a needed reply. Use as the only tool call.","parameters":{"type":"object","properties":{"emoji":{"type":"string","enum":["👍","❤️","😂","🎉","🙌","🙂"]}},"required":["emoji"],"additionalProperties":false}}}),
         json!({"type":"function","function":{"name":"propose_workspace_create","description":"After the user wants a new project, propose a NEW folder directly under their Documents, initialize an empty Git repository, save initial PROJECT_DIRECTION.md, register it and optionally start read-only Build. No changes happen until one explicit approval. Do not use for existing folders.","parameters":{"type":"object","properties":{"name":{"type":"string","description":"Single new folder name, not a path"},"direction":{"type":"string","description":"Exact initial PROJECT_DIRECTION.md, concise goal; include a Verify Command only when known, not invented"},"start_build":{"type":"boolean","description":"Whether to immediately begin read-only Build discovery after approval"}},"required":["name","direction","start_build"],"additionalProperties":false}}}),
         json!({"type":"function","function":{"name":"propose_self_update","description":"Propose preparing a verified candidate of Agent Max from the known Agent Max source workspace. Does not build, replace or restart anything. The operator must approve the candidate build and explicitly install the verified result.","parameters":{"type":"object","properties":{"workspace":workspace},"required":["workspace"],"additionalProperties":false}}}),
@@ -438,6 +440,85 @@ pub fn unresolved_identical(proposal: &Proposal) -> bool {
     false
 }
 
+/// Busy Direction approvals are durable, but the write must wait until the
+/// current task/check has settled. Never invalidate an in-flight verification.
+pub const QUEUED_DIRECTION:&str="Approved and queued: Direction will be saved after the current workspace task settles.";
+/// Strict, human-authored task command with a unique registered target and exact
+/// prompt. Model-generated proposals never turn into implicit authorization.
+pub fn direct_task(prompt: &str, known: &[PathBuf]) -> Option<Proposal> {
+    let prompt = prompt.trim();
+    let lower = prompt.to_ascii_lowercase();
+    let polite = ["can you ", "could you ", "please "].iter()
+        .find(|p| lower.starts_with(**p)).map_or(0, |p| p.len());
+    let prompt = &prompt[polite..];
+    let lower = prompt.to_ascii_lowercase();
+    let prefix = ["run task for ", "start task for ", "execute task for ", "set up a task for "]
+        .iter().find(|p| lower.starts_with(**p))?;
+    let rest = &prompt[prefix.len()..];
+    let lower = rest.to_ascii_lowercase();
+    let idx = [":", " so we can ", " to ", " so i can "].iter()
+        .filter_map(|sep| lower.find(sep).map(|idx| (idx, sep.len())))
+        .min_by_key(|(idx, _)| *idx)?;
+    let (name, description) = (&rest[..idx.0], &rest[idx.0 + idx.1..]);
+    let description = description.trim();
+    if description.is_empty() { return None; }
+    let name = name.trim().trim_start_matches("the ").trim_end_matches(" repo");
+    let matches: Vec<_> = known.iter().filter(|p| {
+        p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.eq_ignore_ascii_case(name))
+        || (name.eq_ignore_ascii_case("Agent Max") && is_agent_max_workspace(p))
+    }).collect();
+    if matches.len() != 1 { return None; }
+    let target = matches[0];
+    Some(Proposal::Dispatch { workspace:target.display().to_string(), action:DispatchAction::Task,
+        prompt:Some(description.into()), expected_direction:crate::direction::read_authoritative(target).ok()?,
+        expected_revision:Some(crate::revision::capture(target)?) })
+}
+
+/// Explicit follow-up means add the just-dispatched task to its existing roadmap,
+/// not general authority to rewrite the project's goal or verification command.
+pub fn is_direction_followup(prompt: &str) -> bool {
+    let prompt = prompt.trim().trim_end_matches(['?', '.', '!']).to_ascii_lowercase();
+    let prompt = ["can you ", "could you ", "please "].iter()
+        .find_map(|p| prompt.strip_prefix(p)).unwrap_or(&prompt);
+    matches!(prompt, "update the direction too" | "update direction too" |
+        "update the direction" | "update direction" | "add that to the direction" |
+        "add this to the direction" | "add it to the direction" |
+        "keep the roadmap in sync too" | "keep the direction in sync too" |
+        "add that to the roadmap" | "update the roadmap too")
+}
+pub fn direction_for_task(task: &Proposal) -> Option<Proposal> {
+    let Proposal::Dispatch { workspace, action: DispatchAction::Task, prompt: Some(task), .. } = task else {return None;};
+    let target = Path::new(workspace);
+    let state = crate::direction::snapshot(target).ok()?;
+    let original = state.authoritative.as_ref()?;
+    let task = task.split_whitespace().collect::<Vec<_>>().join(" ");
+    if task.is_empty() {return None;}
+    let plan = crate::milestones::parse(original);
+    if plan.milestones.iter().any(|m| m.title == task || m.exit_criteria.as_deref() == Some(format!("{task} — pass the saved verification.").as_str())) {return None;}
+    let number = plan.milestones.iter().map(|m|m.number).max().unwrap_or(0).checked_add(1)?;
+    let status = if plan.active().is_some() { "UPCOMING" } else { "CURRENT" };
+    // Insert only within the existing Milestones section, preserving every other byte.
+    let mut start = None;
+    let mut end = original.len();
+    let mut offset = 0;
+    for part in original.split_inclusive('\n') {
+        if part.trim_end() == "## Milestones" {
+            if start.is_some() { return None; }
+            start = Some(offset + part.len());
+        } else if start.is_some() && part.starts_with("## ") && end == original.len() {
+            end = offset;
+        }
+        offset += part.len();
+    }
+    let start = start?;
+    if end < start { return None; }
+    let mut content = original[..end].to_owned();
+    if !content.ends_with('\n') {content.push('\n');}
+    let title = task.split_once(',').map_or(task.as_str(), |(title,_)|title.trim());
+    content.push_str(&format!("\n### Milestone {number} ({status}): {title}\nExit criteria: {task} — pass the saved verification.\n\n"));
+    content.push_str(&original[end..]);
+    Some(Proposal::Direction { workspace:workspace.clone(), content, summary:"Record the dispatched task in Direction".into(), expected:state.authoritative, expected_legacy:state.legacy })
+}
 /// Deterministic direct read-only commands, never a model-inferred permission.
 pub fn direct_read_only(prompt: &str, known: &[PathBuf]) -> Option<Proposal> {
     let mut prompt = prompt.trim();
@@ -450,10 +531,7 @@ pub fn direct_read_only(prompt: &str, known: &[PathBuf]) -> Option<Proposal> {
         }
     }
     let (action, rest) = [
-        ("investigate ", DispatchAction::Maintain),
         ("maintain ", DispatchAction::Maintain),
-        ("review ", DispatchAction::Maintain),
-        ("audit ", DispatchAction::Maintain),
         ("find next step for ", DispatchAction::Build),
     ]
     .iter()
@@ -528,13 +606,13 @@ fn direct_review_requires_one_named_known_workspace() {
         PathBuf::from("/two/Agent Max"),
     ];
     assert!(
-        matches!(direct_read_only("Investigate Gather reconnect problems",&known),Some(Proposal::Dispatch{action:DispatchAction::Maintain,prompt:Some(focus),..}) if focus=="reconnect problems")
+        matches!(direct_read_only("Maintain Gather reconnect problems",&known),Some(Proposal::Dispatch{action:DispatchAction::Maintain,prompt:Some(focus),..}) if focus=="reconnect problems")
     );
     assert!(direct_read_only("What about Gather?", &known).is_none());
     assert!(direct_read_only("Deploy Gather", &known).is_none());
     assert!(direct_read_only("Investigate unknown", &known).is_none());
     let duplicate = vec![PathBuf::from("/one/Gather"), PathBuf::from("/two/Gather")];
-    assert!(direct_read_only("Review Gather", &duplicate).is_none());
+    assert!(direct_read_only("Maintain Gather", &duplicate).is_none());
 }
 
 #[test]
@@ -581,4 +659,42 @@ fn workspace_creation_is_exclusive_and_never_follows_existing_paths() {
         assert!(new_workspace_target_in(&home, "Link").is_err());
     }
     std::fs::remove_dir_all(home).unwrap();
+}
+
+#[test]
+fn direct_task_requires_explicit_unambiguous_execution_and_busy_direction_keeps_gate(){
+    let root=std::env::temp_dir().join(format!("desk-direct-task-{}-{}",std::process::id(),crate::evidence::timestamp()));
+    std::fs::create_dir_all(root.join("Project")).unwrap();let target=root.join("Project").canonicalize().unwrap();
+    assert!(std::process::Command::new("git").args(["init","-q"]).current_dir(&target).status().unwrap().success());
+    let known=vec![target.clone()];let old="## Goal\nOriginal\n## Verify Command\ncargo test\n";std::fs::write(target.join("PROJECT_DIRECTION.md"),old).unwrap();
+    assert!(direct_task("Can you check what Task for Project: fix means?",&known).is_none());
+    assert!(direct_task("Task for Project: why did it fail?",&known).is_none());
+    assert!(direct_task("Run task for Project: fix the retry count",&known).is_some());
+    assert!(matches!(direct_task("Can you set up a task for Project so we can fix the retry count?",&known),Some(Proposal::Dispatch{prompt:Some(prompt),..}) if prompt=="fix the retry count?"));
+    assert!(direct_task("Can you set up a task for an unknown project: fix it",&known).is_none());
+    assert!(direct_task("Could we think about setting up a task for Project: fix it",&known).is_none());
+    assert!(direct_task("Run task for Project: fix it",&[target.clone(),target.join("nested/Project")]).is_none());
+    assert!(direct_read_only("Review Project's source",&known).is_none());
+    let proposal=|content:&str|Proposal::Direction{workspace:target.display().to_string(),content:content.into(),summary:"Edit goal".into(),expected:Some(old.into()),expected_legacy:None};
+    assert!(matches!(proposal("## Goal\nNew milestone\n## Verify Command\ncargo test\n"),Proposal::Direction{..}));
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn direct_direction_followup_preserves_goal_verify_and_existing_milestones() {
+    let root = std::env::temp_dir().join(format!("desk-followup-{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&root);
+    let old = "## Goal\nOriginal\n## Verify Command\n./verify.sh\n## Milestones\n### Milestone 1 (CURRENT): Existing\nExit criteria: Keep it.\n## Notes\nDo not modify.\n";
+    std::fs::write(root.join("PROJECT_DIRECTION.md"), old).unwrap();
+    let task = Proposal::Dispatch { workspace:root.to_string_lossy().into(), action:DispatchAction::Task,prompt:Some("Fix sidebar_width".into()),expected_direction:None,expected_revision:None };
+    assert!(is_direction_followup("Can you update the direction too?"));
+    assert!(is_direction_followup("Keep the roadmap in sync too."));
+    assert!(!is_direction_followup("What if we update the direction?"));
+    let Proposal::Direction{content,expected,..}=direction_for_task(&task).unwrap() else {panic!()};
+    assert_eq!(expected.as_deref(),Some(old));
+    assert!(content.contains("### Milestone 2 (UPCOMING): Fix sidebar_width"));
+    assert_eq!(content.replace("\n### Milestone 2 (UPCOMING): Fix sidebar_width\nExit criteria: Fix sidebar_width — pass the saved verification.\n\n",""),old);
+    std::fs::write(root.join("PROJECT_DIRECTION.md"),content).unwrap();
+    assert!(direction_for_task(&task).is_none());
+    std::fs::remove_dir_all(root).unwrap();
 }
