@@ -56,7 +56,7 @@ class Provider(http.server.BaseHTTPRequestHandler):
     import re
     matches=re.findall(r'Pending exact trusted verification job ([^.]+)\.',str(messages));assert matches;call=('accept_verification',{'job_id':matches[-1]})
    elif prompt=='Create LegacyJournal':call=('create_workspace',{'name':'LegacyJournal','direction':'Create the journal_core Rust library with retry_count returning n unchanged. Include a Rust unit test exercising retry_count(9).','objective':'Create the library, test it and complete the whole project.','whole_roadmap':True})
-   elif prompt=='Finish LegacyJournal' and a.legacy:call=('plan_project',{'workspace':str(home/'Documents/LegacyJournal')})
+   elif prompt=='Plan LegacyJournal before any implementation' and a.legacy:call=('plan_project',{'workspace':str(home/'Documents/LegacyJournal')})
    elif prompt=='Finish LegacyJournal':
     args={'workspace':str(home/'Documents/LegacyJournal'),'whole_roadmap':True,'outcome':'Finish the existing local journal core and polish'}
     if a.objective_scope:args['editable_paths']=['src/lib.rs']

@@ -70,7 +70,7 @@
       post({kind:'smoke_result',error:''});return;
     }
     if(window.coreLegacy==='first'){
-      await send('Finish LegacyJournal');
+      await send('Plan LegacyJournal before any implementation');
       await wait('legacy typed roadmap result',()=>text().includes('LegacyJournal: Build. Roadmap ready for review')&&!running('LegacyJournal'));
       if(!noCards())throw Error('legacy roadmap generated routine approval card');
       post({kind:'smoke_result',error:''});return;
