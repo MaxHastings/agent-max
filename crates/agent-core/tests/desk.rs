@@ -225,7 +225,7 @@ fn foreground_capability_is_bound_to_native_invocation_and_actual_receipt() {
     assert!(requests[4]["messages"][0].to_string().contains("Protocol retry"));
     assert!(requests[5]["messages"].to_string().contains("Actual host receipt: exact creation succeeded."));
     assert!(!requests[5]["messages"].to_string().contains("incorrect receipt"));
-    assert!(requests[2]["tools"].to_string().contains("create_workspace")&&!requests[2]["tools"].to_string().contains("user_request"));
+    assert!(support::capability_schemas(&requests[2]).to_string().contains("create_workspace")&&!support::capability_schemas(&requests[2]).to_string().contains("user_request")&&requests[2].get("tools").is_none());
 }
 
 #[test]
@@ -585,7 +585,7 @@ fn narrower_retry_cannot_remove_exact_path_scope_or_call_second_judge(){
     assert!(!events.iter().any(|e|matches!(e,Event::DeskEffectRequested{..})));
     let wire:Vec<_>=(0..5).map(|_|request_from(&mut server)).collect();
     assert!(wire[0].get("tools").is_none()&&wire[2].get("tools").is_none());
-    assert!(wire[4].get("tools").is_some());
+    assert!(support::capability_schemas(&wire[4]).is_array()&&wire[4].get("tools").is_none());
     assert!(wire[4]["messages"].to_string().contains("single scope correction must be materially narrower"));
 }
 
@@ -957,7 +957,7 @@ fn action_without_tool_cannot_publish_fabricated_success_and_repairs_once(){
     let mut server=MockServer::start(vec![
         Reply{text:Some(r#"{"intent":"act","holds":[],"lift_for":[],"evidence_for":["Repo"],"reply":"FALSE_INITIAL_COMPLETION"}"#),tool_call:None},
         Reply{text:Some("FALSE_COMPLETION: passed 7/7, committed imaginary-hash."),tool_call:None},
-        Reply{text:None,tool_call:Some(("work_on_project",effect))},
+        Reply{text:Some(Box::leak(serde_json::json!({"calls":[{"name":"work_on_project","arguments":serde_json::from_str::<serde_json::Value>(effect).unwrap()}]}).to_string().into_boxed_str())),tool_call:None},
         Reply{text:Some(r#"{"decision":"allow"}"#),tool_call:None},
         Reply{text:Some(r#"{"intent":"act","holds":[],"lift_for":[],"evidence_for":["Repo"]}"#),tool_call:None},
         Reply{text:Some("FALSE_SECOND_COMPLETION"),tool_call:None},
@@ -994,6 +994,11 @@ fn action_without_tool_cannot_publish_fabricated_success_and_repairs_once(){
     assert_eq!(req[3]["messages"][1]["content"][1]["image_url"]["url"],"data:image/png;base64,aGVsbG8=");
     assert!(req[2]["messages"].to_string().contains("Harness execution recovery"));
     assert!(req[6]["messages"].to_string().contains("Harness execution recovery"));
+    for i in [1,2,5,6]{
+        assert!(req[i].get("tools").is_none()&&req[i].get("tool_choice").is_none());
+        assert_eq!(req[i]["messages"].as_array().unwrap().len(),2);
+        assert!(support::capability_schemas(&req[i]).to_string().contains("work_on_project"));
+    }
     assert!(req.iter().all(|r|!r["messages"].to_string().contains("FALSE_")&&!r["messages"].to_string().contains("imaginary-hash")));
     assert!(req[7]["messages"].to_string().contains("No new work was started"));
     assert!(server.requests.try_iter().next().is_none(),"only one repair per missing effect");
@@ -1022,7 +1027,7 @@ fn read_only_disposition_requires_actual_evidence_before_summary(){
     assert!(!events.iter().any(|e|matches!(e,Event::DeskEffectRequested{..})));
     let wire:Vec<_>=(0..4).map(|_|request_from(&mut server)).collect();
     assert!(wire[0].get("tools").is_none());
-    assert!(!wire[1]["tools"].as_array().unwrap().iter().any(|t|t["function"]["name"]=="work_on_project"));
+    assert!(!support::capability_schemas(&wire[1]).as_array().unwrap().iter().any(|t|t["function"]["name"]=="work_on_project")&&wire[1].get("tools").is_none());
     assert!(wire[2]["messages"].to_string().contains("Harness execution recovery"));
     assert!(wire[3]["messages"].to_string().contains("ACTUAL_DIRECTION_EVIDENCE"));
     assert!(wire.iter().all(|r|!r["messages"].to_string().contains("FALSE_STATUS")));

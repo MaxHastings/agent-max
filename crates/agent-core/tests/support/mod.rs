@@ -59,8 +59,13 @@ impl MockServer {
                     Ok(body) => body,
                     Err(_) => return,
                 };
+                let selection=selection_request(&body);
                 let _ = sender.send(body);
                 hook(i);
+                let reply=if selection{if let Some((name,args))=reply.tool_call{
+                    let text=serde_json::json!({"calls":[{"name":name,"arguments":serde_json::from_str::<serde_json::Value>(args).unwrap_or(serde_json::Value::Null)}]}).to_string();
+                    Reply{text:Some(Box::leak(text.into_boxed_str())),tool_call:None}
+                }else{reply}}else{reply};
                 let _ = write_sse(&mut stream, &reply, chunked);
             }
         });
@@ -75,7 +80,10 @@ impl MockServer {
         let handle=thread::spawn(move||{
             for reply in replies {
                 let Ok((mut stream,_))=listener.accept()else{return;};
-                let Ok(body)=read_request(&mut stream)else{return;};let _=sender.send(body);
+                let Ok(body)=read_request(&mut stream)else{return;};
+                let selection=selection_request(&body);
+                let _=sender.send(body);
+                let reply=if selection{structured_fixture_reply(reply)}else{reply};
                 let mut payload=reply.iter().map(event).collect::<String>();payload.push_str("data: [DONE]\n\n");
                 let _=write!(stream,"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\n\r\n{}",payload.len(),payload);
                 let _=stream.flush();
@@ -113,6 +121,34 @@ impl MockServer {
     }
 }
 
+/// Test fixtures express proposed operations with the historic Reply helper.
+/// On a selection request the mock emits the actual new visible JSON wire,
+/// never production-side compatibility or raw tool-call acceptance.
+fn selection_request(body:&str)->bool{
+    serde_json::from_str::<serde_json::Value>(body).ok().and_then(|r|r["messages"][0]["content"].as_str().map(|s|s.starts_with("Select actual project operations"))).unwrap_or(false)
+}
+fn structured_fixture_reply(reply:Vec<serde_json::Value>)->Vec<serde_json::Value>{
+    use serde_json::{json,Value};
+    let mut calls=std::collections::BTreeMap::<u64,(String,String)>::new();
+    for chunk in &reply {
+        if let Some(parts)=chunk["choices"][0]["delta"]["tool_calls"].as_array(){
+            for part in parts{
+                let entry=calls.entry(part["index"].as_u64().unwrap_or_default()).or_default();
+                if let Some(name)=part["function"]["name"].as_str(){entry.0.push_str(name);}
+                if let Some(args)=part["function"]["arguments"].as_str(){entry.1.push_str(args);}
+            }
+        }
+    }
+    if calls.is_empty(){return reply;}
+    let calls:Vec<_>=calls.into_values().map(|(name,args)|json!({"name":name,"arguments":serde_json::from_str::<Value>(&args).unwrap_or(Value::Null)})).collect();
+    vec![json!({"choices":[{"delta":{"content":json!({"calls":calls}).to_string()},"finish_reason":"stop"}]})]
+}
+pub fn capability_schemas(request:&serde_json::Value)->serde_json::Value {
+    if let Some(tools)=request.get("tools"){return tools.clone();}
+    let content=&request["messages"][1]["content"];
+    let content=content.as_str().or_else(||content[0]["text"].as_str());
+    serde_json::from_str::<serde_json::Value>(content.unwrap_or("")).ok().and_then(|r|r["capabilities"].as_array().map(|specs|serde_json::json!(specs.iter().map(|f|serde_json::json!({"function":f})).collect::<Vec<_>>()))).unwrap_or(serde_json::Value::Null)
+}
 /// The live fixture-server binary: the same one a human runs to launch the GUI
 /// against the checked-in recordings.
 pub struct FixtureServer {

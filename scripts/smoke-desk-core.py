@@ -37,7 +37,22 @@ class Provider(http.server.BaseHTTPRequestHandler):
   global auto_discovery
   body=self.rfile.read(int(self.headers['Content-Length']));r=json.loads(body);requests.append(r)
   if a.live:return self.forward(body)
-  messages=r['messages'];last=messages[-1];prompt=last.get('content','');system=messages[0].get('content','');workspace='Desk' if 'You are Agent Max' in system else 'LegacyJournal' if '/LegacyJournal' in system else 'LocalJournal' if '/LocalJournal' in system else 'AlphaKit' if '/AlphaKit' in system else 'BetaKit'
+  messages=r['messages'];system=messages[0].get('content','')
+  selection=system.startswith('Select actual project operations')
+  if selection:
+   # Test-only provider: the same fixture action is returned as visible JSON
+   # in the actual structured selection protocol. Keep the original raw wire
+   # in requests; no normalization in production or in live mode.
+   data=json.loads(messages[-1]['content'])
+   messages=[{'role':'system','content':'You are Agent Max'}]
+   for turn in data['prior_dialogue']:
+    messages.append({'role':'user','content':turn['text']})
+    if turn.get('visible_assistant_reply'):messages.append({'role':'assistant','content':turn['visible_assistant_reply']})
+   messages.extend({'role':'assistant','content':job['display']} for job in data['pending_linked_displays'])
+   messages.append({'role':'user','content':data['current_human']})
+   messages.extend(data['current_operation_results'])
+   system=messages[0]['content']
+  last=messages[-1];prompt=last.get('content','');workspace='Desk' if 'You are Agent Max' in system else 'LegacyJournal' if '/LegacyJournal' in system else 'LocalJournal' if '/LocalJournal' in system else 'AlphaKit' if '/AlphaKit' in system else 'BetaKit'
   delta={'content':'Okay.'}
   call=None
   if 'Independently assess the actual human conversation BEFORE' in system:
@@ -172,9 +187,10 @@ class Provider(http.server.BaseHTTPRequestHandler):
   if call:
    name,args=call;
    id=('scaffold-' if fresh_scaffold and name=='exec' else 'auto-proposal-' if name=='propose_task' else 'call-')+str(len(requests))
-   delta={'tool_calls':[{'index':0,'id':id,'type':'function','function':{'name':name,'arguments':json.dumps(args)}}]}
+   if selection:delta={'content':json.dumps({'calls':[{'name':name,'arguments':args}]})}
+   else:delta={'tool_calls':[{'index':0,'id':id,'type':'function','function':{'name':name,'arguments':json.dumps(args)}}]}
   self.send_response(200);self.send_header('Content-Type','text/event-stream');self.end_headers()
-  self.wfile.write(f'data: {json.dumps({"choices":[{"delta":delta,"finish_reason":"tool_calls" if call else "stop"}]})}\n\ndata: [DONE]\n\n'.encode());self.wfile.flush()
+  self.wfile.write(f'data: {json.dumps({"choices":[{"delta":delta,"finish_reason":"tool_calls" if call and not selection else "stop"}]})}\n\ndata: [DONE]\n\n'.encode());self.wfile.flush()
 with tempfile.TemporaryDirectory(prefix='desk-core-smoke-') as tmp,http.server.ThreadingHTTPServer(('127.0.0.1',0),Provider) as server:
  home=pathlib.Path(tmp).resolve();docs=home/'Documents';docs.mkdir();(home/'.pi').mkdir()
  names=['AlphaKit','BetaKit'] if a.long_history else ['BetaKit'] if a.objective_no_verify else ['LegacyJournal','BetaKit'] if objective_fixture or a.legacy or a.legacy_workspace or a.legacy_reverify else ['StickerTimer','PixelGarden'] if a.novice or a.sequence_file or a.interactive_feed else ['AlphaKit','BetaKit']

@@ -167,6 +167,7 @@ pub fn run_turn(
     let mut desk_attempts = std::collections::HashSet::new();
     let mut conversation_assessment:Option<protocol::desk::ConversationAssessment>=None;
     let mut route_repair=false;
+    let mut selection_round=0usize;
     let mut untrusted_read=false;
     let mut actual_evidence=false;
     let mut last_blocker:Option<String>=None;
@@ -249,10 +250,28 @@ pub fn run_turn(
         if stop_followup{
             window.push(json!({"role":"user","content":"[Harness continuation, not new human authorization] The exact Stop request receipt is already shown. Answer only the user's other conversational topic, if any. Do not claim the worker has stopped or rolled back; its actual terminal outcome arrives independently. No more tools or actions."}));
         }
+        // A project disposition requires an actual operation first. Some
+        // compatible providers return ordinary fabricated prose with tool_choice
+        // auto and never emit a tool call. The selection protocol has no such
+        // successful branch. Subsequent Inspect prose can summarize actual reads.
+        let selecting=conversation_assessment.as_ref().is_some_and(|route|!stop_followup&&repair!=Some(true)&&(route.intent==protocol::desk::SpeechAct::Act||!actual_evidence));
+        if selecting {
+            if selection_round>=8{
+                let reply=last_blocker.clone().unwrap_or_else(||"I couldn't complete the requested project operation. No new work was started.".into());
+                messages.push(json!({"role":"assistant","content":reply}));emit(Event::AssistantDelta{turn_id,text:reply});emit(Event::TurnCompleted{turn_id});return Ok(());
+            }
+            let route=conversation_assessment.as_ref().expect("selection requires actual disposition");
+            let tail=&messages[current_user+1..];
+            let Some(compact)=desk_dialogue.selection_wire(visible_prompt,route,&specs,tail,route_repair,budget,images)else{
+                let reply="I couldn't prepare a scoped project request from this conversation. No new work was started.";
+                messages.push(json!({"role":"assistant","content":reply}));emit(Event::AssistantDelta{turn_id,text:reply.into()});emit(Event::TurnCompleted{turn_id});return Ok(());
+            };
+            window=compact;selection_round+=1;
+        }
         let mut streamed = false;
         let result = client.stream_events(
             &window,
-            if repair==Some(true)||stop_followup{&[]}else{&specs},
+            if selecting||repair==Some(true)||stop_followup{&[]}else{&specs},
             cancel,
             &mut |chunk| {
                 streamed = true;
@@ -269,9 +288,9 @@ pub fn run_turn(
                 }
             },
         );
-        let completion = match result {
+        let mut completion = match result {
             Ok(completion) => completion,
-            Err(err) if !streamed && err.context_overflow() && !cancel.load(Ordering::SeqCst) => {
+            Err(err) if !selecting && !streamed && err.context_overflow() && !cancel.load(Ordering::SeqCst) => {
                 let size = crate::context::wire_size(&window);
                 // Never repeat an identical request or replay a partially streamed response.
                 let mut smaller = size.min(budget) / 2;
@@ -302,6 +321,11 @@ pub fn run_turn(
             }
         } else {
             usage_rounds = None;
+        }
+        if selecting{
+            let calls=crate::desk_intent::selected_calls(&completion,turn_id,selection_round);
+            completion.content.clear();
+            completion.tool_calls=calls;
         }
         let repaired_text_only=repair.take()==Some(true)||stop_followup;
         if repaired_text_only&&!completion.tool_calls.is_empty(){
