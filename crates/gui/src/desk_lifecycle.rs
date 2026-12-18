@@ -447,7 +447,7 @@ pub(super) struct ResumeCandidate {pub pending_session:String,pub task_id:String
 fn interrupted_objective(root:&Path,target:&Path)->Option<ResumeCandidate>{
     let (pending_session,pending)=protocol::recovery::sole_pending(target).ok().flatten()?;
     let task_id=pending.task_id.as_ref()?;
-    if !matches!(pending.authority,Some(protocol::desk::TaskAuthority::Foreground{..}))||pending.direction.as_ref()!=protocol::direction::snapshot(target).ok().as_ref()||pending.ownership.as_ref().is_none_or(|m|m.conflict.is_some()){return None;}
+    if !pending.check_history_complete||!matches!(pending.authority,Some(protocol::desk::TaskAuthority::Foreground{..}))||pending.direction.as_ref()!=protocol::direction::snapshot(target).ok().as_ref()||pending.ownership.as_ref().is_none_or(|m|m.conflict.is_some()){return None;}
     let workspace=target.to_string_lossy();
     let original=protocol::action_history::read_objectives(root).ok()?.into_iter().find(|o|o.id==*task_id&&o.workspace==workspace&&matches!(o.stage,protocol::action_history::ObjectiveStage::Paused|protocol::action_history::ObjectiveStage::Cancelled))?;
     let run=protocol::action_history::runs(root).into_iter().rev().find(|r|r.proposal_id==*task_id&&r.workspace==workspace)?;
