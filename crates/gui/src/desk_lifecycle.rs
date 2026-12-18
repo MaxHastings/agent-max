@@ -1153,7 +1153,10 @@ fn resume_objectives(delegate:&AppDelegate,root:&Path)->bool{
     {let mut c=delegate.ivars().desk_control.borrow_mut();if c.last_objective_check.is_some_and(|t|t.elapsed()<std::time::Duration::from_secs(2)){return false;}c.last_objective_check=Some(std::time::Instant::now());}
     let mut changed=false;
     let Ok(objectives)=protocol::action_history::read_objectives(root)else{return false;};
+    let mut counts=std::collections::HashMap::new();
+    for o in objectives.iter().filter(|o|o.stage.active()){*counts.entry(o.workspace.clone()).or_insert(0usize)+=1;}
     for mut o in objectives.into_iter().filter(|o|o.stage.active()){
+        if counts.get(&o.workspace).copied().unwrap_or_default()!=1 {o.stage=ObjectiveStage::Paused;o.detail="Conflicting durable objectives for the same workspace; review before resuming.".into();if protocol::action_history::record_objective(root,&o).is_ok(){delegate.ivars().desk_control.borrow_mut().outcome_retry=Some(std::time::Instant::now());changed=true;}continue;}
         let workspace=PathBuf::from(&o.workspace);
         if target_busy(delegate,&workspace){continue;}
         // A live worker owned by another process may still be writing its terminal result.

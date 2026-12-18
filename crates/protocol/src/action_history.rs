@@ -326,11 +326,12 @@ pub fn read_objectives(root:&Path)->std::io::Result<Vec<Objective>>{
         _=>return Err(std::io::Error::other("Objective journal unavailable")),
     }
     let mut latest=std::collections::BTreeMap::new();
-    for line in BufReader::new(fs::File::open(path)?).lines(){
+    for (index,line) in BufReader::new(fs::File::open(path)?).lines().enumerate(){
         let item:Objective=serde_json::from_str(&line?).map_err(std::io::Error::other)?;
-        latest.insert(item.id.clone(),item);
+        latest.insert(item.id.clone(),(index,item));
     }
-    Ok(latest.into_values().collect())
+    let mut latest:Vec<_>=latest.into_values().collect();latest.sort_by_key(|(index,_)|*index);
+    Ok(latest.into_iter().map(|(_,item)|item).collect())
 }
 pub fn objectives(root:&Path)->Vec<Objective>{read_objectives(root).unwrap_or_default()}
 
