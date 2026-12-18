@@ -18,7 +18,7 @@
 
 ## Meet Desk
 
-Desk is your ongoing conversation across projects. Brainstorm an app, ask what to improve, or tell Agent Max to investigate a problem in a workspace. It can set up a new project, organize a roadmap, and delegate work while you keep talking.
+Desk is your ongoing conversation across projects. Brainstorm an app, ask what to improve, or tell Agent Max to investigate a problem in a workspace. It can set up a new project, organize a roadmap, and delegate work while you keep talking. Ask Desk to finish an agreed project end to end and it can keep a durable scoped objective moving across the roadmap, pausing for real choices or blockers.
 
 The goal is to make developing software feel like **directing an evolving project**, rather than managing an AI agent one prompt at a time.
 
@@ -64,12 +64,12 @@ The application does not bundle a model or require its own cloud account. Save r
 
 ## Built to be small and understandable
 
-- **Native Rust + AppKit + embedded WebKit.** No Electron, Node.js or Chromium. The v0.4.4 application bundle is about 14 MB.
+- **Native Rust + AppKit + embedded WebKit.** No Electron, Node.js or Chromium. The application bundle is about 14 MB.
 - **Local-first workspace state.** Project files, conversations, settings and Git history remain on disk.
 - **Verifiable work.** Results are grounded in actual tool events and a saved check, not the model's claim of success.
-- **Recoverable execution.** Stop a task and review interrupted edits; verified tasks can produce local Git commits without sweeping up unrelated files.
+- **Recoverable execution.** Stop a task and review interrupted edits; verified tasks can produce local Git commits from typed edits and isolated shell outputs without sweeping up unrelated files.
 
-Agent Max is MIT licensed and actively developed. Model replies are not infallible, and trusted verification commands run with your normal account permissions; this is not an OS sandbox. Review changes and only use trusted projects and providers.
+Agent Max is MIT licensed and actively developed. Model replies are not infallible, and task shell commands run in a disposable confined snapshot, while explicitly trusted verification commands still run with your normal account permissions. This is not a general-purpose OS sandbox. Review changes and only use trusted projects and providers.
 
 ## Developers
 
