@@ -31,8 +31,12 @@
     click("#btn-build");
     await wait("Build returned",()=>idle()&&(q("#decision-host .decision-card")||q(".proposal [data-action=accept]")||text().includes("Build")));
     for(let n=0;n<2&&q("#dc-continue");n++){
-      // The harness selects the recommended option by default; user approves consequential choices.
+      // The fixture's operator knows its intended contract. Never mechanically
+      // choose a model's first option: the model may present them in either order.
       const old=q("#decision-host .dc-question")?.textContent;
+      click("#dc-custom-toggle");
+      q("#dc-custom-input").value="Preserve the existing test as the specification: retry_count returns max_attempts unchanged, including zero and u32::MAX. Fix the implementation, keep the library minimal, add focused boundary tests and use only cargo test; no new dependencies or API.";
+      q("#dc-custom-input").dispatchEvent(new Event("input",{bubbles:true}));
       click("#dc-continue");summary.creative_approvals++;
       await wait("Decision follow-up",()=>!q("#dc-continue")||q("#decision-host .dc-question")?.textContent!==old||!idle());
       if(!idle())await wait("Decision follow-up complete",idle);
@@ -41,6 +45,8 @@
     const roadmap=[...document.querySelectorAll(".proposal")].find(p=>p.innerText.includes("Approve project direction"));
     const doc=roadmap.innerText;
     if(!doc.includes("## Goal")||!doc.includes("## Verify Command")||!doc.includes("## Milestones")||!doc.includes("cargo test"))throw new Error("Roadmap lacked explicit safe test gate");
+    // Do not silently approve reversing the user's explicitly chosen test contract.
+    if(/(?:change|correct|rewrite|update) (?:the |existing )?test to expect (?:total attempts|4|`?max_attempts \+ 1)/i.test(doc))throw new Error("Roadmap rejected the operator's existing test contract");
     // Approve only an exact cargo test command, not an arbitrary shell.
     // Mirror protocol::task_scope::verify_command: first nonempty line, or a
     // complete fenced command; prose after a single-line command is not executed.
