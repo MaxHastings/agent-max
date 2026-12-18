@@ -8,6 +8,22 @@
   const running=n=>q('[data-ws-path$="/'+n+'"] .activity-dot');
   try {
     await wait('Desk ready',()=>q('#workspace-name').textContent==='Desk'&&(window.coreLive?q('#config-pill').textContent.length>0:q('#config-pill').textContent==='core-fixture'));
+    if(window.coreFeed){
+      for(let i=0;;i++){
+        let step=null;
+        while(step==null){
+          window.coreNext=null;post({kind:'qa_poll',index:i});
+          await new Promise(r=>setTimeout(r,150));step=window.coreNext;
+        }
+        if(step.done){post({kind:'smoke_result',error:''});return;}
+        await send(typeof step==='string'?step:step.prompt);
+        if(step.waitText)await wait('observation '+step.waitText,()=>text().includes(step.waitText));
+        if(step.waitRunning)await wait('running '+step.waitRunning,()=>running(step.waitRunning));
+        if(step.waitStopped)await wait('stopped '+step.waitStopped,()=>!running(step.waitStopped));
+        post({kind:'qa_observed',index:i,transcript:text(),running:[...document.querySelectorAll('[data-ws-path]')].filter(e=>e.querySelector('.activity-dot')).map(e=>e.dataset.wsPath)});
+        if(!noCards())throw Error('unexpected routine approval card');
+      }
+    }
     if(Array.isArray(window.coreSequence)){
       for(const step of window.coreSequence){
         await send(typeof step==='string'?step:step.prompt);

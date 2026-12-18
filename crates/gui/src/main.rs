@@ -308,6 +308,7 @@ define_class!(
                         if std::env::var_os("AGENT_MAX_CORE_LIVE").is_some(){evaluate(self,"window.coreLive=true;");}
                         if std::env::var_os("AGENT_MAX_CORE_NOVICE").is_some(){evaluate(self,"window.coreNovice=true;");}
                         if let Ok(sequence)=std::env::var("AGENT_MAX_QA_SEQUENCE"){if let Ok(value)=serde_json::from_str::<Value>(&sequence){evaluate(self,&format!("window.coreSequence={};",value));}}
+                        if std::env::var_os("AGENT_MAX_QA_FEED").is_some()&&std::env::var_os("AGENT_MAX_QA_BACKGROUND").is_some(){evaluate(self,"window.coreFeed=true;");}
                         evaluate(self,include_str!("ui/smoke-desk-core.js"));},
                     Ok("first-session")=>{if std::env::var_os("AGENT_MAX_STATUS_ONLY").is_some(){evaluate(self,"window.statusOnly=true;");}evaluate(self,include_str!("ui/smoke-first-session.js"));},
                     Ok("desk-multitask")=>{if std::env::var_os("AGENT_MAX_MULTITASK_RESUME").is_some(){evaluate(self,"window.multitaskResume=true;");}evaluate(self,include_str!("ui/smoke-desk-multitask.js"));},
@@ -666,6 +667,21 @@ fn handle_ui_message(delegate: &AppDelegate, msg: &Value) {
             if let Some(titles) = msg["titles"].as_array() {
                 for title in titles.iter().filter_map(Value::as_str) {
                     println!("Smoke sidebar title: {title}");
+                }
+            }
+        }
+        "qa_poll" if std::env::var("AGENT_MAX_SMOKE").as_deref()==Ok("desk-core")&&std::env::var_os("AGENT_MAX_QA_BACKGROUND").is_some()=>{
+            if let Some(dir)=std::env::var_os("AGENT_MAX_QA_FEED").map(PathBuf::from){
+                let index=msg["index"].as_u64().unwrap_or(0);
+                let next=std::fs::read_to_string(dir.join("prompts.json")).ok().and_then(|v|serde_json::from_str::<Value>(&v).ok()).and_then(|v|v.get(index as usize).cloned()).unwrap_or(Value::Null);
+                evaluate(delegate,&format!("window.coreNext={};",next));
+            }
+        }
+        "qa_observed" if std::env::var("AGENT_MAX_SMOKE").as_deref()==Ok("desk-core")&&std::env::var_os("AGENT_MAX_QA_BACKGROUND").is_some()=>{
+            if let Some(dir)=std::env::var_os("AGENT_MAX_QA_FEED").map(PathBuf::from){
+                use std::io::Write;
+                if let Ok(mut file)=std::fs::OpenOptions::new().create(true).append(true).open(dir.join("observations.ndjson")){
+                    let _=writeln!(file,"{}",json!({"index":msg["index"],"transcript":msg["transcript"],"running":msg["running"]}));
                 }
             }
         }

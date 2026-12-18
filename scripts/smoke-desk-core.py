@@ -2,7 +2,7 @@
 """Use the actual packaged Desk with mock responses including wrong-target/adversarial tool calls."""
 import os, json, tempfile, pathlib, subprocess, threading, http.server, time, argparse, importlib.util, urllib.request
 ROOT=pathlib.Path(__file__).resolve().parents[1]
-p=argparse.ArgumentParser();p.add_argument('--bundle',required=True,type=pathlib.Path);p.add_argument('--evidence-dir',required=True,type=pathlib.Path);p.add_argument('--live',action='store_true');p.add_argument('--novice',action='store_true');p.add_argument('--sequence-file',type=pathlib.Path);p.add_argument('--base-url');p.add_argument('--model');a=p.parse_args()
+p=argparse.ArgumentParser();p.add_argument('--bundle',required=True,type=pathlib.Path);p.add_argument('--evidence-dir',required=True,type=pathlib.Path);p.add_argument('--live',action='store_true');p.add_argument('--novice',action='store_true');p.add_argument('--sequence-file',type=pathlib.Path);p.add_argument('--interactive-feed',type=pathlib.Path);p.add_argument('--base-url');p.add_argument('--model');a=p.parse_args()
 key=None
 if a.live:
  spec=importlib.util.spec_from_file_location('dogfood',ROOT/'scripts/dogfood-qwen.py');d=importlib.util.module_from_spec(spec);spec.loader.exec_module(d);key=d.saved_key(a.base_url)
@@ -75,12 +75,12 @@ class Provider(http.server.BaseHTTPRequestHandler):
   self.wfile.write(f'data: {json.dumps({"choices":[{"delta":delta,"finish_reason":"tool_calls" if call else "stop"}]})}\n\ndata: [DONE]\n\n'.encode());self.wfile.flush()
 with tempfile.TemporaryDirectory(prefix='desk-core-smoke-') as tmp,http.server.ThreadingHTTPServer(('127.0.0.1',0),Provider) as server:
  home=pathlib.Path(tmp).resolve();docs=home/'Documents';docs.mkdir();(home/'.pi').mkdir()
- names=['StickerTimer','PixelGarden'] if a.novice or a.sequence_file else ['AlphaKit','BetaKit']
+ names=['StickerTimer','PixelGarden'] if a.novice or a.sequence_file or a.interactive_feed else ['AlphaKit','BetaKit']
  for name in names:
   root=docs/name; (root/'src').mkdir(parents=True)
   (root/'src/lib.rs').write_text('pub fn retry_count(n:u32)->u32 {n+1}\n')
   (root/'PROJECT_DIRECTION.md').write_text('## Goal\nFix retry count.\n## Verify Command\n./verify.sh\n## Milestones\n### Milestone 1 (CURRENT): Retry\nExit criteria: exact identity.\n')
-  (root/'verify.sh').write_text('#!/bin/sh\nsleep '+('15' if a.novice or a.sequence_file else '1')+'\ngrep -Fq "{n}" src/lib.rs\n');(root/'verify.sh').chmod(0o755)
+  (root/'verify.sh').write_text('#!/bin/sh\nsleep '+('15' if a.novice or a.sequence_file or a.interactive_feed else '1')+'\ngrep -Fq "{n}" src/lib.rs\n');(root/'verify.sh').chmod(0o755)
   (root/'.gitignore').write_text('/.pi/\n')
   git(root,'init','-q');git(root,'-c','user.name=Fixture','-c','user.email=fixture@example.invalid','add','.');git(root,'-c','user.name=Fixture','-c','user.email=fixture@example.invalid','commit','-qm','initial')
  (home/'.pi/workspaces.json').write_text(json.dumps([str(docs/name) for name in names]))
@@ -90,13 +90,14 @@ with tempfile.TemporaryDirectory(prefix='desk-core-smoke-') as tmp,http.server.T
  if a.live:env['AGENT_MAX_CORE_LIVE']='1'
  if a.novice:env['AGENT_MAX_CORE_NOVICE']='1'
  if a.sequence_file:env['AGENT_MAX_QA_SEQUENCE']=json.dumps(json.loads(a.sequence_file.read_text()))
- first=subprocess.run([a.bundle/'Contents/MacOS/Agent Max'],cwd=home,env=env,capture_output=True,text=True,timeout=120)
+ if a.interactive_feed:env['AGENT_MAX_QA_FEED']=str(a.interactive_feed.resolve())
+ first=subprocess.run([a.bundle/'Contents/MacOS/Agent Max'],cwd=home,env=env,capture_output=True,text=True,timeout=600 if a.interactive_feed else 120)
  print(first.stdout,first.stderr)
  project=next((p for p in docs.iterdir() if p.name not in ('AlphaKit','BetaKit')),docs/'LocalJournal') if a.live else docs/'LocalJournal'
  desk_sessions=list((home/'.pi/desk/sessions').glob('*/events.ndjson'))
  events={f.parent.name:[json.loads(l) for l in f.read_text().splitlines()] for f in desk_sessions}
  outcomes=[(s,e) for s,es in events.items() for e in es if e['type']=='desk_job_outcome']
- if a.sequence_file:
+ if a.sequence_file or a.interactive_feed:
   fixture_state={name:{"commits":git(docs/name,'rev-list','--count','HEAD'),"changes":git(docs/name,'status','--porcelain')} for name in names}
   new_projects={path.name:{"files":sorted(str(f.relative_to(path)) for f in path.iterdir()),"direction":(path/'PROJECT_DIRECTION.md').read_text() if (path/'PROJECT_DIRECTION.md').exists() else None} for path in docs.iterdir() if path.name not in names}
   report={'primary_exit':first.returncode==0,'outcomes':outcomes,'events':events,'requests':requests,'wire_usage':wire_usage,'existing_projects':fixture_state,'new_projects':new_projects,'first':{'stdout':first.stdout,'stderr':first.stderr}}
