@@ -61,6 +61,7 @@ fn main() {
 
 use workflow::{AutoState, advance_auto_loop, advance_card};
 mod workflow;
+mod desk_lifecycle;
 
 #[derive(Debug)]
 struct Bootstrap {
@@ -77,6 +78,8 @@ struct WorkspaceRuntime {
     streaming_turn: Option<u64>,
     new_thread_pending: bool,
     dispatch_pending: bool,
+    proactive: Option<desk_lifecycle::ProactiveRun>,
+    desk_draft: bool,
     turn_started_at: Option<Instant>,
     turn_durations: HashMap<usize, u64>,
     notice: Option<&'static str>,
@@ -125,6 +128,8 @@ impl Default for WorkspaceRuntime {
             streaming_turn: None,
             new_thread_pending: false,
             dispatch_pending: false,
+            proactive: None,
+            desk_draft: false,
             turn_started_at: None,
             turn_durations: HashMap::new(),
             notice: None,
@@ -172,6 +177,7 @@ struct DelegateIvars {
     webview: OnceCell<Retained<WKWebView>>,
     drain_timer: OnceCell<Retained<NSTimer>>,
     evidence: RefCell<EvidencePoll>,
+    desk_control: RefCell<desk_lifecycle::Control>,
 }
 
 define_class!(
@@ -647,18 +653,19 @@ fn handle_ui_message(delegate: &AppDelegate, msg: &Value) {
                 }
             }
         }
+        "draft_status" => {let mut state=ivars.state.borrow_mut();if state.workspace.as_deref().is_some_and(protocol::desk::is_desk){state.desk_draft=msg["editing"].as_bool().unwrap_or(false);}return;}
         "send" => {
             let prompt = msg["prompt"].as_str().unwrap_or("").trim().to_string();
             if prompt.is_empty() {
                 return;
             }
-            let prompt = desk_chat_prompt(delegate, &prompt);
+            let prompt = if ivars.state.borrow().workspace.as_deref().is_some_and(protocol::desk::is_desk) { desk_chat_prompt(delegate, &prompt) } else {prompt};
             let mut state = ivars.state.borrow_mut();
-            if state.new_thread_pending || state.streaming_turn.is_some() { return; }
+            if state.new_thread_pending || state.streaming_turn.is_some() || state.dispatch_pending { return; }
             state.dismissed_decision_row = Some(state.transcript.rows().len());
             if let Some(handle) = state.agent.clone() {
                 state.auto.active=false;
-                handle.start_turn(&prompt);
+                state.dispatch_pending=handle.start_turn(&prompt);
             } else {
                 state.status = Some("agent-core is not running".to_string());
             }
@@ -678,7 +685,7 @@ fn handle_ui_message(delegate: &AppDelegate, msg: &Value) {
             state.dismissed_decision_row = Some(state.transcript.rows().len());
             if let Some(handle) = state.agent.clone() {
                 state.auto.active=false;
-                handle.start_turn_with_images(&prompt, images);
+                state.dispatch_pending=handle.start_turn_with_images(&prompt, images);
             }
         }
         "cancel" => {
@@ -690,25 +697,7 @@ fn handle_ui_message(delegate: &AppDelegate, msg: &Value) {
         }
         "build" => { begin_discovery(&mut ivars.state.borrow_mut(), true, None); }
         "maintain" => { begin_discovery(&mut ivars.state.borrow_mut(), false, None); }
-        "auto" => {
-            let mut state = ivars.state.borrow_mut();
-            if state.streaming_turn.is_some() || state.auto.active || state.workspace.as_deref().is_some_and(protocol::desk::is_desk) {return;}
-            state.dismissed_decision_row = Some(state.transcript.rows().len());
-            if let Some(handle) = state.agent.clone() {
-                let milestone = active_milestone_summary(&state);
-                state.auto = AutoState {
-                    active: true,
-                    step: 1,
-                    scope: milestone.clone(),
-                    phase: "Step 1 · Discovering next step…".into(),
-                    ..Default::default()
-                };
-                if milestone.is_none() && read_milestone_plan(&state).is_some_and(|p| !p.milestones.is_empty()) {
-                    state.auto.active = false;
-                    state.status = Some("Auto needs a CURRENT milestone.".into());
-                } else { handle.start_discovery(&auto::prompt(milestone.as_deref()), true); }
-            }
-        }
+        "auto" => { begin_auto(&mut ivars.state.borrow_mut()); }
         "pause_auto" => {
             let mut state = ivars.state.borrow_mut();
             state.auto.active = false;
@@ -748,6 +737,7 @@ fn handle_ui_message(delegate: &AppDelegate, msg: &Value) {
             let text = msg["text"].as_str().unwrap_or("").to_string();
             save_direction(&mut ivars.state.borrow_mut(), text);
         }
+        "desk_policy" => { desk_lifecycle::save_policy(delegate, msg); }
         "save_settings" => {
             let base_url = msg["base_url"].as_str().unwrap_or("").to_string();
             let model = msg["model"].as_str().unwrap_or("").to_string();
@@ -1112,6 +1102,7 @@ fn drain_updates(delegate: &AppDelegate) {
     for runtime in ivars.background.borrow_mut().values_mut() {
         dirty |= drain_runtime(runtime, true, focused, &mut notices);
     }
+    dirty |= desk_lifecycle::tick(delegate, focused);
     if dirty { paint(delegate); }
     for (workspace, notice) in notices {
         notifications::notify(delegate.mtm(), &workspace, notice);
@@ -1287,6 +1278,7 @@ fn apply_update(state: &mut WorkspaceRuntime, update: agent::Update) {
                     advance_auto_loop(state);
                 }
                 Event::TurnFailed { error, .. } => {
+                    if let Some(run) = state.proactive.as_mut() { run.failed = true; }
                     state.dispatch_pending = false;
                     state.streaming_turn = None;
                     state.live_activity = None;
@@ -1296,6 +1288,7 @@ fn apply_update(state: &mut WorkspaceRuntime, update: agent::Update) {
                     }
                 }
                 Event::TurnCancelled { .. } => {
+                    if let Some(run) = state.proactive.as_mut() { run.failed = true; }
                     state.streaming_turn = None;
                     state.live_activity = None;
                     if state.auto.active {
@@ -1308,6 +1301,7 @@ fn apply_update(state: &mut WorkspaceRuntime, update: agent::Update) {
             if reload {workflow::load_pending(state);}
         }
         agent::Update::Failed(msg) => {
+                    if let Some(run) = state.proactive.as_mut() { run.failed = true; }
             workflow::load_pending(state);
             state.streaming_turn = None;
             state.new_thread_pending = false;
@@ -1317,6 +1311,7 @@ fn apply_update(state: &mut WorkspaceRuntime, update: agent::Update) {
             state.status = Some(msg);
         }
         agent::Update::Exited(status) => {
+                    if let Some(run) = state.proactive.as_mut() { run.failed = true; }
             workflow::load_pending(state);
             state.streaming_turn = None;
             state.new_thread_pending = false;
@@ -1389,10 +1384,27 @@ fn begin_discovery(state: &mut WorkspaceRuntime, is_build: bool, focus: Option<&
     let focus = focus.map(|text| format!("\n\nOperator-approved focus: {text}")).unwrap_or_default();
     handle.start_discovery(&format!("{prompt}\n\n{}{}", persistence::repo_snapshot(root, milestone.as_deref()), focus), true)
 }
+fn begin_auto(state: &mut WorkspaceRuntime) -> bool {
+    if state.streaming_turn.is_some() || state.dispatch_pending || state.auto.active || state.new_thread_pending || state.pending.is_some() || state.workspace.as_deref().is_some_and(protocol::desk::is_desk) {return false;}
+    state.dismissed_decision_row=Some(state.transcript.rows().len());
+    let Some(handle)=state.agent.clone() else{return false;};
+    let milestone=active_milestone_summary(state);
+    if milestone.is_none() && read_milestone_plan(state).is_some_and(|p|!p.milestones.is_empty()) {
+        state.status=Some("Auto needs a CURRENT milestone.".into());return false;
+    }
+    let queued=handle.start_discovery(&auto::prompt(milestone.as_deref()),true);
+    if queued {
+        state.auto=AutoState{active:true,step:1,scope:milestone,direction_revision:state.workspace.as_deref().and_then(protocol::direction::read).map(|doc|doc.text),phase:"Step 1 · Discovering next step…".into(),..Default::default()};
+        state.dispatch_pending=true;
+    }
+    queued
+}
 fn desk_chat_prompt(delegate: &AppDelegate, prompt: &str) -> String {
-    let state = delegate.ivars().state.borrow();
-    if !state.workspace.as_deref().is_some_and(protocol::desk::is_desk) { return prompt.to_string(); }
+    let active = delegate.ivars().state.borrow();
     let background = delegate.ivars().background.borrow();
+    let Some(state) = active.workspace.as_deref().filter(|p|protocol::desk::is_desk(p)).map(|_|&*active)
+        .or_else(||background.values().find(|r|r.workspace.as_deref().is_some_and(protocol::desk::is_desk))) else {return prompt.to_string();};
+
     let mut outcomes = HashMap::new();
     for row in state.transcript.rows().iter().rev() {
         if let transcript::Row::DeskProposal { proposal, outcome: Some(outcome), .. } = row {
@@ -1400,11 +1412,12 @@ fn desk_chat_prompt(delegate: &AppDelegate, prompt: &str) -> String {
         }
     }
     let statuses: Vec<_> = protocol::desk::known_workspaces().iter().map(|path| {
-        let runtime = background.get(path);
+        let runtime = background.get(path).or_else(|| (active.workspace.as_deref()==Some(path)).then_some(&*active));
         let status = runtime.map_or("Idle (worker not started)", |r| {
             if r.dispatch_pending { "Dispatch queued" }
-            else if r.streaming_turn.is_some() { r.live_activity.as_deref().unwrap_or("Running") }
-            else { r.notice.or(r.status.as_deref()).unwrap_or("Idle") }
+            else if r.streaming_turn.is_some() || r.auto.active { "Running" }
+            else if r.pending.is_some() { "Needs recovery review" }
+            else { r.notice.unwrap_or("Idle") }
         });
         let milestone = protocol::milestones::read_from(path).and_then(|p| milestone_summary(p.active())).unwrap_or_else(|| "no active milestone".into());
         let path = path.display().to_string();
@@ -1419,77 +1432,33 @@ fn desk_chat_prompt(delegate: &AppDelegate, prompt: &str) -> String {
 }
 
 fn decide_desk_proposal(delegate: &AppDelegate, id: &str, approved: bool) {
-    let ivars = delegate.ivars();
-    let mut state = ivars.state.borrow_mut();
-    let (Some(root), Some(session_id)) = (state.workspace.clone(), state.active_session.clone()) else { return; };
-    if !protocol::desk::is_desk(&root) || state.streaming_turn.is_some() || state.new_thread_pending { return; }
-    let proposal = state.transcript.rows().iter().find_map(|row| match row {
-        transcript::Row::DeskProposal { proposal_id, proposal, outcome: None } if proposal_id == id => Some(proposal.clone()),
-        _ => None,
+    let ivars=delegate.ivars();
+    let state=ivars.state.borrow();
+    let (Some(root),Some(session_id))=(state.workspace.clone(),state.active_session.clone()) else{return;};
+    if !protocol::desk::is_desk(&root)||state.streaming_turn.is_some()||state.new_thread_pending{return;}
+    let proposal=state.transcript.rows().iter().find_map(|row|match row{
+        transcript::Row::DeskProposal{proposal_id,proposal,outcome:None,..} if proposal_id==id=>Some(proposal.clone()),
+        _=>None,
     });
-    let Some(proposal) = proposal else { return; };
-    // A known target is checked again at approval, and no effect is done if a worker is busy.
-    // Declining remains possible even if the target disappeared.
-    let target = if approved {
-        match proposal.target() {
-            Ok(target) => target,
-            Err(error) => { state.status = Some(error); return; }
-        }
-    } else { PathBuf::new() };
-    if approved && ivars.background.borrow().get(&target).is_some_and(|r|
-        r.streaming_turn.is_some() || r.dispatch_pending || r.new_thread_pending || r.auto.active) {
-        state.status = Some("Workspace is busy. Review this proposal after it finishes.".into());
-        return;
-    }
-    let receipt = Event::DeskDecision { proposal_id: id.into(), outcome: if approved { "Approved — result not yet confirmed".into() } else { "Declined".into() } };
-    if let Err(e) = session::append_desk_event(&root, &session_id, &receipt) {
-        state.status = Some(format!("Could not record Desk decision: {e}")); return;
-    }
-    state.transcript.apply(&receipt);
-    if !approved { return; }
+    let Some(proposal)=proposal else{return;};
     drop(state);
-    let outcome = match proposal {
-        protocol::desk::Proposal::Direction { content, expected, .. } => {
-            match protocol::direction::write_if_unchanged(&target, expected.as_deref(), &content) {
-                Ok(()) => {
-                    if let Some(runtime) = ivars.background.borrow_mut().get_mut(&target) {
-                        runtime.direction = content;
-                        runtime.status = Some("Direction updated by approved Desk proposal".into());
-                        if let Some(handle) = &runtime.agent { handle.list_changes(); }
-                    }
-                    "Direction saved to PROJECT_DIRECTION.md".to_string()
-                }
-                Err(e) => format!("Not saved: {e}"),
-            }
+    let target=if approved {
+        match proposal.target(){
+            Ok(target) if !desk_lifecycle::target_busy(delegate,&target)=>target,
+            Ok(_)=>{ivars.state.borrow_mut().status=Some("Workspace is busy. Review after it finishes.".into());return;}
+            Err(e)=>{ivars.state.borrow_mut().status=Some(e);return;}
         }
-        protocol::desk::Proposal::Dispatch { action, prompt, .. } => {
-            let mut background = ivars.background.borrow_mut();
-            let runtime = background.entry(target.clone()).or_insert_with(|| {
-                let mut transcript = transcript::Transcript::default();
-                session::replay_latest(&target, &mut transcript);
-                WorkspaceRuntime { workspace: Some(target.clone()), active_session: session::latest_session(&target), transcript, ..Default::default() }
-            });
-            if runtime.agent.is_none() { start_runtime(runtime); }
-            let queued = match action {
-                protocol::desk::DispatchAction::Build => begin_discovery(runtime, true, prompt.as_deref()),
-                protocol::desk::DispatchAction::Maintain => begin_discovery(runtime, false, prompt.as_deref()),
-                protocol::desk::DispatchAction::Task => runtime.agent.as_ref().is_some_and(|handle| {
-                    prompt.as_deref().is_some_and(|text| handle.run_approved_task("Desk task", text))
-                }),
-            };
-            if queued {
-                runtime.dispatch_pending = true;
-                runtime.notice = None;
-                format!("Dispatched {} to {}", action.label(), target.file_name().unwrap_or_default().to_string_lossy())
-            } else { format!("Not dispatched: {}", runtime.status.as_deref().unwrap_or("worker unavailable")) }
-        }
-    };
-    let result = Event::DeskDecision { proposal_id: id.into(), outcome };
-    let mut state = ivars.state.borrow_mut();
-    if let Err(e) = session::append_desk_event(&root, &session_id, &result) {
-        state.status = Some(format!("Action receipt could not be saved: {e}"));
+    }else{PathBuf::new()};
+    let receipt=Event::DeskDecision{proposal_id:id.into(),outcome:if approved{"Approved — result not yet confirmed".into()}else{"Declined".into()}};
+    if let Err(e)=desk_lifecycle::update_desk_receipt(delegate,&root,&session_id,&receipt){
+        ivars.state.borrow_mut().status=Some(format!("Could not record Desk decision: {e}"));return;
     }
-    state.transcript.apply(&result);
+    if !approved{return;}
+    let outcome=desk_lifecycle::execute(delegate,proposal,&target,id,None);
+    let result=Event::DeskDecision{proposal_id:id.into(),outcome};
+    if let Err(e)=desk_lifecycle::update_desk_receipt(delegate,&root,&session_id,&result){
+        ivars.state.borrow_mut().status=Some(format!("Action receipt could not be saved: {e}"));
+    }
 }
 
 fn active_milestone_summary(state: &WorkspaceRuntime) -> Option<String> {
@@ -1647,6 +1616,17 @@ fn paint(delegate: &AppDelegate) {
             .collect();
         let workspace_path = state.workspace.as_ref().map(|p| p.display().to_string()).unwrap_or_default();
         let is_desk = state.workspace.as_deref().is_some_and(protocol::desk::is_desk);
+        let desk_policy = if is_desk {
+            let root=state.workspace.as_ref().unwrap();
+            let mut control=ivars.desk_control.borrow_mut();control.load(root);
+            let scopes:Vec<_>=protocol::desk::known_workspaces().into_iter().map(|path|{
+                let current=protocol::direction::read_authoritative(&path).ok().flatten();
+                let summary=protocol::milestones::read_from(&path).and_then(|p|milestone_summary(p.active()));
+                json!({"workspace":path,"direction":current,"milestone":summary})
+            }).collect();
+            json!({"enabled":control.policy.enabled,"interval_minutes":control.policy.interval_minutes.max(1),
+                "grants":control.policy.grants,"scopes":scopes,"last_review_at":control.review.last_review_at})
+        }else{Value::Null};
         let desk_running = background.iter().any(|(root, runtime)| protocol::desk::is_desk(root) && (runtime.streaming_turn.is_some() || runtime.dispatch_pending));
         let presets: Vec<Value> = persistence::load_provider_presets()
             .into_iter()
@@ -1680,6 +1660,7 @@ fn paint(delegate: &AppDelegate) {
             "branch": state.workspace.as_deref().and_then(persistence::branch),
             "workspace_path": workspace_path,
             "is_desk": is_desk,
+            "desk_policy": desk_policy,
             "desk_running": desk_running,
             "recent_workspaces": recent_workspaces,
             "threads": threads,
@@ -1699,7 +1680,7 @@ fn paint(delegate: &AppDelegate) {
             "milestone_label": milestone_label,
             "active_milestone": milestone_json["active_milestone"],
             "milestones": milestone_json["milestones"],
-            "streaming": state.streaming_turn.is_some(),
+            "streaming": state.streaming_turn.is_some() || state.dispatch_pending,
             "new_thread_pending": state.new_thread_pending,
             "auto_active": state.auto.active,
             "auto_label": state.auto.phase,

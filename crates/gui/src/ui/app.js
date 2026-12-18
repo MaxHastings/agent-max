@@ -59,6 +59,7 @@
     Object.assign(state, draft?.local || { pendingImages: [], lastDecisionKey: "", forks: [], decisionAddToDir: false });
     drafts.delete(key);
     currentKey = key;
+    state.lastDraftState=null;
     state.stickToBottom = true;
     $("transcript").replaceChildren();
     renderAttachments();
@@ -125,6 +126,24 @@
     if (e.target === $("settings-modal")) closeSettings();
   });
   $("btn-settings-save").addEventListener("click", () => {
+    if (state.isDesk) {
+      const grants = [];
+      for (const row of $("desk-grants").querySelectorAll(".desk-grant")) {
+        const scope = row._scope;
+        for (const action of ["build","maintain","auto","task"]) {
+          if (!row.querySelector('[data-grant="'+action+'"]').checked) continue;
+          const item={workspace:scope.workspace,action};
+          if (action === "auto" || action === "task") {
+            item.expected_direction=scope.direction;
+            item.editable_paths=row.querySelector('[data-paths="'+action+'"]').value.split("\n").map(p=>p.trim()).filter(Boolean);
+          }
+          if (action === "task") item.prompt=row.querySelector("[data-prompt]").value.trim();
+          grants.push(item);
+        }
+      }
+      post({kind:"desk_policy",enabled:$("desk-review-enabled").checked,
+        interval_minutes:Number($("desk-review-interval").value),grants});
+    }
     post({
       kind: "save_settings",
       base_url: $("settings-base-url").value.trim(),
@@ -203,6 +222,13 @@
     sendKeys(e.clipboardData.getData("text/plain"));
   });
 
+  function reportDeskDraft() {
+    const editing=!!$("prompt-input").value.trim() || state.pendingImages.length>0 || !$("settings-modal").classList.contains("hidden");
+    if (state.lastDraftState===editing) return;
+    state.lastDraftState=editing;
+    post({kind:"draft_status",editing});
+  }
+  $("prompt-input").addEventListener("input",reportDeskDraft);
   // Composer & Image attachments
   $("btn-send").addEventListener("click", sendPrompt);
   $("btn-cancel").addEventListener("click", () => post({ kind: "cancel" }));
@@ -262,6 +288,7 @@
   });
 
   function renderAttachments() {
+    reportDeskDraft();
     const host = $("composer-attachments");
     if (state.pendingImages.length === 0) {
       host.classList.add("hidden");
@@ -443,6 +470,7 @@
       post({ kind: "send", prompt: text });
     }
     input.value = "";
+    reportDeskDraft();
   }
 
   function setTab(tab) {
@@ -475,13 +503,52 @@
     }
   }
 
+  function renderDeskPolicy(policy) {
+    $("desk-policy-section").classList.toggle("hidden", !policy);
+    if (!policy) return;
+    const key=JSON.stringify(policy);
+    if (state.lastDeskPolicy===key) return;
+    state.lastDeskPolicy=key;
+    $("desk-review-enabled").checked=!!policy.enabled;
+    $("desk-review-interval").value=policy.interval_minutes || 60;
+    const host=$("desk-grants");host.replaceChildren();
+    for (const scope of policy.scopes || []) {
+      const group=document.createElement("div");group.className="desk-grant";group._scope=scope;
+      const label=document.createElement("strong");label.textContent=scope.workspace.split("/").pop();label.title=scope.workspace;group.appendChild(label);
+      const note=document.createElement("p");note.className="muted";note.textContent=scope.milestone || "No current milestone";group.appendChild(note);
+      for (const [action,text] of [["build","Build discoveries"],["maintain","Maintain reviews"],["auto","Run Auto once for this milestone"],["task","Run this exact task once"]]) {
+        const grant=(policy.grants || []).find(g=>g.workspace===scope.workspace&&g.action===action);
+        const scoped=action==="auto"||action==="task";
+        const valid=!!grant&&(!scoped||grant.expected_direction===scope.direction);
+        const field=document.createElement("label");field.className="checkbox-field";
+        const input=document.createElement("input");input.type="checkbox";input.dataset.grant=action;input.checked=valid;
+        input.disabled=scoped&&(!scope.direction||(action==="auto"&&!scope.milestone));
+        const span=document.createElement("span");span.textContent=text+(grant&&!valid?" (scope changed; reapprove)":"");
+        field.append(input,span);group.appendChild(field);
+        if (scoped) {
+          const sub=document.createElement("div");sub.className="desk-grant-scope";
+          const paths=document.createElement("textarea");paths.rows=2;paths.dataset.paths=action;
+          paths.placeholder="Allowed files or folders, one per line (src/ or src/main.rs)";
+          paths.setAttribute("aria-label",text+" allowed paths");paths.value=valid?(grant.editable_paths||[]).join("\n"):"";
+          sub.appendChild(paths);sub.hidden=!input.checked;input.addEventListener("change",()=>sub.hidden=!input.checked);
+          if(action==="task"){const prompt=document.createElement("textarea");prompt.rows=2;prompt.dataset.prompt="";prompt.placeholder="Exact task";prompt.setAttribute("aria-label","Exact task");prompt.value=valid?(grant.prompt||""):"";sub.appendChild(prompt);}
+          group.appendChild(sub);
+        }
+      }
+      host.appendChild(group);
+    }
+  }
+
   function openSettings() {
     $("settings-modal").classList.remove("hidden");
+    reportDeskDraft();
     $("settings-base-url").focus();
   }
 
   function closeSettings() {
     $("settings-modal").classList.add("hidden");
+    state.lastDeskPolicy = null;
+    reportDeskDraft();
   }
 
   // Delegate transcript button clicks (Approvals, Proposals, Copy)
@@ -1148,6 +1215,7 @@
       // Config pill, settings & presets
       $("config-pill").textContent = p.config_label || "Not configured";
       if ($("settings-modal").classList.contains("hidden")) {
+        renderDeskPolicy(p.desk_policy);
         $("settings-base-url").value = p.base_url || "";
         $("settings-director").value = p.director_preset || "";
         $("settings-verify").value = p.verify_command || "";

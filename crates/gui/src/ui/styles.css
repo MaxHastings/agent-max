@@ -1405,3 +1405,14 @@ html, body {
 .desk-running { margin-left:auto; }
 
 .desk-hidden { display:none !important; }
+
+/* Review policy is an opt-in setting, never dashboard chrome. */
+#desk-policy-section { border-top: 1px solid var(--border); padding-top: 12px; margin-top: 12px; }
+#desk-policy-section summary { cursor: pointer; margin: 10px 0; }
+.desk-policy-help { margin: 6px 0; font-size: 12px; line-height: 1.5; }
+.desk-grants { display: grid; gap: 12px; }
+.desk-grant { padding: 10px; border: 1px solid var(--border); border-radius: 8px; }
+.desk-grant > p { margin: 4px 0 8px; font-size: 12px; }
+.desk-grant-scope { display:flex; flex-direction:column; gap:6px; margin:4px 0 8px 24px; }
+.desk-grant-scope[hidden] { display:none; }
+.desk-grant-scope textarea { width:100%; }

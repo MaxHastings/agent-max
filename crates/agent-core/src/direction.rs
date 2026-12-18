@@ -70,10 +70,9 @@ fn milestone_note(milestone: &Milestone) -> String {
 }
 
 pub fn verify_command() -> Option<String> {
-    if let Some(command) = crate::settings::workspace_field("verify_command") {
-        return Some(command);
-    }
-    verify_command_from(&std::env::current_dir().ok()?)
+    let root=std::env::current_dir().ok()?;
+    if root.join(protocol::direction::AUTHORITATIVE_FILE).exists() {return verify_command_from(&root);}
+    verify_command_from(&root).or_else(||crate::settings::workspace_field("verify_command"))
 }
 
 /// Read Verify Command from the resolved direction document under `root`.
@@ -83,20 +82,7 @@ pub fn verify_command_from(root: &Path) -> Option<String> {
 }
 
 fn parse_verify_command(document: &str) -> Option<String> {
-    let mut lines = document.lines().map(str::trim);
-    lines.find(|line| *line == "## Verify Command")?;
-    let first = lines.find(|line| !line.is_empty())?;
-    let command = if first.starts_with("```") {
-        lines
-            .take_while(|line| !line.starts_with("```"))
-            .collect::<Vec<_>>()
-            .join("\n")
-    } else if first.starts_with('#') {
-        return None;
-    } else {
-        first.trim_matches('`').trim().to_string()
-    };
-    (!command.is_empty()).then_some(command)
+    protocol::task_scope::verify_command(document)
 }
 
 #[cfg(test)]

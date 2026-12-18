@@ -231,6 +231,13 @@
         <input id="settings-preset-name" class="inline-input full-width" type="text" placeholder="Preset name (e.g. Strata Qwen)…" autocomplete="off" />
         <button class="btn-ghost btn-sm" id="btn-save-preset">Save preset</button>
       </div>
+      <section id="desk-policy-section" class="hidden" aria-label="Desk proactive review">
+        <div class="field-label">Proactive review</div>
+        <label class="checkbox-field"><input id="desk-review-enabled" type="checkbox" /> <span>Review meaningful project changes while Agent Max is running</span></label>
+        <label class="field"><span>Quiet-project review interval (minutes)</span><input id="desk-review-interval" type="number" min="1" value="60" /></label>
+        <p class="muted desk-policy-help">Desk advises by default. It never changes projects without explicit approvals or the precise standing permissions below. Overdue reviews resume on reopen.</p>
+        <details><summary>Standing workspace permissions</summary><div id="desk-grants" class="desk-grants"></div></details>
+      </section>
       <label class="checkbox-field">
         <input id="settings-auto-commit" type="checkbox" checked />
         <span>Auto-commit verified tasks locally <span class="muted">(never pushes or amends)</span></span>

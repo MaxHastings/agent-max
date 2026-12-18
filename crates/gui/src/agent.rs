@@ -37,16 +37,16 @@ pub struct Agent {
 
 impl Agent {
     /// Ask the agent to run one turn against `prompt`.
-    pub fn start_turn(&self, prompt: &str) {
-        let _ = self.requests.send(Request::StartTurn { prompt: prompt.to_string() });
+    pub fn start_turn(&self, prompt: &str) -> bool {
+        self.requests.send(Request::StartTurn { prompt: prompt.to_string() }).is_ok()
     }
 
     /// Ask the agent to run one turn with attached image data URLs.
-    pub fn start_turn_with_images(&self, prompt: &str, images: Vec<String>) {
-        let _ = self.requests.send(Request::StartTurnWithImages {
+    pub fn start_turn_with_images(&self, prompt: &str, images: Vec<String>) -> bool {
+        self.requests.send(Request::StartTurnWithImages {
             prompt: prompt.to_string(),
             images,
-        });
+        }).is_ok()
     }
 
     /// Run a read-only discovery turn (Build/Maintain/Auto/Decision follow-up).
@@ -59,6 +59,12 @@ impl Agent {
         self.requests.send(Request::RunApprovedTask { title: title.to_string(), description: description.to_string() }).is_ok()
     }
 
+    pub fn run_scoped_task(&self,title:&str,description:&str,scope:protocol::task_scope::Scope)->bool{
+        self.requests.send(Request::RunScopedTask{title:title.into(),description:description.into(),scope}).is_ok()
+    }
+    pub fn link_desk_dispatch(&self,proposal_id:&str,action:protocol::desk::DispatchAction)->bool{
+        self.requests.send(Request::LinkDeskDispatch{proposal_id:proposal_id.into(),action}).is_ok()
+    }
     /// Close the session the agent is appending to and start a new one: the agent
     /// mints a fresh session directory, drops its conversation history, and reports
     /// it back as `session_started`.

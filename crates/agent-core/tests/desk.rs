@@ -39,3 +39,24 @@ fn desk_tools_propose_without_writing_or_dispatching() {
     assert!(desk.join("sessions").is_dir());
     assert!(!desk.join(".pi/sessions").exists());
 }
+
+#[test]
+fn standing_task_enforces_paths_and_denies_model_shell_exec() {
+    let workspace=TempWorkspace::new("scoped-task");
+    let root=workspace.path().canonicalize().unwrap();
+    let direction="## Verify Command\ntrue\n";
+    std::fs::write(root.join("PROJECT_DIRECTION.md"),direction).unwrap();
+    std::fs::create_dir(root.join("src")).unwrap();
+    let server=MockServer::start(vec![
+        Reply{text:None,tool_call:Some(("write",r#"{"path":"outside.txt","content":"bad"}"#))},
+        Reply{text:None,tool_call:Some(("exec",r#"{"command":"touch escaped"}"#))},
+        Reply{text:None,tool_call:Some(("write",r#"{"path":"src/ok.rs","content":"fn ok() {}"}"#))},
+        Reply{text:Some("Done"),tool_call:None},
+    ],false);
+    let scope=protocol::task_scope::Scope{authorization_id:"approval-1".into(),workspace:root.display().to_string(),direction:direction.into(),editable_paths:vec!["src/".into()]};
+    let (events,_,_)=support::run_requests(&root,&server.base_url,&[Request::RunScopedTask{title:"Scoped".into(),description:"Write ok.rs".into(),scope}]);
+    assert!(root.join("src/ok.rs").is_file());
+    assert!(!root.join("outside.txt").exists()&&!root.join("escaped").exists());
+    assert!(events.iter().any(|e|matches!(e,Event::VerificationObserved{passed:true,..})));
+    assert_eq!(events.iter().filter(|e|matches!(e,Event::ToolResult{output,..}if output.contains("standing permission only allows"))).count(),2);
+}

@@ -107,8 +107,13 @@ fn main() {
     spawn_request_reader(requests, tty, approvals, Arc::clone(&cancel));
 
     while let Ok(request) = received.recv() {
-        let autonomous = matches!(request, Request::RunApprovedTask { .. });
+        let scope=match &request {Request::RunScopedTask{scope,..}=>Some(scope.clone()),_=>None};
+        let autonomous = matches!(request, Request::RunApprovedTask { .. } | Request::RunScopedTask { .. });
         match request {
+            Request::LinkDeskDispatch{proposal_id,action} => {
+                let session_id=event_log.session_id.clone();
+                if !write_event(&mut stdout,&mut event_log,&Event::DeskDispatchLinked{proposal_id,action,turn_id:next_turn_id,session_id}) {std::process::exit(1);}
+            }
             Request::Shutdown => {
                 let _ = stdout.flush();
                 return;
@@ -125,7 +130,7 @@ fn main() {
                 eprintln!("agent-core: approval for {call_id} arrived with nothing waiting");
             }
 
-            Request::AcceptProposal { title, description } | Request::RunApprovedTask { title, description } => {
+            Request::AcceptProposal { title, description } | Request::RunApprovedTask { title, description } | Request::RunScopedTask {title,description,..} => {
                 // The accepted task runs in a fresh context: an empty message
                 // vector, so the turn sees only the system prompt and the task
                 // itself — never the session's conversation history. Its events
@@ -155,6 +160,13 @@ fn main() {
 
                 let prompt = format!("{title}: {description}");
                 let mut fresh_context: Vec<Value> = Vec::new();
+                if let Some(scope)=&scope {
+                    if let Err(error)=scope.validate(tools.root()) {
+                        if !write_event(&mut stdout,&mut event_log,&Event::TurnFailed{turn_id,error}) {std::process::exit(1);}
+                        continue;
+                    }
+                }
+                let mut verified=false;
                 let mut task = git::task::Task::begin(tools.root());
                 let thread=event_log.session_id.clone();
                 let mut pending=protocol::recovery::Pending{title:title.clone(),description,stage:"Starting task".into()};
@@ -166,9 +178,10 @@ fn main() {
                     turn::Turn {
                         turn_id, prompt: &prompt, images: &[], messages: &mut fresh_context,
                         byte_budget, limits:&mut limits, client: &client, tools: &tools, cancel: &cancel,
-                        read_only: false, task: Some(&mut task),
+                        read_only: false, task: Some(&mut task), scope: scope.as_ref(),
                     },
                     &mut |event| {
+                        if let Event::VerificationObserved{passed,..}=&event {verified = *passed;}
                         if let Event::ToolCall{name,..}=&event {
                             if matches!(name.as_str(),"write"|"edit"|"exec"|"verify"){
                                 pending.stage=format!("Started {name}. Check its result.");
@@ -199,7 +212,7 @@ fn main() {
                     Ok(()) => {
                         pending.stage="Task returned. Check Review and Git history before continuing.".into();
                         checkpoint(&pending);
-                        if settings.auto_commit() && !cancel.load(Ordering::SeqCst) {
+                        if settings.auto_commit() && verified && !cancel.load(Ordering::SeqCst) && scope.as_ref().is_none_or(|s|s.validate(tools.root()).is_ok()) {
                             let result = match task.commit(&title) {
                                 Ok(Some((hash, subject))) => Some(Event::CommitResult {
                                     hash: Some(hash), subject: Some(subject), error: None,
@@ -506,7 +519,7 @@ fn main() {
                     turn::Turn {
                         turn_id, prompt: &prompt, images: &[], messages: &mut history,
                         byte_budget, limits:active_limits, client: &client, tools: &tools, cancel: &cancel,
-                        read_only: true, task: None,
+                        read_only: true, task: None, scope: None,
                     },
                     &mut |event| {
                         if !write_event(&mut stdout, &mut event_log, &event) {
@@ -556,7 +569,7 @@ fn main() {
                     turn::Turn {
                         turn_id, prompt: &prompt, images: &images, messages: &mut history,
                         byte_budget, limits:&mut limits, client: &client, tools: &tools, cancel: &cancel,
-                        read_only: false, task: None,
+                        read_only: false, task: None, scope: None,
                     },
                     &mut |event| {
                         if !write_event(&mut stdout, &mut event_log, &event) {
@@ -610,7 +623,7 @@ fn main() {
                     turn::Turn {
                         turn_id, prompt: &prompt, images: &[], messages: &mut history,
                         byte_budget, limits:&mut limits, client: &client, tools: &tools, cancel: &cancel,
-                        read_only: false, task: None,
+                        read_only: false, task: None, scope: None,
                     },
                     &mut |event| {
                         if !write_event(&mut stdout, &mut event_log, &event) {
@@ -1153,6 +1166,8 @@ fn rebuild_history(lines: &[String]) -> Vec<Value> {
             | Event::ReasoningDelta { .. }
             | Event::ToolStreaming { .. }
             | Event::WorktreeChanges { .. }
+            | Event::DeskDispatchLinked { .. }
+            | Event::VerificationSkipped { .. }
             | Event::VerificationObserved { .. }
             | Event::CommitResult { .. }
             | Event::ContextUsage { .. }

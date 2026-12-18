@@ -8,6 +8,8 @@ use serde::{Deserialize, Serialize};
 pub mod direction;
 pub mod desk;
 pub mod evidence;
+pub mod desk_policy;
+pub mod task_scope;
 pub mod milestones;
 pub mod recovery;
 
@@ -31,6 +33,8 @@ pub enum Request {
     /// execution (`write`/`edit`/`exec` run without per-call approval popups) and optional
     /// local auto-commit on completion.
     RunApprovedTask { title: String, description: String },
+    RunScopedTask { title: String, description: String, scope: task_scope::Scope },
+    LinkDeskDispatch { proposal_id: String, action: desk::DispatchAction },
     /// Abandon the in-flight turn: the agent stops streaming and reports it as cancelled.
     Cancel { turn_id: u64 },
     /// Answer one pending tool approval. `call_id` names the tool call the agent
@@ -149,6 +153,7 @@ pub enum Event {
     DeskProposal { turn_id: u64, proposal_id: String, proposal: desk::Proposal },
     /// Durable receipt: recorded before effects, and again with the observed outcome.
     DeskDecision { proposal_id: String, outcome: String },
+    DeskDispatchLinked { proposal_id: String, action: desk::DispatchAction, turn_id: u64, session_id: String },
     /// Files one turn changed in the workspace (successful `write` calls), so the
     /// GUI can report them once the turn is over.
     FilesChanged { turn_id: u64, files: Vec<String> },
@@ -161,6 +166,7 @@ pub enum Event {
     ToolResult { turn_id: u64, call_id: String, name: String, output: String },
     /// Actual exit status of the harness-owned verification command.
     VerificationObserved { turn_id: u64, command: String, passed: bool },
+    VerificationSkipped { turn_id: u64, reason: String },
     TurnCompleted { turn_id: u64 },
     /// A turn could not finish: carries the failure reason the agent reported.
     TurnFailed { turn_id: u64, error: String },

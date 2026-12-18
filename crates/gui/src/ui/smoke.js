@@ -3,7 +3,7 @@
   const find = selector => document.querySelector(selector);
   const click = selector => find(selector).click();
   const wait = async (description, ready) => {
-    const end = Date.now() + (description === "native attachment" ? 180000 : 12000);
+    const end = Date.now() + (description === "native attachment" ? 180000 : description.includes("proactive") ? 45000 : 12000);
     while (!ready()) {
       if (Date.now() > end) throw new Error(description);
       await new Promise(resolve => setTimeout(resolve, 50));
@@ -294,6 +294,29 @@
     await wait("dispatched worker visible", () => find("#workspace-name").textContent === "beta" && find("#transcript").textContent.includes("Maintain"));
     shortcut("0");
     await wait("Desk persisted transcript", () => find("#workspace-name").textContent === "Desk" && document.querySelectorAll(".desk-proposal .dc-resolved").length === 2);
+    click("#btn-settings");
+    await wait("Desk policy", () => !find("#desk-policy-section").classList.contains("hidden"));
+    find("#desk-review-enabled").checked = true;
+    find("#desk-review-interval").value = "60";
+    click("#btn-settings-save");
+    await wait("proactive first review", () => document.querySelectorAll(".desk-proposal").length===3 && find("#btn-cancel").classList.contains("hidden"));
+    if (find('[data-ws-path$="/gamma"] .activity-dot')) throw new Error("unapproved proactive dispatch");
+    if (!find('.desk-proposal [data-action="desk-approve"]')) throw new Error("unapproved review card missing");
+    click("#btn-settings");
+    const betaGrant = [...document.querySelectorAll(".desk-grant")].find(row=>row._scope.workspace.endsWith("/beta"));
+    betaGrant.querySelector('[data-grant="maintain"]').checked=true;
+    click("#btn-settings-save");
+    click('[data-ws-path$="/beta"]');
+    await wait("Beta direction edit",()=>find("#workspace-name").textContent==="beta");
+    click("#btn-direction");
+    await wait("Beta direction opened",()=>find("#direction-input").value.includes("Clean up beta safely."));
+    find("#direction-input").value += "\nA changed priority for proactive review.";
+    click("#btn-direction-save");
+    click("#btn-direction-close");
+    await wait("proactive standing dispatch",()=>find("#workspace-name").textContent==="beta" && find('[data-ws-path$="/beta"] .activity-dot'));
+    await wait("proactive standing dispatch completed",()=>!find('[data-ws-path$="/beta"] .activity-dot'));
+    shortcut("0");
+    await wait("proactive standing receipt",()=>find("#workspace-name").textContent==="Desk" && [...document.querySelectorAll(".desk-proposal .dc-resolved")].some(row=>row.textContent.includes("standing permission")));
     report("");
   } catch (error) {
     report(String(error) + " " + error.stack);

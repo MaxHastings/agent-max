@@ -30,11 +30,11 @@ pub fn known_workspaces() -> Vec<PathBuf> {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum DispatchAction { Build, Maintain, Task }
+pub enum DispatchAction { Build, Maintain, Task, Auto }
 
 impl DispatchAction {
     pub fn label(self) -> &'static str {
-        match self { Self::Build => "Build", Self::Maintain => "Maintain", Self::Task => "Task" }
+        match self { Self::Build => "Build", Self::Maintain => "Maintain", Self::Task => "Task", Self::Auto => "Auto" }
     }
 }
 
@@ -63,7 +63,7 @@ pub fn tool_specs() -> Vec<Value> {
     vec![
         json!({"type":"function","function":{"name":"inspect_workspace","description":"Read only the current Git facts, direction and actual historical verification evidence of a known workspace. No source files, secrets, edits or commands.","parameters":{"type":"object","properties":{"workspace":workspace},"required":["workspace"],"additionalProperties":false}}}),
         json!({"type":"function","function":{"name":"propose_direction_update","description":"Propose replacement PROJECT_DIRECTION.md for a known workspace. Does not write it. Human approval comes first.","parameters":{"type":"object","properties":{"workspace":workspace,"content":{"type":"string","description":"Exact complete replacement document"},"summary":{"type":"string","description":"Why the direction should change"}},"required":["workspace","content","summary"],"additionalProperties":false}}}),
-        json!({"type":"function","function":{"name":"propose_workspace_dispatch","description":"Propose a Build, Maintain or explicit task for a known workspace. Does not dispatch it. Human approval comes first.","parameters":{"type":"object","properties":{"workspace":workspace,"action":{"type":"string","enum":["build","maintain","task"]},"prompt":{"type":"string","description":"Optional focus; required for task"}},"required":["workspace","action"],"additionalProperties":false}}}),
+        json!({"type":"function","function":{"name":"propose_workspace_dispatch","description":"Propose a Build, Maintain, a task or Auto for a known workspace. Does not dispatch it. Human approval comes first.","parameters":{"type":"object","properties":{"workspace":workspace,"action":{"type":"string","enum":["build","maintain","task","auto"]},"prompt":{"type":"string","description":"Optional focus; required for task"}},"required":["workspace","action"],"additionalProperties":false}}}),
     ]
 }
 
@@ -83,6 +83,7 @@ pub fn proposal_from_tool(name: &str, args: &Value) -> Result<Proposal, String> 
             let action: DispatchAction = serde_json::from_value(args["action"].clone()).map_err(|_| "Unknown dispatch action")?;
             let prompt = args["prompt"].as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned);
             if action == DispatchAction::Task && prompt.is_none() { return Err("A task needs its exact prompt".into()); }
+            if action == DispatchAction::Auto && prompt.is_some() { return Err("Auto follows the current milestone, not an arbitrary prompt".into()); }
             Ok(Proposal::Dispatch { workspace, action, prompt })
         }
         _ => Err("Desk can only propose reviewed direction updates or dispatches.".into()),

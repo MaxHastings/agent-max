@@ -13,6 +13,7 @@ import time
 ROOT = Path(__file__).resolve().parents[1]
 APP = ROOT / "target/release/gui"
 requests = []
+proactive_reviews = []
 
 
 class Provider(http.server.BaseHTTPRequestHandler):
@@ -78,6 +79,14 @@ Rule: Prefer early playable feedback."""
                 "name":"propose_direction_update","arguments":json.dumps({"workspace":str(home / "beta"),"summary":"Focus on reliability","content":direction})
             }}
             send_event({"choices":[{"delta":{"tool_calls":[call]},"finish_reason":"tool_calls"}]})
+        elif prompt.startswith("Desk review ·"):
+            proactive_reviews.append(prompt)
+            index = len(proactive_reviews)
+            target, action = ("gamma", "build") if index == 1 else ("beta", "maintain")
+            call = {"index":0,"id":f"proactive-{index}","type":"function","function":{
+                "name":"propose_workspace_dispatch","arguments":json.dumps({"workspace":str(home / target),"action":action})
+            }}
+            send_event({"choices":[{"delta":{"tool_calls":[call]},"finish_reason":"tool_calls"}]})
         elif prompt.startswith("Dispatch beta Maintain"):
             assert "Observed Desk workspace status" in prompt and "Direction saved to PROJECT_DIRECTION.md" in prompt
             call = {"index":0,"id":"desk-dispatch","type":"function","function":{
@@ -110,6 +119,8 @@ Exit criteria: Package and test the game.
                 time.sleep(0.12)
             send_event({"choices": [{"delta": {}, "finish_reason": "stop"}]})
         else:
+            if prompt.startswith("Maintain this workspace.") and "Stabilize" in prompt:
+                text = "Reviewed beta; no useful defect found."
             send_event({"choices": [{"delta": {"content": text}, "finish_reason": "stop"}]})
             if prompt != "Estimate this turn":
                 send_event({"choices": [], "usage": {"prompt_tokens": 321, "completion_tokens": 80}})
@@ -217,14 +228,14 @@ with tempfile.TemporaryDirectory() as tmp, http.server.ThreadingHTTPServer(("127
     # These are the actual titles rendered by the WKWebView sidebar, reported over
     # the same bridge as the smoke result. The host checks every generated flow.
     assert set(expected_internal_titles).issubset(sidebar_titles), sidebar_titles
-    assert len(requests) == 16, f"Unexpected provider request count: {len(requests)}"
+    assert len(requests) == 21, f"Unexpected provider request count: {len(requests)}"
     director_requests = [r for r in requests if r["model"] == "smoke-director"]
     assert director_requests and all(r["_server_port"] == director_server.server_port and r["_authorization"] == "Bearer director-test-key" for r in director_requests)
     assert all(r["_server_port"] == server.server_port and r["_authorization"] == "Bearer test" for r in requests if r["model"] == "smoke-builder")
     actual = (gamma / "PROJECT_DIRECTION.md").read_text()
     assert "## Goal\nA playable macOS game." in actual and "## Verify Command\ncargo test" in actual and "Milestone 1 (CURRENT)" in actual, actual
     discoveries = [r["messages"][-1]["content"] for r in requests if isinstance(r["messages"][-1]["content"], str) and ("The project goal is not yet a roadmap" in r["messages"][-1]["content"] or r["messages"][-1]["content"].startswith("Maintain this workspace."))]
-    assert len(discoveries) == 3 and all("Repository snapshot" in p and "Worktree: dirty" in p and "Recent commits:" in p for p in discoveries), discoveries
+    assert len(discoveries) == 4 and all("Repository snapshot" in p and "Worktree: dirty" in p and "Recent commits:" in p for p in discoveries), discoveries
     assert sum("Initial game scaffold" in p for p in discoveries) == 2, discoveries
     assert "Clean up beta safely." in (other / "PROJECT_DIRECTION.md").read_text()
     journal = home / ".pi/desk/evidence.ndjson"
@@ -233,9 +244,15 @@ with tempfile.TemporaryDirectory() as tmp, http.server.ThreadingHTTPServer(("127
     desk_logs = list((home / ".pi/desk/sessions").glob("*/events.ndjson"))
     assert len(desk_logs) == 1
     desk_events = [json.loads(line) for line in desk_logs[0].read_text().splitlines()]
-    assert sum(e["type"] == "desk_proposal" for e in desk_events) == 2
+    assert sum(e["type"] == "desk_proposal" for e in desk_events) == 4
     assert any(e["type"] == "desk_decision" and "Direction saved" in e["outcome"] for e in desk_events)
     assert any(e["type"] == "desk_decision" and "Dispatched Maintain" in e["outcome"] for e in desk_events)
+    assert len(proactive_reviews) == 2, proactive_reviews
+    assert any("standing permission" in e["outcome"] and "Dispatched Maintain" in e["outcome"] for e in desk_events if e["type"] == "desk_decision")
+    review_state = json.loads((home / ".pi/desk/review.json").read_text())
+    assert len(review_state["attempts"]) == 1 and review_state["attempts"][0]["action"] == "maintain", review_state
+    beta_events = [json.loads(line) for log in (other / ".pi/sessions").glob("*/events.ndjson") for line in log.read_text().splitlines()]
+    assert len([e for e in beta_events if e["type"] == "desk_dispatch_linked"]) == 2
     assert all("Observed Desk workspace status" not in e["prompt"] for e in desk_events if e["type"] == "turn_started")
 
 

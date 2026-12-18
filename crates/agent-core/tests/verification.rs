@@ -88,7 +88,7 @@ fn passing_gate_commits_once() {
 }
 
 #[test]
-fn failing_override_blocks_commit_when_repair_provider_disconnects() {
+fn authoritative_failing_gate_overrides_stale_preferences_and_blocks_commit() {
     let work = TempWorkspace::new("verify-block");
     assert!(Command::new("git")
         .args(["init", "-q"])
@@ -98,7 +98,7 @@ fn failing_override_blocks_commit_when_repair_provider_disconnects() {
         .success());
     std::fs::write(
         work.path().join("PROJECT_DIRECTION.md"),
-        "## Verify Command\ntrue",
+        "## Verify Command\necho failed >&2; exit 1",
     )
     .unwrap();
     let server = MockServer::start(
@@ -115,7 +115,7 @@ fn failing_override_blocks_commit_when_repair_provider_disconnects() {
             Request::UpdatePreferences {
                 api_key: None,
                 auto_commit: Some(true),
-                verify_command: Some("echo failed >&2; exit 1".into()),
+                verify_command: Some("true".into()),
                 director_preset: None,
             },
             Request::AcceptProposal {

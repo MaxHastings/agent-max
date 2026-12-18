@@ -1,0 +1,90 @@
+//! A standing editing authorization is exact and local, not a free-form model privilege.
+use serde::{Serialize,Deserialize};
+use std::path::{Path,PathBuf,Component};
+
+#[derive(Clone,Debug,PartialEq,Eq,Serialize,Deserialize)]
+pub struct Scope{
+    pub authorization_id:String,
+    pub workspace:String,
+    pub direction:String,
+    pub editable_paths:Vec<String>,
+}
+pub fn verify_command(document:&str)->Option<String>{
+    let mut lines=document.lines().map(str::trim);
+    lines.find(|line|*line=="## Verify Command")?;
+    let first=lines.find(|line|!line.is_empty())?;
+    let command=if first.starts_with("```"){lines.take_while(|line|!line.starts_with("```")).collect::<Vec<_>>().join("\n")}
+    else if first.starts_with('#'){return None;}else{first.trim_matches('`').trim().to_owned()};
+    (!command.is_empty()).then_some(command)
+}
+fn safe_relative(raw:&str)->Result<PathBuf,String>{
+    let path=Path::new(raw);
+    if raw.trim().is_empty() || path.components().any(|c|!matches!(c,Component::Normal(_))) {
+        return Err("Use explicit, workspace-relative files or folders.".into());
+    }
+    if path.components().any(|c|matches!(c,Component::Normal(n) if n.to_string_lossy().starts_with('.') || n=="PROJECT_DIRECTION.md")){
+        return Err("Standing grants cannot edit project direction or hidden/private files.".into());
+    }
+    Ok(path.to_owned())
+}
+fn safe_path(root:&Path,relative:&Path)->Result<(),String>{
+    let mut current=root.to_owned();
+    for c in relative.components(){
+        current.push(c);
+        match current.symlink_metadata(){
+            Ok(meta) if meta.file_type().is_symlink()=>return Err("Standing grant cannot follow a symbolic link.".into()),
+            Ok(meta) if meta.is_file()=>{
+                #[cfg(unix)] {use std::os::unix::fs::MetadataExt;if meta.nlink()>1{return Err("Standing grant cannot edit a hard-linked file.".into());}}
+            }
+            Ok(_)=>{},
+            Err(e) if e.kind()==std::io::ErrorKind::NotFound=>{},
+            Err(e)=>return Err(e.to_string()),
+        }
+    }
+    Ok(())
+}
+pub fn validate_paths(root:&Path,paths:&[String])->Result<(),String>{
+    if paths.is_empty(){return Err("Choose at least one editable file or folder.".into());}
+    for p in paths {let path=safe_relative(p)?;safe_path(root,&path)?;}
+    Ok(())
+}
+impl Scope{
+    pub fn validate(&self,root:&Path)->Result<String,String>{
+        if self.authorization_id.is_empty() || root.canonicalize().ok().as_deref()!=Some(Path::new(&self.workspace)){
+            return Err("Standing permission is bound to another workspace.".into());
+        }
+        if crate::direction::read_authoritative(root).map_err(|e|e.to_string())?.as_deref()!=Some(self.direction.as_str()){
+            return Err("Project Direction changed; standing permission no longer applies.".into());
+        }
+        validate_paths(root,&self.editable_paths)?;
+        verify_command(&self.direction).ok_or("Scoped task requires a saved Verify Command.".into())
+    }
+    pub fn allows_write(&self,root:&Path,path:&str)->Result<(),String>{
+        self.validate(root)?;
+        let path=safe_relative(path)?;
+        safe_path(root,&path)?;
+        if self.editable_paths.iter().any(|p|safe_relative(p).is_ok_and(|allowed|{
+            if p.ends_with('/') {path.starts_with(allowed)&&path!=Path::new(p)}else{path==allowed}
+        })){Ok(())}else{Err("Path is outside the allowed standing edit scope.".into())}
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn scoped_paths_cannot_escape_or_edit_direction(){
+        let root=std::env::temp_dir().join(format!("desk-scope-{}",std::process::id()));
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        let direction="## Verify Command\ntrue\n";
+        std::fs::write(root.join("PROJECT_DIRECTION.md"),direction).unwrap();
+        let root=root.canonicalize().unwrap();
+        let scope=Scope{authorization_id:"approval".into(),workspace:root.display().to_string(),direction:direction.into(),editable_paths:vec!["src/".into()]};
+        assert!(scope.allows_write(&root,"src/main.rs").is_ok());
+        assert!(scope.allows_write(&root,"README.md").is_err());
+        assert!(scope.allows_write(&root,"src/../PROJECT_DIRECTION.md").is_err());
+        #[cfg(unix)] {std::os::unix::fs::symlink("/tmp",root.join("src/escape")).unwrap();assert!(scope.allows_write(&root,"src/escape/file").is_err());}
+        std::fs::write(root.join("PROJECT_DIRECTION.md"),"changed").unwrap();
+        assert!(scope.validate(&root).is_err());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+}

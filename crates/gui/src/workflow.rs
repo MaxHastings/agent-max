@@ -7,6 +7,8 @@ pub(super) struct AutoState {
     pub step: usize,
     pub phase: String,
     pub scope: Option<String>,
+    pub direction_revision: Option<String>,
+    pub standing_scope: Option<protocol::task_scope::Scope>,
     pub running: bool,
     pub progress: bool,
     pub pending_proposal: Option<(u64, String, String)>,
@@ -52,7 +54,10 @@ pub(super) fn advance_auto_loop(state: &mut WorkspaceRuntime) {
         return;
     };
     let milestone = active_milestone_summary(state);
-    let action = if active_decision(state).is_some() {
+    let current_direction=state.workspace.as_deref().and_then(protocol::direction::read).map(|doc|doc.text);
+    let action = if current_direction!=state.auto.direction_revision {
+        Err("Project Direction changed.")
+    } else if active_decision(state).is_some() {
         Err("Decision needed.")
     } else if milestone != state.auto.scope {
         Err("Milestone changed.")
@@ -69,7 +74,12 @@ pub(super) fn advance_auto_loop(state: &mut WorkspaceRuntime) {
                 .transcript
                 .decide_proposal(id, &title, &description, true);
             state.auto.phase = format!("Step {} · Running: {title}", state.auto.step);
-            handle.run_approved_task(&title, &description);
+            let queued = if let Some(scope)=&state.auto.standing_scope {
+                handle.link_desk_dispatch(&scope.authorization_id,protocol::desk::DispatchAction::Auto)
+                    && handle.run_scoped_task(&title,&description,scope.clone())
+            }else{handle.run_approved_task(&title,&description)};
+            state.dispatch_pending=queued;
+            if !queued{state.auto.active=false;state.status=Some("Auto paused: worker unavailable.".into());}
         }
         Ok(None) => {
             let maintenance = (state.auto.step - 1).is_multiple_of(3);
@@ -79,7 +89,8 @@ pub(super) fn advance_auto_loop(state: &mut WorkspaceRuntime) {
                 ("Discovering next step", auto::prompt(milestone.as_deref()))
             };
             state.auto.phase = format!("Step {} · {label}…", state.auto.step);
-            handle.start_discovery(&prompt, true);
+            state.dispatch_pending=handle.start_discovery(&prompt, true);
+            if !state.dispatch_pending{state.auto.active=false;state.status=Some("Auto paused: worker unavailable.".into());}
         }
     }
 }

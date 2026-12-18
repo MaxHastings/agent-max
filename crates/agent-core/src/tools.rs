@@ -289,7 +289,7 @@ impl ToolRegistry {
             .flatten()
             .filter_map(|entry| {
                 let name = entry.file_name().to_string_lossy().into_owned();
-                if matches!(name.as_str(), ".git" | "target" | "node_modules") {
+                if matches!(name.as_str(), ".git" | ".pi" | "target" | "node_modules") || name.starts_with(".env") {
                     return None;
                 }
                 let is_dir = entry.file_type().map(|t| t.is_dir()).unwrap_or(false);
@@ -512,6 +512,15 @@ impl ToolRegistry {
         if candidate != self.root && !candidate.starts_with(&self.root) {
             return Err(format!("path escapes the workspace: {raw}"));
         }
+        let mut cursor=self.root.clone();
+        if let Ok(relative)=candidate.strip_prefix(&self.root){
+            for component in relative.components(){
+                let name=component.as_os_str().to_string_lossy();
+                if matches!(name.as_ref(),".git"|".pi") || name.starts_with(".env") {return Err("Private workspace metadata is not a model tool target.".into());}
+                cursor.push(component);
+                if cursor.symlink_metadata().is_ok_and(|m|m.file_type().is_symlink()){return Err("Symbolic links are not model tool targets.".into());}
+            }
+        }
         Ok(candidate)
     }
 
@@ -572,10 +581,11 @@ fn collect_files(dir: &Path, out: &mut Vec<PathBuf>, limit: usize) {
             break;
         }
         if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
-            if matches!(name, ".git" | "target" | "node_modules") {
+            if matches!(name, ".git" | ".pi" | "target" | "node_modules") || name.starts_with(".env") {
                 continue;
             }
         }
+        if path.symlink_metadata().is_ok_and(|m|m.file_type().is_symlink()){continue;}
         if path.is_dir() {
             collect_files(&path, out, limit);
         } else if path.is_file() {
