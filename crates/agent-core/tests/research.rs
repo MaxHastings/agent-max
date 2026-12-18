@@ -546,3 +546,56 @@ fn interrupted_precheck_draft_is_verified_even_without_new_edits_in_new_session(
     assert!(events.iter().any(|e|matches!(e,Event::VerificationCommitted{..})));
     assert!(!protocol::recovery::has_unresolved(&root));
 }
+
+#[test]
+fn nested_research_distinguishes_git_filename_metadata_dirty_truth_and_filtered_content(){
+    let (home,_workspace,desk,root)=fixture("metadata");
+    fs::write(root.join("hikes.csv"),"date,miles\nPRIVATE_CSV_CONTENT,2.5\n").unwrap();
+    fs::write(root.join("cover.bin"),[0,1,2,3]).unwrap();
+    fs::write(root.join("missing.md"),"Formerly present").unwrap();
+    git(&root,&["add","hikes.csv","cover.bin","missing.md"]);git(&root,&["commit","-qm","Fixture data"]);
+    fs::remove_file(root.join("missing.md")).unwrap();
+    fs::write(root.join("keepsake.txt"),"PRIVATE_KEEP_CONTENT").unwrap();
+    fs::write(root.join("secret-notes.txt"),"PRIVATE_SECRET_CONTENT").unwrap();
+    let mut builder=MockServer::start(vec![
+        Reply{text:None,tool_call:Some(("source",r#"{"operation":"list"}"#))},
+        Reply{text:None,tool_call:Some(("source",r#"{"operation":"search","pattern":"PRIVATE_CSV_CONTENT"}"#))},
+        Reply{text:None,tool_call:Some(("source",r#"{"operation":"changes"}"#))},
+        Reply{text:None,tool_call:Some(("source",r#"{"operation":"read","path":"hikes.csv"}"#))},
+        Reply{text:Some("Safe filename metadata and actual dirty status observed."),tool_call:None}
+    ],false);
+    fs::create_dir_all(root.join(".pi")).unwrap();
+    fs::write(root.join(".pi/settings.json"),json!({"base_url":builder.base_url,"model":"builder-model","api_key":"builder-test-key"}).to_string()).unwrap();
+    let args=leak(json!({"workspace":root,"question":"Inventory current file names and Git state without reading data."}));
+    let desk_server=MockServer::start(vec![
+        Reply{text:None,tool_call:Some(("investigate_workspace",args))},
+        Reply{text:Some("Inventory inspected."),tool_call:None}
+    ],false);
+    let (events,code,_)=run_stdin_with_env(&desk,&desk_server.base_url,&[turn("What is present?"),r#"{"type":"shutdown"}"#.into()],&[("HOME",home.path().display().to_string())]);
+    assert_eq!(code,Some(0));
+    let requests:Vec<_>=(0..5).map(|_|request_from(&mut builder)).collect();
+    let result=|i:usize|serde_json::from_str::<serde_json::Value>(requests[i]["messages"].as_array().unwrap().last().unwrap()["content"].as_str().unwrap()).unwrap();
+    let list=result(1);let search=result(2);let changes=result(3);let refused=result(4);
+    assert_eq!(list["working_tree_dirty"],true);assert_eq!(search["working_tree_dirty"],true);assert_eq!(changes["working_tree_dirty"],true);
+    assert_eq!(list["catalog_count"],2);
+    let metadata=list["other_git_visible_paths"].as_array().unwrap();
+    for name in ["hikes.csv","keepsake.txt","cover.bin"]{
+        assert!(metadata.iter().any(|v|v["path"]==name&&v["presence"]=="regular_file"&&v["content_policy"]=="metadata_only"));
+    }
+    assert!(list["source_paths_not_regular_or_missing"].as_array().unwrap().iter().any(|v|v["path"]=="missing.md"&&v["presence"]=="missing"));
+    assert!(list["hidden_filename_count"].as_u64().unwrap()>=3);
+    assert_eq!(search["eligible_source_count"],2);assert_eq!(search["scanned"],1);
+    assert_eq!(search["source_not_scanned_count"],1);assert_eq!(search["metadata_only_count"],3);
+    assert_eq!(search["complete_within_eligible_catalog"],false);assert_eq!(search["repository_wide"],false);
+    assert_eq!(search["matches"],json!([]));
+    assert!(changes["working_tree_paths"].as_array().unwrap().contains(&json!("keepsake.txt")));
+    assert!(changes["working_tree_paths"].as_array().unwrap().contains(&json!("missing.md")));
+    assert!(changes["recent_commit_paths"].as_array().unwrap().contains(&json!("hikes.csv")));
+    assert!(changes["working_tree_hidden_count"].as_u64().unwrap()>=1);
+    assert!(refused["error"].as_str().unwrap().contains("eligible source catalog"));
+    for value in [&list,&search,&changes,&refused]{
+        let text=value.to_string();
+        for private in ["PRIVATE_CSV_CONTENT","PRIVATE_KEEP_CONTENT","PRIVATE_SECRET_CONTENT","PRIVATE_HIDDEN_FIXTURE","PRIVATE_CONFIG_FIXTURE","secret-notes.txt","credentials.json",".env"]{assert!(!text.contains(private),"{private} leaked: {text}");}
+    }
+    assert!(!events.iter().any(|e|matches!(e,Event::FilesChanged{..}|Event::DeskEffectRequested{..})));
+}
