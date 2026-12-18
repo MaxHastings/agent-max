@@ -487,3 +487,28 @@ fn retained_foreground_task_can_amend_after_restart_but_cannot_replace_check_or_
     assert_eq!(fs::read_to_string(root.join("src/lib.rs")).unwrap(),"amended");
     assert!(!protocol::recovery::has_unresolved(&root));
 }
+
+#[test]
+fn interrupted_precheck_draft_is_verified_even_without_new_edits_in_new_session() {
+    use protocol::desk::{DirectTaskGuard,TaskAuthority};
+    let (home,_workspace,_desk,root)=fixture("resume-precheck");
+    let guard=||DirectTaskGuard{workspace:root.display().to_string(),direction:None,revision:protocol::revision::capture(&root).unwrap(),named_paths:vec!["src/lib.rs".into()]};
+    let initial=Request::RunDeskTask{proposal_id:"initial".into(),action:protocol::desk::DispatchAction::Complete,title:"Draft".into(),description:"Create draft".into(),authority:TaskAuthority::Foreground{guard:guard()}};
+    // Provider disconnects immediately after writing the first file, before verification is proposed.
+    let server=MockServer::start(vec![Reply{text:None,tool_call:Some(("write",r#"{"path":"src/lib.rs","content":"draft"}"#))}],false);
+    let (events,_,_)=run_stdin_with_env(&root,&server.base_url,&[serde_json::to_string(&initial).unwrap(),r#"{"type":"shutdown"}"#.into()],&[("HOME",home.path().display().to_string())]);
+    assert!(events.iter().any(|e|matches!(e,Event::TurnFailed{..})));
+    let (session,pending)=protocol::recovery::sole_pending(&root).unwrap().unwrap();
+    assert!(pending.check_history_complete&&pending.local_check.is_none());
+    let request=Request::ResumeDeskTask{proposal_id:"resumed".into(),pending_session:session.clone(),task_id:"initial".into(),title:"Finish".into(),description:"Keep draft as-is if complete".into(),guard:guard()};
+    let server=MockServer::start(vec![
+        Reply{text:Some("Already implemented."),tool_call:None},
+        Reply{text:None,tool_call:Some(("local_check",r#"{"command":"grep -q draft src/lib.rs","purpose":"Check the retained draft"}"#))},
+        Reply{text:Some("Ready."),tool_call:None},
+    ],false);
+    let (events,_,_)=run_stdin_with_env(&root,&server.base_url,&[serde_json::to_string(&Request::NewSession).unwrap(),serde_json::to_string(&request).unwrap(),r#"{"type":"shutdown"}"#.into()],&[("HOME",home.path().display().to_string())]);
+    assert!(events.iter().any(|e|matches!(e,Event::DeskDispatchLinked{proposal_id,session_id,..}if proposal_id=="resumed"&&session_id!=&session)));
+    assert!(events.iter().any(|e|matches!(e,Event::VerificationObserved{command,passed:true,..}if command=="grep -q draft src/lib.rs")));
+    assert!(events.iter().any(|e|matches!(e,Event::VerificationCommitted{..})));
+    assert!(!protocol::recovery::has_unresolved(&root));
+}
