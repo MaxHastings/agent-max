@@ -63,12 +63,12 @@ impl MockServer {
                 let primary=primary_request(&body);
                 let _ = sender.send(body);
                 hook(i);i+=1;
-                if primary{
+                if let Some(initial)=primary{
                     let scope=reply.text.and_then(scope_fixture);
                     if let Some(scope)=scope.filter(|scope|scope["reply"].is_null()&&scope["reaction"].is_null()){
                         reply=replies.next().expect("scope fixture needs its first response");
                         reply=primary_fixture_reply(scope,reply);
-                    }else{
+                    }else if !initial||reply.tool_call.is_none(){
                         reply=primary_fixture_reply(serde_json::json!({}),reply);
                     }
                 }
@@ -90,12 +90,12 @@ impl MockServer {
                 let Ok(body)=read_request(&mut stream)else{return;};
                 let primary=primary_request(&body);
                 let _=sender.send(body);
-                if primary{
+                if let Some(initial)=primary{
                     let scope=raw_scope(&reply);
                     if let Some(scope)=scope.filter(|scope|scope["reply"].is_null()&&scope["reaction"].is_null()){
                         reply=replies.next().expect("scope fixture needs first raw response");
                         reply=primary_raw_reply(scope,reply);
-                    }else{reply=primary_raw_reply(serde_json::json!({}),reply);}
+                    }else if !initial||reply.iter().all(|c|c["choices"][0]["delta"]["tool_calls"].is_null()){reply=primary_raw_reply(serde_json::json!({}),reply);}
                 }
                 let mut payload=reply.iter().map(event).collect::<String>();payload.push_str("data: [DONE]\n\n");
                 let _=write!(stream,"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\n\r\n{}",payload.len(),payload);
@@ -137,8 +137,12 @@ impl MockServer {
 /// Test-side adapter only: legacy fixture pairs describe one initial
 /// decision, now serialized as a single actual provider response. Recorded
 /// requests remain actual network traffic, never synthetic assessor traces.
-fn primary_request(body:&str)->bool{
-    serde_json::from_str::<serde_json::Value>(body).ok().and_then(|r|r["messages"][0]["content"].as_str().map(|s|s.starts_with("You are Agent Max's conversational decision engine"))).unwrap_or(false)
+fn primary_request(body:&str)->Option<bool>{
+    let request=serde_json::from_str::<serde_json::Value>(body).ok()?;
+    if !request["messages"][0]["content"].as_str()?.starts_with("You are Agent Max's conversational decision engine"){return None;}
+    let content=&request["messages"][1]["content"];
+    let data:serde_json::Value=serde_json::from_str(content.as_str().or_else(||content[0]["text"].as_str())?).ok()?;
+    Some(data["current_scope"].is_null())
 }
 fn scope_fixture(text:&str)->Option<serde_json::Value>{
     let value=serde_json::from_str::<serde_json::Value>(text).ok()?;
