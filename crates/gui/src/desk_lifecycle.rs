@@ -953,6 +953,11 @@ fn deliver_job_outcomes(delegate:&AppDelegate,root:&Path)->bool{
             ivars.desk_control.borrow_mut().delivered_outcomes.insert(id.clone());
             continue;
         }
+        let originating_request=events.iter().find_map(|e|match e{
+            Event::DeskEffectRequested{turn_id,proposal_id,..}if proposal_id==&id=>Some(*turn_id),_=>None
+        }).and_then(|id|events.iter().find_map(|e|match e{
+            Event::TurnStarted{turn_id,prompt}if *turn_id==id=>Some(prompt.clone()),_=>None
+        }));
         let workspace=Path::new(&d.workspace);
         let objective=objectives.iter().find(|o|o.id==id);
         let live=target_busy(delegate,workspace);
@@ -1004,7 +1009,18 @@ fn deliver_job_outcomes(delegate:&AppDelegate,root:&Path)->bool{
         }else{""};
         let retained_verified=protocol::recovery::sole_pending(workspace).ok().flatten().is_some_and(|(_,p)|p.task_id.as_deref()==Some(&id)&&p.verified_uncommitted.is_some()&&p.verified_uncommitted.as_ref()==protocol::revision::capture(workspace).as_ref());
         let step_label=if retained_verified{"verified committed implementation step(s)"}else{"verified implementation step(s)"};
-        let message=if let Some(o)=objective{format!("{}: {} {} {step_label}.{}{failure_evidence}",workspace.file_name().unwrap_or_default().to_string_lossy(),o.detail,verified.len(),if let Some(decision)=objective_decision_detail(run,&matching){format!(" {decision}")}else if let Some(error)=run.commit_error.as_deref(){format!(" {}Commit blocked: {}.",if run.check.as_ref().is_some_and(|c|c.passed==Some(true)){"Saved verification passed. "}else{""},short_text(error,200))}else{String::new()})}else if observed_advanced{format!("{}: Verify was interrupted before a terminal receipt, but the saved check passed and current Direction already reflects the exact authorized milestone advance. No commit was confirmed.",workspace.file_name().unwrap_or_default().to_string_lossy())}else{job_message(run,&matching,verified.len())};
+        let message=if let Some(o)=objective.filter(|o|o.bounded_outcome&&o.stage==protocol::action_history::ObjectiveStage::Completed){
+            let request=originating_request.as_deref().unwrap_or(&o.goal);
+            let label=short_text(request,240);
+            let label=if request.chars().count()>240{format!("{label}…")}else{label};
+            let current=protocol::revision::capture(workspace);
+            let paths=if current.as_ref()==run.check.as_ref().and_then(|c|c.committed_revision.as_ref())&&current.is_some(){protocol::evidence::verified_commit_files(workspace,run)}else{None};
+            let files=paths.filter(|files|!files.is_empty()).map(|files|{
+                let extra=files.len().saturating_sub(3);
+                format!(" Changed: {}{}.",files.iter().take(3).cloned().collect::<Vec<_>>().join(", "),if extra>0{format!(" and {extra} more")}else{String::new()})
+            }).unwrap_or_default();
+            format!("{}: {} Request: “{label}”{files}{failure_evidence}",workspace.file_name().unwrap_or_default().to_string_lossy(),o.detail)
+        }else if let Some(o)=objective{format!("{}: {} {} {step_label}.{}{failure_evidence}",workspace.file_name().unwrap_or_default().to_string_lossy(),o.detail,verified.len(),if let Some(decision)=objective_decision_detail(run,&matching){format!(" {decision}")}else if let Some(error)=run.commit_error.as_deref(){format!(" {}Commit blocked: {}.",if run.check.as_ref().is_some_and(|c|c.passed==Some(true)){"Saved verification passed. "}else{""},short_text(error,200))}else{String::new()})}else if observed_advanced{format!("{}: Verify was interrupted before a terminal receipt, but the saved check passed and current Direction already reflects the exact authorized milestone advance. No commit was confirmed.",workspace.file_name().unwrap_or_default().to_string_lossy())}else{job_message(run,&matching,verified.len())};
         let plan=if run.phase==protocol::action_history::RunPhase::Finished{linked_plan(run,&matching)}else{None};
         let proposed=plan.as_ref().is_some_and(|p|p.section().is_some()||p.work().is_some());
         let blocked=run.commit_error.is_some()||matching.iter().any(|e|matches!(e,Event::CommitResult{error:Some(_),..}));

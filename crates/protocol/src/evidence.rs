@@ -5,7 +5,7 @@ use std::{
     collections::BTreeMap,
     fs,
     io::{BufRead, BufReader, Write},
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
     process::Command,
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -67,6 +67,57 @@ fn git(path: &Path, args: &[&str]) -> Option<String> {
     out.status
         .success()
         .then(|| String::from_utf8_lossy(&out.stdout).trim().to_owned())
+}
+pub fn public_path(raw: &str) -> bool {
+    let path = Path::new(raw);
+    if raw.is_empty()
+        || raw.contains(['\\', ':'])
+        || raw.chars().any(char::is_control)
+        || path.components().any(|c| match c {
+            Component::Normal(n) => {
+                let n = n.to_string_lossy().to_ascii_lowercase();
+                n.starts_with('.')
+                    || matches!(
+                        n.as_str(),
+                        "target"
+                            | "node_modules"
+                            | "dist"
+                            | "vendor"
+                            | "build"
+                            | "credentials"
+                            | "secrets"
+                    )
+                    || n.contains("credential")
+                    || n.contains("secret")
+                    || n.contains("password")
+                    || n.contains("private_key")
+                    || n.contains("token_cache")
+            }
+            _ => true,
+        })
+    {
+        return false;
+    }
+    true
+}
+/// Changed public regular files from the exact verified commit, not model
+/// guessed entrypoints. A current revision match is required by the caller.
+pub fn verified_commit_files(root:&Path, run:&crate::action_history::Run)->Option<Vec<String>>{
+    if !run.verified_commit() || run.phase!=crate::action_history::RunPhase::Finished{return None;}
+    let recorded=run.commit.as_deref()?;
+    let hash=&run.check.as_ref()?.committed_revision.as_ref()?.head;
+    if recorded.len()<12||!hash.starts_with(recorded)||!matches!(hash.len(),40|64)||!hash.bytes().all(|b|b.is_ascii_hexdigit()){return None;}
+    let out=Command::new("git").env("GIT_OPTIONAL_LOCKS","0").env_remove("GIT_DIR").env_remove("GIT_WORK_TREE")
+        .args(["-c","core.fsmonitor=false","diff-tree","--root","--no-commit-id","--no-renames","--diff-filter=AM","--name-only","-r","-z",hash])
+        .current_dir(root).output().ok()?;
+    if !out.status.success(){return None;}
+    let names=std::str::from_utf8(&out.stdout).ok()?;
+    let mut result=vec![];
+    for raw in names.split_terminator('\0').filter(|raw|public_path(raw)&&*raw!="PROJECT_DIRECTION.md"){
+        let path=root.join(raw);
+        if path.symlink_metadata().is_ok_and(|m|m.is_file())&&path.canonicalize().ok().as_ref()==Some(&path){result.push(raw.to_owned());}
+    }
+    (crate::revision::capture(root).as_ref()==run.check.as_ref()?.committed_revision.as_ref()).then_some(result)
 }
 pub fn now() -> u64 {
     SystemTime::now()
@@ -338,6 +389,29 @@ pub fn recent(root: &Path, paths: &[PathBuf]) -> Vec<Observation> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn verified_changed_paths_are_exact_public_current_regular_files(){
+        use crate::action_history::{Run,RunPhase,Check};
+        let root=std::env::temp_dir().join(format!("verified-files-{}-{}",std::process::id(),timestamp()));
+        fs::create_dir_all(&root).unwrap();
+        let root=root.canonicalize().unwrap();
+        assert!(git(&root,&["init","-q"]).is_some());
+        assert!(git(&root,&["-c","user.name=Fixture","-c","user.email=fixture@example.invalid","commit","--allow-empty","-qm","baseline"]).is_some());
+        for (name,body) in [("toy.html","<html>toy</html>"),("PROJECT_DIRECTION.md","Goal"),("private_key.txt","withheld"),(".hidden","withheld")]{fs::write(root.join(name),body).unwrap();}
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("toy.html",root.join("alias.html")).unwrap();
+        assert!(git(&root,&["add","--all"]).is_some());
+        let tested=crate::revision::capture(&root).unwrap();
+        assert!(git(&root,&["-c","user.name=Fixture","-c","user.email=fixture@example.invalid","commit","-qm","actual"]).is_some());
+        let committed=crate::revision::capture(&root).unwrap();
+        let run=Run{proposal_id:"job".into(),workspace:root.to_string_lossy().into_owned(),session:"fixture".into(),turn:1,action:crate::desk::DispatchAction::Complete,phase:RunPhase::Finished,at:0,check:Some(Check{command:Some("check".into()),passed:Some(true),revision:Some(tested),committed_revision:Some(committed.clone())}),commit:Some(committed.head[..12].into()),commit_error:None,workflow_end:None,discovery_basis:None,discovery_mode:None};
+        assert_eq!(verified_commit_files(&root,&run),Some(vec!["toy.html".into()]));
+        let mut wrong=run.clone();wrong.phase=RunPhase::Cancelled;
+        assert_eq!(verified_commit_files(&root,&wrong),None);
+        fs::write(root.join("toy.html"),"changed by user").unwrap();
+        assert_eq!(verified_commit_files(&root,&run),None);
+        fs::remove_dir_all(root).unwrap();
+    }
     #[test]
     fn only_real_changes_and_explicit_verification_create_observations() {
         let root =

@@ -11,7 +11,7 @@ use std::{
     collections::BTreeSet,
     fs,
     io::Read,
-    path::{Component, Path, PathBuf},
+    path::{Path, PathBuf},
     process::Command,
     sync::atomic::Ordering,
 };
@@ -39,38 +39,7 @@ fn git(root: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
         Err("Git observation unavailable".into())
     }
 }
-fn public_path(raw: &str) -> bool {
-    let path = Path::new(raw);
-    if raw.is_empty()
-        || raw.contains(['\\', ':'])
-        || raw.chars().any(char::is_control)
-        || path.components().any(|c| match c {
-            Component::Normal(n) => {
-                let n = n.to_string_lossy().to_ascii_lowercase();
-                n.starts_with('.')
-                    || matches!(
-                        n.as_str(),
-                        "target"
-                            | "node_modules"
-                            | "dist"
-                            | "vendor"
-                            | "build"
-                            | "credentials"
-                            | "secrets"
-                    )
-                    || n.contains("credential")
-                    || n.contains("secret")
-                    || n.contains("password")
-                    || n.contains("private_key")
-                    || n.contains("token_cache")
-            }
-            _ => true,
-        })
-    {
-        return false;
-    }
-    true
-}
+use protocol::evidence::public_path;
 fn public_source(raw: &str) -> bool {
     if !public_path(raw) {return false;}
     let path = Path::new(raw);

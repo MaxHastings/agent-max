@@ -119,12 +119,12 @@ impl Transcript {
             },
 
             Event::ToolCall { name, input, .. } => {
-                if matches!(name.as_str(), "propose_direction_update" | "propose_workspace_dispatch" | "propose_workspace_create" | "create_workspace" | "dispatch_workspace" | "work_on_project" | "plan_project" | "verify_workspace" | "stop_workspace" | "append_milestone" | "accept_roadmap" | "accept_task" | "accept_advance" | "answer_decision" | "react") { return; }
+                if matches!(name.as_str(), "propose_direction_update" | "propose_workspace_dispatch" | "propose_workspace_create" | "create_workspace" | "dispatch_workspace" | "work_on_project" | "plan_project" | "verify_workspace" | "stop_workspace" | "append_milestone" | "accept_roadmap" | "accept_task" | "accept_advance" | "answer_decision" | "react" | "source_workspace" | "workspace_status" | "inspect_workspace" | "workspace_history" | "investigate_workspace") { return; }
                 self.rows.push(Row::ToolCall { name: name.clone(), input: input.clone() });
             }
 
             Event::ToolResult { name, output, .. } => {
-                if matches!(name.as_str(), "propose_direction_update" | "propose_workspace_dispatch" | "propose_workspace_create" | "create_workspace" | "dispatch_workspace" | "work_on_project" | "plan_project" | "verify_workspace" | "stop_workspace" | "append_milestone" | "accept_roadmap" | "accept_task" | "accept_advance" | "answer_decision" | "react") { return; }
+                if matches!(name.as_str(), "propose_direction_update" | "propose_workspace_dispatch" | "propose_workspace_create" | "create_workspace" | "dispatch_workspace" | "work_on_project" | "plan_project" | "verify_workspace" | "stop_workspace" | "append_milestone" | "accept_roadmap" | "accept_task" | "accept_advance" | "answer_decision" | "react" | "source_workspace" | "workspace_status" | "inspect_workspace" | "workspace_history" | "investigate_workspace") { return; }
                 self.rows.push(Row::ToolResult { name: name.clone(), output: output.clone() });
             }
 
@@ -443,6 +443,18 @@ mod desk_ack_tests{
         Event::DeskEffectRequested{turn_id:1,proposal_id:id.into(),invocation_id:"native-invocation".into(),deadline_ms:0,effect:ForegroundEffect::Proposal{proposal:Box::new(Proposal::Dispatch{workspace:"/fixture/Tetris".into(),action,prompt:None,expected_direction:None,expected_revision:None}),editable_paths:vec![],start_objective:None,bounded_outcome:true,continuation:None,observed_active_job:None}}
     }
     fn receipt(id:&str,text:&str)->Event{Event::DeskDecision{proposal_id:id.into(),outcome:text.into(),admitted_workspace:None}}
+    #[test]
+    fn desk_evidence_protocol_is_not_a_conversation_row(){
+        let mut t=Transcript::default();
+        t.apply(&Event::TurnStarted{turn_id:1,prompt:"Where do I open it?".into()});
+        for name in ["source_workspace","workspace_status","inspect_workspace","workspace_history","investigate_workspace"]{
+            t.apply(&Event::ToolCall{turn_id:1,call_id:name.into(),name:name.into(),input:"{}".into()});
+            t.apply(&Event::ToolResult{turn_id:1,call_id:name.into(),name:name.into(),output:"native evidence".into()});
+        }
+        t.apply(&Event::AssistantDelta{turn_id:1,text:"Open the file in your browser.".into()});
+        assert_eq!(t.rows().len(),2);
+        assert!(matches!(&t.rows()[1],Row::Assistant(text)if text=="Open the file in your browser."));
+    }
     #[test]
     fn direct_ack_is_conversational_once_but_later_terminal_is_separate(){
         let mut t=Transcript::default();

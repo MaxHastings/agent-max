@@ -1452,3 +1452,59 @@ fn stop_with_missing_separate_sibling_state_receives_native_missing_fact_not_spe
     for _ in 0..2{let _=request_from(&mut server);}
     assert!(server.requests.try_iter().next().is_none(),"missing state cannot reach model text-only summary");
 }
+
+#[test]
+fn completed_related_result_supplies_current_public_file_without_source_call(){
+    use protocol::action_history::{self,Check,DiscoveryBasis,Objective,ObjectiveStage,Run,RunPhase};
+    let home=TempWorkspace::new("desk-completed-result");
+    let desk=home.path().join(".pi/desk");std::fs::create_dir_all(&desk).unwrap();
+    let folder=home.path().join("Documents/PaintToy");std::fs::create_dir_all(&folder).unwrap();let folder=folder.canonicalize().unwrap();
+    std::fs::write(home.path().join(".pi/workspaces.json"),serde_json::json!([folder]).to_string()).unwrap();
+    let git=|args:&[&str]|{assert!(std::process::Command::new("git").args(args).current_dir(&folder).status().unwrap().success());};
+    git(&["init","-q"]);git(&["-c","user.name=Fixture","-c","user.email=fixture@example.invalid","commit","--allow-empty","-qm","initial"]);
+    std::fs::write(folder.join("paint.html"),"<!doctype html>paint toy").unwrap();
+    std::fs::write(folder.join("private_key.txt"),"PRIVATE_FIXTURE_DO_NOT_EXPOSE").unwrap();
+    git(&["add","--all"]);let tested=protocol::revision::capture(&folder).unwrap();
+    git(&["-c","user.name=Fixture","-c","user.email=fixture@example.invalid","commit","-qm","real toy"]);
+    let basis=DiscoveryBasis::capture(&folder).unwrap();let hash=basis.revision.head.clone();
+    let workspace=folder.to_string_lossy().into_owned();
+    let objective=Objective{id:"done".into(),workspace:workspace.clone(),goal:"A runnable single-file painting toy".into(),bounded_outcome:true,queued_after:None,editable_paths:vec![],basis:basis.clone(),stage:ObjectiveStage::Completed,step:1,detail:"Actual local check passed.".into(),previous_turn:Some(1),previous_session:Some("worker".into()),verified_milestone:None,seen_work:vec![],stop_requested:false};
+    action_history::record_objective(&desk,&objective).unwrap();
+    action_history::record_run(&desk,&Run{proposal_id:"done".into(),workspace:workspace.clone(),session:"worker".into(),turn:1,action:protocol::desk::DispatchAction::Complete,phase:RunPhase::Finished,at:1,check:Some(Check{command:Some("actual fixture check".into()),passed:Some(true),revision:Some(tested),committed_revision:Some(basis.revision.clone())}),commit:Some(hash[..12].into()),commit_error:None,workflow_end:None,discovery_basis:None,discovery_mode:None}).unwrap();
+    let session="20260101-120000-001-1111";
+    let log=desk.join("sessions").join(session);std::fs::create_dir_all(&log).unwrap();
+    let proposal=Proposal::Dispatch{workspace:workspace.clone(),action:protocol::desk::DispatchAction::Complete,prompt:Some(objective.goal.clone()),expected_direction:None,expected_revision:Some(basis.revision.clone())};
+    let origin=[
+        Event::DeskForegroundUser{turn_id:1,prompt:"Build a painting toy.".into()},
+        Event::DeskEffectRequested{turn_id:1,proposal_id:"done".into(),invocation_id:"actual-native".into(),deadline_ms:0,effect:protocol::desk::ForegroundEffect::Proposal{proposal:Box::new(proposal),editable_paths:vec![],start_objective:None,bounded_outcome:true,continuation:None,observed_active_job:None}},
+        Event::DeskDecision{proposal_id:"done".into(),outcome:"Dispatched Complete project to PaintToy".into(),admitted_workspace:Some(workspace)},
+        Event::TurnCompleted{turn_id:1},
+    ];
+    std::fs::write(log.join("events.ndjson"),origin.iter().map(|e|e.to_line().unwrap()+"\n").collect::<String>()).unwrap();
+    let inputs=[Request::OpenSession{session_id:session.into()},Request::StartDeskTurn{prompt:"Where do I click to try it?".into(),invocation_id:"actual".into(),active_work:vec![],images:vec![]},Request::Shutdown].map(|r|serde_json::to_string(&r).unwrap());
+    let mut server=MockServer::start(vec![Reply{text:Some(r#"{"response":{"kind":"reply","text":"Open paint.html in your browser."}}"#),tool_call:None}],false);
+    let (events,code,_)=run_stdin_with_env(&desk,&server.base_url,&inputs,&[("HOME",home.path().display().to_string())]);
+    assert_eq!(code,Some(0));
+    assert!(!events.iter().any(|e|matches!(e,Event::ToolCall{..}|Event::DeskEffectRequested{..})));
+    assert!(events.iter().any(|e|matches!(e,Event::AssistantDelta{text,..}if text.contains("paint.html"))));
+    let first=request_from(&mut server);
+    let wire=first["messages"].as_array().unwrap().last().unwrap()["content"].as_str().unwrap();
+    let data:serde_json::Value=serde_json::from_str(wire).unwrap();
+    let context=&data["active_project_context"][0];
+    assert_eq!(context["verified_revision"],hash);
+    assert_eq!(context["revision_current"],true);
+    assert_eq!(context["verified_changed_files"],serde_json::json!(["paint.html"]));
+    assert!(!wire.contains("private_key.txt")&&!wire.contains("PRIVATE_FIXTURE_DO_NOT_EXPOSE"));
+    assert!(server.requests.try_iter().next().is_none());
+    // A changed file invalidates the terminal observation; do not offer old
+    // path metadata as if it were the exact currently verified result.
+    std::fs::write(folder.join("paint.html"),"user changed it").unwrap();
+    let mut stale=MockServer::start(vec![Reply{text:Some(r#"{"response":{"kind":"reply","text":"The project has changed since the last check."}}"#),tool_call:None}],false);
+    let (_,code,_)=run_stdin_with_env(&desk,&stale.base_url,&inputs,&[("HOME",home.path().display().to_string())]);
+    assert_eq!(code,Some(0));
+    let first=request_from(&mut stale);
+    let data:serde_json::Value=serde_json::from_str(first["messages"].as_array().unwrap().last().unwrap()["content"].as_str().unwrap()).unwrap();
+    let context=&data["active_project_context"][0];
+    assert_eq!(context["revision_current"],false);
+    assert!(context["verified_changed_files"].is_null());
+}
