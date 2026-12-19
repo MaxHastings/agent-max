@@ -79,7 +79,7 @@ class Provider(http.server.BaseHTTPRequestHandler):
     intent='inspect' if human in plans or human in statuses else 'act'
     paths=[w['path'] for w in assessment.get('registered_workspaces',[])]
     if a.long_history and human=='Is AlphaKit running?':paths=[str(home/'Documents/AlphaKit')]
-    delta={'content':json.dumps({'intent':intent,'holds':[],'lift_for':[],'evidence_for':paths,'portfolio_status':human=='Status?','stop_for':[w['workspace'] for w in assessment.get('active_work',[]) if human=='Stop LegacyJournal' and w['workspace'].endswith('/LegacyJournal')]})}
+    delta={'content':json.dumps({'intent':intent,'holds':[],'lift_for':[],'evidence_for':paths,'portfolio_status':human=='Status?','planning_for':paths if human in plans else [],'stop_for':[w['workspace'] for w in assessment.get('active_work',[]) if human=='Stop LegacyJournal' and w['workspace'].endswith('/LegacyJournal')]})}
   elif 'Independently decide whether the actual current human message' in system:
    decision='allow'
    if a.bounded_resume:

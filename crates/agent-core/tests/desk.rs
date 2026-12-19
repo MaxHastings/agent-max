@@ -733,7 +733,7 @@ fn post_read_plan_is_independently_judged_and_review_does_not_bootstrap(){
     let inspect=Box::leak(serde_json::json!({"workspace":repo}).to_string().into_boxed_str());
     let plan=Box::leak(serde_json::json!({"workspace":repo,"focus":"Review maintenance","purpose":"review"}).to_string().into_boxed_str());
     let mut server=MockServer::start(vec![
-        Reply{text:Some(r#"{"intent":"inspect","holds":[],"lift_for":[],"evidence_for":["Repo"]}"#),tool_call:None},
+        Reply{text:Some(r#"{"intent":"inspect","holds":[],"lift_for":[],"evidence_for":["Repo"],"planning_for":["Repo"]}"#),tool_call:None},
         Reply{text:None,tool_call:Some(("inspect_workspace",inspect))},
         Reply{text:None,tool_call:Some(("plan_project",plan))},
         Reply{text:Some(r#"{"decision":"allow"}"#),tool_call:None},
@@ -1160,5 +1160,36 @@ fn repeated_identical_denied_selection_stops_without_another_provider_round(){
     assert!(events.iter().any(|e|matches!(e,Event::TurnCompleted{turn_id:2})));
     let reqs:Vec<_>=(0..4).map(|_|request_from(&mut server)).collect();
     assert!(reqs[2]["messages"][0].to_string().contains("Select actual project operations"));
+    assert!(server.requests.try_iter().next().is_none());
+}
+
+#[test]
+fn active_project_plan_question_reads_native_goal_without_dispatch_or_source_worker(){
+    let home=TempWorkspace::new("desk-current-plan-readback");
+    let desk=home.path().join(".pi/desk");std::fs::create_dir_all(&desk).unwrap();
+    let roots:Vec<_>=["Tetris","Sibling"].iter().map(|name|{
+        let path=home.path().join("Documents").join(name);std::fs::create_dir_all(&path).unwrap();path.canonicalize().unwrap()
+    }).collect();
+    std::fs::write(home.path().join(".pi/workspaces.json"),serde_json::json!(roots).to_string()).unwrap();
+    std::fs::write(roots[0].join("PROJECT_DIRECTION.md"),"## Goal\nA playable falling-block game.\n").unwrap();
+    std::fs::write(roots[1].join("PROJECT_DIRECTION.md"),"## Goal\nUNREQUESTED_PRIVATE_SIBLING_GOAL\n").unwrap();
+    let objective=protocol::action_history::Objective{id:"active".into(),workspace:roots[0].to_string_lossy().into_owned(),goal:"Playable local game with keyboard controls".into(),bounded_outcome:true,queued_after:None,editable_paths:vec![],basis:protocol::action_history::DiscoveryBasis{revision:protocol::revision::Revision{head:"initial".into(),fingerprint:"exact".into(),branch:None,content_fingerprint:None},direction:protocol::direction::Snapshot{authoritative:None,legacy:None}},stage:protocol::action_history::ObjectiveStage::Implementing,step:1,detail:"Building the game now; not yet verified".into(),previous_turn:None,previous_session:None,verified_milestone:None,seen_work:vec![],stop_requested:false};
+    protocol::action_history::record_objective(&desk,&objective).unwrap();
+    let status=serde_json::json!({"registered":2,"workspaces":[{"workspace":roots[0],"runtime":"Running"},{"workspace":roots[1],"runtime":"UNREQUESTED_SIBLING_RUNTIME"}]});
+    let prompt=format!("well i just wanna knoww the plan{}{}",protocol::desk::CONTEXT_MARKER,status);
+    let mut server=MockServer::start(vec![
+        Reply{text:Some(r#"{"intent":"inspect","holds":[],"lift_for":[],"evidence_for":["Tetris"],"readback":true,"planning_for":[]}"#),tool_call:None},
+        Reply{text:Some("We're building a playable local game with keyboard controls. It's still being built; the technology and visual style haven't been recorded yet."),tool_call:None},
+    ],false);
+    let requests=[Request::StartDeskTurn{prompt,invocation_id:"readback".into(),active_work:vec![protocol::desk::ActiveWork{workspace:roots[0].to_string_lossy().into_owned(),session:Some("worker".into()),turn:Some(1),auto_id:Some("active".into())}],images:vec![]},Request::Shutdown].map(|r|serde_json::to_string(&r).unwrap());
+    let (events,code,_)=run_stdin_with_env(&desk,&server.base_url,&requests,&[("HOME",home.path().display().to_string())]);
+    assert_eq!(code,Some(0));
+    assert!(!events.iter().any(|e|matches!(e,Event::DeskEffectRequested{..}|Event::ToolCall{..})));
+    assert!(events.iter().any(|e|matches!(e,Event::AssistantDelta{text,..}if text.contains("still being built"))));
+    let first=request_from(&mut server);let second=request_from(&mut server);
+    assert!(first.get("tools").is_none()&&second.get("tools").is_none());
+    let evidence=second["messages"].to_string();
+    assert!(evidence.contains("Playable local game with keyboard controls")&&evidence.contains("Building the game now; not yet verified"));
+    assert!(!evidence.contains("UNREQUESTED_PRIVATE_SIBLING_GOAL")&&!evidence.contains("UNREQUESTED_SIBLING_RUNTIME"));
     assert!(server.requests.try_iter().next().is_none());
 }
