@@ -615,6 +615,8 @@ pub fn run_turn(
                 let mut refusal:Option<String>=None;
                 let mut public_refusal:Option<String>=if eligible&&call.name=="register_workspace"&&!valid_candidate{
                     Some("I couldn't use that exact folder selection. No folder was registered. Choose the exact folder from the displayed lookup results, or provide its exact path.".into())
+                }else if eligible&&call.name=="verify_workspace"&&!valid_candidate{
+                    Some("No check was run; the request did not select a valid explicit verification mode.".into())
                 }else{None};
                 let evidence_tool=matches!(call.name.as_str(),"source_workspace"|"investigate_workspace"|"workspace_history"|"inspect_workspace"|"workspace_status");
                 let plan=call.name=="plan_project";
@@ -720,6 +722,9 @@ pub fn run_turn(
                                 Some(Decision::Clarify)=>Some("No action performed; the exact project or requested scope was unclear.".into()),
                                 None=>Some("No action performed; the provider returned no usable authorization decision (technical failure).".into()),
                             };
+                            if call.name=="verify_workspace"&&verdict.as_ref().is_some_and(|v|v.decision!=Decision::Allow){
+                                public_refusal=Some("No check was run; a new check wasn't authorized by this request.".into());
+                            }
                             refusal=match verdict.map(|v|v.decision){
                                 Some(Decision::Allow)=>None,
                                 Some(Decision::Narrow)=>Some(format!("No action performed: the proposed scope exceeded the actual request. Scope mismatch: {reason}. The initial effect was not authorized.")),
@@ -1223,7 +1228,7 @@ pub fn run_turn(
             report_usage(emit,&completion,usage_rounds.as_deref(),limits,client.model());
             emit(Event::TurnCompleted{turn_id});return Ok(());
         }
-        if primary_round&&conversation_assessment.as_ref().is_some_and(|route|route.intent==protocol::desk::SpeechAct::Act){
+        if primary_round&&conversation_assessment.as_ref().is_some_and(|route|route.intent==protocol::desk::SpeechAct::Act||!route.verify_for.is_empty()){
             let reply=if round_blocked_effects.len()>1{round_blocked_effects.join("\n")}else{last_blocker.clone().unwrap_or_else(||"No new action was started. The requested effect could not be authorized or dispatched.".into())};
             messages.push(json!({"role":"assistant","content":reply}));emit(Event::AssistantDelta{turn_id,text:reply});
             if conversation_assessment.as_ref().is_some_and(|route|(!route.evidence_needs.is_empty()||route.portfolio_status||route.lookup_receipts)&&evidence_coverage.reads_complete(route)){
