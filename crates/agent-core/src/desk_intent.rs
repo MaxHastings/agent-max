@@ -272,10 +272,12 @@ impl Dialogue {
         }else{vec![]};
         assessment.evidence_needs=if matches!(assessment.intent,SpeechAct::Inspect|SpeechAct::Act){
             let mut needs:Vec<_>=assessment.evidence_needs.into_iter().filter_map(|mut need|{need.workspace=canonical(&need.workspace)?;assessment.evidence_for.contains(&need.workspace).then_some(need)}).collect();
-            if assessment.intent==SpeechAct::Inspect{for workspace in &assessment.evidence_for{if !needs.iter().any(|n|n.workspace==*workspace){needs.push(EvidenceNeed{workspace:workspace.clone(),kind:if assessment.readback{EvidenceKind::State}else{EvidenceKind::Project}});}}}
+            if assessment.intent==SpeechAct::Inspect{for workspace in &assessment.evidence_for{if !needs.iter().any(|n|n.workspace==*workspace){needs.push(EvidenceNeed{workspace:workspace.clone(),kind:EvidenceKind::Project});}}}
             needs
         }else{vec![]};
-        assessment.readback=assessment.intent==SpeechAct::Inspect&&assessment.planning_for.is_empty()&&(assessment.portfolio_status||!assessment.evidence_for.is_empty())&&assessment.readback&&assessment.evidence_needs.iter().all(|n|matches!(n.kind,EvidenceKind::State|EvidenceKind::Project));
+        // Legacy journals retain this field for backward-compatible replay;
+        // new primary decisions have no separate readback routing mode.
+        assessment.readback=false;
         assessment.action_for=if assessment.intent==SpeechAct::Act{
             assessment.action_for.into_iter().filter_map(|scope|canonical(&scope).or_else(||protocol::desk::new_workspace_target(&scope).ok().map(|p|p.to_string_lossy().into_owned()))).collect()
         }else{vec![]};

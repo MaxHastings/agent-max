@@ -376,7 +376,7 @@ pub const HOST_ACTION_WAIT_MS:u64=10_000;
 /// Interactive contracts describe an actual narrowly scoped request; scheduled
 /// reviews keep the proposal contracts. Both share the same validated effect.
 pub fn foreground_specs(mut specs:Vec<Value>)->Vec<Value>{
-    specs.retain(|s| !matches!(s["function"]["name"].as_str(),Some("propose_direction_update"|"propose_self_update")));
+    specs.retain(|s| !matches!(s["function"]["name"].as_str(),Some("propose_direction_update"|"propose_self_update"|"react")));
     for spec in &mut specs{
         let function=&mut spec["function"];
         match function["name"].as_str(){
