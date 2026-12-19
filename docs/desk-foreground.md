@@ -14,7 +14,7 @@ The native and headless smoke tests exercise actual action/receipt routing and s
 
 ## Verification
 
-See the [v0.4.8 release notes](release-v0.4.8.md) and [workflow-core](workflow-core.md) for the latest verified implementation. Native packaged tests exercise ordinary conversational creation and scoped dispatch, actual linked decisions, legacy Direction preservation across restart, and exact saved verification before advancing milestones.
+See the [v0.4.9 release notes](release-v0.4.9.md) and [workflow-core](workflow-core.md) for the latest verified implementation. Native packaged tests exercise ordinary conversational creation and scoped dispatch, actual linked decisions, legacy Direction preservation across restart, and exact saved verification before advancing milestones.
 
 Real-model rehearsal is a separate quality gate. A local model can still misunderstand an indirect request, overstate status or omit a chosen product detail. Native guards and durable receipts establish effect scope and actual results, not perfect natural-language judgment. The source-to-action boundary is independent human authorization, not a blanket turn reset after reading. A check passing establishes its exact tested predicate, not full product correctness. A mixed message requesting an asynchronous effect and an unrelated conversation topic may receive only the factual operational receipt first.
 
