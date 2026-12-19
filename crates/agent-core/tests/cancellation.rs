@@ -90,7 +90,7 @@ fn stopped_temporary_check_never_records_a_false_terminal_verification_or_edit()
     std::fs::create_dir_all(home.path().join(".pi")).unwrap();
     std::fs::write(home.path().join(".pi/workspaces.json"),serde_json::json!([root]).to_string()).unwrap();
     let basis=protocol::action_history::DiscoveryBasis::capture(&root).unwrap();
-    let mut server=support::MockServer::start(vec![support::Reply{text:None,tool_call:Some(("propose_verification",r#"{"command":"sleep 30","purpose":"Test cancelling a long confined check"}"#))}],false);
+    let mut server=support::MockServer::start(vec![support::Reply{text:None,tool_call:Some(("propose_temporary_check",r#"{"purpose":"Test cancelling a long confined check","files":[],"steps":[{"program":"sleep","args":["30"]}]}"#))}],false);
     let mut process=Process(Command::new(env!("CARGO_BIN_EXE_agent-core")).current_dir(&root)
         .env("HOME",home.path()).env("AGENT_BASE_URL",&server.base_url).env("AGENT_MODEL","test-model").env("AGENT_API_KEY","test-key")
         .stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap());

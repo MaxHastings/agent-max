@@ -23,7 +23,8 @@ a.objective_no_verify=a.objective_no_verify or a.objective_trusted_check
 objective_fixture=a.bounded_work or a.objective or a.objective_existing or a.objective_restart or a.objective_scope or a.objective_stop or a.objective_repeat or a.objective_scaffold or a.objective_recovery or a.objective_novice or a.objective_no_verify
 fresh_scaffold=a.objective_scaffold or a.objective_no_verify
 requests=[]; wire_usage=[]; auto_discovery=0
-actual_temp_command='''mkdir "$TMPDIR/check-output" && { cat src/lib.rs; printf 'fn main(){ assert_eq!(retry_count(0),1); assert_eq!(retry_count(9),10); println!("actual private scratch check passed"); }\\n'; } > "$TMPDIR/check-output/check.rs" && rustc --edition 2021 "$TMPDIR/check-output/check.rs" -o "$TMPDIR/check-output/check" && "$TMPDIR/check-output/check"'''
+def actual_temp_plan(expected=10):
+ return {'purpose':'Inspect actual retained plus-one implementation.','files':[{'path':'check.rs','content':f'include!(concat!(env!("AGENT_MAX_SOURCE_ROOT"),"/src/lib.rs"));\nfn main(){{ assert_eq!(retry_count(0),1); assert_eq!(retry_count(9),{expected}); println!("actual private scratch check passed"); }}\n'}],'steps':[{'program':'rustc','args':['--edition','2021','check.rs','-o','check']},{'program':'./check','args':[]}]}
 def git(root,*args):return subprocess.check_output(['git','-C',str(root),*args],text=True).strip()
 class Provider(http.server.BaseHTTPRequestHandler):
  def log_message(self,*args):pass
@@ -96,7 +97,7 @@ class Provider(http.server.BaseHTTPRequestHandler):
    assert a.capabilities and not r.get('tools') and diagnosis['original_human_request']=="Actually check AlphaKit's existing plus-one retry behavior, without editing anything."
    if a.capability_check_repair:
     assert 'left: 10' in diagnosis['first_process_output'] and 'right: 9' in diagnosis['first_process_output']
-    delta={'content':json.dumps({'decision':'invalid_check','reason':'PRIVATE_DIAGNOSIS: the first expected value is incorrect for the requested plus-one behavior.','command':actual_temp_command,'purpose':'Check both agreed actual plus-one assertions with corrected expectation.'})}
+    delta={'content':json.dumps({'decision':'invalid_check','reason':'PRIVATE_DIAGNOSIS: the first expected value is incorrect for the requested plus-one behavior.','plan':actual_temp_plan()})}
    else:
     assert a.capability_check_fails
     delta={'content':json.dumps({'decision':'uncertain','reason':'The check invocation failed; no behavior verdict.'})}
@@ -255,8 +256,8 @@ class Provider(http.server.BaseHTTPRequestHandler):
   elif workspace=='AlphaKit':
    if a.capabilities:
     assert 'Human-requested temporary verification' in prompt
-    command="printf 'invalid checker invocation' >&2; exit 2" if a.capability_check_fails else actual_temp_command.replace("retry_count(9),10","retry_count(9),9") if a.capability_check_repair else actual_temp_command
-    call=('propose_verification',{'command':command,'purpose':'Inspect actual retained plus-one implementation.'})
+    plan={'purpose':'Try an inconclusive check invocation.','files':[],'steps':[{'program':'sh','args':['-c',"printf 'invalid checker invocation' >&2; exit 2"]}]} if a.capability_check_fails else actual_temp_plan(9 if a.capability_check_repair else 10)
+    call=('propose_temporary_check',plan)
    elif 'Run the auto direction loop' in prompt:
     auto_discovery+=1
     if auto_discovery==1:call=('propose_task',{'title':'Fix retry count','description':'Write src/lib.rs to return n unchanged. Use typed write only.'})
