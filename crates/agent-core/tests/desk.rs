@@ -915,7 +915,7 @@ fn speech_assessment_sees_actual_pending_worker_choice_after_known_no_effect_ret
         Event::DeskEffectRequested{turn_id:1,proposal_id:"pending".into(),invocation_id:"old".into(),deadline_ms:0,effect:protocol::desk::ForegroundEffect::Proposal{proposal:Box::new(proposal.clone()),editable_paths:vec![],start_objective:None,bounded_outcome:false,continuation:None,observed_active_job:None}},
         Event::DeskDecision{proposal_id:"pending".into(),outcome:"Dispatched read-only planning.".into(),admitted_workspace:None},
         Event::TurnCompleted{turn_id:1},
-        Event::DeskJobOutcome{proposal_id:"pending".into(),message:"Raw worker prose".into(),model_receipt:"Pending choice job pending: Question 1: Platform? Options: 1: Desktop — native; 2: Web — browser.".into()},
+        Event::DeskJobOutcome{proposal_id:"pending".into(),message:"Raw worker prose".into(),model_receipt:"Pending choice job pending: Question 1: Platform? Options: 1: Desktop — native; 2: Web — browser.".into(),artifacts:None},
     ];
     std::fs::write(session.join("events.ndjson"),old_events.iter().map(|e|serde_json::to_string(e).unwrap()+"\n").collect::<String>()).unwrap();
     let initial=Decision{proposal_id:"pending".into(),workspace:repo.to_string_lossy().into_owned(),session:session_id.into(),proposal:proposal.clone(),outcome:"Read-only discovery dispatched.".into(),at:1,notify:true,continuation_of:None,editable_paths:vec![],known_no_effect:false};
@@ -1479,6 +1479,7 @@ fn completed_related_result_supplies_current_public_file_without_source_call(){
         Event::DeskEffectRequested{turn_id:1,proposal_id:"done".into(),invocation_id:"actual-native".into(),deadline_ms:0,effect:protocol::desk::ForegroundEffect::Proposal{proposal:Box::new(proposal),editable_paths:vec![],start_objective:None,bounded_outcome:true,continuation:None,observed_active_job:None}},
         Event::DeskDecision{proposal_id:"done".into(),outcome:"Dispatched Complete project to PaintToy".into(),admitted_workspace:Some(workspace)},
         Event::TurnCompleted{turn_id:1},
+        Event::DeskJobOutcome{proposal_id:"done".into(),message:"Actual finish.".into(),model_receipt:"Native check passed.".into(),artifacts:Some(protocol::evidence::RecordedArtifacts{workspace:folder.to_string_lossy().into_owned(),verified_revision:basis.revision.clone(),changed_files:vec!["paint.html".into()],public_changed_file_count:1})},
     ];
     std::fs::write(log.join("events.ndjson"),origin.iter().map(|e|e.to_line().unwrap()+"\n").collect::<String>()).unwrap();
     let inputs=[Request::OpenSession{session_id:session.into()},Request::StartDeskTurn{prompt:"Where do I click to try it?".into(),invocation_id:"actual".into(),active_work:vec![],images:vec![]},Request::Shutdown].map(|r|serde_json::to_string(&r).unwrap());
@@ -1491,20 +1492,22 @@ fn completed_related_result_supplies_current_public_file_without_source_call(){
     let wire=first["messages"].as_array().unwrap().last().unwrap()["content"].as_str().unwrap();
     let data:serde_json::Value=serde_json::from_str(wire).unwrap();
     let context=&data["active_project_context"][0];
-    assert_eq!(context["verified_revision"],hash);
-    assert_eq!(context["revision_current"],true);
-    assert_eq!(context["verified_changed_files"],serde_json::json!(["paint.html"]));
+    assert_eq!(context["verified_commit"],hash);
+    assert!(context["revision_current"].is_null());
+    assert_eq!(context["recorded_verified_changed_files"],serde_json::json!(["paint.html"]));
+    assert_eq!(context["present_recorded_files"],serde_json::json!(["paint.html"]));
     assert!(!wire.contains("private_key.txt")&&!wire.contains("PRIVATE_FIXTURE_DO_NOT_EXPOSE"));
     assert!(server.requests.try_iter().next().is_none());
-    // A changed file invalidates the terminal observation; do not offer old
-    // path metadata as if it were the exact currently verified result.
-    std::fs::write(folder.join("paint.html"),"user changed it").unwrap();
+    // Removing a path does not erase the historical fact, but the cheap
+    // existence observation must no longer offer it as present.
+    std::fs::remove_file(folder.join("paint.html")).unwrap();
     let mut stale=MockServer::start(vec![Reply{text:Some(r#"{"response":{"kind":"reply","text":"The project has changed since the last check."}}"#),tool_call:None}],false);
     let (_,code,_)=run_stdin_with_env(&desk,&stale.base_url,&inputs,&[("HOME",home.path().display().to_string())]);
     assert_eq!(code,Some(0));
     let first=request_from(&mut stale);
     let data:serde_json::Value=serde_json::from_str(first["messages"].as_array().unwrap().last().unwrap()["content"].as_str().unwrap()).unwrap();
     let context=&data["active_project_context"][0];
-    assert_eq!(context["revision_current"],false);
-    assert!(context["verified_changed_files"].is_null());
+    assert!(context["revision_current"].is_null());
+    assert_eq!(context["recorded_verified_changed_files"],serde_json::json!(["paint.html"]));
+    assert_eq!(context["present_recorded_files"],serde_json::json!([]));
 }

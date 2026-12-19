@@ -183,7 +183,7 @@ pub enum Event {
     /// applies only to the exact current human turn's workspace(s).
     DeskConversationAssessed {turn_id:u64,assessment:Box<desk::ConversationAssessment>},
     /// Durable background result delivered to the originating Desk conversation.
-    DeskJobOutcome { proposal_id: String, message: String, #[serde(default)] model_receipt:String },
+    DeskJobOutcome { proposal_id: String, message: String, #[serde(default)] model_receipt:String, #[serde(default,skip_serializing_if="Option::is_none")] artifacts:Option<evidence::RecordedArtifacts> },
     /// Actual native user decision, never a model tool or synthetic user text.
     DeskTrustedCheckDecision { job_id:String, approved:bool, outcome:String },
     /// One non-authorizing acknowledgement attached to this exact user turn.

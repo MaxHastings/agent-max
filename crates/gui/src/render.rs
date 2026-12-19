@@ -700,10 +700,10 @@ mod tests {
         let mut t=transcript::Transcript::default();
         t.apply(&Event::TurnStarted{turn_id:1,prompt:"thanks <3".into()});
         t.apply(&Event::ReasoningDelta{turn_id:1,text:"Choose a reaction".into()});
-        t.apply(&Event::DeskJobOutcome{proposal_id:"before".into(),message:"Worker finished before reaction".into(),model_receipt:String::new()});
+        t.apply(&Event::DeskJobOutcome{proposal_id:"before".into(),message:"Worker finished before reaction".into(),model_receipt:String::new(),artifacts:None});
         t.apply(&Event::DeskReaction{turn_id:1,emoji:"🙂".into()});
         t.apply(&Event::DeskReaction{turn_id:1,emoji:"❤️".into()}); // terminal duplicate ignored
-        t.apply(&Event::DeskJobOutcome{proposal_id:"after".into(),message:"Worker finished after reaction".into(),model_receipt:String::new()});
+        t.apply(&Event::DeskJobOutcome{proposal_id:"after".into(),message:"Worker finished after reaction".into(),model_receipt:String::new(),artifacts:None});
         t.apply(&Event::TurnCompleted{turn_id:1});
         t.apply(&Event::TurnStarted{turn_id:2,prompt:"Next 🙂".into()});
         t.apply(&Event::DeskReaction{turn_id:1,emoji:"👍".into()}); // stale turn ignored

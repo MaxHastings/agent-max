@@ -100,24 +100,47 @@ pub fn public_path(raw: &str) -> bool {
     }
     true
 }
-/// Changed public regular files from the exact verified commit, not model
-/// guessed entrypoints. A current revision match is required by the caller.
+/// Historical native result captured at the actual completed verified commit.
+/// Relative names only; current existence may be checked cheaply without
+/// implying the current bytes or the whole repository are still verified.
+#[derive(Clone,Debug,PartialEq,Eq,Serialize,Deserialize)]
+pub struct RecordedArtifacts{
+    pub workspace:String,
+    pub verified_revision:crate::revision::Revision,
+    pub changed_files:Vec<String>,
+    pub public_changed_file_count:usize,
+}
+impl RecordedArtifacts{
+    pub fn present_files(&self,root:&Path)->Vec<String>{
+        if root.to_str()!=Some(&self.workspace){return vec![];}
+        self.changed_files.iter().take(12).filter(|raw|public_path(raw)&&raw.as_str()!="PROJECT_DIRECTION.md").filter(|raw|{
+            let path=root.join(raw);
+            path.symlink_metadata().is_ok_and(|m|m.is_file())&&path.canonicalize().ok().as_ref()==Some(&path)
+        }).cloned().collect()
+    }
+}
+/// Historical changed public regular paths from the exact verified commit,
+/// not the potentially newer working tree or model-guessed entrypoints.
 pub fn verified_commit_files(root:&Path, run:&crate::action_history::Run)->Option<Vec<String>>{
     if !run.verified_commit() || run.phase!=crate::action_history::RunPhase::Finished{return None;}
     let recorded=run.commit.as_deref()?;
     let hash=&run.check.as_ref()?.committed_revision.as_ref()?.head;
     if recorded.len()<12||!hash.starts_with(recorded)||!matches!(hash.len(),40|64)||!hash.bytes().all(|b|b.is_ascii_hexdigit()){return None;}
     let out=Command::new("git").env("GIT_OPTIONAL_LOCKS","0").env_remove("GIT_DIR").env_remove("GIT_WORK_TREE")
-        .args(["-c","core.fsmonitor=false","diff-tree","--root","--no-commit-id","--no-renames","--diff-filter=AM","--name-only","-r","-z",hash])
+        .args(["-c","core.fsmonitor=false","diff-tree","--root","--no-commit-id","--no-renames","--diff-filter=AM","--raw","-r","-z",hash])
         .current_dir(root).output().ok()?;
     if !out.status.success(){return None;}
     let names=std::str::from_utf8(&out.stdout).ok()?;
+    let mut entries=names.split_terminator('\0');
     let mut result=vec![];
-    for raw in names.split_terminator('\0').filter(|raw|public_path(raw)&&*raw!="PROJECT_DIRECTION.md"){
-        let path=root.join(raw);
-        if path.symlink_metadata().is_ok_and(|m|m.is_file())&&path.canonicalize().ok().as_ref()==Some(&path){result.push(raw.to_owned());}
+    while let Some(header)=entries.next(){
+        let mut metadata=header.strip_prefix(':')?.split_whitespace();
+        metadata.next()?;
+        let mode=metadata.next()?;
+        let raw=entries.next()?;
+        if matches!(mode,"100644"|"100755")&&public_path(raw)&&raw!="PROJECT_DIRECTION.md"{result.push(raw.to_owned());}
     }
-    (crate::revision::capture(root).as_ref()==run.check.as_ref()?.committed_revision.as_ref()).then_some(result)
+    Some(result)
 }
 pub fn now() -> u64 {
     SystemTime::now()
@@ -390,7 +413,7 @@ pub fn recent(root: &Path, paths: &[PathBuf]) -> Vec<Observation> {
 mod tests {
     use super::*;
     #[test]
-    fn verified_changed_paths_are_exact_public_current_regular_files(){
+    fn verified_changed_paths_are_exact_historical_public_regular_files(){
         use crate::action_history::{Run,RunPhase,Check};
         let root=std::env::temp_dir().join(format!("verified-files-{}-{}",std::process::id(),timestamp()));
         fs::create_dir_all(&root).unwrap();
@@ -409,7 +432,11 @@ mod tests {
         let mut wrong=run.clone();wrong.phase=RunPhase::Cancelled;
         assert_eq!(verified_commit_files(&root,&wrong),None);
         fs::write(root.join("toy.html"),"changed by user").unwrap();
-        assert_eq!(verified_commit_files(&root,&run),None);
+        assert_eq!(verified_commit_files(&root,&run),Some(vec!["toy.html".into()]));
+        let artifacts=RecordedArtifacts{workspace:root.to_string_lossy().into_owned(),verified_revision:committed,changed_files:vec!["toy.html".into()],public_changed_file_count:1};
+        assert_eq!(artifacts.present_files(&root),vec!["toy.html"]);
+        fs::remove_file(root.join("toy.html")).unwrap();
+        assert!(artifacts.present_files(&root).is_empty());
         fs::remove_dir_all(root).unwrap();
     }
     #[test]

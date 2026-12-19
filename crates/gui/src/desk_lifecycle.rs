@@ -967,8 +967,8 @@ fn deliver_job_outcomes(delegate:&AppDelegate,root:&Path)->bool{
             if let Some(o)=objective.filter(|o|!o.stage.active()&&o.stage!=protocol::action_history::ObjectiveStage::Queued){
                 let message=format!("{}: {}",workspace.file_name().unwrap_or_default().to_string_lossy(),o.detail);
                 let model_receipt=format!("{}: objective {:?}. No worker run started. {}",workspace.file_name().unwrap_or_default().to_string_lossy(),o.stage,o.detail);
-                if session::append_job_outcome_once(root,&d.session,&id,&message,&model_receipt).unwrap_or_else(|_|{retry();false}){
-                    let event=Event::DeskJobOutcome{proposal_id:id.clone(),message,model_receipt};
+                if session::append_job_outcome_once(root,&d.session,&id,&message,&model_receipt,None).unwrap_or_else(|_|{retry();false}){
+                    let event=Event::DeskJobOutcome{proposal_id:id.clone(),message,model_receipt,artifacts:None};
                     desk_runtime(delegate,root,|r|if r.active_session.as_deref()==Some(d.session.as_str()){r.transcript.apply(&event);});dirty=true;
                 }
                 continue;
@@ -977,8 +977,8 @@ fn deliver_job_outcomes(delegate:&AppDelegate,root:&Path)->bool{
         }
         let Some(run)=linked.last() else{
             // App crash before worker acknowledged: do not invent a terminal result.
-            if !live && session::append_job_outcome_once(root,&d.session,&id,&format!("{}: Dispatch was recorded but the worker never confirmed it; inspect before retrying.",workspace.file_name().unwrap_or_default().to_string_lossy()),"Dispatch recorded; no worker confirmation.").unwrap_or_else(|_|{retry();false}) {
-                let event=Event::DeskJobOutcome{proposal_id:id.clone(),message:format!("{}: Dispatch was recorded but the worker never confirmed it; inspect before retrying.",workspace.file_name().unwrap_or_default().to_string_lossy()),model_receipt:"Dispatch recorded; no worker confirmation.".into()};
+            if !live && session::append_job_outcome_once(root,&d.session,&id,&format!("{}: Dispatch was recorded but the worker never confirmed it; inspect before retrying.",workspace.file_name().unwrap_or_default().to_string_lossy()),"Dispatch recorded; no worker confirmation.",None).unwrap_or_else(|_|{retry();false}) {
+                let event=Event::DeskJobOutcome{proposal_id:id.clone(),message:format!("{}: Dispatch was recorded but the worker never confirmed it; inspect before retrying.",workspace.file_name().unwrap_or_default().to_string_lossy()),model_receipt:"Dispatch recorded; no worker confirmation.".into(),artifacts:None};
                 desk_runtime(delegate,root,|r|if r.active_session.as_deref()==Some(d.session.as_str()){r.transcript.apply(&event);});dirty=true;
             }
             continue;
@@ -1009,15 +1009,19 @@ fn deliver_job_outcomes(delegate:&AppDelegate,root:&Path)->bool{
         }else{""};
         let retained_verified=protocol::recovery::sole_pending(workspace).ok().flatten().is_some_and(|(_,p)|p.task_id.as_deref()==Some(&id)&&p.verified_uncommitted.is_some()&&p.verified_uncommitted.as_ref()==protocol::revision::capture(workspace).as_ref());
         let step_label=if retained_verified{"verified committed implementation step(s)"}else{"verified implementation step(s)"};
+        let artifacts=objective.filter(|o|o.bounded_outcome&&o.stage==protocol::action_history::ObjectiveStage::Completed)
+            .and_then(|_|protocol::evidence::verified_commit_files(workspace,run))
+            .and_then(|files|Some(protocol::evidence::RecordedArtifacts{workspace:d.workspace.clone(),verified_revision:run.check.as_ref()?.committed_revision.clone()?,public_changed_file_count:files.len(),changed_files:files.into_iter().take(12).collect()}));
         let message=if let Some(o)=objective.filter(|o|o.bounded_outcome&&o.stage==protocol::action_history::ObjectiveStage::Completed){
             let request=originating_request.as_deref().unwrap_or(&o.goal);
             let label=short_text(request,240);
             let label=if request.chars().count()>240{format!("{label}…")}else{label};
-            let current=protocol::revision::capture(workspace);
-            let paths=if current.as_ref()==run.check.as_ref().and_then(|c|c.committed_revision.as_ref())&&current.is_some(){protocol::evidence::verified_commit_files(workspace,run)}else{None};
-            let files=paths.filter(|files|!files.is_empty()).map(|files|{
-                let extra=files.len().saturating_sub(3);
-                format!(" Changed: {}{}.",files.iter().take(3).cloned().collect::<Vec<_>>().join(", "),if extra>0{format!(" and {extra} more")}else{String::new()})
+            let files=artifacts.as_ref().filter(|a|!a.changed_files.is_empty()).map(|a|{
+                let extra=a.public_changed_file_count.saturating_sub(3);
+                let names=a.changed_files.iter().take(3).map(|name|{
+                    let short=short_text(name,120);if name.chars().count()>120{format!("{short}…")}else{short}
+                }).collect::<Vec<_>>().join(", ");
+                format!(" Changed: {}{}.",names,if extra>0{format!(" and {extra} more")}else{String::new()})
             }).unwrap_or_default();
             format!("{}: {} Request: “{label}”{files}{failure_evidence}",workspace.file_name().unwrap_or_default().to_string_lossy(),o.detail)
         }else if let Some(o)=objective{format!("{}: {} {} {step_label}.{}{failure_evidence}",workspace.file_name().unwrap_or_default().to_string_lossy(),o.detail,verified.len(),if let Some(decision)=objective_decision_detail(run,&matching){format!(" {decision}")}else if let Some(error)=run.commit_error.as_deref(){format!(" {}Commit blocked: {}.",if run.check.as_ref().is_some_and(|c|c.passed==Some(true)){"Saved verification passed. "}else{""},short_text(error,200))}else{String::new()})}else if observed_advanced{format!("{}: Verify was interrupted before a terminal receipt, but the saved check passed and current Direction already reflects the exact authorized milestone advance. No commit was confirmed.",workspace.file_name().unwrap_or_default().to_string_lossy())}else{job_message(run,&matching,verified.len())};
@@ -1035,9 +1039,9 @@ fn deliver_job_outcomes(delegate:&AppDelegate,root:&Path)->bool{
             workspace.file_name().unwrap_or_default().to_string_lossy(),run.action.label(),stage,
             run.check.as_ref().and_then(|c|c.passed),run.check.as_ref().and_then(|c|c.committed_revision.as_ref()).map(|v|v.head.as_str()),
             if observed_advanced{"Worker interrupted after a recorded passing check; current Direction matches the exact authorized advance. No terminal/commit confirmation."}else if run.action==DispatchAction::Verify&&matching.iter().any(|e|matches!(e,Event::MilestoneAdvanced{turn_id}if *turn_id==run.turn)){"Saved verification passed and milestone advanced; no implementation or commit."}else if blocked{"Commit was blocked; existing changes need review."}else if choice||(proposed&&objective.is_none()){"Discovery awaits a product/work decision; no implementation in that turn."}else{""});
-        if session::append_job_outcome_once(root,&d.session,&id,&message,&model_receipt).unwrap_or_else(|_|{retry();false}){
+        if session::append_job_outcome_once(root,&d.session,&id,&message,&model_receipt,artifacts.clone()).unwrap_or_else(|_|{retry();false}){
             ivars.desk_control.borrow_mut().delivered_outcomes.insert(id.clone());
-            let event=Event::DeskJobOutcome{proposal_id:id,message,model_receipt};
+            let event=Event::DeskJobOutcome{proposal_id:id,message,model_receipt,artifacts};
             desk_runtime(delegate,root,|r|if r.active_session.as_deref()==Some(d.session.as_str()){r.transcript.apply(&event);});
             dirty=true;
         }

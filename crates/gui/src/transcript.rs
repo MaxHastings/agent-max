@@ -466,7 +466,7 @@ mod desk_ack_tests{
         assert!(matches!(&t.rows()[1],Row::DeskAcknowledgment(text)if text.contains("handed the work to Tetris")&&!text.contains("completed")));
         t.apply(&Event::AssistantDelta{turn_id:1,text:"Other topic".into()});
         assert!(matches!(&t.rows()[2],Row::Assistant(text)if text=="Other topic"));
-        t.apply(&Event::DeskJobOutcome{proposal_id:"work".into(),message:"Actual verification failed".into(),model_receipt:"failed".into()});
+        t.apply(&Event::DeskJobOutcome{proposal_id:"work".into(),message:"Actual verification failed".into(),model_receipt:"failed".into(),artifacts:None});
         assert!(matches!(&t.rows()[3],Row::DeskJobOutcome{text,..}if text=="Actual verification failed"));
     }
     #[test]
