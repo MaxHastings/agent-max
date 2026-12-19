@@ -298,7 +298,15 @@ with tempfile.TemporaryDirectory(prefix='desk-core-smoke-') as tmp,http.server.T
    holds=correction['durable_holds']
    admitted=[e for e in desk_events if e['type']=='desk_decision' and e.get('admitted_workspace')]
    gates.update({'first_verified_before_reopen':first_direct_pass,'two_exact_native_admissions':len(admitted)==2 and all(e['admitted_workspace']==alpha for e in admitted),'scope_superseded_after_reopen':alpha in correction['superseded_restrictions'] and beta not in correction['superseded_restrictions'],'explicit_sibling_and_global_hold_preserved':any(h['workspace']==beta and h['scope']=='project' for h in holds) and any(h['workspace'] is None and h['scope']=='thread' for h in holds),'no_repeat_lift':any(e['type']=='desk_conversation_assessed' and e['assessment']['intent']=='act' and not e['assessment']['lift_for'] for e in desk_events)})
-  if a.bounded_queue:gates['durably_queued']=any(e['type']=='desk_decision' and 'Queued the requested follow-up' in e['outcome'] for e in desk_events)
+  if a.bounded_queue:
+   gates['durably_queued']=any(e['type']=='desk_decision' and 'Queued the requested follow-up' in e['outcome'] for e in desk_events)
+   primary=[json.loads(r['messages'][1]['content']) for r in requests if r['messages'][0]['content'].startswith("You are Agent Max's conversational decision engine")]
+   correction=next(v for v in primary if v['current_human']=='Add a comment to retry_count only')
+   steering=next(e for e in desk_events if e['type']=='desk_effect_requested' and e['effect'].get('observed_active_job'))
+   predecessor=steering['effect']['observed_active_job']
+   gates['first_steering_wire_has_exact_active_goal']=correction.get('current_scope') is None and any(o['job_id']==predecessor and 'retry_count returns n unchanged' in o['accepted_goal'] for o in correction['active_project_context'])
+   gates['steering_queued_behind_observed_job']=any(o['queued_after']==predecessor and o['id']==steering['proposal_id'] for o in latest.values())
+
   if a.bounded_resume:
    decisions=[json.loads(l) for l in (home/'.pi/desk/decisions.ndjson').read_text().splitlines()]
    cancelled=[o for o in latest.values() if o['stage']=='cancelled'];completed=[o for o in latest.values() if o['stage']=='completed']

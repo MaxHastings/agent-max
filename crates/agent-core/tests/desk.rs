@@ -1,6 +1,10 @@
 mod support;
 use protocol::{Event, Request, desk::Proposal};
 use support::{request_from, run_stdin_with_env, MockServer, Reply, TempWorkspace};
+fn primary_data(request:&serde_json::Value)->serde_json::Value{
+    let content=&request["messages"][1]["content"];
+    serde_json::from_str(content.as_str().or_else(||content[0]["text"].as_str()).unwrap()).unwrap()
+}
 const ACT: Reply=Reply{text:Some(r#"{"intent":"act","holds":[],"lift_for":[]}"#),tool_call:None};
 #[test]
 fn desk_tools_propose_without_writing_or_dispatching() {
@@ -433,7 +437,7 @@ fn empty_terminal_after_status_read_repairs_text_only_without_new_authority() {
     assert!(events.iter().any(|e|matches!(e,Event::TurnCompleted{turn_id:1})));
     assert!(events.iter().any(|e|matches!(e,Event::TurnFailed{turn_id:2,error}if error.contains("text-only response recovery"))));
     let requests:Vec<_>=(0..6).map(|_|request_from(&mut server)).collect();
-    for i in [2,5] {assert!(requests[i].get("tools").is_none());assert!(requests[i]["messages"].to_string().contains("No more tools or actions"));}
+    for i in [2,5] {assert!(requests[i].get("tools").is_none());assert!(primary_data(&requests[i])["text_only"]==true);}
     assert!(!requests[3]["messages"].to_string().contains("Harness protocol recovery"));
 }
 
@@ -463,7 +467,7 @@ fn reopened_status_distinguishes_failed_pending_work_from_old_verified_commit(){
     assert_eq!(code,Some(0));
     let _=request_from(&mut server);let wire=request_from(&mut server);
     let actual_wire:serde_json::Value=serde_json::from_str(wire["messages"][1]["content"].as_str().unwrap()).unwrap();
-    let actual=actual_wire["current_operation_results"].as_array().unwrap().iter().find_map(|value|{let parsed=serde_json::from_str::<serde_json::Value>(value["output"].as_str().unwrap_or_default()).ok()?;parsed.get("linked_outcome").is_some().then_some(parsed)}).unwrap_or_else(||panic!("Missing inspected evidence: {actual_wire}"));
+    let actual=actual_wire["current_operation_results"].as_array().unwrap().iter().find_map(|value|{let parsed=serde_json::from_str::<serde_json::Value>(value["content"].as_str().or_else(||value["output"].as_str()).unwrap_or_default()).ok()?;parsed.get("linked_outcome").is_some().then_some(parsed)}).unwrap_or_else(||panic!("Missing inspected evidence: {actual_wire}"));
     assert_eq!(actual["linked_outcome"]["check_passed"],false);
     assert_eq!(actual["linked_outcome"]["verified_commit"],false);
     assert_eq!(actual["linked_outcome"]["pending_owned_file_count"],1);
@@ -992,8 +996,8 @@ fn action_without_tool_cannot_publish_fabricated_success_and_repairs_once(){
     assert!(req[0].get("tools").is_none()&&req[3].get("tools").is_none()&&req[5].get("tools").is_none());
     assert_eq!(req[0]["messages"][1]["content"][1]["image_url"]["url"],"data:image/png;base64,aGVsbG8=");
     assert_eq!(req[2]["messages"][1]["content"][1]["image_url"]["url"],"data:image/png;base64,aGVsbG8=");
-    assert!(req[1]["messages"].to_string().contains("Harness execution recovery"));
-    assert!(req[4]["messages"].to_string().contains("Harness execution recovery"));
+    assert!(primary_data(&req[1])["repair"]==true);
+    assert!(primary_data(&req[4])["repair"]==true);
     for i in [0,1,3,4]{
         assert!(req[i].get("tools").is_none()&&req[i].get("tool_choice").is_none());
         assert_eq!(req[i]["messages"].as_array().unwrap().len(),2);
@@ -1027,8 +1031,8 @@ fn read_only_disposition_requires_actual_evidence_before_summary(){
     assert!(!events.iter().any(|e|matches!(e,Event::DeskEffectRequested{..})));
     let wire:Vec<_>=(0..3).map(|_|request_from(&mut server)).collect();
     assert!(wire[0].get("tools").is_none());
-    assert!(!support::capability_schemas(&wire[0]).as_array().unwrap().iter().any(|t|t["function"]["name"]=="work_on_project")&&wire[0].get("tools").is_none());
-    assert!(wire[1]["messages"].to_string().contains("Harness execution recovery"));
+    assert!(!support::capability_schemas(&wire[1]).as_array().unwrap().iter().any(|t|t["function"]["name"]=="work_on_project")&&wire[1].get("tools").is_none());
+    assert!(primary_data(&wire[1])["repair"]==true);
     assert!(wire[2]["messages"].to_string().contains("ACTUAL_DIRECTION_EVIDENCE"));
     assert!(wire.iter().all(|r|!r["messages"].to_string().contains("FALSE_STATUS")));
 }
@@ -1253,7 +1257,7 @@ fn explaining_an_existing_design_never_selects_a_new_planning_job(){
     assert!(!events.iter().any(|e|matches!(e,Event::DeskEffectRequested{..})));
     assert!(events.iter().any(|e|matches!(e,Event::AssistantDelta{text,..}if text.contains("dark colors"))));
     let requests:Vec<_>=(0..3).map(|_|request_from(&mut server)).collect();
-    let selector:serde_json::Value=serde_json::from_str(requests[0]["messages"][1]["content"].as_str().unwrap()).unwrap();
+    let selector:serde_json::Value=serde_json::from_str(requests[1]["messages"][1]["content"].as_str().unwrap()).unwrap();
     assert!(selector["capabilities"].as_array().unwrap().iter().all(|c|c["name"]!="plan_project"));
     assert!(requests[2]["messages"].to_string().contains("A browser game with dark colors and arrow controls"));
     assert!(server.requests.try_iter().next().is_none());
