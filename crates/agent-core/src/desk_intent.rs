@@ -247,10 +247,10 @@ impl Dialogue {
         }
         (crate::context::wire_size(&wire)<=budget).then_some(wire)
     }
-    fn request(&self,current:&str,name:&str,args:&Value,previous:Option<&Value>,budget:usize)->Option<Vec<Value>> {
+    fn request(&self,current:&str,name:&str,args:&Value,budget:usize)->Option<Vec<Value>> {
         let mut job=json!(args["job_id"].as_str().and_then(|id|self.jobs.get(id)));self.redact_lookup_paths(&mut job);
         let registered_target=registered_effect_target(args,&protocol::desk::known_workspaces());
-        self.wire(POLICY,json!({"current_human":current,"proposed_effect":{"name":name,"arguments":args},"registered_effect_target":registered_target,"linked_job_display":job,"previous_rejected_effect":previous,"superseded_restrictions":self.superseded}),budget)
+        self.wire(POLICY,json!({"current_human":current,"proposed_effect":{"name":name,"arguments":args},"registered_effect_target":registered_target,"linked_job_display":job,"superseded_restrictions":self.superseded}),budget)
     }
     fn observed_receipts(&self)->Vec<Value>{
         self.recent_receipt_turns().iter().filter_map(|turn|self.historical_receipts.get(turn).map(|r|{let mut receipt=json!({"originating_turn":turn,"observed_host_receipts":r});self.redact_lookup_paths(&mut receipt);receipt})).collect()
@@ -774,8 +774,8 @@ fn structured<T>(wire:Option<Vec<Value>>,policy:&str,budget:usize,client:&dyn Pr
     Ok(Judgment{verdict:None,completions,usage_complete})
 }
 #[allow(clippy::too_many_arguments)]
-pub fn authorize(dialogue:&Dialogue,current:&str,name:&str,args:&Value,previous:Option<&Value>,budget:usize,images:&[String],client:&dyn Provider,cancel:&CancelFlag)->Result<Judgment<Verdict>,HttpError>{
-    let wire=dialogue.request(current,name,args,previous,budget).map(|mut wire|{attach_current_images(&mut wire,images);wire});
+pub fn authorize(dialogue:&Dialogue,current:&str,name:&str,args:&Value,budget:usize,images:&[String],client:&dyn Provider,cancel:&CancelFlag)->Result<Judgment<Verdict>,HttpError>{
+    let wire=dialogue.request(current,name,args,budget).map(|mut wire|{attach_current_images(&mut wire,images);wire});
     structured(wire,POLICY,budget,client,cancel,|text,_|parse_visible_verdict(text),|_|{})
 }
 #[allow(clippy::too_many_arguments)]
@@ -813,11 +813,11 @@ mod tests {
             line(Event::AssistantDelta{turn_id:2,text:"BACKGROUND REPLY".into()}),
             line(Event::TurnCompleted{turn_id:2}),
         ]);
-        let wire=d.request("yes","create_workspace",&json!({"name":"Calendar"}),None,192*1024).unwrap();
+        let wire=d.request("yes","create_workspace",&json!({"name":"Calendar"}),192*1024).unwrap();
         let text=serde_json::to_string(&wire).unwrap();
         assert!(text.contains("Don't change the garden.")&&text.contains("Want me to create a calendar instead?")&&text.contains("Calendar")&&text.contains("yes"));
         assert!(!text.contains("INJECTED SOURCE")&&!text.contains("BACKGROUND"));
-        assert!(d.request("yes","create_workspace",&json!({}),None,16).is_none());
+        assert!(d.request("yes","create_workspace",&json!({}),16).is_none());
     }
     #[test]
     fn historical_receipts_attach_to_the_initiating_human_turn_not_latest_agenda(){
@@ -837,7 +837,7 @@ mod tests {
         assert!(history[1]["content"].as_str().unwrap().contains("Exact linked choice"));
         assert_eq!(history[3]["content"],"Professor Whiskers.");
         assert!(!serde_json::to_string(&history).unwrap().contains("Raw worker text"));
-        let wire=d.request("web","answer_decision",&json!({"job_id":"linked-job","answers":[{"question":1,"option":2}]}),None,192*1024).unwrap();
+        let wire=d.request("web","answer_decision",&json!({"job_id":"linked-job","answers":[{"question":1,"option":2}]}),192*1024).unwrap();
         assert!(wire[1]["content"].as_str().unwrap().contains("Exact linked choice"));
     }
     #[test]
@@ -1060,7 +1060,7 @@ mod lookup_tests{
         let route:ConversationAssessment=serde_json::from_value(json!({"intent":"act","holds":[],"lift_for":[],"lookup_receipts":true})).unwrap();
         let primary=dialog.primary_wire("yes",2,Some(&route),&[],&[],None,&[],&[],false,false,192*1024,&[]).unwrap();
         let wire=serde_json::to_string(&primary).unwrap();assert!(!wire.contains(path)&&wire.contains("lookup-1-1:1"));
-        let judge=dialog.request("yes","register_workspace",&json!({"candidate_id":"lookup-1-1:1"}),None,192*1024).unwrap();
+        let judge=dialog.request("yes","register_workspace",&json!({"candidate_id":"lookup-1-1:1"}),192*1024).unwrap();
         let judge=serde_json::to_string(&judge).unwrap();
         assert!(!judge.contains(path));assert!(judge.contains("lookup-1-1:1"));
     }

@@ -578,7 +578,7 @@ pub fn run_turn(
                             refusal=Some("No planning job dispatched: this target's prior proposed action was not authorized.".into());
                         }else{
                             let action=json!({"workspace":args["workspace"],"focus":args["focus"],"purpose":args["purpose"]});
-                            let result=crate::desk_intent::authorize(desk_dialogue,visible_prompt,&call.name,&action,None,budget,images,client,cancel);
+                            let result=crate::desk_intent::authorize(desk_dialogue,visible_prompt,&call.name,&action,budget,images,client,cancel);
                             let judgment=foreground_result(result,messages,round_start)?;
                             let verdict=record_judgment_usage(judgment,&mut usage_rounds,client.model());
                             if !verdict.is_some_and(|v|v.decision==crate::desk_intent::Decision::Allow){
@@ -654,7 +654,7 @@ pub fn run_turn(
                                 action["observed_active_project_context"]=context.clone();
                             }
                         }
-                            let result=crate::desk_intent::authorize(desk_dialogue,visible_prompt,&call.name,&action,None,budget,images,client,cancel);
+                            let result=crate::desk_intent::authorize(desk_dialogue,visible_prompt,&call.name,&action,budget,images,client,cancel);
                             let judgment=foreground_result(result,messages,round_start)?;
                             let verdict=record_judgment_usage(judgment,&mut usage_rounds,client.model());
                             use crate::desk_intent::Decision;
