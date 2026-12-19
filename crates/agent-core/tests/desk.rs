@@ -1102,7 +1102,7 @@ fn mixed_accepted_and_denied_effect_round_displays_actual_partial_receipt(){
     send(&mut stdin,Request::StartDeskTurn{prompt:"Create Calendar; leave Books alone.".into(),invocation_id:"human".into(),active_work:vec![],images:vec![]});
     let mut line=String::new();let mut effects=0;let mut partial=String::new();
     loop{line.clear();assert_ne!(stdout.read_line(&mut line).unwrap(),0);match serde_json::from_str::<Event>(&line).unwrap(){
-        Event::DeskEffectRequested{proposal_id,effect,..}=>{effects+=1;assert!(matches!(effect,protocol::desk::ForegroundEffect::Proposal{proposal,..}if matches!(*proposal,Proposal::CreateWorkspace{workspace,..}if workspace.ends_with("/Calendar"))));send(&mut stdin,Request::DeskActionResponse{proposal_id,outcome:"Created Calendar.".into()});},
+        Event::DeskEffectRequested{proposal_id,effect,..}=>{effects+=1;assert!(matches!(effect,protocol::desk::ForegroundEffect::Proposal{proposal,..}if matches!(&*proposal,Proposal::CreateWorkspace{workspace,..}if workspace.ends_with("/Calendar"))));send(&mut stdin,Request::DeskActionResponse{proposal_id,outcome:"Created Calendar.".into()});},
         Event::AssistantDelta{text,..}=>partial.push_str(&text),
         Event::TurnCompleted{..}=>break,_=>{}
     }}
