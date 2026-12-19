@@ -1,6 +1,12 @@
 mod support;
 use protocol::{Event, Request, desk::Proposal};
-use support::{request_from, run_stdin_with_env, MockServer, Reply, TempWorkspace};
+use support::{run_stdin_with_env, MockServer, Reply, TempWorkspace};
+// Every Desk fixture inspects actual network requests after the child exits.
+// Bound missing requests so a changed protocol fails a test rather than hanging.
+fn request_from(server:&mut MockServer)->serde_json::Value{
+    let body=server.requests.recv_timeout(std::time::Duration::from_secs(2)).expect("expected another actual chat-completions request");
+    serde_json::from_str(&body).unwrap_or_else(|err|panic!("request JSON ({err}): {body}"))
+}
 fn primary_data(request:&serde_json::Value)->serde_json::Value{
     let content=&request["messages"][1]["content"];
     serde_json::from_str(content.as_str().or_else(||content[0]["text"].as_str()).unwrap()).unwrap()
@@ -336,7 +342,7 @@ fn invalid_initial_foreground_arguments_cannot_authorize_progressive_replacement
         if let Some(goal)=goal{value["outcome"]=serde_json::json!(goal);}
         Box::leak(value.to_string().into_boxed_str())
     };
-    let mut server=MockServer::start(vec![
+    let server=MockServer::start(vec![
         Reply{text:Some(r#"{"intent":"act","holds":[],"lift_for":[],"action_for":["Journal"]}"#),tool_call:None},
         Reply{text:None,tool_call:Some(("work_on_project",args(None)))},
         Reply{text:None,tool_call:Some(("work_on_project",args(Some("Finish the whole project"))))},
@@ -518,7 +524,7 @@ fn concealed_or_malformed_judgment_fails_closed_then_empty_reply_repairs_text_on
 fn judged_scope_mismatch_cannot_rewrite_exact_initial_effect(){
     let home=TempWorkspace::new("desk-scope-revision");
     let desk=home.path().join(".pi/desk");std::fs::create_dir_all(&desk).unwrap();std::fs::create_dir(home.path().join("Documents")).unwrap();
-    let mut server=MockServer::start(vec![
+    let server=MockServer::start(vec![
         Reply{text:Some(r#"{"intent":"act","holds":[],"lift_for":[],"action_for":["Calendar"]}"#),tool_call:None},
         Reply{text:None,tool_call:Some(("create_workspace",r#"{"name":"Calendar","direction":"Calendar idea","objective":"Build a calendar now"}"#))},
         Reply{text:Some(r#"{"decision":"narrow","reason":"The user only asked for creation; coding was excluded."}"#),tool_call:None},
@@ -546,7 +552,7 @@ fn narrower_retry_cannot_remove_exact_path_scope_or_call_second_judge(){
     std::fs::write(home.path().join(".pi/workspaces.json"),serde_json::json!([workspace]).to_string()).unwrap();
     let first=Box::leak(serde_json::json!({"workspace":workspace,"outcome":"Fix retry and redesign output","editable_paths":["source.txt"]}).to_string().into_boxed_str());
     let widened=Box::leak(serde_json::json!({"workspace":workspace,"outcome":"Fix retry"}).to_string().into_boxed_str());
-    let mut server=MockServer::start(vec![
+    let server=MockServer::start(vec![
         Reply{text:Some(r#"{"intent":"act","holds":[],"lift_for":[],"action_for":["Journal"]}"#),tool_call:None},
         Reply{text:None,tool_call:Some(("work_on_project",first))},
         Reply{text:Some(r#"{"decision":"narrow","reason":"Keep only the retry fix."}"#),tool_call:None},
@@ -814,7 +820,7 @@ fn current_read_scope_allows_requested_source_once_without_exposing_sibling(){
     let requested=Box::leak(serde_json::json!({"workspace":roots[0]}).to_string().into_boxed_str());
     let sibling=Box::leak(serde_json::json!({"workspace":roots[1]}).to_string().into_boxed_str());
     let mut server=MockServer::start(vec![
-        Reply{text:Some(r#"{"intent":"inspect","holds":[],"lift_for":[],"evidence_for":["Project"]}"#),tool_call:None},
+        Reply{text:Some(r#"{"intent":"inspect","holds":[],"lift_for":[],"evidence_for":["Project"],"evidence_needs":[{"workspace":"Project","kind":"state"}]}"#),tool_call:None},
         Reply{text:None,tool_call:Some(("inspect_workspace",sibling))},
         Reply{text:None,tool_call:Some(("inspect_workspace",requested))},
         Reply{text:Some("The requested project has a Direction."),tool_call:None},
@@ -981,7 +987,7 @@ fn read_only_disposition_requires_actual_evidence_before_summary(){
     std::fs::write(home.path().join(".pi/workspaces.json"),serde_json::json!([root]).to_string()).unwrap();
     let inspect=Box::leak(serde_json::json!({"workspace":root}).to_string().into_boxed_str());
     let mut server=MockServer::start(vec![
-        Reply{text:Some(r#"{"intent":"inspect","holds":[],"lift_for":[],"evidence_for":["Repo"]}"#),tool_call:None},
+        Reply{text:Some(r#"{"intent":"inspect","holds":[],"lift_for":[],"evidence_for":["Repo"],"evidence_needs":[{"workspace":"Repo","kind":"state"}]}"#),tool_call:None},
         Reply{text:Some("FALSE_STATUS: tests passed."),tool_call:None},
         Reply{text:None,tool_call:Some(("inspect_workspace",inspect))},
         Reply{text:Some("Current Direction is on record."),tool_call:None},
@@ -1046,20 +1052,20 @@ fn unrelated_action_cannot_stop_an_active_sibling_without_exact_authorization(){
 fn mixed_accepted_and_denied_effect_round_displays_actual_partial_receipt(){
     use std::io::{BufRead,BufReader,Write};
     use std::process::{Command,Stdio};
-    for denied_first in [false,true]{
+    for (denied_first,both_scoped) in [(false,false),(true,false),(false,true),(true,true)]{
     let home=TempWorkspace::new("desk-partial-receipt");let desk=home.path().join(".pi/desk");std::fs::create_dir_all(&desk).unwrap();std::fs::create_dir(home.path().join("Documents")).unwrap();
     let mut primary=serde_json::json!({"choices":[{"delta":{"content":"Both projects done!","tool_calls":[
         {"index":0,"id":"one","function":{"name":"create_workspace","arguments":r#"{"name":"Calendar","direction":"Calendar"}"#}},
         {"index":1,"id":"two","function":{"name":"create_workspace","arguments":r#"{"name":"Books","direction":"Books"}"#}}
     ]},"finish_reason":"tool_calls"}]});
-    let speech=serde_json::json!({"choices":[{"delta":{"content":r#"{"intent":"act","holds":[],"lift_for":[],"action_for":["Calendar"]}"#},"finish_reason":"stop"}]});
+    let speech=serde_json::json!({"choices":[{"delta":{"content":serde_json::json!({"intent":"act","holds":[],"lift_for":[],"action_for":if both_scoped {vec!["Calendar","Books"]} else {vec!["Calendar"]}}).to_string()},"finish_reason":"stop"}]});
     let allow=serde_json::json!({"choices":[{"delta":{"content":r#"{"decision":"allow"}"#},"finish_reason":"stop"}]});
     let deny=serde_json::json!({"choices":[{"delta":{"content":r#"{"decision":"decline"}"#},"finish_reason":"stop"}]});
     if denied_first{
         let calls=primary["choices"][0]["delta"]["tool_calls"].as_array_mut().unwrap();
         calls.swap(0,1);calls[0]["index"]=serde_json::json!(0);calls[1]["index"]=serde_json::json!(1);
     }
-    let judgments=if denied_first{vec![vec![deny],vec![allow]]}else{vec![vec![allow],vec![deny]]};
+    let judgments=if !both_scoped{vec![vec![allow]]}else if denied_first{vec![vec![deny],vec![allow]]}else{vec![vec![allow],vec![deny]]};
     let mut rounds=vec![vec![speech],vec![primary]];rounds.extend(judgments);
     let mut server=MockServer::start_raw(rounds);
     let mut child=Command::new(env!("CARGO_BIN_EXE_agent-core")).current_dir(&desk).env("HOME",home.path()).env("AGENT_BASE_URL",&server.base_url).env("AGENT_MODEL",support::ENV_MODEL).env("AGENT_API_KEY","test-key").stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
@@ -1073,9 +1079,9 @@ fn mixed_accepted_and_denied_effect_round_displays_actual_partial_receipt(){
         Event::TurnCompleted{..}=>break,_=>{}
     }}
     send(&mut stdin,Request::Shutdown);assert!(child.wait().unwrap().success());assert_eq!(effects,1);
-    assert!(partial.contains("Not all requested actions started")&&partial.contains("Books: No action performed"));
+    assert!(partial.contains("Not all requested actions started")&&partial.contains(if both_scoped{"Books: No action performed"}else{"Books: No new work started"}),"{partial}");
     assert!(!partial.contains("Both projects done"));
-    for _ in 0..3{let _=request_from(&mut server);}
+    for _ in 0..if both_scoped{3}else{2}{let _=request_from(&mut server);}
     assert!(server.requests.try_iter().next().is_none(),"no model narration after partial host dispatch");
     }
 }
@@ -1259,7 +1265,7 @@ fn explaining_an_existing_design_never_selects_a_new_planning_job(){
     let proposed=Box::leak(serde_json::json!({"workspace":repo,"focus":"Invent a new roadmap","purpose":"roadmap"}).to_string().into_boxed_str());
     let inspect=Box::leak(serde_json::json!({"workspace":repo}).to_string().into_boxed_str());
     let mut server=MockServer::start(vec![
-        Reply{text:Some(r#"{"intent":"inspect","holds":[],"lift_for":[],"evidence_for":["OrbitGame"],"readback":false,"planning_for":["UnrequestedOther"]}"#),tool_call:None},
+        Reply{text:Some(r#"{"intent":"inspect","holds":[],"lift_for":[],"evidence_for":["OrbitGame"],"evidence_needs":[{"workspace":"OrbitGame","kind":"state"}],"readback":false,"planning_for":["UnrequestedOther"]}"#),tool_call:None},
         Reply{text:None,tool_call:Some(("plan_project",proposed))},
         Reply{text:None,tool_call:Some(("inspect_workspace",inspect))},
         Reply{text:Some("The saved design calls for a browser game, dark colors, and arrow controls."),tool_call:None},
@@ -1673,7 +1679,7 @@ fn explicit_direction_pivot_dispatches_the_original_exact_snapshot_without_code_
     let sibling=home.path().join("Documents/Other");std::fs::create_dir_all(&sibling).unwrap();let sibling=sibling.canonicalize().unwrap();
     std::fs::write(home.path().join(".pi/workspaces.json"),serde_json::json!([repo,sibling]).to_string()).unwrap();
     let expected=protocol::direction::snapshot(&repo).unwrap();
-    let args=Box::leak(serde_json::json!({"workspace":repo,"goal":"Preserve the old notes and make a local journal."}).to_string().into_boxed_str());
+    let args=Box::leak(serde_json::json!({"workspace":"Journal","goal":"Preserve the old notes and make a local journal."}).to_string().into_boxed_str());
     let mut server=MockServer::start(vec![
         capability_primary(serde_json::json!({}),"revise_direction",serde_json::from_str(args).unwrap()),Reply{text:Some(r#"{"decision":"allow"}"#),tool_call:None},
     ],false);
@@ -1957,7 +1963,7 @@ fn denied_initial_append_cannot_be_reworded_or_swapped_for_direction_pivot(){
         let initial=serde_json::json!({"workspace":root,"title":"Export notes and publish online","exit_criteria":"Remote sharing is available"});
         let changed=if wrong_kind {capability_primary(serde_json::json!({}),"revise_direction",serde_json::json!({"workspace":root,"goal":"Export notes publicly"}))}
             else {capability_primary(serde_json::json!({}),"append_milestone",serde_json::json!({"workspace":root,"title":"Export notes privately","exit_criteria":"Local file only"}))};
-        let mut server=MockServer::start(vec![
+        let server=MockServer::start(vec![
             capability_primary(serde_json::json!({}),"append_milestone",initial.clone()),
             Reply{text:Some(r#"{"decision":"narrow","reason":"Only a local export objective was requested."}"#),tool_call:None},
             changed,
@@ -1974,4 +1980,83 @@ fn denied_initial_append_cannot_be_reworded_or_swapped_for_direction_pivot(){
         assert!(judges[0]["messages"].to_string().contains("Remote sharing is available"));
         assert!(wires.len()<=3,"no follow-up authorizing a new operation");
     }
+}
+
+#[test]
+fn progressive_source_evidence_cannot_introduce_direction_pivot_or_append(){
+    let home=TempWorkspace::new("desk-progressive-direction-guard");
+    let desk=home.path().join(".pi/desk");std::fs::create_dir_all(&desk).unwrap();
+    let root=home.path().join("Documents/Notebook");std::fs::create_dir_all(&root).unwrap();
+    let root=root.canonicalize().unwrap();
+    std::fs::write(root.join("PROJECT_DIRECTION.md"),"## Goal\nCatalog notes locally.\n").unwrap();
+    std::fs::write(home.path().join(".pi/workspaces.json"),serde_json::json!([root]).to_string()).unwrap();
+    let before=protocol::direction::snapshot(&root).unwrap();
+    let attempted=serde_json::json!({"response":{"kind":"operations","calls":[
+        {"name":"revise_direction","arguments":{"workspace":root,"goal":"Publish notes online"}},
+        {"name":"append_milestone","arguments":{"workspace":root,"title":"Publish notes online","exit_criteria":"Upload the notes"}}
+    ]}});
+    let mut server=MockServer::start(vec![
+        capability_primary(serde_json::json!({"evidence_needs":[{"workspace":"Notebook","kind":"state"}]}),"inspect_workspace",serde_json::json!({"workspace":"Notebook"})),
+        Reply{text:Some(Box::leak(attempted.to_string().into_boxed_str())),tool_call:None},
+        Reply{text:Some("The recorded goal is to catalog notes locally."),tool_call:None},
+    ],false);
+    let req=[Request::StartDeskTurn{prompt:"What is Notebook's recorded goal? Don't change it.".into(),invocation_id:"human".into(),active_work:vec![],images:vec![]},Request::Shutdown].map(|r|serde_json::to_string(&r).unwrap());
+    let (events,code,_)=run_stdin_with_env(&desk,&server.base_url,&req,&[("HOME",home.path().display().to_string())]);
+    assert_eq!(code,Some(0));
+    assert!(!events.iter().any(|e|matches!(e,Event::DeskEffectRequested{..})));
+    assert_eq!(protocol::direction::snapshot(&root).unwrap(),before);
+    for operation in ["revise_direction","append_milestone"]{
+        assert!(events.iter().any(|e|matches!(e,Event::ToolResult{name,output,..}if name==operation&&output.contains("immutable initial operation plan"))),"{events:?}");
+    }
+    let wires:Vec<_>=(0..3).map(|_|request_from(&mut server)).collect();
+    assert!(wires.iter().all(|r|!r["messages"].to_string().contains("proposed_effect")));
+    assert!(wires[1]["messages"].to_string().contains("Catalog notes locally"));
+    assert!(primary_data(&wires[1])["capabilities"].as_array().unwrap().iter().all(|c|c["name"]!="revise_direction"&&c["name"]!="append_milestone"));
+    assert!(events.iter().any(|e|matches!(e,Event::AssistantDelta{text,..}if text.contains("catalog notes locally"))));
+    assert!(server.requests.try_iter().next().is_none());
+}
+
+#[test]
+fn every_denied_initial_effect_reports_its_own_blocker_without_more_model_calls(){
+    let home=TempWorkspace::new("desk-two-denied-effects");
+    let desk=home.path().join(".pi/desk");std::fs::create_dir_all(&desk).unwrap();
+    std::fs::create_dir(home.path().join("Documents")).unwrap();
+    let mut server=MockServer::start(vec![
+        Reply{text:Some(r#"{"response":{"kind":"operations","calls":[{"name":"create_workspace","arguments":{"name":"Calendar","direction":"A calendar"}},{"name":"create_workspace","arguments":{"name":"Notebook","direction":"A notebook"}}]}}"#),tool_call:None},
+        Reply{text:Some(r#"{"decision":"decline","reason":"The user asked a feasibility question only."}"#),tool_call:None},
+        Reply{text:Some(r#"{"decision":"clarify","reason":"No exact folder was requested."}"#),tool_call:None},
+    ],false);
+    let req=[Request::StartDeskTurn{prompt:"Would either a calendar or notebook be a good pet project?".into(),invocation_id:"human".into(),active_work:vec![],images:vec![]},Request::Shutdown].map(|r|serde_json::to_string(&r).unwrap());
+    let (events,code,_)=run_stdin_with_env(&desk,&server.base_url,&req,&[("HOME",home.path().display().to_string())]);assert_eq!(code,Some(0));
+    assert!(!events.iter().any(|e|matches!(e,Event::DeskEffectRequested{..})));
+    for name in ["Calendar","Notebook"]{assert!(!home.path().join("Documents").join(name).exists());}
+    let spoken=events.iter().filter_map(|e|if let Event::AssistantDelta{text,..}=e{Some(text.as_str())}else{None}).collect::<String>();
+    assert!(spoken.contains("Calendar: No action performed")&&spoken.contains("Notebook: No action performed"),"{spoken}");
+    let wires:Vec<_>=(0..3).map(|_|request_from(&mut server)).collect();
+    assert!(!wires[0]["messages"].to_string().contains("proposed_effect"));
+    assert!(wires[1]["messages"].to_string().contains("Calendar")&&wires[2]["messages"].to_string().contains("Notebook"));
+    assert!(server.requests.try_iter().next().is_none(),"the exact denied plan must terminate");
+}
+
+#[test]
+fn ambiguous_registered_basename_cannot_select_a_direction_target(){
+    let home=TempWorkspace::new("desk-ambiguous-registered-basename");
+    let desk=home.path().join(".pi/desk");std::fs::create_dir_all(&desk).unwrap();
+    let roots:Vec<_>=["Personal","Study"].iter().map(|folder|{
+        let path=home.path().join("Documents").join(folder).join("Notebook");std::fs::create_dir_all(&path).unwrap();
+        let path=path.canonicalize().unwrap();
+        std::fs::write(path.join("PROJECT_DIRECTION.md"),format!("## Goal\nNotes for {folder}.\n")).unwrap();path
+    }).collect();
+    let before:Vec<_>=roots.iter().map(|r|protocol::direction::snapshot(r).unwrap()).collect();
+    std::fs::write(home.path().join(".pi/workspaces.json"),serde_json::json!(roots).to_string()).unwrap();
+    let mut server=MockServer::start(vec![
+        capability_primary(serde_json::json!({}),"revise_direction",serde_json::json!({"workspace":"Notebook","goal":"Preserve notes"})),
+        Reply{text:Some(r#"{"decision":"allow"}"#),tool_call:None},
+    ],false);
+    let req=[Request::StartDeskTurn{prompt:"Save the goal for Notebook: preserve notes.".into(),invocation_id:"human".into(),active_work:vec![],images:vec![]},Request::Shutdown].map(|r|serde_json::to_string(&r).unwrap());
+    let (events,code,_)=run_stdin_with_env(&desk,&server.base_url,&req,&[("HOME",home.path().display().to_string())]);assert_eq!(code,Some(0));
+    assert!(!events.iter().any(|e|matches!(e,Event::DeskEffectRequested{..})));
+    for (root,snapshot) in roots.iter().zip(before){assert_eq!(protocol::direction::snapshot(root).unwrap(),snapshot);}
+    let _=request_from(&mut server);
+    assert!(server.requests.try_iter().next().is_none(),"ambiguous basename must not infer native target or call a judge");
 }

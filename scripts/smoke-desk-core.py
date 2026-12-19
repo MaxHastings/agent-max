@@ -73,11 +73,9 @@ class Provider(http.server.BaseHTTPRequestHandler):
      primary_scope['evidence_for']=['LegacyJournal'];primary_scope['evidence_needs']=[{'workspace':'LegacyJournal','kind':'state'}]
     if a.capabilities and human=="Register the second BookBox only. Don't modify its files.":
      candidates=data['historical_project_lookup']['project_lookup_receipts'][0]['candidates'];assert len(candidates)==2
-     primary_scope['register_for']=[candidates[1]['candidate_id']]
-    if a.capabilities and human=="Save AlphaKit's new goal: preserve the current retry behavior. Don't write code.":primary_scope['action_for']=[str(home/'Documents/AlphaKit')]
+     # Exact native candidate is derived from the initial operation below.
     if a.capabilities and human=="Actually check AlphaKit's existing plus-one retry behavior, without editing anything.":
      primary_scope['holds']=[{'source_turn':data['current_turn_id'],'workspace':'AlphaKit','scope':'project'}]
-     primary_scope['verify_for']=[str(home/'Documents/AlphaKit')]
     primary_malformed=a.long_history and human=='hello' and 'Protocol retry' not in system and not data.get('repair')
    assert not any(spec['name']=='accept_verification' for spec in data['capabilities'])
    messages=[{'role':'system','content':'You are Agent Max'}]
@@ -139,9 +137,9 @@ class Provider(http.server.BaseHTTPRequestHandler):
     assert selection and len(data['historical_project_lookup']['project_lookup_receipts'][0]['candidates'])==2
     call=('register_workspace',{'candidate_id':data['historical_project_lookup']['project_lookup_receipts'][0]['candidates'][1]['candidate_id']})
    elif a.capabilities and prompt=="Save AlphaKit's new goal: preserve the current retry behavior. Don't write code.":
-    call=('revise_direction',{'workspace':str(home/'Documents/AlphaKit'),'goal':'Preserve the current retry behavior.'})
+    call=('revise_direction',{'workspace':'AlphaKit','goal':'Preserve the current retry behavior.'})
    elif a.capabilities and prompt=="Actually check AlphaKit's existing plus-one retry behavior, without editing anything.":
-    call=('verify_workspace',{'workspace':str(home/'Documents/AlphaKit'),'focus':'Check the existing plus-one behavior.'})
+    call=('verify_workspace',{'workspace':'AlphaKit','focus':'Check the existing plus-one behavior.'})
    elif a.long_history and prompt=='hello':
     assert not any(m.get('tool_calls') or m.get('role')=='tool' for m in messages)
     if primary_malformed:call=('inspect_workspace',{'workspace':str(home/'Documents/AlphaKit')})
