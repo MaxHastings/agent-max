@@ -59,7 +59,7 @@ impl Dialogue {
                 }
                 Event::DeskConversationAssessed{turn_id,assessment}=>{
                     holds.extend(assessment.holds.iter().filter(|hold|hold.scope!=HoldScope::Turn).cloned());
-                    if turns.get(&turn_id).is_some_and(|turn|turn.actual){assessments.insert(turn_id,assessment);}
+                    if turns.get(&turn_id).is_some_and(|turn|turn.actual){assessments.insert(turn_id,*assessment);}
                 },
                 Event::DeskEffectRequested{turn_id,proposal_id,effect,invocation_id,..}=>{
                     use protocol::desk::{ForegroundEffect,Proposal,DispatchAction};
@@ -564,7 +564,7 @@ mod tests {
         let request=|turn_id,id:&str,effect|Event::DeskEffectRequested{turn_id,proposal_id:id.into(),invocation_id:"native".into(),deadline_ms:0,effect};
         let receipt=|id:&str,workspace:Option<&str>|Event::DeskDecision{proposal_id:id.into(),outcome:"Observed native result".into(),admitted_workspace:workspace.map(str::to_owned)};
         let start=|turn_id|Event::DeskForegroundUser{turn_id,prompt:"Actual human request".into()};
-        let assessed=|turn_id,a|Event::DeskConversationAssessed{turn_id,assessment:a};
+        let assessed=|turn_id,a|Event::DeskConversationAssessed{turn_id,assessment:Box::new(a)};
         let mut lines=vec![line(start(1)),line(assessed(1,assessment("discuss",json!([global,sibling]),json!([]))))];
         let follow=assessment("act",json!([global,sibling]),json!([]));
         let can=|lines:&[String],target|conversation_permits(&Dialogue::from_events(lines),&follow,Some(target));
@@ -596,7 +596,7 @@ mod tests {
         assert_eq!(v.holds.len(),1);
         // Existing old journal data without the new scope remains conservative.
         let legacy=assessed(json!([{"source_turn":1,"workspace":null}]));
-        let old=Dialogue::from_events(&[line(Event::DeskConversationAssessed{turn_id:1,assessment:legacy})]);
+        let old=Dialogue::from_events(&[line(Event::DeskConversationAssessed{turn_id:1,assessment:Box::new(legacy)})]);
         let v=old.validate_assessment(assessed(json!([])),7,&[]).unwrap();
         assert_eq!(v.holds.len(),1);
     }

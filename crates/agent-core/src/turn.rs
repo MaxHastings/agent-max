@@ -211,7 +211,7 @@ pub fn run_turn(
             report_usage(emit,&last,usage_rounds.as_deref(),limits,client.model());emit(Event::TurnCompleted{turn_id});return Ok(());
         };
         let reply=route.reply.take();let reaction=route.reaction.take();
-        emit(Event::DeskConversationAssessed{turn_id,assessment:route.clone()});
+        emit(Event::DeskConversationAssessed{turn_id,assessment:Box::new(route.clone())});
         use protocol::desk::SpeechAct;
         if matches!(route.intent,SpeechAct::Discuss|SpeechAct::Unclear){
             if let Some(emoji)=reaction{
