@@ -663,6 +663,8 @@
         btn.textContent = "Copied";
         setTimeout(() => { btn.textContent = "Copy"; }, 1200);
       }
+    } else if (action === "reveal-desk-file") {
+      post({kind:"reveal_desk_file",job_id:btn.dataset.jobId,path:btn.dataset.path});
     } else if (action === "open-file") {
       openFileInFiles(btn.dataset.path);
     }

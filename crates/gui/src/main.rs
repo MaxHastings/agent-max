@@ -801,6 +801,7 @@ fn handle_ui_message(delegate: &AppDelegate, msg: &Value) {
                     handle.start_desk_turn(&prompt,active_work,id,images)
                 } else if images.is_empty(){handle.start_turn(&prompt)}
                 else {handle.start_turn_with_images(&prompt,images)};
+                if is_desk&&state.dispatch_pending{state.live_activity=Some("Reading your message…".into());}
             } else {
                 state.status = Some("agent-core is not running".to_string());
             }
@@ -1063,6 +1064,14 @@ fn handle_ui_message(delegate: &AppDelegate, msg: &Value) {
                 }
             }
         }
+        "reveal_desk_file" => {
+            let mut state=ivars.state.borrow_mut();
+            let path=state.workspace.as_deref().filter(|root|protocol::desk::is_desk(root)).zip(state.active_session.as_deref())
+                .and_then(|(root,sid)|desk_lifecycle::recorded_file_for_reveal(root,sid,msg["job_id"].as_str()?,msg["path"].as_str()?,&protocol::desk::known_workspaces()));
+            if let Some(path)=path{
+                if Command::new("open").arg("-R").arg(path).spawn().is_err(){state.status=Some("Couldn't show the file in Finder.".into());}
+            }else{state.status=Some("That recorded file is no longer available.".into());}
+        }
         "open_file_external" => {
             if let Some(path) = msg["path"].as_str() {
                 if !path.starts_with('/') && !path.split('/').any(|p| p == "..") {
@@ -1255,6 +1264,7 @@ fn drain_runtime(state: &mut WorkspaceRuntime, background: bool, focused: bool,
 }
 
 fn apply_update(state: &mut WorkspaceRuntime, update: agent::Update) {
+    let desk=state.workspace.as_deref().is_some_and(protocol::desk::is_desk);
     match update {
         agent::Update::Event(event) => {
             state.transcript.apply(&event);
@@ -1272,9 +1282,10 @@ fn apply_update(state: &mut WorkspaceRuntime, update: agent::Update) {
                     state.turn_started_at = Some(Instant::now());
                     state.status = (state.new_thread_pending||state.deferred_navigation.is_some()).then(||"Thread will open after this work ends.".into());
                     state.plan_steps.clear();
-                    state.live_activity = Some("Working…".to_string());
+                    state.live_activity = Some(if desk{"Reading your message…"}else{"Working…"}.to_string());
                 }
                 Event::ToolStreaming { name, bytes, preview, .. } => {
+                    if desk{state.live_activity=Some("Checking your request…".into());return;}
                     let verb = match name.as_str() {
                         "write" => "Writing",
                         "edit" => "Editing",
@@ -1296,10 +1307,10 @@ fn apply_update(state: &mut WorkspaceRuntime, update: agent::Update) {
                     state.live_activity = None;
                 }
                 Event::ToolCall { name, .. } => {
-                    state.live_activity = Some(format!("Running {name}…"));
+                    state.live_activity = Some(if desk{"Checking your request…".into()}else{format!("Running {name}…")});
                 }
                 Event::ToolResult { .. } => {
-                    state.live_activity = Some("Thinking…".to_string());
+                    state.live_activity = Some(if desk{"Preparing a reply…"}else{"Thinking…"}.to_string());
                 }
                 Event::PlanUpdated { steps, .. } => {
                     state.plan_steps = steps;
@@ -1400,6 +1411,7 @@ fn apply_update(state: &mut WorkspaceRuntime, update: agent::Update) {
                 }
                 Event::DeskEffectRequested { turn_id,proposal_id,effect,invocation_id,deadline_ms } => {
                     if state.workspace.as_deref().is_some_and(protocol::desk::is_desk) {
+                        state.live_activity=Some("Checking your request…".into());
                         state.pending_desk_action=Some(desk_lifecycle::ForegroundRequest{turn_id,id:proposal_id,invocation_id,deadline_ms,effect});
                     }
                 }

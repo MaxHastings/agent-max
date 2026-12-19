@@ -1530,3 +1530,51 @@ fn deleted_terminal_thread_does_not_request_outcome_retry_but_corrupt_or_uncerta
     assert!(!terminal_origin_missing(&root,"deleted",false,None,Some(&run),true)); // uncertain parent
     std::fs::remove_dir_all(root).unwrap();
 }
+
+/// Resolve only an exact native transcript receipt from the visible Desk
+/// thread, not a model-supplied absolute path. Finder reveal cannot execute
+/// the file. Re-check registration and regular canonical existence on click.
+pub(super) fn recorded_file_for_reveal(root:&Path,session_id:&str,job_id:&str,relative:&str,registered:&[PathBuf])->Option<PathBuf>{
+    if !protocol::evidence::public_path(relative){return None;}
+    let events=session::strict_session_events(root,session_id)?;
+    let mut receipts=events.iter().filter_map(|event|match event{
+        Event::DeskJobOutcome{proposal_id,artifacts:Some(artifacts),..}if proposal_id==job_id=>Some(artifacts),_=>None
+    });
+    let artifacts=receipts.next()?;
+    if receipts.next().is_some(){return None;}
+    let workspace=Path::new(&artifacts.workspace);
+    if !registered.iter().any(|path|path==workspace)||!artifacts.present_files(workspace).iter().any(|file|file==relative){return None;}
+    Some(workspace.join(relative))
+}
+
+#[test]
+fn recorded_file_reveal_rechecks_exact_session_receipt_registered_regular_path(){
+    let base=std::env::temp_dir().join(format!("desk-reveal-{}-{}",std::process::id(),protocol::evidence::timestamp()));
+    std::fs::create_dir_all(&base).unwrap();
+    let base=base.canonicalize().unwrap();
+    let root=base.join("desk");let workspace=base.join("project");
+    std::fs::create_dir_all(root.join("sessions/thread")).unwrap();
+    std::fs::create_dir_all(&workspace).unwrap();
+    std::fs::write(workspace.join("index.html"),"toy").unwrap();
+    std::fs::write(workspace.join("other.html"),"not recorded").unwrap();
+    let artifact=protocol::evidence::RecordedArtifacts{workspace:workspace.to_string_lossy().into_owned(),verified_revision:protocol::revision::Revision{head:"head".into(),fingerprint:"exact".into(),branch:None,content_fingerprint:None},changed_files:vec!["index.html".into()],public_changed_file_count:1};
+    let event=Event::DeskJobOutcome{proposal_id:"job".into(),message:"Done".into(),model_receipt:"Verified".into(),artifacts:Some(artifact)};
+    // The same canonical session helper is used by the actual native click.
+    let sessions=protocol::desk::sessions(&root);
+    std::fs::create_dir_all(sessions.join("thread")).unwrap();
+    std::fs::write(sessions.join("thread/events.ndjson"),event.to_line().unwrap()+"\n").unwrap();
+    let registered=vec![workspace.clone()];
+    assert_eq!(recorded_file_for_reveal(&root,"thread","job","index.html",&registered),Some(workspace.join("index.html")));
+    assert!(recorded_file_for_reveal(&root,"thread","wrong","index.html",&registered).is_none());
+    assert!(recorded_file_for_reveal(&root,"thread","job","other.html",&registered).is_none());
+    assert!(recorded_file_for_reveal(&root,"thread","job","../project/index.html",&registered).is_none());
+    assert!(recorded_file_for_reveal(&root,"thread","job","index.html",&[]).is_none());
+    std::fs::remove_file(workspace.join("index.html")).unwrap();
+    assert!(recorded_file_for_reveal(&root,"thread","job","index.html",&registered).is_none());
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink("other.html",workspace.join("index.html")).unwrap();
+        assert!(recorded_file_for_reveal(&root,"thread","job","index.html",&registered).is_none());
+    }
+    std::fs::remove_dir_all(base).unwrap();
+}

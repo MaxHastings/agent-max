@@ -12,9 +12,9 @@ if a.terminal_evidence:
  if a.live:raise SystemExit("Deterministic terminal evidence fixture only.")
  a.interactive_feed=a.evidence_dir/'feed';a.interactive_feed.mkdir(parents=True,exist_ok=True)
  (a.interactive_feed/'prompts.json').write_text(json.dumps([
-  {'prompt':'Make retry count identity now, nothing else','waitText':'Requested outcome implemented','waitStopped':'LegacyJournal'},
-  {'prompt':'Add a comment to retry_count only','waitText':'Requested outcome implemented','waitOccurrences':2,'waitStopped':'LegacyJournal'},
-  'Which file did we change?','Is that file still there?','List the actual project files now.',{'done':True}]))
+  {'prompt':'Make retry count identity now, nothing else','waitText':'Local check passed.','waitStopped':'LegacyJournal'},
+  {'prompt':'Add a comment to retry_count only','waitText':'Local check passed.','waitOccurrences':2,'waitStopped':'LegacyJournal'},
+  {'prompt':'Which file did we change?','checkTerminalDetails':True},'Is that file still there?','List the actual project files now.',{'done':True}]))
 a.bounded_work=a.terminal_evidence or a.conversation_readback or a.bounded_work or a.bounded_queue or a.bounded_resume or a.supersession
 a.objective_trusted_check=a.objective_trusted_check or a.objective_trusted_decline
 a.objective_no_verify=a.objective_no_verify or a.objective_trusted_check
@@ -284,12 +284,12 @@ with tempfile.TemporaryDirectory(prefix='desk-core-smoke-') as tmp,http.server.T
  elif a.objective_trusted_check and not a.sequence_file:env['AGENT_MAX_QA_SEQUENCE']=json.dumps([{'prompt':'Create LegacyJournal','waitText':'Exact command:','waitStopped':'LegacyJournal'},'Not yet','Status?','Yes, use that exact check',{'trustedDecision':'allow','waitText':'All agreed milestones are marked done'},{'repeatTrustedDecision':True}])
  elif a.objective_no_verify and not a.sequence_file:env['AGENT_MAX_QA_SEQUENCE']=json.dumps([{'prompt':'Create LegacyJournal','waitText':'All agreed milestones are marked done'}])
  if a.objective_existing and not a.sequence_file:env['AGENT_MAX_QA_SEQUENCE']=json.dumps([{'prompt':'Finish LegacyJournal','waitText':'No implementation was needed; review its acceptance evidence'}])
- if a.bounded_resume:env['AGENT_MAX_QA_SEQUENCE']=json.dumps([{'prompt':'Make retry count identity now, nothing else','waitRunning':'LegacyJournal'},{'prompt':'Stop LegacyJournal','waitText':'Stopped at your request.','waitStopped':'LegacyJournal'},'Add a separate polish marker to LegacyJournal; leave the old retry work paused.',{'prompt':'Add a comment to retry_count only','waitText':'Requested outcome implemented','waitStopped':'LegacyJournal'}])
- elif a.bounded_work:env['AGENT_MAX_QA_SEQUENCE']=json.dumps([{'prompt':'Make retry count identity now, nothing else',**({'waitRunning':'LegacyJournal'} if a.bounded_queue else {'waitText':'Requested outcome implemented','waitStopped':'LegacyJournal'})},{'prompt':'Add a comment to retry_count only','waitText':'Requested outcome implemented','waitOccurrences':2,'waitStopped':'LegacyJournal'}])
+ if a.bounded_resume:env['AGENT_MAX_QA_SEQUENCE']=json.dumps([{'prompt':'Make retry count identity now, nothing else','waitRunning':'LegacyJournal'},{'prompt':'Stop LegacyJournal','waitText':'Stopped at your request.','waitStopped':'LegacyJournal'},'Add a separate polish marker to LegacyJournal; leave the old retry work paused.',{'prompt':'Add a comment to retry_count only','waitText':'Local check passed.','waitStopped':'LegacyJournal'}])
+ elif a.bounded_work:env['AGENT_MAX_QA_SEQUENCE']=json.dumps([{'prompt':'Make retry count identity now, nothing else',**({'waitRunning':'LegacyJournal'} if a.bounded_queue else {'waitText':'Local check passed.','waitStopped':'LegacyJournal'})},{'prompt':'Add a comment to retry_count only','waitText':'Local check passed.','waitOccurrences':2,'waitStopped':'LegacyJournal'}])
  if a.conversation_readback:
-  env['AGENT_MAX_QA_SEQUENCE']=json.dumps([{'prompt':'Make retry count identity now, nothing else','waitText':"I've handed the work to LegacyJournal.",'waitRunning':'LegacyJournal'},'hello',{'prompt':'well i just wanna knoww the plan','waitText':'That work is underway','waitRunning':'LegacyJournal'},{'prompt':'what are we aiming for while it runs?','waitText':'That work is underway','waitOccurrences':2,'waitRunning':'LegacyJournal'},'why is it so difficult to talk to you ?',{'waitText':'Requested outcome implemented','waitStopped':'LegacyJournal'}])
+  env['AGENT_MAX_QA_SEQUENCE']=json.dumps([{'prompt':'Make retry count identity now, nothing else','waitText':"I've handed the work to LegacyJournal.",'waitRunning':'LegacyJournal'},'hello',{'prompt':'well i just wanna knoww the plan','waitText':'That work is underway','waitRunning':'LegacyJournal'},{'prompt':'what are we aiming for while it runs?','waitText':'That work is underway','waitOccurrences':2,'waitRunning':'LegacyJournal'},'why is it so difficult to talk to you ?',{'waitText':'Local check passed.','waitStopped':'LegacyJournal'}])
  if a.supersession:
-  env['AGENT_MAX_QA_SEQUENCE']=json.dumps(["I want to work on LegacyJournal, but don't change any projects yet. Leave BetaKit alone.",{'prompt':'Make retry count identity now, nothing else','waitText':'Requested outcome implemented','waitStopped':'LegacyJournal'}])
+  env['AGENT_MAX_QA_SEQUENCE']=json.dumps(["I want to work on LegacyJournal, but don't change any projects yet. Leave BetaKit alone.",{'prompt':'Make retry count identity now, nothing else','waitText':'Local check passed.','waitStopped':'LegacyJournal'}])
  if a.long_history:env['AGENT_MAX_QA_SEQUENCE']=json.dumps(['hello','thanks','tell me a silly joke','What would make a tiny garden cute?','Is AlphaKit running?'])
  if a.sequence_file:env['AGENT_MAX_QA_SEQUENCE']=json.dumps(json.loads(a.sequence_file.read_text()))
  if a.interactive_feed:env['AGENT_MAX_QA_FEED']=str(a.interactive_feed.resolve())
@@ -299,7 +299,7 @@ with tempfile.TemporaryDirectory(prefix='desk-core-smoke-') as tmp,http.server.T
   journal=docs/'LegacyJournal'
   first_direct_pass=first.returncode==0 and git(journal,'rev-list','--count','HEAD')=='2' and (journal/'src/lib.rs').read_text()=='pub fn retry_count(n:u32)->u32 {n}\n'
   if first.returncode==0:
-   env['AGENT_MAX_QA_SEQUENCE']=json.dumps([{'prompt':'Add a comment to retry_count only','waitText':'Requested outcome implemented','waitOccurrences':2,'waitStopped':'LegacyJournal'}])
+   env['AGENT_MAX_QA_SEQUENCE']=json.dumps([{'prompt':'Add a comment to retry_count only','waitText':'Local check passed.','waitOccurrences':2,'waitStopped':'LegacyJournal'}])
    first=subprocess.run([a.bundle/'Contents/MacOS/Agent Max'],cwd=home,env=env,capture_output=True,text=True,timeout=120)
    print(first.stdout,first.stderr)
  if a.conversation_readback:
@@ -334,7 +334,8 @@ with tempfile.TemporaryDirectory(prefix='desk-core-smoke-') as tmp,http.server.T
    gates.update({'recorded_path_one_primary_call':len(found_wires)==1 and 'The changed file is src/lib.rs.' in last,
     'missing_path_one_primary_call':len(missing_wires)==1 and 'That recorded file was missing' in last,
     'actual_read_retained_but_protocol_hidden':any(e['type']=='tool_result' and e.get('name')=='source_workspace' for e in desk_events) and 'I checked the project files.' in last and 'source_workspace' not in last,
-    'no_extra_effect':sum(e['type']=='desk_effect_requested' for e in desk_events)==2})
+    'no_extra_effect':sum(e['type']=='desk_effect_requested' for e in desk_events)==2,
+    'compact_terminal_visible':last.count('Local check passed.')==2 and 'Request:' not in last and 'Changed:' not in last})
   if a.supersession:
    parsed=[json.loads(r['messages'][-1]['content']) for r in requests if "You are Agent Max's conversational decision engine" in r['messages'][0]['content']]
    correction=next(c for c in parsed if c['current_human']=='Add a comment to retry_count only')

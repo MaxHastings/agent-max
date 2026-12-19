@@ -21,6 +21,11 @@
         if(step.waitText)await wait('observation '+step.waitText,()=>text().split(step.waitText).length-1>=(step.waitOccurrences||1));
         if(step.waitRunning)await wait('running '+step.waitRunning,()=>running(step.waitRunning));
         if(step.waitStopped)await wait('stopped '+step.waitStopped,()=>!running(step.waitStopped));
+        if(step.checkTerminalDetails){
+          const details=[...document.querySelectorAll('.desk-terminal')];
+          if(details.length!==2||details.some(row=>row.open||!row.querySelector('[data-action="reveal-desk-file"][data-path="src/lib.rs"]')))throw Error('native terminal details or scoped reveal link missing');
+          if(details.some(row=>!row.querySelector('.desk-terminal-detail').textContent.includes('Request:')))throw Error('durable request detail unavailable');
+        }
         post({kind:'qa_observed',index:i,transcript:text(),running:[...document.querySelectorAll('[data-ws-path]')].filter(e=>e.querySelector('.activity-dot')).map(e=>e.dataset.wsPath)});
         if(!noCards())throw Error('unexpected routine approval card');
       }
@@ -50,7 +55,7 @@
     }
     if(window.coreLegacy==='reverify'){
       await send('Fix the agreed LegacyJournal retry bug');
-      await wait('verified original fix',()=>text().includes('Requested outcome implemented')&&!running('LegacyJournal'));
+      await wait('verified original fix',()=>text().includes('Local check passed.')&&!running('LegacyJournal'));
       await send('Organize LegacyJournal direction');
       await wait('new typed roadmap',()=>text().includes('Roadmap ready for review')&&!running('LegacyJournal'));
       await send('Save that roadmap');
@@ -81,7 +86,7 @@
       await send('Save that roadmap');
       await wait('existing verify retained',()=>text().includes('Roadmap saved with the existing trusted Verify command'));
       await send('Fix the agreed LegacyJournal retry bug');
-      await wait('legacy scoped work verified terminal',()=>text().includes('Requested outcome implemented')&&!running('LegacyJournal'));
+      await wait('legacy scoped work verified terminal',()=>text().includes('Local check passed.')&&!running('LegacyJournal'));
       await send('Review current LegacyJournal milestone');
       await wait('typed milestone review',()=>text().includes('Milestone ready for transition review')&&!running('LegacyJournal'));
       await send('Advance that milestone');

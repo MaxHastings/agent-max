@@ -1584,3 +1584,7 @@ html, body {
 
 .row.desk-outcome {color:var(--text-muted);font-size:13px;padding:5px 0;}
 .trusted-check-actions {display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-top:8px;}
+
+.desk-terminal summary {color:var(--text); cursor:pointer; overflow-wrap:anywhere;}
+.desk-terminal-detail {color:var(--text-muted); margin:6px 0 0 13px; overflow-wrap:anywhere;}
+.desk-terminal-files {display:flex;gap:8px;flex-wrap:wrap;margin-top:5px;}

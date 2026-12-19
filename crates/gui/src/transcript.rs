@@ -41,7 +41,7 @@ pub enum Row {
     /// A native foreground receipt presented as an ordinary conversational reply.
     /// Separate from streamed assistant text and technical/late outcome cards.
     DeskAcknowledgment(String),
-    DeskJobOutcome{proposal_id:String,text:String},
+    DeskJobOutcome{proposal_id:String,text:String,headline:Option<String>,artifacts:Option<protocol::evidence::RecordedArtifacts>},
     /// The workspace's saved direction, reported by the agent at launch and after
     /// the operator sets a new one.
     Direction(String),
@@ -71,7 +71,7 @@ pub struct Transcript {
 }
 
 #[derive(Debug,Clone,PartialEq)]
-enum ForegroundAck { Dispatch(protocol::desk::DispatchAction,String), Create{workspace:String,name:String,objective:bool}, Other }
+enum ForegroundAck { Dispatch{action:protocol::desk::DispatchAction,workspace:String,name:String,followup:bool}, Create{workspace:String,name:String,objective:bool}, Other }
 fn foreground_ack(effect:&ForegroundAck,outcome:&str)->String{
     use protocol::desk::DispatchAction;
     if let ForegroundAck::Create{workspace,name,objective}=effect{
@@ -82,7 +82,7 @@ fn foreground_ack(effect:&ForegroundAck,outcome:&str)->String{
             return format!("I've created {name}. It's ready for us to work on.");
         }
     }
-    if let ForegroundAck::Dispatch(action,name)=effect{
+    if let ForegroundAck::Dispatch{action,name,..}=effect{
             if outcome==format!("Dispatched {} to {}",action.label(),name){
                 return match action{
                     DispatchAction::Complete|DispatchAction::Task|DispatchAction::Auto=>format!("I've handed the work to {name}. I'll let you know how it goes."),
@@ -155,12 +155,22 @@ impl Transcript {
 
             Event::PlanningResult{turn_id,result}=>self.rows.push(Row::Planning{turn_id:*turn_id,result:result.clone(),decision:None}),
             Event::MilestoneAdvanced{..}=>self.rows.push(Row::DeskOutcome("Saved verification passed; milestone advanced.".into())),
-            Event::DeskJobOutcome { proposal_id,message,.. } => self.rows.push(Row::DeskJobOutcome{proposal_id:proposal_id.clone(),text:message.clone()}),
+            Event::DeskJobOutcome { proposal_id,message,artifacts,.. } => {
+                // A native recorded verified commit is a stronger fact than
+                // any assistant wording. Keep the full original notice in
+                // details; only exact typed effects get a compact headline.
+                let headline=artifacts.as_ref().and_then(|a|match self.direct_effects.get(proposal_id){
+                    Some(ForegroundAck::Create{workspace,name,objective:true}) if workspace==&a.workspace=>Some(format!("Built {name}. Local check passed.")),
+                    Some(ForegroundAck::Dispatch{action:protocol::desk::DispatchAction::Complete,workspace,name,followup}) if workspace==&a.workspace=>Some(if *followup{format!("Finished the follow-up for {name}. Local check passed.")}else{format!("Updated {name}. Local check passed.")}),
+                    _=>None,
+                });
+                self.rows.push(Row::DeskJobOutcome{proposal_id:proposal_id.clone(),text:message.clone(),headline,artifacts:artifacts.clone()});
+            },
             Event::DeskTrustedCheckDecision{outcome,..}=>self.rows.push(Row::DeskOutcome(outcome.clone())),
             Event::DeskEffectRequested{proposal_id,effect,..}=>{
                 let dispatch=match effect{
-                    protocol::desk::ForegroundEffect::Proposal{proposal,start_objective,..}=>match proposal.as_ref(){
-                        protocol::desk::Proposal::Dispatch{workspace,action,..}=>ForegroundAck::Dispatch(*action,std::path::Path::new(workspace).file_name().unwrap_or_default().to_string_lossy().into_owned()),
+                    protocol::desk::ForegroundEffect::Proposal{proposal,start_objective,observed_active_job,..}=>match proposal.as_ref(){
+                        protocol::desk::Proposal::Dispatch{workspace,action,..}=>ForegroundAck::Dispatch{action:*action,workspace:workspace.clone(),name:std::path::Path::new(workspace).file_name().unwrap_or_default().to_string_lossy().into_owned(),followup:observed_active_job.is_some()},
                         protocol::desk::Proposal::CreateWorkspace{workspace,..}=>ForegroundAck::Create{workspace:workspace.clone(),name:std::path::Path::new(workspace).file_name().unwrap_or_default().to_string_lossy().into_owned(),objective:start_objective.is_some()},
                         _=>ForegroundAck::Other,
                     },

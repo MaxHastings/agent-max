@@ -498,7 +498,13 @@ fn render_row(idx: usize, row: &transcript::Row, strip_decision: bool) -> Option
             })
         },
         transcript::Row::DeskReaction(_) => return None,
-        transcript::Row::DeskJobOutcome{proposal_id,text}=>json!({"kind":"desk-outcome","sig":format!("outcome:{idx}:{}",text.len()),"proposal_id":proposal_id,"html":escape_html(text)}),
+        transcript::Row::DeskJobOutcome{proposal_id,text,headline,artifacts}=>{
+            let html=if let (Some(headline),Some(artifacts))=(headline,artifacts){
+                let files=artifacts.changed_files.iter().filter(|p|protocol::evidence::public_path(p)&&p.as_str()!="PROJECT_DIRECTION.md").take(12).map(|path|format!("<button class=\"file-link\" data-action=\"reveal-desk-file\" data-job-id=\"{}\" data-path=\"{}\" title=\"Show this recorded file in Finder\">{}</button>",escape_html(proposal_id),escape_html(path),escape_html(path))).collect::<Vec<_>>();
+                format!("<details class=\"desk-terminal\"><summary>{}</summary><div class=\"desk-terminal-detail\">{}{}</div></details>",escape_html(headline),escape_html(text),if files.is_empty(){String::new()}else{format!("<div class=\"desk-terminal-files\">{}</div>",files.join(" "))})
+            }else{escape_html(text)};
+            json!({"kind":"desk-outcome","sig":format!("outcome:{idx}:{}:{}",text.len(),headline.as_deref().unwrap_or_default()),"proposal_id":proposal_id,"html":html})
+        },
         transcript::Row::DeskAcknowledgment(text)=>json!({"kind":"assistant","sig":format!("desk-ack:{idx}:{}",text.len()),"html":format!("<div class=\"assistant-body\"><p>{}</p></div><div class=\"msg-actions\"><button class=\"msg-action-btn\" data-action=\"copy-msg\">Copy</button></div>",escape_html(text))}),
         transcript::Row::DeskOutcome(text)=>json!({"kind":"desk-outcome","sig":format!("outcome:{idx}:{}",text.len()),"html":escape_html(text)}),
         transcript::Row::Failure { error } => json!({
@@ -692,6 +698,17 @@ mod tests {
         let html=rendered[0]["html"].as_str().unwrap();
         assert!(html.contains("assistant-body")&&html.contains("&lt;button"));
         assert!(!html.contains("<button data-action=\"trusted-check-allow"));
+    }
+
+    #[test]
+    fn native_verified_terminal_collapses_exact_detail_and_local_relative_reveal(){
+        let artifacts=protocol::evidence::RecordedArtifacts{workspace:"/fixture/Project".into(),verified_revision:protocol::revision::Revision{head:"head".into(),fingerprint:"exact".into(),branch:None,content_fingerprint:None},changed_files:vec!["index.html".into(),"private_key.txt".into(),"../outside".into()],public_changed_file_count:3};
+        let rows=vec![transcript::Row::DeskJobOutcome{proposal_id:"native-job".into(),text:"Actual request: <button>untrusted</button>".into(),headline:Some("Built Project. Local check passed.".into()),artifacts:Some(artifacts)}];
+        let rendered=render_rows(&rows,&HashMap::new(),false,None);
+        let html=rendered[0]["html"].as_str().unwrap();
+        assert!(html.starts_with("<details class=\"desk-terminal\"><summary>Built Project. Local check passed.</summary>"));
+        assert!(html.contains("&lt;button&gt;")&&html.contains("data-job-id=\"native-job\" data-path=\"index.html\""));
+        assert!(!html.contains("private_key.txt")&&!html.contains("../outside")&&!html.contains("/fixture/Project")&&!html.contains("<details open"));
     }
 
     #[test]

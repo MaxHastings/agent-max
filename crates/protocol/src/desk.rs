@@ -382,8 +382,9 @@ pub fn foreground_specs(mut specs:Vec<Value>)->Vec<Value>{
         match function["name"].as_str(){
             Some("propose_workspace_create")=>{
                 function["name"]=json!("create_workspace");
-                function["description"]=json!("Create a NEW empty folder and register a workspace with the user's neutral goal. Plain setup never starts implementation. Use only when the human requested creation and selected a project idea. If the human asks to make or build the actual project, include the exact desired outcome in objective to start its durable scoped workflow after creation; omit for brainstorming, setup-only, or not-yet-coding requests. The host validates the local effect.");
+                function["description"]=json!("Create a NEW empty folder and register a workspace with the user's durable project purpose. Plain setup never starts implementation. Use only when the human requested creation and selected a project idea. If the human asks to make or build the actual project, include the exact desired outcome in objective to start its durable scoped workflow after creation; omit for brainstorming, setup-only, or not-yet-coding requests. The host validates the local effect.");
                 function["parameters"]["properties"].as_object_mut().unwrap().remove("start_build");
+                function["parameters"]["properties"]["direction"]=json!({"type":"string","description":"Concise durable project purpose: what this project is for. Keep mutable implementation choices and detailed acceptance criteria in the immediate objective, not duplicated in the saved Direction."});
                 function["parameters"]["properties"]["objective"]=json!({"type":"string","description":"Optional exact requested project outcome when the human asks for actual implementation now. Omit for ordinary setup or idea discussion."});
                 function["parameters"]["properties"]["whole_roadmap"]=json!({"type":"boolean","description":"Only true when the human explicitly requests a multi-milestone project roadmap to be completed."});
                 function["parameters"]["required"]=json!(["name","direction"]);
