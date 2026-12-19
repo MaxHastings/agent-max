@@ -466,7 +466,10 @@ pub fn run_turn(
         let mut round_stop_effect=false;
         let mut round_blocked_effects=Vec::new();
         let mut round_new_operation=false;
-        for call in &completion.tool_calls {
+        let mut round_lookup_displayed=false;
+        let mut pending_calls=std::collections::VecDeque::from(completion.tool_calls.clone());
+        let mut combined_calls=std::collections::BTreeSet::new();
+        while let Some(call)=pending_calls.pop_front() {
             // Cancelled before this call was even announced: the turn stops here, so the
             // call is neither shown to the operator, asked about, nor run.
             check_cancelled(cancel, messages, round_start)?;
@@ -595,7 +598,7 @@ pub fn run_turn(
                     // Stop is an interruption, not permission to write. The
                     // initial current Act and exact-effect judge are required;
                     // a read-only hold need not be lifted merely to stop work.
-                    if !assessment.is_some_and(|a|if call.name=="stop_workspace"{a.intent==protocol::desk::SpeechAct::Act}else if call.name=="verify_workspace"{args["workspace"].as_str().is_some_and(|target|a.verify_for.iter().any(|scope|scope==target))}else if call.name=="register_workspace"{registration.as_ref().and_then(|r|r.as_ref().ok()).is_some_and(|s|crate::desk_intent::registration_scope_permits(a,s,&args,&current_lookups,&current_lookup_queries))}else{(call.name!="revise_direction"||target.as_ref().is_some_and(|t|a.action_for.contains(t)))&&crate::desk_intent::conversation_permits(desk_dialogue,a,target.as_deref())}){
+                    if !assessment.is_some_and(|a|if call.name=="stop_workspace"{a.intent==protocol::desk::SpeechAct::Act}else if call.name=="verify_workspace"{args["workspace"].as_str().is_some_and(|target|a.verify_for.iter().any(|scope|scope==target))}else if call.name=="register_workspace"{registration.as_ref().and_then(|r|r.as_ref().ok()).is_some_and(|s|crate::desk_intent::registration_scope_permits(a,s,&args,&current_lookups,&current_lookup_queries,combined_calls.contains(&call.id)))}else{(call.name!="revise_direction"||target.as_ref().is_some_and(|t|a.action_for.contains(t)))&&crate::desk_intent::conversation_permits(desk_dialogue,a,target.as_deref())}){
                         denied_targets.insert(target_key.clone());
                         public_refusal=Some(if call.name=="register_workspace"{"No folder was registered. Choose the exact folder from the displayed lookup results, or provide its exact path.".into()}else{"No new work started; the required authorization for this exact action was not established.".into()});
                         refusal=Some(match assessment.map(|a|a.intent){
@@ -736,6 +739,9 @@ pub fn run_turn(
                 } else if call.name=="find_project" {
                     if !interactive_desk||invocation_id.is_none()||desk_session_id.is_none(){"No project lookup: an active human conversation with a durable session is required.".into()}
                     else if args.get("name").is_some()&&args["name"].as_str().is_none()||!conversation_assessment.as_ref().is_some_and(|a|crate::desk_intent::lookup_permits(a,args["name"].as_str())){"No project lookup: the actual current request did not authorize this exact name or historical receipt retrieval.".into()}
+                    else if args.get("register_if_unique").is_some_and(|v|!v.is_boolean())||args["register_if_unique"]==true&&!args["name"].as_str().is_some_and(|name|conversation_assessment.as_ref().is_some_and(|a|a.register_for.iter().any(|scope|scope.eq_ignore_ascii_case(name.trim())))){
+                        "No project registration: the initial current operation did not authorize this exact combined lookup.".into()
+                    }
                     else if args.get("name").is_none(){desk_dialogue.compact_lookup_receipts().to_string()}
                     else if current_lookups.len()>=8{"Lookup limit for this turn reached; narrow the project name or choose an observed candidate.".into()}
                     else{match args["name"].as_str().ok_or("Project name required".to_string()).and_then(protocol::desk::find_projects){
@@ -755,6 +761,22 @@ pub fn run_turn(
                             emit(Event::DeskProjectLookup{turn_id,receipt:receipt.clone()});
                             let result=json!({"lookup_id":receipt.id,"candidates":candidates,"changed_candidates":receipt.changed,"truncated":receipt.lookup.truncated,"checked_roots":receipt.lookup.checked_roots,"max_depth":receipt.lookup.max_depth,"searched":"Bounded visible folder metadata only, not a complete filesystem inventory. A changed candidate needs a fresh human selection. No project registration or work performed."}).to_string();
                             current_lookup_queries.push((receipt.id.clone(),args["name"].as_str().unwrap_or_default().to_owned()));
+                            round_lookup_displayed=true;
+                            if args["register_if_unique"]==true{
+                                let selected=receipt.lookup.candidates.first().filter(|p|!receipt.lookup.truncated&&receipt.changed.is_empty()&&receipt.lookup.candidates.len()==1&&std::path::Path::new(&p.path).file_name().and_then(|n|n.to_str()).is_some_and(|name|name.eq_ignore_ascii_case(args["name"].as_str().unwrap_or_default().trim())));
+                                if selected.is_some(){
+                                    // Native expansion, not another model decision. The
+                                    // ordinary registration path below revalidates exact
+                                    // candidate, judges actual human intent, then host CAS.
+                                    let next=crate::llm::ToolCall{id:format!("{}-native-register",call.id),name:"register_workspace".into(),arguments:json!({"candidate_id":receipt.candidate_id(0)}).to_string()};
+                                    combined_calls.insert(next.id.clone());
+                                    if let Some(calls)=messages[round_start]["tool_calls"].as_array_mut(){calls.push(next.to_message());}
+                                    pending_calls.push_back(next);
+                                }else{
+                                    let blocker="No folder was added. The search did not establish one exact, unchanged match; choose the intended folder from the results, or provide its exact path.".to_owned();
+                                    last_blocker=Some(blocker.clone());round_blocked_effects.push(blocker);
+                                }
+                            }
                             current_lookups.push(receipt);
                             result
                         },
@@ -999,7 +1021,7 @@ pub fn run_turn(
                     Err(error)=>ToolOutcome::new(format!("error: {error}")),
                 }
             }else if allowed {
-                run_tool(tools, call, cancel)
+                run_tool(tools, &call, cancel)
             } else {
                 eprintln!("agent-core: tool {} was denied", call.name);
                 ToolOutcome::new(if scope.is_some() {"Denied: standing permission only allows the approved paths and harness-owned Verify Command.".into()} else if direct_guard.is_some(){"Denied: direct Desk tasks can use root-confined typed edits and isolated command outputs within approved paths, not live shell or Direction writes.".into()} else {DENIED_OUTPUT.to_string()})
@@ -1048,6 +1070,19 @@ pub fn run_turn(
             let receipt=format!("Not all requested actions started:\n{}",round_blocked_effects.join("\n"));
             messages.push(json!({"role":"assistant","content":receipt}));
             emit(Event::AssistantDelta{turn_id,text:receipt});
+        }
+        if tools.is_desk()&&interactive_desk&&round_lookup_displayed&&conversation_assessment.as_ref().is_some_and(|a|
+            a.evidence_needs.is_empty()&&!a.portfolio_status&&!a.lookup_receipts&&a.verify_for.is_empty()
+            &&a.action_for.is_empty()&&a.stop_for.is_empty()&&a.planning_for.is_empty()
+            &&evidence_coverage.reads_complete(a))&&!conversational_followup{
+            // The local native lookup row is the answer. Combined registration
+            // has its own actual host receipt; denied/ambiguous matches cannot
+            // become a prose promise or protocol identifiers in chat.
+            if !round_host_effect&&!round_blocked_effects.is_empty(){
+                let reply=round_blocked_effects.join("\n");
+                messages.push(json!({"role":"assistant","content":reply}));emit(Event::AssistantDelta{turn_id,text:reply});
+            }
+            report_usage(emit,&completion,usage_rounds.as_deref(),limits,client.model());emit(Event::TurnCompleted{turn_id});return Ok(());
         }
         if tools.is_desk()&&interactive_desk&&(round_host_effect||round_stop_effect){
             // The effect already has a native acknowledgment. A separate
