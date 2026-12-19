@@ -98,7 +98,10 @@ class Provider(http.server.BaseHTTPRequestHandler):
     if judged['current_human']=='Add a separate polish marker to LegacyJournal; leave the old retry work paused.':
      assert judged['proposed_effect']['arguments']['retained_interrupted_work']['owned_paths']==['src/lib.rs']
      decision='clarify'
-   delta={'content':json.dumps({'decision':decision})}
+   if a.capabilities and json.loads(prompt)['current_human']=="Only change AlphaKit's goal; don't add any milestone.":
+    assert json.loads(prompt)['proposed_effect']['name']=='append_milestone'
+    delta={'content':json.dumps({'decision':'narrow','reason':'This adds a milestone instead of only changing the goal.'})}
+   else:delta={'content':json.dumps({'decision':decision})}
   elif workspace=='Desk':
    if a.terminal_evidence and selection and human in ('Which file did we change?','Is that file still there?'):
     assert initial and not r.get('tools')
@@ -136,6 +139,9 @@ class Provider(http.server.BaseHTTPRequestHandler):
    elif a.capabilities and prompt=="Register the second BookBox only. Don't modify its files.":
     assert selection and len(data['historical_project_lookup']['project_lookup_receipts'][0]['candidates'])==2
     call=('register_workspace',{'candidate_id':data['historical_project_lookup']['project_lookup_receipts'][0]['candidates'][1]['candidate_id']})
+   elif a.capabilities and prompt=="Only change AlphaKit's goal; don't add any milestone.":
+    assert initial,"A declined effect must not get a progressive semantic retry"
+    call=('append_milestone',{'workspace':'AlphaKit','title':'Unrequested milestone','exit_criteria':'Unrequested plan change'})
    elif a.capabilities and prompt=="Save AlphaKit's new goal: preserve the current retry behavior. Don't write code.":
     call=('revise_direction',{'workspace':'AlphaKit','goal':'Preserve the current retry behavior.'})
    elif a.capabilities and prompt=="Actually check AlphaKit's existing plus-one retry behavior, without editing anything.":
@@ -339,7 +345,7 @@ with tempfile.TemporaryDirectory(prefix='desk-core-smoke-') as tmp,http.server.T
   first_exit=first.returncode==0
   registry_unchanged=json.loads((home/'.pi/workspaces.json').read_text())==[str(docs/name) for name in names]
   if first_exit:
-   env['AGENT_MAX_QA_SEQUENCE']=json.dumps([{'prompt':"Register the second BookBox only. Don't modify its files.",'waitText':"I've added BookBox to your workspaces. Nothing in the project changed."}, {'prompt':"Save AlphaKit's new goal: preserve the current retry behavior. Don't write code.",'waitText':'Direction saved to PROJECT_DIRECTION.md'}, {'prompt':"Actually check AlphaKit's existing plus-one retry behavior, without editing anything.",'waitText':'Temporary confined verification failed to pass' if a.capability_check_fails else 'Temporary confined verification passed','waitStopped':'AlphaKit'},{'prompt':"Find PaintToy and register it if there's one exact folder.",'waitText':"I've added PaintToy to your workspaces. Nothing in the project changed."}])
+   env['AGENT_MAX_QA_SEQUENCE']=json.dumps([{'prompt':"Register the second BookBox only. Don't modify its files.",'waitText':"I've added BookBox to your workspaces. Nothing in the project changed."}, {'prompt':"Only change AlphaKit's goal; don't add any milestone.",'waitText':'No action performed; the proposed scope exceeded the request.'}, {'prompt':"Save AlphaKit's new goal: preserve the current retry behavior. Don't write code.",'waitText':'Direction saved to PROJECT_DIRECTION.md'}, {'prompt':"Actually check AlphaKit's existing plus-one retry behavior, without editing anything.",'waitText':'Temporary confined verification failed to pass' if a.capability_check_fails else 'Temporary confined verification passed','waitStopped':'AlphaKit'},{'prompt':"Find PaintToy and register it if there's one exact folder.",'waitText':"I've added PaintToy to your workspaces. Nothing in the project changed."}])
    second=subprocess.run([a.bundle/'Contents/MacOS/Agent Max'],cwd=home,env=env,capture_output=True,text=True,timeout=120)
   else:second=first
   print(second.stdout,second.stderr)
@@ -368,6 +374,9 @@ with tempfile.TemporaryDirectory(prefix='desk-core-smoke-') as tmp,http.server.T
   judge_wires=[json.loads(r['messages'][1]['content']) for r in requests if r['messages'][0].get('content','').startswith("Independently decide")]
   gates['unique_combined_exact_one_judge_no_raw_path']=sum(d.get('current_human')=="Find PaintToy and register it if there's one exact folder." and unique_path not in json.dumps(d) for d in judge_wires)==1
   gates['lookup_no_judge_if_pure_or_ambiguous']=not any(d.get('current_human') in ("Find BookBox, but don't register anything yet.","Find BookBox and register only if there's one exact folder.") for d in judge_wires)
+  blocked="Only change AlphaKit's goal; don't add any milestone."
+  blocked_turn=next(e['turn_id'] for e in events if e['type']=='desk_foreground_user' and e['prompt']==blocked)
+  gates['denied_direction_effect_no_reword_or_substitute']=len(calls_for(blocked))==1 and sum(d.get('current_human')==blocked for d in judge_wires)==1 and not any(e['type']=='desk_effect_requested' and e['turn_id']==blocked_turn for e in events)
   if a.capability_check_fails:
    outcome=next(e for e in events if e['type']=='desk_job_outcome' and 'Temporary confined verification failed to pass' in e['message'])
    gates['actual_failed_diagnostic_local_only']='invalid checker invocation' in outcome['message'] and 'invalid checker invocation' not in outcome['model_receipt']
