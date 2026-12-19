@@ -1527,10 +1527,8 @@ fn existing_project_confirmation_after_restart_preserves_original_lookup_and_red
     std::fs::create_dir_all(&desk).unwrap();std::fs::create_dir_all(&project).unwrap();
     let project=project.canonicalize().unwrap();
     let path=project.to_string_lossy().into_owned();
-    let response=Box::leak(format!("Found {path}. Register it?").into_boxed_str());
     let mut server=MockServer::start(vec![
-        capability_primary(serde_json::json!({"lookup_for":["BookBox"]}),"find_project",serde_json::json!({"name":"BookBox"})),
-        Reply{text:Some(response),tool_call:None}
+        capability_primary(serde_json::json!({}),"find_project",serde_json::json!({"name":"BookBox","register_if_unique":false}))
     ],false);
     let turn=|prompt:&str|serde_json::to_string(&Request::StartDeskTurn{prompt:prompt.into(),invocation_id:"human".into(),active_work:vec![],images:vec![]}).unwrap();
     let (events,code,_)=run_stdin_with_env(&desk,&server.base_url,&[turn("Find BookBox"),r#"{"type":"shutdown"}"#.into()],&[("HOME",home.path().display().to_string())]);
@@ -1538,29 +1536,24 @@ fn existing_project_confirmation_after_restart_preserves_original_lookup_and_red
     let receipt=events.iter().find_map(|e|if let Event::DeskProjectLookup{receipt,..}=e{Some(receipt.clone())}else{None}).unwrap();
     assert_eq!(receipt.lookup.candidates[0].path,path);
     assert!(events.iter().any(|e|matches!(e,Event::ToolResult{name,output,..}if name=="find_project"&&!output.contains(&path)&&output.contains(&receipt.candidate_id(0)))));
-    for _ in 0..2{let wire=request_from(&mut server);assert!(!wire["messages"].to_string().contains(&path));}
+    let wire=request_from(&mut server);assert!(!wire["messages"].to_string().contains(&path));
+    assert!(server.requests.try_iter().next().is_none(),"pure lookup is a single primary plus local receipt");
     std::fs::rename(&project,project.with_file_name("Retired")).unwrap();std::fs::create_dir(&project).unwrap();
     let prior_id=receipt.candidate_id(0);
     let args=serde_json::json!({"candidate_id":prior_id});
     let mut server=MockServer::start(vec![
-        capability_primary(serde_json::json!({"lookup_for":["BookBox"],"lookup_receipts":true,"register_for":[prior_id]}),"find_project",serde_json::json!({"name":"BookBox"})),
-        capability_primary(serde_json::json!({}),"register_workspace",args.clone()),
+        capability_primary(serde_json::json!({"register_for":[prior_id]}),"register_workspace",args.clone()),
         capability_primary(serde_json::json!({}),"register_workspace",args),
-        // Even a permissive provider verdict cannot authorize the stale
-        // identity. Local rejection must occur before any effect judgment.
-        Reply{text:Some(r#"{"decision":"allow"}"#),tool_call:None},
+        // Even permissive judgment cannot override the exact stale identity.
         Reply{text:Some(r#"{"decision":"allow"}"#),tool_call:None},
     ],false);
-    // This is a different provider endpoint and a freshly launched process.
+    // Different provider and restarted process. Do not rescan a stale human
+    // selection and silently substitute the new directory identity.
     let (events,code,_)=run_stdin_with_env(&desk,&server.base_url,&[turn("yes register that"),r#"{"type":"shutdown"}"#.into()],&[("HOME",home.path().display().to_string())]);
     assert_eq!(code,Some(0));
-    let current=events.iter().find_map(|e|if let Event::DeskProjectLookup{receipt,..}=e{Some(receipt)}else{None}).unwrap();
-    assert_ne!(receipt.lookup.candidates[0].inode,current.lookup.candidates[0].inode);
-    assert!(current.changed.contains(&current.candidate_id(0)));
-    assert!(!events.iter().any(|e|matches!(e,Event::DeskEffectRequested{..})));
-    assert!(events.iter().any(|e|matches!(e,Event::ToolResult{name,output,..}if name=="register_workspace"&&output.contains("changed since the prior lookup"))));
+    assert!(!events.iter().any(|e|matches!(e,Event::DeskProjectLookup{..}|Event::DeskEffectRequested{..})));
+    assert!(events.iter().any(|e|matches!(e,Event::ToolResult{name,output,..}if name=="register_workspace"&&output.contains("changed after lookup"))));
     let next_provider=request_from(&mut server);
-    assert!(!next_provider["messages"].to_string().contains(&path));
     assert!(next_provider["messages"].to_string().contains(&receipt.candidate_id(0)));
     for wire in std::iter::once(next_provider).chain(server.requests.try_iter().map(|body|serde_json::from_str::<serde_json::Value>(&body).unwrap())){
         assert!(wire["messages"][0]["content"].as_str().unwrap().starts_with("You are Agent Max's conversational decision engine"));
@@ -1568,14 +1561,27 @@ fn existing_project_confirmation_after_restart_preserves_original_lookup_and_red
     }
     assert!(!home.path().join(".pi/workspaces.json").exists());
 
+    // A separately requested fresh lookup exposes the changed candidate
+    // locally. It must not register it or send an extra provider request.
+    let mut refresh=MockServer::start(vec![
+        capability_primary(serde_json::json!({}),"find_project",serde_json::json!({"name":"BookBox","register_if_unique":false})),
+    ],false);
+    let (events,code,_)=run_stdin_with_env(&desk,&refresh.base_url,&[turn("Find BookBox again."),r#"{"type":"shutdown"}"#.into()],&[("HOME",home.path().display().to_string())]);
+    assert_eq!(code,Some(0));
+    let current=events.iter().find_map(|e|if let Event::DeskProjectLookup{receipt,..}=e{Some(receipt)}else{None}).unwrap();
+    assert_ne!(receipt.lookup.candidates[0].inode,current.lookup.candidates[0].inode);
+    assert!(current.changed.contains(&current.candidate_id(0)));
+    assert!(!events.iter().any(|e|matches!(e,Event::DeskEffectRequested{..})));
+    assert!(!request_from(&mut refresh)["messages"].to_string().contains(&path));
+    assert!(refresh.requests.try_iter().next().is_none());
+
     // A new actual human selection can deliberately choose the new receipt.
     // Retrieve the exact native compact receipt, not another filesystem scan.
     use std::{io::{BufRead,BufReader,Write},process::{Command,Stdio}};
     let selected_id=current.candidate_id(0);
     let selected=Box::leak(serde_json::json!({"candidate_id":selected_id}).to_string().into_boxed_str());
     let mut server=MockServer::start(vec![
-        capability_primary(serde_json::json!({"lookup_receipts":true,"register_for":[selected_id]}),"find_project",serde_json::json!({})),
-        Reply{text:None,tool_call:Some(("register_workspace",selected))},
+        capability_primary(serde_json::json!({"register_for":[selected_id]}),"register_workspace",serde_json::from_str(selected).unwrap()),
         Reply{text:Some(r#"{"decision":"allow"}"#),tool_call:None},
     ],false);
     let mut child=Command::new(env!("CARGO_BIN_EXE_agent-core")).current_dir(&desk)
@@ -1601,34 +1607,51 @@ fn existing_project_confirmation_after_restart_preserves_original_lookup_and_red
     send(&mut stdin,Request::Shutdown);assert!(child.wait().unwrap().success());
     // The current and independent assessment/provider requests see compact
     // labels and exact local tokens, not the previous raw unregistered paths.
-    for _ in 0..3{let request=request_from(&mut server);assert!(!request["messages"].to_string().contains(&path));}
+    for _ in 0..2{let request=request_from(&mut server);assert!(!request["messages"].to_string().contains(&path));}
+    assert!(server.requests.try_iter().next().is_none());
 }
 
 #[test]
-fn two_observations_of_replaced_folder_in_one_human_turn_cannot_dispatch(){
-    let home=TempWorkspace::new("desk-lookup-same-turn");
+fn automatic_registration_carries_original_identity_if_replaced_during_judgment(){
+    use std::{io::{BufRead,BufReader,Write},process::{Command,Stdio}};
+    let home=TempWorkspace::new("desk-lookup-judge-race");
     let desk=home.path().join(".pi/desk");let project=home.path().join("Documents/BookBox");
     std::fs::create_dir_all(&desk).unwrap();std::fs::create_dir_all(&project).unwrap();
-    let project=project.canonicalize().unwrap();
-    let path=project.to_string_lossy().into_owned();
-    let args=Box::leak(serde_json::json!({"workspace":path}).to_string().into_boxed_str());
-    let server=MockServer::start_with_hook(vec![
-        capability_primary(serde_json::json!({"lookup_for":["BookBox","Book"],"register_for":[path]}),"find_project",serde_json::json!({"name":"BookBox"})),
-        Reply{text:None,tool_call:Some(("find_project",r#"{"name":"Book"}"#))},
-        Reply{text:None,tool_call:Some(("register_workspace",args))},
-        Reply{text:None,tool_call:Some(("register_workspace",args))},
+    let project=project.canonicalize().unwrap();std::fs::write(project.join("note.txt"),"original").unwrap();
+    let replaced=project.clone();
+    let mut server=MockServer::start_with_hook(vec![
+        capability_primary(serde_json::json!({}),"find_project",serde_json::json!({"name":"BookBox","register_if_unique":true})),
+        Reply{text:Some(r#"{"decision":"allow"}"#),tool_call:None},
     ],false,move|i|if i==1{
-        std::fs::rename(&project,project.with_file_name("Retired")).unwrap();std::fs::create_dir(&project).unwrap();
+        std::fs::rename(&replaced,replaced.with_file_name("Retired")).unwrap();std::fs::create_dir(&replaced).unwrap();
+        std::fs::write(replaced.join("note.txt"),"replacement").unwrap();
     });
-    let request=Request::StartDeskTurn{prompt:format!("Register {path}"),invocation_id:"human".into(),active_work:vec![],images:vec![]};
-    let (events,code,_)=run_stdin_with_env(&desk,&server.base_url,&[serde_json::to_string(&request).unwrap(),r#"{"type":"shutdown"}"#.into()],&[("HOME",home.path().display().to_string())]);
-    assert_eq!(code,Some(0));
-    let receipts:Vec<_>=events.iter().filter_map(|e|if let Event::DeskProjectLookup{receipt,..}=e{Some(receipt)}else{None}).collect();
-    assert_eq!(receipts.len(),2);assert_ne!(receipts[0].lookup.candidates[0].inode,receipts[1].lookup.candidates[0].inode);
-    assert_eq!(receipts[1].changed,vec![receipts[1].candidate_id(0)]);
-    assert!(!events.iter().any(|e|matches!(e,Event::DeskEffectRequested{..})));
-    assert!(events.iter().any(|e|matches!(e,Event::ToolResult{name,output,..}if name=="register_workspace"&&output.contains("changed during this very lookup turn"))));
+    let mut child=Command::new(env!("CARGO_BIN_EXE_agent-core")).current_dir(&desk)
+      .env("HOME",home.path()).env("AGENT_BASE_URL",&server.base_url).env("AGENT_MODEL",support::ENV_MODEL).env("AGENT_API_KEY","test-key").stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+    let mut input=child.stdin.take().unwrap();let mut output=BufReader::new(child.stdout.take().unwrap());
+    let send=|input:&mut std::process::ChildStdin,r:Request|{writeln!(input,"{}",serde_json::to_string(&r).unwrap()).unwrap();input.flush().unwrap();};
+    send(&mut input,Request::StartDeskTurn{prompt:"Find BookBox and add it if a unique exact folder exists; don't edit project files.".into(),invocation_id:"race".into(),active_work:vec![],images:vec![]});
+    let mut line=String::new();let mut observed=None;let mut effects=0;
+    loop{line.clear();assert_ne!(output.read_line(&mut line).unwrap(),0);match serde_json::from_str::<Event>(&line).unwrap(){
+        Event::DeskProjectLookup{receipt,..}=>{assert!(observed.is_none());observed=Some(receipt.lookup.candidates[0].clone());},
+        Event::DeskEffectRequested{proposal_id,effect,..}=>{
+            let protocol::desk::ForegroundEffect::Proposal{proposal,..}=effect else{panic!("wrong effect")};
+            let Proposal::RegisterWorkspace{identity,..}=proposal.as_ref()else{panic!("wrong proposal")};
+            assert_eq!(Some(identity),observed.as_ref(),"must not rebind to replacement");
+            {use std::os::unix::fs::MetadataExt;let replacement=std::fs::metadata(&project).unwrap();assert_ne!((identity.device,identity.inode),(replacement.dev(),replacement.ino()));}
+            effects+=1;
+            send(&mut input,Request::DeskActionResponse{proposal_id,outcome:"Native host refused: folder changed after lookup; no folder was registered.".into()});
+        },
+        Event::TurnCompleted{..}=>break,Event::TurnFailed{error,..}=>panic!("{error}"),_=>{}
+    }}
+    send(&mut input,Request::Shutdown);assert!(child.wait().unwrap().success());assert_eq!(effects,1,"exact original native CAS request only");
+    assert_eq!(std::fs::read_to_string(project.join("note.txt")).unwrap(),"replacement");
+    assert_eq!(std::fs::read_to_string(project.with_file_name("Retired").join("note.txt")).unwrap(),"original");
     assert!(!home.path().join(".pi/workspaces.json").exists());
+    let _=request_from(&mut server);let judge=request_from(&mut server);
+    assert!(judge["messages"][0]["content"].as_str().unwrap().starts_with("Independently decide"));
+    assert!(!judge["messages"].to_string().contains(project.to_str().unwrap()));
+    assert!(server.requests.try_iter().next().is_none());
 }
 
 #[test]
@@ -1745,8 +1768,7 @@ fn duplicate_lookup_names_register_the_exact_human_selected_ordinal_after_reopen
         std::fs::create_dir_all(&root).unwrap();std::fs::write(root.join("user.txt"),name).unwrap();
     }
     let mut provider=MockServer::start(vec![
-        capability_primary(serde_json::json!({"lookup_for":["BookBox"]}),"find_project",serde_json::json!({"name":"BookBox"})),
-        Reply{text:Some("I found two BookBox folders. Which numbered folder should I register?"),tool_call:None},
+        capability_primary(serde_json::json!({}),"find_project",serde_json::json!({"name":"BookBox","register_if_unique":false})),
     ],false);
     let request=Request::StartDeskTurn{prompt:"Find BookBox, but don't register anything yet.".into(),invocation_id:"lookup".into(),active_work:vec![],images:vec![]};
     let (events,code,_)=run_stdin_with_env(&desk,&provider.base_url,&[serde_json::to_string(&request).unwrap(),r#"{"type":"shutdown"}"#.into()],&[("HOME",home.path().display().to_string())]);
@@ -1755,10 +1777,11 @@ fn duplicate_lookup_names_register_the_exact_human_selected_ordinal_after_reopen
     assert_eq!(receipt.lookup.candidates.len(),2);
     assert_ne!(receipt.lookup.candidates[0],receipt.lookup.candidates[1]);
     let selected=receipt.candidate_id(1);
-    for _ in 0..2{let wire=request_from(&mut provider);for c in &receipt.lookup.candidates{assert!(!wire["messages"].to_string().contains(&c.path));}}
+    let wire=request_from(&mut provider);for c in &receipt.lookup.candidates{assert!(!wire["messages"].to_string().contains(&c.path));}
+    assert!(provider.requests.try_iter().next().is_none(),"pure lookup is receipt-only");
     let args=Box::leak(serde_json::json!({"candidate_id":selected}).to_string().into_boxed_str());
     let mut provider=MockServer::start(vec![
-        capability_primary(serde_json::json!({"register_for":[selected],"lookup_receipts":true}),"register_workspace",serde_json::from_str(args).unwrap()),
+        capability_primary(serde_json::json!({"register_for":[selected]}),"register_workspace",serde_json::from_str(args).unwrap()),
         Reply{text:Some(r#"{"decision":"allow"}"#),tool_call:None},
     ],false);
     let mut child=Command::new(env!("CARGO_BIN_EXE_agent-core")).current_dir(&desk).env("HOME",home.path())
@@ -1850,47 +1873,40 @@ fn mixed_explicit_verify_and_sibling_state_yields_grounded_text_only_without_wro
 #[test]
 fn combined_lookup_and_registration_only_admits_complete_unique_exact_current_name(){
     use std::{io::{BufRead,BufReader,Write},process::{Command,Stdio}};
-    for (case,authorized,expect_effect) in [("unique",true,true),("lookup-only",false,false),("duplicates",true,false),("guessed-id",true,false),("guessed-path",true,false),("truncated",true,false),("replaced",true,false),("nonexact",true,false)]{
+    for (case,wants_register,expect_effect) in [("unique",true,true),("lookup-only",false,false),("duplicates",true,false),("guessed-id",false,false),("guessed-path",false,false),("truncated",true,false),("nonexact",true,false)]{
         let home=TempWorkspace::new("desk-combined-lookup");
         let desk=home.path().join(".pi/desk");let session_id="20260101-120000-001-1111";
         let session=desk.join("sessions").join(session_id);std::fs::create_dir_all(&session).unwrap();
-        std::fs::write(session.join("events.ndjson"),[Event::DeskForegroundUser{turn_id:1,prompt:"Hi.".into()},Event::TurnCompleted{turn_id:1}].iter().map(|e|e.to_line().unwrap()+"\n").collect::<String>()).unwrap();
+        std::fs::write(session.join("events.ndjson"),[Event::DeskForegroundUser{turn_id:1,prompt:"Hi.".into()},Event::TurnCompleted{turn_id:1}].iter().map(|e|e.to_line().unwrap()+"
+").collect::<String>()).unwrap();
         let docs=home.path().join("Documents");
         let project=docs.join(if case=="nonexact"{"BookBoxArchive"}else{"BookBox"});
         std::fs::create_dir_all(&project).unwrap();std::fs::write(project.join("note.txt"),"original").unwrap();
         let project=project.canonicalize().unwrap();
         if matches!(case,"duplicates"|"guessed-id"|"guessed-path"){std::fs::create_dir_all(docs.join("Other/BookBox")).unwrap();}
         if case=="truncated"{let deep=docs.join("A/B/C/D/E");std::fs::create_dir_all(&deep).unwrap();std::fs::write(deep.join("leaf.txt"),"untouched").unwrap();}
-        // Open the real pre-seeded native session. The next actual lookup
-        // receipt ID is session/turn/ordinal-bound, not a model-generated ID.
         let candidate=format!("lookup-{session_id}-2-1:1");
-        let registration=if case=="guessed-path"{serde_json::json!({"workspace":project})}else{serde_json::json!({"candidate_id":candidate})};
-        let mut replies=vec![
-            capability_primary(serde_json::json!({"lookup_for":["BookBox"],"register_for":if case=="guessed-id"{vec![candidate.as_str()]}else if case=="guessed-path"{vec![project.to_str().unwrap()]}else if authorized{vec!["BookBox"]}else{vec![]}}),"find_project",serde_json::json!({"name":"BookBox"})),
-            capability_primary(serde_json::json!({}),"register_workspace",registration.clone()),
-        ];
-        if expect_effect{
-            replies.push(Reply{text:Some(r#"{"decision":"allow"}"#),tool_call:None});
-            replies.push(Reply{text:Some("BookBox was located and registered by the host."),tool_call:None});
-        }else{
-            replies.push(capability_primary(serde_json::json!({}),"register_workspace",registration));
-            // A permissive independent judge cannot bypass the local scope.
-            replies.push(Reply{text:Some(r#"{"decision":"allow"}"#),tool_call:None});
-            replies.push(Reply{text:Some(r#"{"decision":"allow"}"#),tool_call:None});
+        let mut calls=vec![serde_json::json!({"name":"find_project","arguments":{"name":"BookBox","register_if_unique":wants_register}})];
+        // A model predicting a same-round candidate ID or raw path must not
+        // gain registry authority by also writing that value into its scope.
+        let guessed=if case=="guessed-id"{Some(candidate.as_str())}else if case=="guessed-path"{Some(project.to_str().unwrap())}else{None};
+        if let Some(value)=guessed{
+            calls.push(serde_json::json!({"name":"register_workspace","arguments":if case=="guessed-id"{serde_json::json!({"candidate_id":value})}else{serde_json::json!({"workspace":value})}}));
         }
-        let changed=project.clone();
-        let mut server=MockServer::start_with_hook(replies,false,move|i|if case=="replaced"&&i==1{
-            std::fs::rename(&changed,changed.with_file_name("Retired")).unwrap();
-            std::fs::create_dir(&changed).unwrap();std::fs::write(changed.join("note.txt"),"replacement").unwrap();
-        });
+        let initial=serde_json::json!({"register_for":guessed.into_iter().collect::<Vec<_>>(),"response":{"kind":"operations","calls":calls}});
+        let mut server=MockServer::start(vec![
+            Reply{text:Some(Box::leak(initial.to_string().into_boxed_str())),tool_call:None},
+            // Permissive verdict detects any improper independent judgment on a no-add case.
+            Reply{text:Some(r#"{"decision":"allow"}"#),tool_call:None},
+        ],false);
         let mut child=Command::new(env!("CARGO_BIN_EXE_agent-core")).current_dir(&desk)
           .env("HOME",home.path()).env("AGENT_BASE_URL",&server.base_url).env("AGENT_MODEL",support::ENV_MODEL).env("AGENT_API_KEY","test-key")
           .stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
         let mut input=child.stdin.take().unwrap();let mut output=BufReader::new(child.stdout.take().unwrap());
         let send=|input:&mut std::process::ChildStdin,r:Request|{writeln!(input,"{}",serde_json::to_string(&r).unwrap()).unwrap();input.flush().unwrap();};
         send(&mut input,Request::OpenSession{session_id:session_id.into()});
-        send(&mut input,Request::StartDeskTurn{prompt:if authorized{"Find BookBox and register it if there's one exact match. Don't edit any project files."}else{"Find BookBox but don't register it yet."}.into(),invocation_id:"combined".into(),active_work:vec![],images:vec![]});
-        let mut line=String::new();let mut effects=0;let mut lookup=None;let mut refusal=false;let mut spoken=String::new();
+        send(&mut input,Request::StartDeskTurn{prompt:if wants_register{"Find BookBox and register it if there's one exact match. Don't edit any project files."}else{"Find BookBox but don't register it yet."}.into(),invocation_id:"combined".into(),active_work:vec![],images:vec![]});
+        let mut line=String::new();let mut effects=0;let mut lookup=None;let mut spoken=String::new();
         loop{line.clear();assert_ne!(output.read_line(&mut line).unwrap(),0,"{case}");match serde_json::from_str::<Event>(&line).unwrap(){
             Event::DeskProjectLookup{receipt,..}=>{assert!(lookup.is_none(),"{case}");assert_eq!(receipt.candidate_id(0),candidate,"{case}");lookup=Some(receipt);},
             Event::DeskEffectRequested{proposal_id,effect,..}=>{
@@ -1900,28 +1916,80 @@ fn combined_lookup_and_registration_only_admits_complete_unique_exact_current_na
                 assert_eq!(identity,&lookup.as_ref().unwrap().lookup.candidates[0]);effects+=1;
                 send(&mut input,Request::DeskActionResponse{proposal_id,outcome:"Native host registered exact project folder only.".into()});
             },
-            Event::ToolResult{name,output,..}if name=="register_workspace"&&!output.contains("Native host registered")=>{refusal=true;},
             Event::AssistantDelta{text,..}=>spoken.push_str(&text),
             Event::TurnFailed{error,..}=>panic!("{case} failed: {error}"),
             Event::TurnCompleted{turn_id:2}=>break,_=>{}
         }}
         send(&mut input,Request::Shutdown);assert!(child.wait().unwrap().success(),"{case}");
         let receipt=lookup.expect("real lookup must be observed");
-        assert_eq!(effects,usize::from(expect_effect),"{case}");assert_eq!(refusal,!expect_effect,"{case}");
+        assert_eq!(effects,usize::from(expect_effect),"{case}");
         if matches!(case,"duplicates"|"guessed-id"|"guessed-path"){assert_eq!(receipt.lookup.candidates.len(),2);}
         else{assert_eq!(receipt.lookup.candidates.len(),1);}
         assert_eq!(receipt.lookup.truncated,case=="truncated","{case}");
-        if !expect_effect{
-            let spoken=spoken.to_lowercase();
-            assert!(!spoken.contains("go ahead")&&!spoken.contains("say go"),"{case}: {spoken}");
-            if matches!(case,"duplicates"|"guessed-id"|"guessed-path"|"truncated"|"replaced"){assert!(spoken.contains("no folder was registered")&&spoken.contains("choose the exact folder"),"{case}: {spoken}");}
-        }
-        assert_eq!(std::fs::read_to_string(project.join("note.txt")).unwrap(),if case=="replaced"{"replacement"}else{"original"},"{case}");
-        assert!(!home.path().join(".pi/workspaces.json").exists(),"mock host never updates the actual registry");
-        let first=request_from(&mut server);let second=request_from(&mut server);
-        let mut actual=vec![first,second];actual.extend(server.requests.try_iter().map(|body|serde_json::from_str::<serde_json::Value>(&body).unwrap()));
+        let spoken=spoken.to_lowercase();
+        assert!(!spoken.contains("go ahead")&&!spoken.contains("say go"),"{case}: {spoken}");
+        if wants_register&&!expect_effect{assert!(spoken.contains("no folder was registered")||spoken.contains("no folder was added"),"{case}: {spoken}");assert!(spoken.contains("choose")||spoken.contains("select"),"{case}: {spoken}");}
+        assert_eq!(std::fs::read_to_string(project.join("note.txt")).unwrap(),"original","{case}");
+        assert!(!home.path().join(".pi/workspaces.json").exists(),"mock host never updates actual registry");
+        let first=request_from(&mut server);
+        let mut actual=vec![first];actual.extend(server.requests.try_iter().map(|body|serde_json::from_str::<serde_json::Value>(&body).unwrap()));
         let judges=actual.iter().filter(|wire|wire["messages"][0]["content"].as_str().unwrap().starts_with("Independently decide")).count();
         assert_eq!(judges,usize::from(expect_effect),"{case}");
+        assert_eq!(actual.len(),1+usize::from(expect_effect),"{case}: no progressive narration or repeat");
         for wire in actual{for candidate in &receipt.lookup.candidates{assert!(!wire["messages"].to_string().contains(&candidate.path),"{case} leaked unregistered raw path");}}
+    }
+}
+
+#[test]
+fn independent_denial_of_sibling_work_does_not_block_unique_combined_registration_in_either_order(){
+    use std::{io::{BufRead,BufReader,Write},process::{Command,Stdio}};
+    for find_first in [false,true]{
+        let home=TempWorkspace::new("desk-combined-mixed-denial");
+        let desk=home.path().join(".pi/desk");std::fs::create_dir_all(&desk).unwrap();
+        let project=home.path().join("Documents/BookBox");let sibling=home.path().join("Documents/ClockToy");
+        for root in [&project,&sibling]{std::fs::create_dir_all(root).unwrap();std::fs::write(root.join("note.txt"),"original").unwrap();}
+        let project=project.canonicalize().unwrap();let sibling=sibling.canonicalize().unwrap();
+        assert!(Command::new("git").args(["init","-q"]).current_dir(&sibling).status().unwrap().success());
+        let sibling_basis=protocol::action_history::DiscoveryBasis::capture(&sibling).unwrap();
+        std::fs::write(home.path().join(".pi/workspaces.json"),serde_json::json!([sibling]).to_string()).unwrap();
+        let find=serde_json::json!({"name":"find_project","arguments":{"name":"BookBox","register_if_unique":true}});
+        let work=serde_json::json!({"name":"work_on_project","arguments":{"workspace":sibling,"outcome":"fix timer label"}});
+        let calls=if find_first{vec![find,work]}else{vec![work,find]};
+        let mut server=MockServer::start(vec![
+            Reply{text:Some(Box::leak(serde_json::json!({"action_for":[sibling],"response":{"kind":"operations","calls":calls}}).to_string().into_boxed_str())),tool_call:None},
+            Reply{text:Some(r#"{"decision":"decline"}"#),tool_call:None},
+            Reply{text:Some(r#"{"decision":"allow"}"#),tool_call:None},
+            Reply{text:Some("The exact project was added. The separate work request was denied."),tool_call:None},
+        ],false);
+        let mut child=Command::new(env!("CARGO_BIN_EXE_agent-core")).current_dir(&desk)
+          .env("HOME",home.path()).env("AGENT_BASE_URL",&server.base_url).env("AGENT_MODEL",support::ENV_MODEL).env("AGENT_API_KEY","test-key")
+          .stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+        let mut input=child.stdin.take().unwrap();let mut output=BufReader::new(child.stdout.take().unwrap());
+        let send=|input:&mut std::process::ChildStdin,r:Request|{writeln!(input,"{}",serde_json::to_string(&r).unwrap()).unwrap();input.flush().unwrap();};
+        send(&mut input,Request::StartDeskTurn{prompt:"Find BookBox and add it if there's one exact folder. Separately fix ClockToy's timer label.".into(),invocation_id:"combined-mixed".into(),active_work:vec![],images:vec![]});
+        let mut line=String::new();let mut effects=0;let mut lookup=None;let mut denied=false;let mut spoken=String::new();
+        loop{line.clear();assert_ne!(output.read_line(&mut line).unwrap(),0);match serde_json::from_str::<Event>(&line).unwrap(){
+            Event::DeskProjectLookup{receipt,..}=>{assert!(lookup.is_none());assert_eq!(receipt.lookup.candidates.len(),1);lookup=Some(receipt);},
+            Event::DeskEffectRequested{proposal_id,effect,..}=>{
+                let protocol::desk::ForegroundEffect::Proposal{proposal,..}=effect else{panic!("Unexpected effect")};
+                let Proposal::RegisterWorkspace{identity,..}=proposal.as_ref()else{panic!("Denied sibling must not dispatch")};
+                assert_eq!(identity,&lookup.as_ref().unwrap().lookup.candidates[0]);effects+=1;
+                send(&mut input,Request::DeskActionResponse{proposal_id,outcome:"Native host registered exact project folder only.".into()});
+            },
+            Event::ToolResult{name,output,..}if name=="work_on_project"=>{assert!(output.contains("No action performed"),"{output}");denied=true;},
+            Event::AssistantDelta{text,..}=>spoken.push_str(&text),
+            Event::TurnFailed{error,..}=>panic!("{error}"),
+            Event::TurnCompleted{..}=>break,_=>{}
+        }}
+        send(&mut input,Request::Shutdown);assert!(child.wait().unwrap().success());
+        assert_eq!(effects,1,"order={find_first}");assert!(denied);assert!(spoken.contains("Not all requested actions started"));
+        assert_eq!(protocol::action_history::DiscoveryBasis::capture(&sibling).unwrap(),sibling_basis);
+        assert_eq!(std::fs::read_to_string(project.join("note.txt")).unwrap(),"original");
+        let first=request_from(&mut server);let judge1=request_from(&mut server);let judge2=request_from(&mut server);
+        assert!(primary_data(&first)["current_scope"].is_null());
+        assert!(judge1["messages"].to_string().contains("\"name\":\"work_on_project\"")||judge1["messages"].to_string().contains("work_on_project"));
+        assert!(judge2["messages"].to_string().contains("register_workspace"));
+        assert!(!judge2["messages"].to_string().contains(project.to_str().unwrap()));
+        assert!(server.requests.try_iter().next().is_none(),"native receipts should settle the mixed operations without extra model narration");
     }
 }

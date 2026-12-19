@@ -71,7 +71,6 @@ class Provider(http.server.BaseHTTPRequestHandler):
      path=str(home/'Documents/LegacyJournal');primary_scope['evidence_for']=[path];primary_scope['evidence_needs']=[{'workspace':path,'kind':'files'}]
     if a.conversation_readback and human in ('well i just wanna knoww the plan','what are we aiming for while it runs?'):
      primary_scope['evidence_for']=['LegacyJournal'];primary_scope['evidence_needs']=[{'workspace':'LegacyJournal','kind':'state'}]
-    if a.capabilities and human=="Find BookBox, but don't register anything yet.":primary_scope['lookup_for']=['BookBox']
     if a.capabilities and human=="Register the second BookBox only. Don't modify its files.":
      candidates=data['historical_project_lookup']['project_lookup_receipts'][0]['candidates'];assert len(candidates)==2
      primary_scope['register_for']=[candidates[1]['candidate_id']]
@@ -128,9 +127,14 @@ class Provider(http.server.BaseHTTPRequestHandler):
     assert 'Write src/lib.rs so retry_count returns n unchanged.' in context
     delta={'content':"We're making the retry count return the number it was given. That work is underway; the rest of the roadmap stays as it is."}
    elif a.capabilities and prompt=="Find BookBox, but don't register anything yet.":
-    call=('find_project',{'name':'BookBox'})
-   elif a.capabilities and last['role']=='tool' and any(m.get('role')=='user' and m.get('content')=="Find BookBox, but don't register anything yet." for m in messages):
-    delta={'content':'Two folders found. Nothing registered.'}
+    assert initial
+    call=('find_project',{'name':'BookBox','register_if_unique':False})
+   elif a.capabilities and prompt=="Find BookBox and register only if there's one exact folder.":
+    assert initial
+    call=('find_project',{'name':'BookBox','register_if_unique':True})
+   elif a.capabilities and prompt=="Find PaintToy and register it if there's one exact folder.":
+    assert initial
+    call=('find_project',{'name':'PaintToy','register_if_unique':True})
    elif a.capabilities and prompt=="Register the second BookBox only. Don't modify its files.":
     assert selection and len(data['historical_project_lookup']['project_lookup_receipts'][0]['candidates'])==2
     call=('register_workspace',{'candidate_id':data['historical_project_lookup']['project_lookup_receipts'][0]['candidates'][1]['candidate_id']})
@@ -284,6 +288,7 @@ with tempfile.TemporaryDirectory(prefix='desk-core-smoke-') as tmp,http.server.T
  if a.capabilities:
   for category in ('Personal','Work'):
    folder=docs/category/'BookBox';folder.mkdir(parents=True);(folder/'notes.txt').write_text(category+' user-owned notes\n')
+  only=docs/'PaintToy';only.mkdir();(only/'notes.txt').write_text('unique user-owned notes\n')
   initial_direction=(docs/'AlphaKit/PROJECT_DIRECTION.md').read_text()
   initial_source=(docs/'AlphaKit/src/lib.rs').read_text()
   initial_verify=(docs/'AlphaKit/verify.sh').read_bytes()
@@ -327,7 +332,7 @@ with tempfile.TemporaryDirectory(prefix='desk-core-smoke-') as tmp,http.server.T
   env['AGENT_MAX_QA_SEQUENCE']=json.dumps(["I want to work on LegacyJournal, but don't change any projects yet. Leave BetaKit alone.",{'prompt':'Make retry count identity now, nothing else','waitText':'Local check passed.','waitStopped':'LegacyJournal'}])
  if a.long_history:env['AGENT_MAX_QA_SEQUENCE']=json.dumps(['hello','thanks','tell me a silly joke','What would make a tiny garden cute?','Is AlphaKit running?'])
  if a.capabilities:
-  env['AGENT_MAX_QA_SEQUENCE']=json.dumps(['hello',{'prompt':"Find BookBox, but don't register anything yet.",'waitText':'~/Documents/Work/BookBox'}])
+  env['AGENT_MAX_QA_SEQUENCE']=json.dumps(['hello',{'prompt':"Find BookBox, but don't register anything yet.",'waitText':'~/Documents/Work/BookBox'},{'prompt':"Find BookBox and register only if there's one exact folder.",'waitText':'~/Documents/Work/BookBox'}])
  if a.sequence_file:env['AGENT_MAX_QA_SEQUENCE']=json.dumps(json.loads(a.sequence_file.read_text()))
  if a.interactive_feed:env['AGENT_MAX_QA_FEED']=str(a.interactive_feed.resolve())
  first=subprocess.run([a.bundle/'Contents/MacOS/Agent Max'],cwd=home,env=env,capture_output=True,text=True,timeout=600 if a.interactive_feed else 120)
@@ -336,24 +341,32 @@ with tempfile.TemporaryDirectory(prefix='desk-core-smoke-') as tmp,http.server.T
   first_exit=first.returncode==0
   registry_unchanged=json.loads((home/'.pi/workspaces.json').read_text())==[str(docs/name) for name in names]
   if first_exit:
-   env['AGENT_MAX_QA_SEQUENCE']=json.dumps([{'prompt':"Register the second BookBox only. Don't modify its files.",'waitText':"I've added BookBox to your workspaces. Nothing in the project changed."}, {'prompt':"Save AlphaKit's new goal: preserve the current retry behavior. Don't write code.",'waitText':'Direction saved to PROJECT_DIRECTION.md'}, {'prompt':"Actually check AlphaKit's existing plus-one retry behavior, without editing anything.",'waitText':'Temporary confined verification failed to pass' if a.capability_check_fails else 'Temporary confined verification passed','waitStopped':'AlphaKit'}])
+   env['AGENT_MAX_QA_SEQUENCE']=json.dumps([{'prompt':"Register the second BookBox only. Don't modify its files.",'waitText':"I've added BookBox to your workspaces. Nothing in the project changed."}, {'prompt':"Save AlphaKit's new goal: preserve the current retry behavior. Don't write code.",'waitText':'Direction saved to PROJECT_DIRECTION.md'}, {'prompt':"Actually check AlphaKit's existing plus-one retry behavior, without editing anything.",'waitText':'Temporary confined verification failed to pass' if a.capability_check_fails else 'Temporary confined verification passed','waitStopped':'AlphaKit'},{'prompt':"Find PaintToy and register it if there's one exact folder.",'waitText':"I've added PaintToy to your workspaces. Nothing in the project changed."}])
    second=subprocess.run([a.bundle/'Contents/MacOS/Agent Max'],cwd=home,env=env,capture_output=True,text=True,timeout=120)
   else:second=first
   print(second.stdout,second.stderr)
   events=[json.loads(l) for f in (home/'.pi/desk/sessions').glob('*/events.ndjson') for l in f.read_text().splitlines()]
   worker=[json.loads(l) for f in (docs/'AlphaKit/.pi/sessions').glob('*/events.ndjson') for l in f.read_text().splitlines()]
   lookup=[e['receipt'] for e in events if e['type']=='desk_project_lookup']
-  selected=lookup[0]['lookup']['candidates'][1]['path'] if len(lookup)==1 and len(lookup[0]['lookup']['candidates'])==2 else ''
+  booklookups=[r for r in lookup if len(r['lookup']['candidates'])==2 and all(pathlib.Path(c['path']).name=='BookBox' for c in r['lookup']['candidates'])]
+  unique=[r for r in lookup if len(r['lookup']['candidates'])==1 and pathlib.Path(r['lookup']['candidates'][0]['path']).name=='PaintToy']
+  selected=booklookups[-1]['lookup']['candidates'][1]['path'] if len(booklookups)==2 else ''
+  unique_path=str(docs/'PaintToy')
   registry=json.loads((home/'.pi/workspaces.json').read_text())
   actual_direction=(docs/'AlphaKit/PROJECT_DIRECTION.md').read_text()
   checks=[e for e in worker if e['type']=='verification_observed']
-  gates={'lookup_and_reopen_exits':first_exit and second.returncode==0,'lookup_only_never_registers':registry_unchanged,'both_duplicate_candidates':len(lookup)==1 and len(lookup[0]['lookup']['candidates'])==2,'exact_second_registration':selected in registry and set(registry)==set([str(docs/name) for name in names]+[selected]),
+  gates={'lookup_and_reopen_exits':first_exit and second.returncode==0,'lookup_only_never_registers':registry_unchanged,'both_duplicate_candidates':len(booklookups)==2 and len(lookup)==3,'exact_second_registration':selected in registry and set(registry)==set([str(docs/name) for name in names]+[selected,unique_path]),
    'no_existing_folder_mutation':all(sorted(p.name for p in (docs/category/'BookBox').iterdir())==['notes.txt'] and (docs/category/'BookBox/notes.txt').read_text()==category+' user-owned notes\n' for category in ('Personal','Work')),
    'lookup_paths_not_in_provider_wire':all(str(docs/category/'BookBox') not in json.dumps(r['messages']) for r in requests[:next((i+1 for i,r in enumerate(requests) if 'Independently decide' in r['messages'][0].get('content','') and 'register_workspace' in str(r['messages'])),len(requests))] for category in ('Personal','Work')),
    'direction_exact_pivot':actual_direction==initial_direction.replace('Fix retry count.','Preserve the current retry behavior.'),'saved_verify_unchanged':(docs/'AlphaKit/verify.sh').read_bytes()==initial_verify,'source_and_head_preserved':(docs/'AlphaKit/src/lib.rs').read_text()==initial_source and git(docs/'AlphaKit','rev-parse','HEAD')==initial_head,
     'prior_candidate_registration_not_extra_lookup':any(e['type']=='desk_conversation_assessed' and e['assessment'].get('register_for') and not e['assessment'].get('lookup_receipts') for e in events) and not any(e['type']=='assistant_delta' and 'previous project lookup' in e.get('text','') for e in events),
    'one_actual_temporary_check':len(checks)==1 and checks[0].get('passed') is (not a.capability_check_fails) and checks[0].get('temporary'),'no_saved_commit_or_advance':not any(e['type'] in ('verification_committed','commit_result','milestone_advanced') for e in worker),
    'actual_temporary_terminal_receipt':any(e['type']=='desk_job_outcome' and ('Temporary confined verification failed to pass' if a.capability_check_fails else 'Temporary confined verification passed') in e['message'] for e in events),'unrelated_project_untouched':git(docs/'BetaKit','rev-list','--count','HEAD')=='1' and not git(docs/'BetaKit','status','--porcelain')}
+  primary_wires=[json.loads(r['messages'][1]['content']) for r in requests if r['messages'][0].get('content','').startswith("You are Agent Max's conversational decision engine")]
+  def calls_for(human):return [d for d in primary_wires if d['current_human']==human]
+  gates['pure_lookup_one_primary']=len(calls_for("Find BookBox, but don't register anything yet."))==1
+  gates['ambiguous_combined_one_primary']=len(calls_for("Find BookBox and register only if there's one exact folder."))==1
+  gates['unique_combined_one_primary_and_registry_only']=len(unique)==1 and unique_path in registry and len(calls_for("Find PaintToy and register it if there's one exact folder."))==1 and sorted(p.name for p in only.iterdir())==['notes.txt'] and (only/'notes.txt').read_text()=='unique user-owned notes\n'
   if a.capability_check_fails:
    outcome=next(e for e in events if e['type']=='desk_job_outcome' and 'Temporary confined verification failed to pass' in e['message'])
    gates['actual_failed_diagnostic_local_only']='invalid checker invocation' in outcome['message'] and 'invalid checker invocation' not in outcome['model_receipt']

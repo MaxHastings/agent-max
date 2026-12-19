@@ -1089,7 +1089,7 @@ pub fn run_turn(
             // The effect already has a native acknowledgment. A separate
             // explicitly requested factual question may still deserve a
             // bounded text-only answer from actual observed evidence.
-            let separate_read=conversation_assessment.as_ref().is_some_and(|route|!route.evidence_needs.is_empty()||route.portfolio_status||!route.lookup_for.is_empty()||route.lookup_receipts);
+            let separate_read=conversation_assessment.as_ref().is_some_and(|route|!route.evidence_needs.is_empty()||route.portfolio_status||!evidence_coverage.named_lookups_complete(route)||route.lookup_receipts);
             if separate_read&&conversation_assessment.as_ref().is_some_and(|route|evidence_coverage.reads_complete(route))||conversational_followup&&!separate_read{
                 receipt_followup=true;continue;
             }

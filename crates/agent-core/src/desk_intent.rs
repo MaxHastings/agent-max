@@ -537,6 +537,9 @@ impl EvidenceCoverage{
         }
         missing
     }
+    pub fn named_lookups_complete(&self,assessment:&ConversationAssessment)->bool{
+        assessment.lookup_for.iter().all(|name|self.lookup_names.contains(name))
+    }
     pub fn reads_complete(&self,assessment:&ConversationAssessment)->bool{
         (assessment.portfolio_status||!assessment.evidence_needs.is_empty()||!assessment.lookup_for.is_empty()||assessment.lookup_receipts)&&self.missing(assessment).is_empty()
     }
