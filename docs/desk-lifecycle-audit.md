@@ -109,7 +109,7 @@ a distinct read-only job, not a replacement for explaining the current plan.
 
 Run the packaged deterministic `scripts/smoke-desk-core.py --conversation-readback` gate in a uniquely named isolated background QA bundle. This deliberately exercises native visible acknowledgment and two active-worker plan explanations before one actual terminal completion; it is not a live language-quality score.
 
-The terminal-evidence gate uses two actual committed requests and recorded verified-file receipts, then checks direct one-primary path readback, genuinely missing regular path metadata, scoped actual source inspection without protocol names in the native transcript, and no new effects. The temporary path disappearance is confined to the synthetic fixture and restored.
+The terminal-evidence gate uses two actual committed requests and recorded verified-file receipts, checks truthful transient Reading/Checking UI before actual host acknowledgment and compact closed completion details with exact relative reveal controls, then checks direct one-primary path readback, genuinely missing regular path metadata, scoped actual source inspection without protocol names in the native transcript, and no new effects. It never opens Finder during nonactivating QA; the resolver is tested against missing, unregistered, unrecorded, traversal, and symlink paths. The temporary path disappearance is confined to the synthetic fixture and restored.
 
 Record provider calls and elapsed wall time for each actual user-facing reply,
 the native effect/job count, whether reply appears before worker completion,
