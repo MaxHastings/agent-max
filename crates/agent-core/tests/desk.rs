@@ -1850,7 +1850,7 @@ fn mixed_explicit_verify_and_sibling_state_yields_grounded_text_only_without_wro
 #[test]
 fn combined_lookup_and_registration_only_admits_complete_unique_exact_current_name(){
     use std::{io::{BufRead,BufReader,Write},process::{Command,Stdio}};
-    for (case,authorized,expect_effect) in [("unique",true,true),("lookup-only",false,false),("duplicates",true,false),("guessed-id",true,false),("truncated",true,false),("replaced",true,false),("nonexact",true,false)]{
+    for (case,authorized,expect_effect) in [("unique",true,true),("lookup-only",false,false),("duplicates",true,false),("guessed-id",true,false),("guessed-path",true,false),("truncated",true,false),("replaced",true,false),("nonexact",true,false)]{
         let home=TempWorkspace::new("desk-combined-lookup");
         let desk=home.path().join(".pi/desk");let session_id="20260101-120000-001-1111";
         let session=desk.join("sessions").join(session_id);std::fs::create_dir_all(&session).unwrap();
@@ -1859,14 +1859,14 @@ fn combined_lookup_and_registration_only_admits_complete_unique_exact_current_na
         let project=docs.join(if case=="nonexact"{"BookBoxArchive"}else{"BookBox"});
         std::fs::create_dir_all(&project).unwrap();std::fs::write(project.join("note.txt"),"original").unwrap();
         let project=project.canonicalize().unwrap();
-        if matches!(case,"duplicates"|"guessed-id"){std::fs::create_dir_all(docs.join("Other/BookBox")).unwrap();}
+        if matches!(case,"duplicates"|"guessed-id"|"guessed-path"){std::fs::create_dir_all(docs.join("Other/BookBox")).unwrap();}
         if case=="truncated"{let deep=docs.join("A/B/C/D/E");std::fs::create_dir_all(&deep).unwrap();std::fs::write(deep.join("leaf.txt"),"untouched").unwrap();}
         // Open the real pre-seeded native session. The next actual lookup
         // receipt ID is session/turn/ordinal-bound, not a model-generated ID.
         let candidate=format!("lookup-{session_id}-2-1:1");
-        let registration=serde_json::json!({"candidate_id":candidate});
+        let registration=if case=="guessed-path"{serde_json::json!({"workspace":project})}else{serde_json::json!({"candidate_id":candidate})};
         let mut replies=vec![
-            capability_primary(serde_json::json!({"lookup_for":["BookBox"],"register_for":if case=="guessed-id"{vec![candidate.as_str()]}else if authorized{vec!["BookBox"]}else{vec![]}}),"find_project",serde_json::json!({"name":"BookBox"})),
+            capability_primary(serde_json::json!({"lookup_for":["BookBox"],"register_for":if case=="guessed-id"{vec![candidate.as_str()]}else if case=="guessed-path"{vec![project.to_str().unwrap()]}else if authorized{vec!["BookBox"]}else{vec![]}}),"find_project",serde_json::json!({"name":"BookBox"})),
             capability_primary(serde_json::json!({}),"register_workspace",registration.clone()),
         ];
         if expect_effect{
@@ -1908,13 +1908,13 @@ fn combined_lookup_and_registration_only_admits_complete_unique_exact_current_na
         send(&mut input,Request::Shutdown);assert!(child.wait().unwrap().success(),"{case}");
         let receipt=lookup.expect("real lookup must be observed");
         assert_eq!(effects,usize::from(expect_effect),"{case}");assert_eq!(refusal,!expect_effect,"{case}");
-        if matches!(case,"duplicates"|"guessed-id"){assert_eq!(receipt.lookup.candidates.len(),2);}
+        if matches!(case,"duplicates"|"guessed-id"|"guessed-path"){assert_eq!(receipt.lookup.candidates.len(),2);}
         else{assert_eq!(receipt.lookup.candidates.len(),1);}
         assert_eq!(receipt.lookup.truncated,case=="truncated","{case}");
         if !expect_effect{
             let spoken=spoken.to_lowercase();
             assert!(!spoken.contains("go ahead")&&!spoken.contains("say go"),"{case}: {spoken}");
-            if matches!(case,"duplicates"|"guessed-id"|"truncated"){assert!(spoken.contains("no folder was registered")&&spoken.contains("choose the exact folder"),"{case}: {spoken}");}
+            if matches!(case,"duplicates"|"guessed-id"|"guessed-path"|"truncated"|"replaced"){assert!(spoken.contains("no folder was registered")&&spoken.contains("choose the exact folder"),"{case}: {spoken}");}
         }
         assert_eq!(std::fs::read_to_string(project.join("note.txt")).unwrap(),if case=="replaced"{"replacement"}else{"original"},"{case}");
         assert!(!home.path().join(".pi/workspaces.json").exists(),"mock host never updates the actual registry");
