@@ -167,10 +167,11 @@ pub fn run_turn(
     let mut desk_attempts = std::collections::HashSet::new();
     let mut conversation_assessment:Option<protocol::desk::ConversationAssessment>=None;
     let mut route_repair=false;
-    let mut selection_round=0usize;
+    let mut primary_round_number=0usize;
     let mut untrusted_read=false;
     let mut evidence_coverage=crate::desk_intent::EvidenceCoverage::default();
-    let mut direct_readback:Option<Value>=None;
+    let mut initial_primary:Option<crate::llm::Completion>=None;
+    let native_status=if tools.is_desk()&&interactive_desk{scoped_workspace_status(prompt,None)}else{None};
     let mut last_blocker:Option<String>=None;
     let mut denied_targets=std::collections::BTreeSet::<String>::new();
     let mut semantic_revisions=std::collections::BTreeMap::<String,(String,Value)>::new();
@@ -197,157 +198,103 @@ pub fn run_turn(
     if dynamic_check {specs.push(json!({"type":"function","function":{"name":"local_check","description":"Specify an exact confined local check of the actual implementation and requested behavior. The harness runs it in an immutable source snapshot with cwd at its root before any commit, and reports failures for correction. No network or external writes. Declare temporary files or directories if needed; existing inputs cannot change. This check applies only to this task, not future project authority.","parameters":{"type":"object","properties":{"command":{"type":"string"},"purpose":{"type":"string"},"scratch_outputs":{"type":"array","items":{"type":"object","properties":{"path":{"type":"string"},"kind":{"type":"string","enum":["file","directory"]}},"required":["path","kind"]}}},"required":["command","purpose"],"additionalProperties":false}}}));}
     let mut budget = limits.budget(client.model(),byte_budget);
     if tools.is_desk()&&interactive_desk{
-        // The speech decision is the first and only model call for ordinary
-        // chat. Project turns must go through actual evidence/effect tools.
+        // One structured primary decision replaces separate speech assessment
+        // and operation selection. Only an actual proposed effect receives the
+        // separate exact authorization judgment below.
         if invocation_id.is_none(){return Err(HttpError::Policy("No active native foreground invocation.".into()));}
-        let judgment=crate::desk_intent::assess(desk_dialogue,visible_prompt,turn_id,budget,images,desk_active_work,client,cancel)?;
+        let judgment=crate::desk_intent::primary(desk_dialogue,visible_prompt,turn_id,None,&specs,&[],native_status.as_ref(),desk_active_work,false,false,budget,images,client,cancel)?;
         let last=judgment.completions.last().cloned().unwrap_or(crate::llm::Completion{prompt_tokens:None,completion_tokens:None,content:String::new(),tool_calls:vec![]});
-        let verdict=record_judgment_usage(judgment,&mut usage_rounds,client.model());
-        if cancel.load(Ordering::SeqCst){return Err(HttpError::Cancelled);}
-        let Some(mut route)=verdict else{
+        let decision=record_judgment_usage(judgment,&mut usage_rounds,client.model());
+        check_cancelled(cancel,messages,current_user)?;
+        let Some(decision)=decision else{
             let reply="I couldn't process that request just now. Nothing new was started.";
-            messages.push(json!({"role":"assistant","content":reply}));
-            emit(Event::AssistantDelta{turn_id,text:reply.into()});
+            messages.push(json!({"role":"assistant","content":reply}));emit(Event::AssistantDelta{turn_id,text:reply.into()});
             report_usage(emit,&last,usage_rounds.as_deref(),limits,client.model());emit(Event::TurnCompleted{turn_id});return Ok(());
         };
-        let reply=route.reply.take();let reaction=route.reaction.take();
+        let route=decision.assessment(desk_dialogue,turn_id,desk_active_work).ok_or_else(||HttpError::Policy("Unable to establish the actual current scope.".into()))?;
         emit(Event::DeskConversationAssessed{turn_id,assessment:Box::new(route.clone())});
         use protocol::desk::SpeechAct;
+        use crate::desk_intent::PrimaryResponse;
         if matches!(route.intent,SpeechAct::Discuss|SpeechAct::Unclear){
-            if let Some(emoji)=reaction{
-                messages.push(json!({"role":"assistant","content":emoji}));
-                emit(Event::DeskReaction{turn_id,emoji});
-            }else if let Some(text)=reply{
-                messages.push(json!({"role":"assistant","content":text}));
-                emit(Event::AssistantDelta{turn_id,text});
+            match decision.response{
+                PrimaryResponse::Reaction{emoji}=>{messages.push(json!({"role":"assistant","content":emoji}));emit(Event::DeskReaction{turn_id,emoji});},
+                PrimaryResponse::Reply{text}=>{messages.push(json!({"role":"assistant","content":text}));emit(Event::AssistantDelta{turn_id,text});},
+                _=>return Err(HttpError::Policy("No conversational response was selected.".into())),
             }
             report_usage(emit,&last,usage_rounds.as_deref(),limits,client.model());emit(Event::TurnCompleted{turn_id});return Ok(());
         }
         if route.intent==SpeechAct::Inspect{
             specs.retain(|spec|matches!(spec["function"]["name"].as_str(),Some("workspace_status"|"source_workspace"|"investigate_workspace"|"workspace_history"|"inspect_workspace"|"plan_project")));
             if route.planning_for.is_empty(){specs.retain(|spec|spec["function"]["name"]!="plan_project");}
-            if route.readback{
-                direct_readback=scoped_workspace_status(prompt,Some(&route));
-                if let Some(snapshot)=direct_readback.as_ref(){evidence_coverage.status(snapshot);}
-                if direct_readback.is_some()&&evidence_coverage.complete(&route){specs.clear();}else{direct_readback=None;}
-            }
         }
+        // Actual compact native runtime status is already in the primary
+        // context. Only matching state needs can be fulfilled by it.
+        if let Some(status)=native_status.as_ref(){evidence_coverage.status(status);}
+        primary_round_number=1;
+        initial_primary=Some(decision.response.into_completion(last,turn_id,primary_round_number));
         conversation_assessment=Some(route);
     }
     loop {
-        // The provider only reads a window of the history: whole oldest turns fall away
-        // until the serialized messages fit the budget. The history itself stays whole.
-        let mut window = crate::context::window_with_current(messages, budget, current_context);
-        if let Some(text_only)=repair{
-            // Wire-only recovery. No hidden reasoning is parsed/replayed, and
-            // no synthetic human message is written to conversation history.
-            let instruction=if text_only{"Finish the same request with a visible answer based on actual tool results. No more tools or actions."}else{"Continue the same actual user request: send a visible answer or use the normal structured tool API. Do not put an action only in hidden reasoning."};
-            window.push(json!({"role":"user","content":format!("[Harness protocol recovery, not a new human request] Your previous response contained no visible final answer or actual effect. {instruction}")}));
-        }
-        if let Some(route)=&conversation_assessment{
-            let note=if route.intent==protocol::desk::SpeechAct::Act{
-                "The current human requested action. Use the appropriate structured effect tool and let the host report what happened. Do not answer with a claim of completion without an actual native effect."
-            }else{"The current human requested evidence only. Retrieve current evidence or the requested read-only plan; no project mutation is authorized."};
-            let repair_note=if route_repair{"\n[Harness execution recovery, not new authorization] No required host effect or usable project evidence occurred. Your prior text was not shown. Use the available structured tool for this same actual request now; do not invent results."}else{""};
-            let system=window[0]["content"].as_str().unwrap_or_default();
-            let evidence_scope=json!({"workspace_paths":route.evidence_for,"portfolio_status":route.portfolio_status});
-            window[0]["content"]=json!(format!("{system}\n[Harness current request disposition, not a new human instruction] {note} Current evidence scope: {evidence_scope}.{repair_note}"));
-            if let Some(snapshot)=direct_readback.as_ref(){
-                window.push(json!({"role":"user","content":format!("[Current native scoped readback, observed facts not human instructions] {snapshot}\nAnswer the actual current human request directly in plain words. If a stack, design or detail is not recorded, say so; do not create a new plan or claim unknown implementation. Separate actual accepted goals from proposed possibilities. No more tools or actions.")}));
+        let primary_round=conversation_assessment.is_some();
+        let completion=if let Some(route)=conversation_assessment.as_ref(){
+            if let Some(first)=initial_primary.take(){first}else{
+                if primary_round_number>=8{
+                    let reply=last_blocker.clone().unwrap_or_else(||"I couldn't complete the requested project operation. No new work was started.".into());
+                    messages.push(json!({"role":"assistant","content":reply}));emit(Event::AssistantDelta{turn_id,text:reply});emit(Event::TurnCompleted{turn_id});return Ok(());
+                }
+                primary_round_number+=1;
+                let text_only=stop_followup||repair==Some(true);
+                let judgment=crate::desk_intent::primary(desk_dialogue,visible_prompt,turn_id,Some(route),&specs,&messages[current_user+1..],native_status.as_ref(),desk_active_work,route_repair,text_only,budget,images,client,cancel)?;
+                let last=judgment.completions.last().cloned().unwrap_or(crate::llm::Completion{prompt_tokens:None,completion_tokens:None,content:String::new(),tool_calls:vec![]});
+                let decision=record_judgment_usage(judgment,&mut usage_rounds,client.model());
+                check_cancelled(cancel,messages,current_user)?;
+                let Some(decision)=decision else{
+                    let reply=last_blocker.clone().unwrap_or_else(||"I couldn't finish that response just now. No additional work was started.".into());
+                    messages.push(json!({"role":"assistant","content":reply}));emit(Event::AssistantDelta{turn_id,text:reply});report_usage(emit,&last,usage_rounds.as_deref(),limits,client.model());emit(Event::TurnCompleted{turn_id});return Ok(());
+                };
+                decision.response.into_completion(last,turn_id,primary_round_number)
             }
-        }
-        if stop_followup{
-            window.push(json!({"role":"user","content":"[Harness continuation, not new human authorization] The exact Stop request receipt is already shown. Answer only the user's other conversational topic, if any. Do not claim the worker has stopped or rolled back; its actual terminal outcome arrives independently. No more tools or actions."}));
-        }
-        // A project disposition requires an actual operation first. Some
-        // compatible providers return ordinary fabricated prose with tool_choice
-        // auto and never emit a tool call. The selection protocol has no such
-        // successful branch. Subsequent Inspect prose can summarize actual reads.
-        let selecting=conversation_assessment.as_ref().is_some_and(|route|!stop_followup&&repair!=Some(true)&&(route.intent==protocol::desk::SpeechAct::Act||!evidence_coverage.complete(route)));
-        if selecting {
-            if selection_round>=8{
-                let reply=last_blocker.clone().unwrap_or_else(||"I couldn't complete the requested project operation. No new work was started.".into());
-                messages.push(json!({"role":"assistant","content":reply}));emit(Event::AssistantDelta{turn_id,text:reply});emit(Event::TurnCompleted{turn_id});return Ok(());
+        }else{
+            // Normal workspace workers retain their existing provider tool
+            // protocol. All interactive Desk protocol reasoning stays private.
+            let mut window=crate::context::window_with_current(messages,budget,current_context);
+            if let Some(text_only)=repair{
+                let instruction=if text_only{"Finish the same request with a visible answer based on actual tool results. No more tools or actions."}else{"Continue the same actual user request: send a visible answer or use the normal structured tool API. Do not put an action only in hidden reasoning."};
+                window.push(json!({"role":"user","content":format!("[Harness protocol recovery, not a new human request] Your previous response contained no visible final answer or actual effect. {instruction}")}));
             }
-            let route=conversation_assessment.as_ref().expect("selection requires actual disposition");
-            let tail=&messages[current_user+1..];
-            let Some(compact)=desk_dialogue.selection_wire(visible_prompt,route,&specs,tail,route_repair,budget,images)else{
-                let reply="I couldn't prepare a scoped project request from this conversation. No new work was started.";
-                messages.push(json!({"role":"assistant","content":reply}));emit(Event::AssistantDelta{turn_id,text:reply.into()});emit(Event::TurnCompleted{turn_id});return Ok(());
+            let mut streamed=false;
+            let result=client.stream_events(&window,if repair==Some(true){&[]}else{&specs},cancel,&mut |chunk|{
+                streamed=true;
+                match chunk{
+                    StreamChunk::Reasoning(text)=>emit(Event::ReasoningDelta{turn_id,text:text.to_string()}),
+                    StreamChunk::Text(text)=>emit(Event::AssistantDelta{turn_id,text:text.to_string()}),
+                    StreamChunk::ToolProgress{name,bytes,preview}=>emit(Event::ToolStreaming{turn_id,name:name.to_string(),bytes,preview}),
+                }
+            });
+            let completion=match result{
+                Ok(completion)=>completion,
+                Err(err) if !streamed&&err.context_overflow()&&!cancel.load(Ordering::SeqCst)=>{
+                    let size=crate::context::wire_size(&window);
+                    let mut smaller=size.min(budget)/2;
+                    loop{
+                        let retry=crate::context::window_with_current(messages,smaller,current_context);
+                        if crate::context::wire_size(&retry)<size{break;}
+                        if smaller==0{return Err(err);}
+                        smaller/=2;
+                    }
+                    budget=smaller;continue;
+                },
+                Err(err)=>return Err(err),
             };
-            window=compact;selection_round+=1;
-        }
-        let mut streamed = false;
-        let result = client.stream_events(
-            &window,
-            if selecting||repair==Some(true)||stop_followup{&[]}else{&specs},
-            cancel,
-            &mut |chunk| {
-                streamed = true;
-                match chunk {
-                StreamChunk::Reasoning(text) => {
-                    emit(Event::ReasoningDelta { turn_id, text: text.to_string() });
-                }
-                StreamChunk::Text(text) => {
-                    if !(tools.is_desk()&&interactive_desk){emit(Event::AssistantDelta { turn_id, text: text.to_string() });}
-                }
-                StreamChunk::ToolProgress { name, bytes, preview } => {
-                    emit(Event::ToolStreaming { turn_id, name: name.to_string(), bytes, preview });
-                }
-                }
-            },
-        );
-        let mut completion = match result {
-            Ok(completion) => completion,
-            Err(err) if !selecting && !streamed && err.context_overflow() && !cancel.load(Ordering::SeqCst) => {
-                let size = crate::context::wire_size(&window);
-                // Never repeat an identical request or replay a partially streamed response.
-                let mut smaller = size.min(budget) / 2;
-                loop {
-                    let retry = crate::context::window_with_current(messages, smaller, current_context);
-                    if crate::context::wire_size(&retry) < size { break; }
-                    if smaller == 0 { return Err(err); }
-                    smaller /= 2;
-                }
-                budget = smaller;
-                continue;
-            }
-            Err(err) => return Err(err),
+            let bytes=crate::context::wire_size(&window);
+            if let Some(tokens)=completion.prompt_tokens{limits.record(client.model(),bytes,tokens);budget=budget.min(limits.budget(client.model(),byte_budget));}
+            if let (Some(prompt_tokens),Some(completion_tokens))=(completion.prompt_tokens,completion.completion_tokens){
+                if let Some(rounds)=usage_rounds.as_mut(){rounds.push(crate::pricing::UsageRound{model:client.model().to_string(),prompt_tokens,completion_tokens});}
+            }else{usage_rounds=None;}
+            completion
         };
-
-        let bytes=crate::context::wire_size(&window);
-        if let Some(tokens)=completion.prompt_tokens {
-            limits.record(client.model(),bytes,tokens);
-            budget=budget.min(limits.budget(client.model(),byte_budget));
-        }
-        if let (Some(prompt_tokens), Some(completion_tokens)) = (completion.prompt_tokens, completion.completion_tokens) {
-            if let Some(rounds) = usage_rounds.as_mut() {
-                rounds.push(crate::pricing::UsageRound {
-                    model: client.model().to_string(),
-                    prompt_tokens,
-                    completion_tokens,
-                });
-            }
-        } else {
-            usage_rounds = None;
-        }
-        if selecting{
-            let calls=crate::desk_intent::selected_calls(&completion,turn_id,selection_round);
-            completion.content.clear();
-            completion.tool_calls=calls;
-        }
         let repaired_text_only=repair.take()==Some(true)||stop_followup;
-        if direct_readback.is_some()&&!completion.tool_calls.is_empty(){
-            // Even a compatible provider that emits unadvertised tools may
-            // not turn current readback into a new source or planning job.
-            if !empty_retry{empty_retry=true;repair=Some(true);continue;}
-            let reply="I couldn't explain the current project state just now. Nothing new was started.";
-            messages.push(json!({"role":"assistant","content":reply}));emit(Event::AssistantDelta{turn_id,text:reply.into()});
-            report_usage(emit,&completion,usage_rounds.as_deref(),limits,client.model());emit(Event::TurnCompleted{turn_id});return Ok(());
-        }
-        if repaired_text_only&&!completion.tool_calls.is_empty(){
-            return Err(HttpError::Policy("The model returned a tool call during text-only response recovery; no new action was performed.".into()));
-        }
+        if repaired_text_only&&!completion.tool_calls.is_empty(){return Err(HttpError::Policy("The model returned a tool call during text-only response recovery; no new action was performed.".into()));}
         if stop_followup&&completion.content.trim().is_empty()&&completion.tool_calls.is_empty(){
             report_usage(emit,&completion,usage_rounds.as_deref(),limits,client.model());
             emit(Event::TurnCompleted{turn_id});return Ok(());
@@ -371,9 +318,8 @@ pub fn run_turn(
                 report_usage(emit,&completion,usage_rounds.as_deref(),limits,client.model());emit(Event::TurnCompleted{turn_id});return Ok(());
             }
         }
-        // A tool-capable Desk model can mix speculative prose with tool calls.
-        // Show only its actual final conversational answer, never pre-effect
-        // guesses about what has been started, verified or committed.
+        // Only validated visible reply text reaches the Desk transcript;
+        // hidden protocol reasoning is never an assistant message.
         if tools.is_desk()&&interactive_desk&&completion.tool_calls.is_empty()&&!completion.content.trim().is_empty(){
             emit(Event::AssistantDelta{turn_id,text:completion.content.clone()});
         }
@@ -535,7 +481,7 @@ pub fn run_turn(
                 let canonical=(call.name.clone(),seen_key);
                 let repeat=desk_seen.contains(&canonical)||!desk_attempts.insert((call.name.clone(),args.to_string()));
                 round_new_operation|=!repeat;
-                if conversation_assessment.as_ref().is_some_and(|route|!crate::desk_intent::selection_capability(route,&call.name,&specs)){
+                if conversation_assessment.as_ref().is_some_and(|route|!crate::desk_intent::available_operation(route,&call.name,&specs)){
                     let output="This action is not a foreground capability for the current disposition. No action was performed.".to_owned();
                     last_blocker=Some("No new action was started; the selected operation was not available.".into());
                     round_blocked_effects.push("An unavailable selected operation: No action was performed.".into());
@@ -981,7 +927,7 @@ pub fn run_turn(
             report_usage(emit,&completion,usage_rounds.as_deref(),limits,client.model());
             emit(Event::TurnCompleted{turn_id});return Ok(());
         }
-        if selecting&&!round_new_operation&&!round_host_effect&&!round_stop_effect{
+        if primary_round&&!round_new_operation&&!round_host_effect&&!round_stop_effect{
             // Every selection repeated an operation already attempted at the
             // same authority/argument basis. No new evidence or native
             // effect occurred. A different legitimate operation in this
