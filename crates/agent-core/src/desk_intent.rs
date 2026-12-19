@@ -433,7 +433,11 @@ pub fn registration_selection(dialogue:&Dialogue,current:&[protocol::desk::Proje
 pub fn registration_scope_permits(assessment:&ConversationAssessment,selection:&RegistrationSelection,args:&Value,current:&[protocol::desk::ProjectLookupReceipt],queries:&[(String,String)])->bool{
     if assessment.intent!=SpeechAct::Act{return false;}
     let requested=args.get("candidate_id").or_else(||args.get("workspace")).and_then(Value::as_str);
-    if requested.is_some_and(|id|assessment.register_for.iter().any(|allowed|allowed==id)){return true;}
+    if requested.is_some_and(|id|assessment.register_for.iter().any(|allowed|allowed==id)){
+        // A fresh ID is not yet a human-visible selection, even if the
+        // provider guessed its predictable ordinal during the first decision.
+        if selection.explicit_path||requested.is_some_and(|id|!current.iter().any(|r|r.candidate(id).is_some())){return true;}
+    }
     let Some(id)=selection.candidate_id.as_deref().filter(|id|requested==Some(*id))else{return false;};
     let Some(receipt)=current.iter().find(|receipt|receipt.candidate(id).is_some())else{return false;};
     let Some((_,query))=queries.iter().find(|(lookup_id,_)|lookup_id==&receipt.id)else{return false;};

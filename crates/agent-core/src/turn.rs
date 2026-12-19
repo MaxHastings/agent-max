@@ -592,7 +592,7 @@ pub fn run_turn(
                     // a read-only hold need not be lifted merely to stop work.
                     if !assessment.is_some_and(|a|if call.name=="stop_workspace"{a.intent==protocol::desk::SpeechAct::Act}else if call.name=="verify_workspace"{args["workspace"].as_str().is_some_and(|target|a.verify_for.iter().any(|scope|scope==target))}else if call.name=="register_workspace"{registration.as_ref().and_then(|r|r.as_ref().ok()).is_some_and(|s|crate::desk_intent::registration_scope_permits(a,s,&args,&current_lookups,&current_lookup_queries))}else{(call.name!="revise_direction"||target.as_ref().is_some_and(|t|a.action_for.contains(t)))&&crate::desk_intent::conversation_permits(desk_dialogue,a,target.as_deref())}){
                         denied_targets.insert(target_key.clone());
-                        public_refusal=Some("No new work started; the required authorization for this exact action was not established.".into());
+                        public_refusal=Some(if call.name=="register_workspace"{"No folder was registered. Choose the exact folder from the displayed lookup results, or provide its exact path.".into()}else{"No new work started; the required authorization for this exact action was not established.".into()});
                         refusal=Some(match assessment.map(|a|a.intent){
                             Some(protocol::desk::SpeechAct::Discuss)=>"No action performed: this human turn is discussion or feasibility. Answer the current conversation; any earlier read-only restriction remains in effect.",
                             Some(protocol::desk::SpeechAct::Inspect)=>"No action performed: the human requested read-only project evidence, not implementation.",
