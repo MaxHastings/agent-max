@@ -1208,3 +1208,31 @@ fn active_project_plan_question_reads_native_goal_without_dispatch_or_source_wor
     assert!(wires[2]["messages"].to_string().contains("Playable local game with keyboard controls"));
     assert!(malicious.requests.try_iter().next().is_none());
 }
+
+#[test]
+fn explaining_an_existing_design_never_selects_a_new_planning_job(){
+    let home=TempWorkspace::new("desk-explain-current-design");
+    let desk=home.path().join(".pi/desk");std::fs::create_dir_all(&desk).unwrap();
+    let repo=home.path().join("Documents/OrbitGame");std::fs::create_dir_all(&repo).unwrap();
+    let repo=repo.canonicalize().unwrap();
+    std::fs::write(home.path().join(".pi/workspaces.json"),serde_json::json!([repo]).to_string()).unwrap();
+    std::fs::write(repo.join("PROJECT_DIRECTION.md"),"## Goal\nA browser game with dark colors and arrow controls.\n").unwrap();
+    let proposed=Box::leak(serde_json::json!({"workspace":repo,"focus":"Invent a new roadmap","purpose":"roadmap"}).to_string().into_boxed_str());
+    let inspect=Box::leak(serde_json::json!({"workspace":repo}).to_string().into_boxed_str());
+    let mut server=MockServer::start(vec![
+        Reply{text:Some(r#"{"intent":"inspect","holds":[],"lift_for":[],"evidence_for":["OrbitGame"],"readback":false,"planning_for":[]}"#),tool_call:None},
+        Reply{text:None,tool_call:Some(("plan_project",proposed))},
+        Reply{text:None,tool_call:Some(("inspect_workspace",inspect))},
+        Reply{text:Some("The saved design calls for a browser game, dark colors, and arrow controls."),tool_call:None},
+    ],false);
+    let requests=[Request::StartDeskTurn{prompt:"What are the chosen controls and look for OrbitGame?".into(),invocation_id:"explain".into(),active_work:vec![],images:vec![]},Request::Shutdown].map(|r|serde_json::to_string(&r).unwrap());
+    let (events,code,_)=run_stdin_with_env(&desk,&server.base_url,&requests,&[("HOME",home.path().display().to_string())]);
+    assert_eq!(code,Some(0));
+    assert!(!events.iter().any(|e|matches!(e,Event::DeskEffectRequested{..})));
+    assert!(events.iter().any(|e|matches!(e,Event::AssistantDelta{text,..}if text.contains("dark colors"))));
+    let requests:Vec<_>=(0..4).map(|_|request_from(&mut server)).collect();
+    let selector:serde_json::Value=serde_json::from_str(requests[1]["messages"][1]["content"].as_str().unwrap()).unwrap();
+    assert!(selector["capabilities"].as_array().unwrap().iter().all(|c|c["name"]!="plan_project"));
+    assert!(requests[3]["messages"].to_string().contains("A browser game with dark colors and arrow controls"));
+    assert!(server.requests.try_iter().next().is_none());
+}

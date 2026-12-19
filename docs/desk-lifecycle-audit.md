@@ -86,3 +86,26 @@ private conversation, or orphaned build trees.
   and staged self-update through existing explicit replacement boundary.
   These are not covered by pretending the currently available tools implement
   the missing capability.
+
+### Conversational continuity: first/second-line gates before live novice QA
+
+A useful answer is a user-visible result, not simply a successful protocol turn.
+Audit every current conversation disposition against its actual effects. Existing
+project facts and work-in-progress are reads; requesting a new strategic plan is
+a distinct read-only job, not a replacement for explaining the current plan.
+
+| Invariant | Deterministic coverage | Packaged/live acceptance |
+|---|---|---|
+| Discuss: greeting, reaction, unrelated topic, complaint | `legacy_long_project_thread_cannot_hijack_current_conversation_with_research`; one tool-free assessment | Immediate natural reply unrelated to active project unless asked; no unsolicited research/choices. |
+| Inspect: explain existing goal/plan/progress | `active_project_plan_question_reads_native_goal_without_dispatch_or_source_worker`; actual scoped native snapshot + strict durable objective; two provider calls, no advertised or executed tools, no unrelated source/goal | While real worker is active, ask what the plan is; meaningful short answer without waiting for or starting another worker. Unknown design stays unknown. |
+| Inspect: actual source/details | `explaining_an_existing_design_never_selects_a_new_planning_job`; forced unadvertised plan rejected, actual evidence retrieved; scoped status regression | Explain technology, look, controls or differences from actual evidence, no second job or state mutation. |
+| Inspect: genuinely new strategic plan | `post_read_plan_is_independently_judged_and_review_does_not_bootstrap`; exact independently assessed planning target and exact semantic effect judgment | Explicit new plan only; one read-only job, no implicit implementation. |
+| Act: exact accepted dispatch or blocker | Existing direct request/correction, no-effect, partial effects tests; native foreground acknowledgment row tests | Short ordinary assistant acknowledgment from the real host receipt; no model completion claims, no duplicate cards; terminal actual check/commit arrives separately. |
+| Malformed/contrary model operation | Readback unexpected-tool canary; existing scope/Stop/mutation and selection tests | No worker/effect on unadvertised call. One bounded same-evidence repair, truthful failure otherwise. |
+| Continuity and privacy | Existing reopen/hold supersession/native receipt projection; native status selects exact scope, strict objective reader | Ask again after reopen; show current evidence, no resurrection of stale agenda, sibling untouched; technical details only on request. |
+
+Record provider calls and elapsed wall time for each actual user-facing reply,
+the native effect/job count, whether reply appears before worker completion,
+and actual filesystem/Git outcome. A deterministic test passing is not evidence
+of conversational taste; independently held-out live phrasing and frozen real
+regressions are the last line, not a substitute for code/contract review.
