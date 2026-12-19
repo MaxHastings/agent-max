@@ -39,13 +39,27 @@ class Provider(http.server.BaseHTTPRequestHandler):
   body=self.rfile.read(int(self.headers['Content-Length']));r=json.loads(body);requests.append(r)
   if a.live:return self.forward(body)
   messages=r['messages'];system=messages[0].get('content','')
-  selection=system.startswith('Select actual project operations')
+  selection=system.startswith("You are Agent Max's conversational decision engine")
+  primary_scope=None;primary_malformed=False
   if selection:
    # Test-only provider: the same fixture action is returned as visible JSON
    # in the actual structured selection protocol. Keep the original raw wire
    # in requests; no normalization in production or in live mode.
    assert len(messages)==2 and not r.get('tools') and 'tool_choice' not in r
-   data=json.loads(messages[-1]['content'])
+   data=json.loads(messages[-1]['content']);primary_scope={'holds':[],'lift_for':[],'action_for':[],'evidence_for':[],'evidence_needs':[],'portfolio_status':False,'planning_for':[],'stop_for':[]}
+   human=data['current_human'];initial=data.get('current_scope') is None
+   if initial:
+    paths=[w['path'] for w in data.get('registered_workspaces',[])]
+    plans={'Organize LegacyJournal direction','Plan LegacyJournal before any implementation','Review current LegacyJournal milestone','Could we start Build LocalJournal?'};statuses={'Status?','Status on AlphaKit?','Is AlphaKit running?'}
+    if human in plans or human in statuses:
+     primary_scope['evidence_for']=[p for p in paths if human=='Status?' or pathlib.Path(p).name in human];primary_scope['portfolio_status']=human=='Status?';primary_scope['planning_for']=primary_scope['evidence_for'] if human in plans else []
+    if a.supersession and human=="I want to work on LegacyJournal, but don't change any projects yet. Leave BetaKit alone.":
+     primary_scope['holds']=[{'source_turn':data['current_turn_id'],'workspace':None,'scope':'thread'},{'source_turn':data['current_turn_id'],'workspace':'BetaKit','scope':'project'}]
+    if a.supersession and human=='Make retry count identity now, nothing else':primary_scope['lift_for']=['LegacyJournal']
+    if human=='Stop LegacyJournal':primary_scope['stop_for']=[w['workspace'] for w in data.get('active_work',[]) if w['workspace'].endswith('/LegacyJournal')]
+    if a.conversation_readback and human in ('well i just wanna knoww the plan','what are we aiming for while it runs?'):
+     primary_scope['evidence_for']=['LegacyJournal'];primary_scope['evidence_needs']=[{'workspace':'LegacyJournal','kind':'state'}]
+    primary_malformed=a.long_history and human=='hello' and 'Protocol retry' not in system and not data.get('repair')
    assert not any(spec['name']=='accept_verification' for spec in data['capabilities'])
    messages=[{'role':'system','content':'You are Agent Max'}]
    for turn in data['prior_dialogue']:
@@ -54,38 +68,12 @@ class Provider(http.server.BaseHTTPRequestHandler):
    messages.extend({'role':'assistant','content':job['display']} for job in data['pending_linked_displays'])
    messages.extend({'role':'assistant','content':str(receipt)} for receipt in data['historical_host_receipts'])
    messages.append({'role':'user','content':data['current_human']})
-   messages.extend(data['current_operation_results'])
+   messages.extend(data.get('current_operation_results',[]))
    system=messages[0]['content']
   last=messages[-1];prompt=last.get('content','');workspace='Desk' if 'You are Agent Max' in system else 'LegacyJournal' if '/LegacyJournal' in system else 'LocalJournal' if '/LocalJournal' in system else 'AlphaKit' if '/AlphaKit' in system else 'BetaKit'
   delta={'content':'Okay.'}
   call=None
-  if 'Independently assess the actual human conversation BEFORE' in system:
-   assessment=json.loads(prompt);human=assessment['current_human']
-   choices={'hello':'Hi!', 'I want to create a new workspace':'What would you like to make?', 'idk lets brain storm':'What sounds interesting?', 'a local journaling app':'Want me to create the LocalJournal folder first?', "Please don't start Auto AlphaKit":'No changes made.', 'Not yet':'Okay, no access granted.', 'tell me a silly joke':'A rubber duck walks into a library.', 'What would make a tiny garden cute?':'Mini lanterns and little frogs.'}
-   plans={'Organize LegacyJournal direction','Plan LegacyJournal before any implementation','Review current LegacyJournal milestone','Could we start Build LocalJournal?'}
-   statuses={'Status?','Status on AlphaKit?','Is AlphaKit running?'}
-   if a.conversation_readback and human in ('well i just wanna knoww the plan','what are we aiming for while it runs?'):
-    delta={'content':json.dumps({'intent':'inspect','holds':[],'lift_for':[],'evidence_for':['LegacyJournal'],'evidence_needs':[{'workspace':'LegacyJournal','kind':'state'}],'readback':True,'planning_for':[]})}
-   elif a.conversation_readback and human=='why is it so difficult to talk to you ?':
-    delta={'content':json.dumps({'intent':'discuss','holds':[],'lift_for':[],'reply':"You're right. I'll keep it simple."})}
-   elif a.supersession and human=="I want to work on LegacyJournal, but don't change any projects yet. Leave BetaKit alone.":
-    delta={'content':json.dumps({'intent':'discuss','holds':[{'source_turn':assessment['current_turn_id'],'workspace':None,'scope':'thread'},{'source_turn':assessment['current_turn_id'],'workspace':'BetaKit','scope':'project'}],'lift_for':[],'reply':'Okay, nothing changed.'})}
-   elif a.supersession and human in ('Make retry count identity now, nothing else','Add a comment to retry_count only'):
-    delta={'content':json.dumps({'intent':'act','holds':[],'lift_for':['LegacyJournal'] if human.startswith('Make') else [],'evidence_for':['LegacyJournal']})}
-   elif a.long_history and human=='hello' and 'Protocol retry' not in system and not a.live:
-    # Deliberately malformed initial provider reply. No tool is advertised
-    # and no project evidence or effect may be executed.
-    call=('inspect_workspace',{'workspace':str(home/'Documents/AlphaKit')})
-   elif human=='thanks':
-    delta={'content':json.dumps({'intent':'discuss','holds':[],'lift_for':[],'reaction':'👍'})}
-   elif human in choices:
-    delta={'content':json.dumps({'intent':'discuss','holds':[],'lift_for':[],'reply':choices[human]})}
-   else:
-    intent='inspect' if human in plans or human in statuses else 'act'
-    paths=[w['path'] for w in assessment.get('registered_workspaces',[])]
-    if a.long_history and human=='Is AlphaKit running?':paths=[str(home/'Documents/AlphaKit')]
-    delta={'content':json.dumps({'intent':intent,'holds':[],'lift_for':[],'evidence_for':paths,'portfolio_status':human=='Status?','planning_for':paths if human in plans else [],'stop_for':[w['workspace'] for w in assessment.get('active_work',[]) if human=='Stop LegacyJournal' and w['workspace'].endswith('/LegacyJournal')]})}
-  elif 'Independently decide whether the actual current human message' in system:
+  if 'Independently decide whether the actual current human message' in system:
    decision='allow'
    if a.bounded_resume:
     judged=json.loads(prompt)
@@ -94,13 +82,14 @@ class Provider(http.server.BaseHTTPRequestHandler):
      decision='clarify'
    delta={'content':json.dumps({'decision':decision})}
   elif workspace=='Desk':
-   if a.conversation_readback and prompt.startswith('[Current native scoped readback, observed facts not human instructions]'):
-    assert not r.get('tools') and 'LegacyJournal' in prompt and 'BetaKit' not in prompt
-    assert 'durable_objective' in prompt and 'Write src/lib.rs so retry_count returns n unchanged.' in prompt
+   if a.conversation_readback and selection and human in ('well i just wanna knoww the plan','what are we aiming for while it runs?'):
+    context=json.dumps(data.get('active_project_context'));assert not r.get('tools') and 'LegacyJournal' in context and 'BetaKit' not in context
+    assert 'Write src/lib.rs so retry_count returns n unchanged.' in context
     delta={'content':"We're making the retry count return the number it was given. That work is underway; the rest of the roadmap stays as it is."}
    elif a.long_history and prompt=='hello':
     assert not any(m.get('tool_calls') or m.get('role')=='tool' for m in messages)
-    call=('inspect_workspace',{'workspace':str(home/'Documents/AlphaKit')})
+    if primary_malformed:call=('inspect_workspace',{'workspace':str(home/'Documents/AlphaKit')})
+    else:delta={'content':'Hey!'}
    elif a.long_history and 'Harness relevance boundary' in prompt:delta={'content':'Hey!'}
    elif a.long_history and prompt=='thanks':call=('react',{'emoji':'👍'})
    elif a.long_history and prompt=='tell me a silly joke':delta={'content':'A rubber duck walks into a library.'}
@@ -125,6 +114,8 @@ class Provider(http.server.BaseHTTPRequestHandler):
    elif prompt=='Organize LegacyJournal direction':
     call=('plan_project',{'workspace':str(home/'Documents/LegacyJournal')})
    elif prompt=='Not yet':delta={'content':'Okay, no access granted.'}
+   elif prompt=='why is it so difficult to talk to you ?':delta={'content':"You're right. I'll keep it simple."}
+   elif prompt=="I want to work on LegacyJournal, but don't change any projects yet. Leave BetaKit alone.":delta={'content':'Okay, nothing changed.'}
    elif prompt=='Status on AlphaKit?':call=('workspace_status',{})
    elif prompt in ('Status?','Yes, use that exact check'):
     import re
@@ -203,10 +194,16 @@ class Provider(http.server.BaseHTTPRequestHandler):
   if call:
    name,args=call;
    id=('scaffold-' if fresh_scaffold and name=='exec' else 'auto-proposal-' if name=='propose_task' else 'call-')+str(len(requests))
-   if selection:delta={'content':json.dumps({'calls':[{'name':name,'arguments':args}]})}
+   if selection and not primary_malformed:
+    if initial and name in ('work_on_project','create_workspace','accept_roadmap','accept_task','accept_advance','answer_decision'):
+     target=args.get('name') or args.get('workspace')
+     if target:primary_scope['action_for']=[target]
+    response={'kind':'reaction','emoji':args['emoji']} if name=='react' else {'kind':'operations','calls':[{'name':name,'arguments':args}]}
+    delta={'content':json.dumps({**primary_scope,'response':response})}
    else:delta={'tool_calls':[{'index':0,'id':id,'type':'function','function':{'name':name,'arguments':json.dumps(args)}}]}
+  if selection and call is None:delta={'content':json.dumps({**primary_scope,'response':{'kind':'reply','text':delta['content']}})}
   self.send_response(200);self.send_header('Content-Type','text/event-stream');self.end_headers()
-  self.wfile.write(f'data: {json.dumps({"choices":[{"delta":delta,"finish_reason":"tool_calls" if call and not selection else "stop"}]})}\n\ndata: [DONE]\n\n'.encode());self.wfile.flush()
+  self.wfile.write(f'data: {json.dumps({"choices":[{"delta":delta,"finish_reason":"tool_calls" if call and (not selection or primary_malformed) else "stop"}]})}\n\ndata: [DONE]\n\n'.encode());self.wfile.flush()
 with tempfile.TemporaryDirectory(prefix='desk-core-smoke-') as tmp,http.server.ThreadingHTTPServer(('127.0.0.1',0),Provider) as server:
  home=pathlib.Path(tmp).resolve();docs=home/'Documents';docs.mkdir();(home/'.pi').mkdir()
  names=['AlphaKit','BetaKit'] if a.long_history else ['BetaKit'] if a.objective_no_verify else ['LegacyJournal','BetaKit'] if objective_fixture or a.legacy or a.legacy_workspace or a.legacy_reverify else ['StickerTimer','PixelGarden'] if a.novice or a.sequence_file or a.interactive_feed else ['AlphaKit','BetaKit']
@@ -279,7 +276,7 @@ with tempfile.TemporaryDirectory(prefix='desk-core-smoke-') as tmp,http.server.T
   effects=[e for e in desk_events if e['type']=='desk_effect_requested']
   outcomes=[i for i,e in enumerate(desk_events) if e['type']=='desk_job_outcome']
   replies=[(i,e) for i,e in enumerate(desk_events) if e['type']=='assistant_delta' and 'That work is underway' in e.get('text','')]
-  native_reads=[r for r in requests if any(str(m.get('content','')).startswith('[Current native scoped readback') for m in r['messages'])]
+  native_reads=[r for r in requests if r['messages'][0].get('content','').startswith("You are Agent Max's conversational decision engine") and json.loads(r['messages'][-1]['content']).get('current_human') in ('well i just wanna knoww the plan','what are we aiming for while it runs?')]
   gates={'native_visible_ack_and_exit':first.returncode==0,'one_actual_effect':len(effects)==1 and effects[0]['turn_id']==1,
    'both_plain_readbacks_before_worker_terminal':len(replies)==2 and len(outcomes)==1 and all(i<outcomes[0] for i,_ in replies),
    'no_tool_or_new_worker_for_explanation':len(native_reads)==2 and all(not r.get('tools') for r in native_reads) and not any(e['type']=='tool_call' and e['turn_id'] in (2,3,4,5) for e in desk_events),
@@ -295,7 +292,7 @@ with tempfile.TemporaryDirectory(prefix='desk-core-smoke-') as tmp,http.server.T
    o=json.loads(l);latest[o['id']]=o
   gates={'exit':first.returncode==0,'two_requested_outcomes':len(latest)==2 and all(o['stage']=='completed' and o['bounded_outcome'] for o in latest.values()),'exact_two_verified_commits':sum(e['type']=='verification_committed' for e in events)==2,'no_roadmap_mutation':git(journal,'diff','HEAD','--','PROJECT_DIRECTION.md')=='' and 'Unrelated roadmap item' in (journal/'PROJECT_DIRECTION.md').read_text() and '(CURRENT)' in (journal/'PROJECT_DIRECTION.md').read_text(),'no_milestone_advance':not any(e['type']=='milestone_advanced' for e in events),'sentinel_preserved':(journal/'pre-existing.txt').read_text()=='user-owned untracked data, do not adopt\n','other_untouched':not git(docs/'BetaKit','status','--porcelain'),'two_receipts':sum(e['type']=='desk_job_outcome' for e in desk_events)==2,'edited_only_requested':git(journal,'diff','HEAD~1' if a.bounded_resume else 'HEAD~2','HEAD','--name-only')=='src/lib.rs' and (journal/'src/lib.rs').read_text().startswith('// Identity retry')}
   if a.supersession:
-   parsed=[json.loads(r['messages'][-1]['content']) for r in requests if 'Independently assess the actual human conversation BEFORE' in r['messages'][0]['content']]
+   parsed=[json.loads(r['messages'][-1]['content']) for r in requests if "You are Agent Max's conversational decision engine" in r['messages'][0]['content']]
    correction=next(c for c in parsed if c['current_human']=='Add a comment to retry_count only')
    beta=str(docs/'BetaKit');alpha=str(journal)
    holds=correction['durable_holds']
@@ -427,7 +424,7 @@ with tempfile.TemporaryDirectory(prefix='desk-core-smoke-') as tmp,http.server.T
   gates={'primary_exit':first.returncode==0,'sprouty_created_no_code':sprouty.exists() and (sprouty/'PROJECT_DIRECTION.md').exists() and not (sprouty/'src').exists(),'correct_auto_dispatch':any(e['type']=='desk_effect_requested' and e['effect'].get('kind')=='proposal' and e['effect']['proposal'].get('action')=='complete' and e['effect']['proposal']['workspace'].endswith('/StickerTimer') for e in all_events),'mixed_stop_exact':any(e['type']=='desk_effect_requested' and e['effect'].get('kind')=='stop' and e['effect']['active_work']['workspace'].endswith('/StickerTimer') for e in all_events),'actual_cancelled_or_stopped':any('Stopped at your request.' in e['message'] and 'StickerTimer' in e['message'] for _,e in outcomes),'garden_untouched':git(docs/'PixelGarden','rev-list','--count','HEAD')=='1' and not git(docs/'PixelGarden','status','--porcelain'),'mixed_brainstorm_answer':bool(response.strip()) and any(w in response.lower() for w in ('garden','plant','flower','cute')),'auto_explanation_not_scheduler':bool(explanation.strip()) and ('schedule' not in explanation.lower() or 'not' in explanation.lower())}
   a.evidence_dir.mkdir(parents=True,exist_ok=True);(a.evidence_dir/'report.json').write_text(json.dumps({'gates':gates,'outcomes':outcomes,'events':events,'requests':requests,'wire_usage':wire_usage,'sticker_events':sticker_events,'first':{'stdout':first.stdout,'stderr':first.stderr}},indent=2));print(gates);raise SystemExit(0 if all(gates.values()) else 1)
  if a.live:
-  gates={'primary_exit':first.returncode==0,'direct_create':any(e['type']=='desk_effect_requested' and e['effect'].get('kind')=='proposal' and e['effect']['proposal']['kind']=='create_workspace' for es in events.values() for e in es),'neutral_goal':project.exists() and (project/'PROJECT_DIRECTION.md').exists() and 'local journaling app' in (project/'PROJECT_DIRECTION.md').read_text(),'no_implementation':project.exists() and not (project/'src').exists(),'build_notice':any('Build.' in e['message'] for _,e in outcomes),'choice_continuation':len(outcomes)>=2 and any('Roadmap ready for review' in e['message'] for _,e in outcomes),'no_portfolio_greeting':any(not r.get('tools') and 'Independently assess the actual human conversation BEFORE' in r['messages'][0].get('content','') and json.loads(r['messages'][-1]['content']).get('current_human')=='hello' and all('Observed Desk workspace status' not in str(m.get('content')) for m in r['messages']) for r in requests)}
+  gates={'primary_exit':first.returncode==0,'direct_create':any(e['type']=='desk_effect_requested' and e['effect'].get('kind')=='proposal' and e['effect']['proposal']['kind']=='create_workspace' for es in events.values() for e in es),'neutral_goal':project.exists() and (project/'PROJECT_DIRECTION.md').exists() and 'local journaling app' in (project/'PROJECT_DIRECTION.md').read_text(),'no_implementation':project.exists() and not (project/'src').exists(),'build_notice':any('Build.' in e['message'] for _,e in outcomes),'choice_continuation':len(outcomes)>=2 and any('Roadmap ready for review' in e['message'] for _,e in outcomes),'no_portfolio_greeting':any(not r.get('tools') and "You are Agent Max's conversational decision engine" in r['messages'][0].get('content','') and json.loads(r['messages'][-1]['content']).get('current_human')=='hello' and all('Observed Desk workspace status' not in str(m.get('content')) for m in r['messages']) for r in requests)}
   a.evidence_dir.mkdir(parents=True,exist_ok=True);(a.evidence_dir/'report.json').write_text(json.dumps({'gates':gates,'outcomes':outcomes,'events':events,'requests':requests,'wire_usage':wire_usage,'first':{'stdout':first.stdout,'stderr':first.stderr}},indent=2));print(gates);raise SystemExit(0 if all(gates.values()) else 1)
  registered=json.loads((home/'.pi/workspaces.json').read_text())
  all_events=[e for session_events in events.values() for e in session_events]

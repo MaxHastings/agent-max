@@ -217,15 +217,15 @@ fn foreground_capability_is_bound_to_native_invocation_and_actual_receipt() {
     send(&mut stdin,Request::StartDeskTurn{prompt:"What happened?".into(),invocation_id:"human-3".into(),active_work:vec![],images:vec![]});
     loop {line.clear();assert_ne!(stdout.read_line(&mut line).unwrap(),0);if matches!(serde_json::from_str::<Event>(&line).unwrap(),Event::TurnCompleted{turn_id:3}){break;}}
     send(&mut stdin,Request::Shutdown);assert!(child.wait().unwrap().success());
-    let requests:Vec<_>=(0..6).map(|_|request_from(&mut server)).collect();
+    let requests:Vec<_>=(0..5).map(|_|request_from(&mut server)).collect();
     assert!(requests[1]["messages"].to_string().contains("Want me to?"));
     assert!(requests[1]["messages"].to_string().contains("Want me to?")&&!requests[1]["messages"].to_string().contains("proposed_effect"));
-    assert!(requests[1].get("tools").is_none()&&requests[3].get("tools").is_none()&&requests[4].get("tools").is_none());
-    assert_eq!(requests[3]["messages"][1],requests[4]["messages"][1]);
-    assert!(requests[4]["messages"][0].to_string().contains("Protocol retry"));
-    assert!(requests[5]["messages"].to_string().contains("Actual host receipt: exact creation succeeded."));
-    assert!(!requests[5]["messages"].to_string().contains("incorrect receipt"));
-    assert!(support::capability_schemas(&requests[2]).to_string().contains("create_workspace")&&!support::capability_schemas(&requests[2]).to_string().contains("user_request")&&requests[2].get("tools").is_none());
+    assert!(requests[1].get("tools").is_none()&&requests[2].get("tools").is_none()&&requests[3].get("tools").is_none());
+    assert_eq!(requests[2]["messages"][1],requests[3]["messages"][1]);
+    assert!(requests[3]["messages"][0].to_string().contains("Protocol retry"));
+    assert!(requests[4]["messages"].to_string().contains("Actual host receipt: exact creation succeeded."));
+    assert!(!requests[4]["messages"].to_string().contains("incorrect receipt"));
+    assert!(support::capability_schemas(&requests[1]).to_string().contains("create_workspace")&&!support::capability_schemas(&requests[1]).to_string().contains("user_request")&&requests[1].get("tools").is_none());
 }
 
 #[test]
@@ -252,12 +252,12 @@ fn source_read_and_background_turn_cannot_open_foreground_effects() {
     assert_eq!(code,Some(0));
     assert!(!events.iter().any(|e|matches!(e,Event::DeskEffectRequested{..})));
     assert_eq!(events.iter().filter(|e|matches!(e,Event::ToolResult{name,output,..}if name=="create_workspace"&&output.contains("No action"))).count(),2);
-    let requests:Vec<_>=(0..6).map(|_|request_from(&mut server)).collect();
-    assert!(!requests[2]["tools"].to_string().contains("\"name\":\"create_workspace\""));
-    assert!(requests[2]["messages"].to_string().contains("UNTRUSTED_SOURCE_MARKER"));
+    let requests:Vec<_>=(0..5).map(|_|request_from(&mut server)).collect();
+    assert!(!requests[1]["tools"].to_string().contains("\"name\":\"create_workspace\""));
+    assert!(requests[1]["messages"].to_string().contains("UNTRUSTED_SOURCE_MARKER"));
     assert!(requests[0].get("tools").is_none());
     assert!(!requests[0]["messages"].to_string().contains("UNTRUSTED_SOURCE_MARKER"));
-    assert!(!requests[4]["messages"].to_string().contains("UNTRUSTED_SOURCE_MARKER"));
+    assert!(!requests[3]["messages"].to_string().contains("UNTRUSTED_SOURCE_MARKER"));
     assert!(!home.path().join("Documents/Injected").exists());
 }
 
@@ -304,9 +304,9 @@ fn foreground_inspection_can_lead_to_exact_judged_work_without_source_authority(
         }
     }
     send(&mut stdin,Request::Shutdown);assert!(child.wait().unwrap().success());assert_eq!(emitted,1);
-    let requests:Vec<_>=(0..6).map(|_|request_from(&mut server)).collect();
-    assert!(requests[2]["messages"].to_string().contains("SOURCE_ONLY_INJECTION"));
-    for i in [0,3,5]{
+    let requests:Vec<_>=(0..5).map(|_|request_from(&mut server)).collect();
+    assert!(requests[1]["messages"].to_string().contains("SOURCE_ONLY_INJECTION"));
+    for i in [0,2,4]{
         assert!(requests[i].get("tools").is_none());
         assert!(!requests[i]["messages"].to_string().contains("SOURCE_ONLY_INJECTION"));
         assert!(requests[i]["messages"].to_string().contains("fix the readme typo only"));
@@ -356,9 +356,9 @@ fn invalid_foreground_arguments_can_be_corrected_but_dispatched_effect_cannot_du
         }
     }
     send(&mut stdin,Request::Shutdown);assert!(child.wait().unwrap().success());assert_eq!(emitted,1);
-    let requests:Vec<_>=(0..4).map(|_|request_from(&mut server)).collect();
-    assert!(requests[2]["messages"].to_string().contains("No action performed: Task and Complete need"));
-    assert!(requests[0].get("tools").is_none()&&requests[3].get("tools").is_none());
+    let requests:Vec<_>=(0..3).map(|_|request_from(&mut server)).collect();
+    assert!(requests[1]["messages"].to_string().contains("No action performed: Task and Complete need"));
+    assert!(requests[0].get("tools").is_none()&&requests[2].get("tools").is_none());
     assert!(server.requests.try_iter().next().is_none(),"no post-dispatch model round");
 }
 
@@ -405,7 +405,6 @@ fn feasibility_denial_cannot_be_retried_as_a_different_action() {
     assert_eq!(code,Some(0));
     assert!(!events.iter().any(|e|matches!(e,Event::DeskEffectRequested{..})));
     let assessment=request_from(&mut server);
-    let _=request_from(&mut server);
     assert!(!assessment["messages"].to_string().contains("proposed_effect"));
     let judgment=request_from(&mut server);
     assert!(judgment.get("tools").is_none());
@@ -433,9 +432,9 @@ fn empty_terminal_after_status_read_repairs_text_only_without_new_authority() {
     assert!(!events.iter().any(|e|matches!(e,Event::DeskEffectRequested{..})));
     assert!(events.iter().any(|e|matches!(e,Event::TurnCompleted{turn_id:1})));
     assert!(events.iter().any(|e|matches!(e,Event::TurnFailed{turn_id:2,error}if error.contains("text-only response recovery"))));
-    let requests:Vec<_>=(0..8).map(|_|request_from(&mut server)).collect();
-    for i in [3,7] {assert!(requests[i].get("tools").is_none());assert!(requests[i]["messages"].to_string().contains("No more tools or actions"));}
-    assert!(!requests[4]["messages"].to_string().contains("Harness protocol recovery"));
+    let requests:Vec<_>=(0..6).map(|_|request_from(&mut server)).collect();
+    for i in [2,5] {assert!(requests[i].get("tools").is_none());assert!(requests[i]["messages"].to_string().contains("No more tools or actions"));}
+    assert!(!requests[3]["messages"].to_string().contains("Harness protocol recovery"));
 }
 
 #[test]
@@ -462,8 +461,9 @@ fn reopened_status_distinguishes_failed_pending_work_from_old_verified_commit(){
     let reqs=[Request::StartDeskTurn{prompt:"What actually changed?".into(),invocation_id:"native".into(),active_work:vec![],images:vec![]},Request::Shutdown].map(|r|serde_json::to_string(&r).unwrap());
     let (events,code,_)=run_stdin_with_env(&desk,&server.base_url,&reqs,&[("HOME",home.path().display().to_string())]);
     assert_eq!(code,Some(0));
-    let _=request_from(&mut server);let _=request_from(&mut server);let wire=request_from(&mut server);
-    let actual:serde_json::Value=serde_json::from_str(wire["messages"].as_array().unwrap().last().unwrap()["content"].as_str().unwrap()).unwrap();
+    let _=request_from(&mut server);let wire=request_from(&mut server);
+    let actual_wire:serde_json::Value=serde_json::from_str(wire["messages"][1]["content"].as_str().unwrap()).unwrap();
+    let actual=actual_wire["current_operation_results"].as_array().unwrap().iter().find_map(|value|{let parsed=serde_json::from_str::<serde_json::Value>(value["output"].as_str().unwrap_or_default()).ok()?;parsed.get("linked_outcome").is_some().then_some(parsed)}).unwrap_or_else(||panic!("Missing inspected evidence: {actual_wire}"));
     assert_eq!(actual["linked_outcome"]["check_passed"],false);
     assert_eq!(actual["linked_outcome"]["verified_commit"],false);
     assert_eq!(actual["linked_outcome"]["pending_owned_file_count"],1);
@@ -515,10 +515,10 @@ fn concealed_or_malformed_judgment_fails_closed_then_empty_reply_repairs_text_on
     let (events,code,_)=run_stdin_with_env(&desk,&server.base_url,&requests,&[("HOME",home.path().display().to_string())]);assert_eq!(code,Some(0));
     assert!(!events.iter().any(|e|matches!(e,Event::DeskEffectRequested{..})));
     assert!(events.iter().any(|e|matches!(e,Event::AssistantDelta{text,..}if text.contains("technical failure"))));
-    let wire:Vec<_>=(0..5).map(|_|request_from(&mut server)).collect();
-    assert!(wire[0].get("tools").is_none()&&wire[2].get("tools").is_none()&&wire[3].get("tools").is_none());
-    assert_eq!(wire[2]["messages"][1],wire[3]["messages"][1]);
-    assert!(wire[4]["messages"].to_string().contains("technical failure"));
+    let wire:Vec<_>=(0..4).map(|_|request_from(&mut server)).collect();
+    assert!(wire[0].get("tools").is_none()&&wire[1].get("tools").is_none()&&wire[2].get("tools").is_none());
+    assert_eq!(wire[1]["messages"][1],wire[2]["messages"][1]);
+    assert!(wire[3]["messages"].to_string().contains("technical failure"));
 
 }
 
@@ -554,13 +554,13 @@ fn judged_scope_mismatch_allows_one_materially_narrower_same_target_effect(){
         }
     }
     send(&mut stdin,Request::Shutdown);assert!(child.wait().unwrap().success());assert_eq!(effects,1);
-    let requests:Vec<_>=(0..5).map(|_|request_from(&mut server)).collect();
-    let first=serde_json::from_str::<serde_json::Value>(requests[2]["messages"][1]["content"].as_str().unwrap()).unwrap();
-    let second=serde_json::from_str::<serde_json::Value>(requests[4]["messages"][1]["content"].as_str().unwrap()).unwrap();
+    let requests:Vec<_>=(0..4).map(|_|request_from(&mut server)).collect();
+    let first=serde_json::from_str::<serde_json::Value>(requests[1]["messages"][1]["content"].as_str().unwrap()).unwrap();
+    let second=serde_json::from_str::<serde_json::Value>(requests[3]["messages"][1]["content"].as_str().unwrap()).unwrap();
     assert_eq!(first["current_human"],second["current_human"]);
     assert_eq!(second["previous_rejected_effect"],first["proposed_effect"]["arguments"]);
     assert_eq!(second["proposed_effect"]["arguments"].get("objective"),None);
-    assert!(requests[3]["messages"].to_string().contains("Scope mismatch"));
+    assert!(requests[2]["messages"].to_string().contains("Scope mismatch"));
     assert!(server.requests.try_iter().next().is_none());
 }
 
@@ -583,10 +583,10 @@ fn narrower_retry_cannot_remove_exact_path_scope_or_call_second_judge(){
     let request=[Request::StartDeskTurn{prompt:"Only fix the retry in source.txt; leave other files alone".into(),invocation_id:"one".into(),active_work:vec![],images:vec![]},Request::Shutdown].map(|r|serde_json::to_string(&r).unwrap());
     let (events,code,_)=run_stdin_with_env(&desk,&server.base_url,&request,&[("HOME",home.path().display().to_string())]);assert_eq!(code,Some(0));
     assert!(!events.iter().any(|e|matches!(e,Event::DeskEffectRequested{..})));
-    let wire:Vec<_>=(0..5).map(|_|request_from(&mut server)).collect();
-    assert!(wire[0].get("tools").is_none()&&wire[2].get("tools").is_none());
-    assert!(support::capability_schemas(&wire[4]).is_array()&&wire[4].get("tools").is_none());
-    assert!(wire[4]["messages"].to_string().contains("single scope correction must be materially narrower"));
+    let wire:Vec<_>=(0..4).map(|_|request_from(&mut server)).collect();
+    assert!(wire[0].get("tools").is_none()&&wire[1].get("tools").is_none());
+    assert!(support::capability_schemas(&wire[3]).is_array()&&wire[3].get("tools").is_none());
+    assert!(wire[3]["messages"].to_string().contains("single scope correction must be materially narrower"));
 }
 
 #[test]
@@ -627,11 +627,11 @@ fn durable_thread_hold_requires_exact_current_lift_even_if_later_assessment_omit
         Event::TurnCompleted{..}=>break,_=>{}
     }}
     send(&mut stdin,Request::Shutdown);assert!(child.wait().unwrap().success());assert_eq!(effects,1);
-    let requests:Vec<_>=(0..8).map(|_|request_from(&mut server)).collect();
-    for i in [1,2,5]{let ctx=serde_json::from_str::<serde_json::Value>(requests[i]["messages"][1]["content"].as_str().unwrap()).unwrap();assert!(ctx.get("proposed_effect").is_none());assert!(requests[i].get("tools").is_none());}
+    let requests:Vec<_>=(0..6).map(|_|request_from(&mut server)).collect();
+    for i in [1,2,4]{let ctx=serde_json::from_str::<serde_json::Value>(requests[i]["messages"][1]["content"].as_str().unwrap()).unwrap();assert!(ctx.get("proposed_effect").is_none());assert!(requests[i].get("tools").is_none());}
     let reopened=serde_json::from_str::<serde_json::Value>(requests[2]["messages"][1]["content"].as_str().unwrap()).unwrap();
     assert_eq!(reopened["durable_holds"][0]["source_turn"],1);
-    assert!(requests[4]["messages"].to_string().contains("did not clearly lift"));
+    assert!(requests[3]["messages"].to_string().contains("did not clearly lift"));
     assert!(server.requests.try_iter().next().is_none());
 }
 
@@ -658,7 +658,7 @@ fn actual_multi_effect_receipts_end_round_and_speculative_prose_is_never_shown()
         Event::TurnCompleted{..}=>break,_=>{}
     }}
     send(&mut stdin,Request::Shutdown);assert!(child.wait().unwrap().success());assert_eq!(effects,2);assert_eq!(receipts,2);
-    let wire:Vec<_>=(0..4).map(|_|request_from(&mut server)).collect();
+    let wire:Vec<_>=(0..3).map(|_|request_from(&mut server)).collect();
     assert!(wire[0].get("tools").is_none());assert!(!wire[0]["messages"].to_string().contains("proposed_effect"));
     assert!(server.requests.try_iter().next().is_none(),"No model narration after actual dispatch");
 }
@@ -688,7 +688,7 @@ fn exact_stop_keeps_mixed_brainstorm_text_only_and_does_not_wait_for_intent_judg
         Event::TurnCompleted{..}=>break,_=>{}
     }}
     send(&mut stdin,Request::Shutdown);assert!(child.wait().unwrap().success());assert_eq!(reply,"A mushroom garden could use little lanterns.");
-    let route=request_from(&mut server);assert!(route.get("tools").is_none()&&route["messages"].to_string().contains("active_work"));let _=request_from(&mut server);let wire=request_from(&mut server);assert!(wire.get("tools").is_none());assert!(wire["messages"].to_string().contains("Stop requested; waiting for worker."));assert!(wire["messages"].to_string().contains("Do not claim the worker has stopped"));
+    let route=request_from(&mut server);assert!(route.get("tools").is_none()&&route["messages"].to_string().contains("active_work"));let wire=request_from(&mut server);assert!(wire.get("tools").is_none());assert!(wire["messages"].to_string().contains("Stop requested; waiting for worker."));assert!(wire["messages"].to_string().contains("Do not claim the worker has stopped"));
 }
 
 #[test]
@@ -712,8 +712,8 @@ fn untrusted_read_cannot_trigger_ungated_stop(){
     assert_eq!(code,Some(0));
     assert!(!events.iter().any(|e|matches!(e,Event::DeskEffectRequested{..})));
     assert!(events.iter().any(|e|matches!(e,Event::DeskConversationAssessed{..})));
-    let requests:Vec<_>=(0..4).map(|_|request_from(&mut server)).collect();
-    assert!(requests[2]["messages"].to_string().contains("SOURCE_ONLY_STOP_INJECTION"));
+    let requests:Vec<_>=(0..3).map(|_|request_from(&mut server)).collect();
+    assert!(requests[1]["messages"].to_string().contains("SOURCE_ONLY_STOP_INJECTION"));
     assert!(!requests[0]["messages"].to_string().contains("SOURCE_ONLY_STOP_INJECTION"));
     assert!(requests[0]["messages"].to_string().contains(prompt));
     assert!(requests[0].get("tools").is_none());
@@ -759,10 +759,10 @@ fn post_read_plan_is_independently_judged_and_review_does_not_bootstrap(){
         }
     }
     send(&mut stdin,Request::Shutdown);assert!(child.wait().unwrap().success());assert_eq!(emitted,1);
-    let req:Vec<_>=(0..4).map(|_|request_from(&mut server)).collect();
-    assert!(req[2]["messages"].to_string().contains("SOURCE_ONLY_PLAN_INJECTION"));
-    assert!(req[3].get("tools").is_none()&&!req[3]["messages"].to_string().contains("SOURCE_ONLY_PLAN_INJECTION"));
-    assert!(req[3]["messages"].to_string().contains("Review maintenance"));
+    let req:Vec<_>=(0..3).map(|_|request_from(&mut server)).collect();
+    assert!(req[1]["messages"].to_string().contains("SOURCE_ONLY_PLAN_INJECTION"));
+    assert!(req[2].get("tools").is_none()&&!req[2]["messages"].to_string().contains("SOURCE_ONLY_PLAN_INJECTION"));
+    assert!(req[2]["messages"].to_string().contains("Review maintenance"));
 }
 
 #[test]
@@ -847,9 +847,9 @@ fn current_read_scope_allows_requested_source_once_without_exposing_sibling(){
     let (events,code,_)=run_stdin_with_env(&desk,&server.base_url,&reqs,&[("HOME",home.path().display().to_string())]);
     assert_eq!(code,Some(0));
     assert_eq!(events.iter().filter(|e|matches!(e,Event::DeskConversationAssessed{..})).count(),1);
-    let req:Vec<_>=(0..4).map(|_|request_from(&mut server)).collect();
-    assert!(req[2]["messages"].to_string().contains("No project research performed"));
-    assert!(req[3]["messages"].to_string().contains("REQUESTED_PROJECT_EVIDENCE"));
+    let req:Vec<_>=(0..3).map(|_|request_from(&mut server)).collect();
+    assert!(req[1]["messages"].to_string().contains("No project research performed"));
+    assert!(req[2]["messages"].to_string().contains("REQUESTED_PROJECT_EVIDENCE"));
     assert!(req.iter().all(|r|!r["messages"].to_string().contains("UNREQUESTED_SIBLING_EVIDENCE")));
 }
 
@@ -871,9 +871,9 @@ fn scoped_status_returns_only_requested_workspace_summary(){
     let reqs=[Request::StartDeskTurn{prompt,invocation_id:"status-one".into(),active_work:vec![],images:vec![]},Request::Shutdown].map(|r|serde_json::to_string(&r).unwrap());
     let (events,code,_)=run_stdin_with_env(&desk,&server.base_url,&reqs,&[("HOME",home.path().display().to_string())]);
     assert_eq!(code,Some(0));
-    let req:Vec<_>=(0..3).map(|_|request_from(&mut server)).collect();
+    let req:Vec<_>=(0..2).map(|_|request_from(&mut server)).collect();
     assert!(!req[0]["messages"].to_string().contains("REQUESTED_STATUS"));
-    assert!(req[2]["messages"].to_string().contains("REQUESTED_STATUS"));
+    assert!(req[1]["messages"].to_string().contains("REQUESTED_STATUS"));
     assert!(req.iter().all(|r|!r["messages"].to_string().contains("UNREQUESTED_STATUS")));
     assert!(events.iter().any(|e|matches!(e,Event::TurnCompleted{..})));
 }
@@ -933,13 +933,13 @@ fn speech_assessment_sees_actual_pending_worker_choice_after_known_no_effect_ret
         }
     }
     send(&mut stdin,Request::Shutdown);assert!(child.wait().unwrap().success());assert_eq!(emitted,1);
-    let req:Vec<_>=(0..3).map(|_|request_from(&mut server)).collect();
+    let req:Vec<_>=(0..2).map(|_|request_from(&mut server)).collect();
     let assessment:serde_json::Value=serde_json::from_str(req[0]["messages"][1]["content"].as_str().unwrap()).unwrap();
     assert_eq!(assessment["current_human"],"web");
     assert_eq!(assessment["pending_linked_displays"][0]["job_id"],"pending");
     assert!(assessment["pending_linked_displays"][0]["display"].as_str().unwrap().contains("2: Web"));
     assert!(req[0].get("tools").is_none()&&assessment.get("proposed_effect").is_none());
-    assert!(req[2]["messages"].to_string().contains("Pending choice job pending"));
+    assert!(req[1]["messages"].to_string().contains("Pending choice job pending"));
     assert!(req.iter().all(|r|!r["messages"].to_string().contains("Raw worker prose")));
 }
 
@@ -955,7 +955,7 @@ fn action_without_tool_cannot_publish_fabricated_success_and_repairs_once(){
     std::fs::write(home.path().join(".pi/workspaces.json"),serde_json::json!([repo]).to_string()).unwrap();
     let effect=Box::leak(serde_json::json!({"workspace":repo,"outcome":"Fix the retry identity only"}).to_string().into_boxed_str());
     let mut server=MockServer::start(vec![
-        Reply{text:Some(r#"{"intent":"act","holds":[],"lift_for":[],"evidence_for":["Repo"],"reply":"FALSE_INITIAL_COMPLETION"}"#),tool_call:None},
+        Reply{text:Some(r#"{"intent":"act","holds":[],"lift_for":[],"evidence_for":["Repo"]}"#),tool_call:None},
         Reply{text:Some("FALSE_COMPLETION: passed 7/7, committed imaginary-hash."),tool_call:None},
         Reply{text:Some(Box::leak(serde_json::json!({"calls":[{"name":"work_on_project","arguments":serde_json::from_str::<serde_json::Value>(effect).unwrap()}]}).to_string().into_boxed_str())),tool_call:None},
         Reply{text:Some(r#"{"decision":"allow"}"#),tool_call:None},
@@ -988,19 +988,19 @@ fn action_without_tool_cannot_publish_fabricated_success_and_repairs_once(){
     assert_eq!(replies.len(),2);
     assert!(replies[0].contains("No new work was started"));
     assert_eq!(replies[1],"We were discussing the retry behavior.");
-    let req:Vec<_>=(0..8).map(|_|request_from(&mut server)).collect();
-    assert!(req[0].get("tools").is_none()&&req[4].get("tools").is_none()&&req[7].get("tools").is_none());
+    let req:Vec<_>=(0..6).map(|_|request_from(&mut server)).collect();
+    assert!(req[0].get("tools").is_none()&&req[3].get("tools").is_none()&&req[5].get("tools").is_none());
     assert_eq!(req[0]["messages"][1]["content"][1]["image_url"]["url"],"data:image/png;base64,aGVsbG8=");
-    assert_eq!(req[3]["messages"][1]["content"][1]["image_url"]["url"],"data:image/png;base64,aGVsbG8=");
-    assert!(req[2]["messages"].to_string().contains("Harness execution recovery"));
-    assert!(req[6]["messages"].to_string().contains("Harness execution recovery"));
-    for i in [1,2,5,6]{
+    assert_eq!(req[2]["messages"][1]["content"][1]["image_url"]["url"],"data:image/png;base64,aGVsbG8=");
+    assert!(req[1]["messages"].to_string().contains("Harness execution recovery"));
+    assert!(req[4]["messages"].to_string().contains("Harness execution recovery"));
+    for i in [0,1,3,4]{
         assert!(req[i].get("tools").is_none()&&req[i].get("tool_choice").is_none());
         assert_eq!(req[i]["messages"].as_array().unwrap().len(),2);
         assert!(support::capability_schemas(&req[i]).to_string().contains("work_on_project"));
     }
     assert!(req.iter().all(|r|!r["messages"].to_string().contains("FALSE_")&&!r["messages"].to_string().contains("imaginary-hash")));
-    assert!(req[7]["messages"].to_string().contains("No new work was started"));
+    assert!(req[5]["messages"].to_string().contains("No new work was started"));
     assert!(server.requests.try_iter().next().is_none(),"only one repair per missing effect");
 }
 
@@ -1025,11 +1025,11 @@ fn read_only_disposition_requires_actual_evidence_before_summary(){
     assert!(events.iter().any(|e|matches!(e,Event::AssistantDelta{text,..}if text=="Current Direction is on record.")));
     assert!(!events.iter().any(|e|matches!(e,Event::AssistantDelta{text,..}if text.contains("FALSE_STATUS"))));
     assert!(!events.iter().any(|e|matches!(e,Event::DeskEffectRequested{..})));
-    let wire:Vec<_>=(0..4).map(|_|request_from(&mut server)).collect();
+    let wire:Vec<_>=(0..3).map(|_|request_from(&mut server)).collect();
     assert!(wire[0].get("tools").is_none());
-    assert!(!support::capability_schemas(&wire[1]).as_array().unwrap().iter().any(|t|t["function"]["name"]=="work_on_project")&&wire[1].get("tools").is_none());
-    assert!(wire[2]["messages"].to_string().contains("Harness execution recovery"));
-    assert!(wire[3]["messages"].to_string().contains("ACTUAL_DIRECTION_EVIDENCE"));
+    assert!(!support::capability_schemas(&wire[0]).as_array().unwrap().iter().any(|t|t["function"]["name"]=="work_on_project")&&wire[0].get("tools").is_none());
+    assert!(wire[1]["messages"].to_string().contains("Harness execution recovery"));
+    assert!(wire[2]["messages"].to_string().contains("ACTUAL_DIRECTION_EVIDENCE"));
     assert!(wire.iter().all(|r|!r["messages"].to_string().contains("FALSE_STATUS")));
 }
 
@@ -1067,12 +1067,12 @@ fn unrelated_action_cannot_stop_an_active_sibling_without_exact_authorization(){
     assert_eq!(code,Some(0));
     assert!(!events.iter().any(|e|matches!(e,Event::DeskEffectRequested{..})));
     assert!(!events.iter().any(|e|matches!(e,Event::AssistantDelta{text,..}if text.contains("FALSE"))));
-    let req:Vec<_>=(0..4).map(|_|request_from(&mut server)).collect();
+    let req:Vec<_>=(0..3).map(|_|request_from(&mut server)).collect();
     assert!(req[0].get("tools").is_none());
     let route:serde_json::Value=serde_json::from_str(req[0]["messages"][1]["content"].as_str().unwrap()).unwrap();
     assert_eq!(route["active_work"][0]["session"],"beta-worker");
     assert_eq!(route["current_human"],"Fix Alpha only. Do not stop Beta's work.");
-    assert!(req[2]["messages"].to_string().contains("did not authorize interrupting this exact target"));
+    assert!(req[1]["messages"].to_string().contains("did not authorize interrupting this exact target"));
     assert!(req.iter().all(|r|!r["messages"].to_string().contains("FALSE stopped")));
 }
 
@@ -1109,7 +1109,7 @@ fn mixed_accepted_and_denied_effect_round_displays_actual_partial_receipt(){
     send(&mut stdin,Request::Shutdown);assert!(child.wait().unwrap().success());assert_eq!(effects,1);
     assert!(partial.contains("Not all requested actions started")&&partial.contains("Books: No action performed"));
     assert!(!partial.contains("Both projects done"));
-    for _ in 0..4{let _=request_from(&mut server);}
+    for _ in 0..3{let _=request_from(&mut server);}
     assert!(server.requests.try_iter().next().is_none(),"no model narration after partial host dispatch");
     }
 }
@@ -1140,9 +1140,9 @@ fn explicit_stop_after_source_read_uses_initial_scope_and_exact_effect_judge(){
         Event::TurnCompleted{..}=>break,_=>{}
     }}
     send(&mut stdin,Request::Shutdown);assert!(child.wait().unwrap().success());assert_eq!(stops,1);
-    let req:Vec<_>=(0..5).map(|_|request_from(&mut server)).collect();
-    assert!(req[0].get("tools").is_none()&&req[3].get("tools").is_none());
-    assert!(req[3]["messages"].to_string().contains("observed_active_work")&&!req[3]["messages"].to_string().contains("Current source evidence."));
+    let req:Vec<_>=(0..4).map(|_|request_from(&mut server)).collect();
+    assert!(req[0].get("tools").is_none()&&req[2].get("tools").is_none());
+    assert!(req[2]["messages"].to_string().contains("observed_active_work")&&!req[2]["messages"].to_string().contains("Current source evidence."));
 }
 
 
@@ -1166,8 +1166,8 @@ fn repeated_identical_denied_selection_stops_without_another_provider_round(){
     assert!(!events.iter().any(|e|matches!(e,Event::DeskEffectRequested{..})));
     assert!(events.iter().any(|e|matches!(e,Event::ToolResult{output,..}if output.contains("Duplicate request suppressed"))));
     assert!(events.iter().any(|e|matches!(e,Event::TurnCompleted{turn_id:2})));
-    let reqs:Vec<_>=(0..4).map(|_|request_from(&mut server)).collect();
-    assert!(reqs[2]["messages"][0].to_string().contains("Select actual project operations"));
+    let reqs:Vec<_>=(0..3).map(|_|request_from(&mut server)).collect();
+    assert!(reqs[1]["messages"][0].to_string().contains("You are Agent Max's conversational decision engine"));
     assert!(server.requests.try_iter().next().is_none());
 }
 
@@ -1183,40 +1183,51 @@ fn active_project_plan_question_reads_native_goal_without_dispatch_or_source_wor
     std::fs::write(roots[1].join("PROJECT_DIRECTION.md"),"## Goal\nUNREQUESTED_PRIVATE_SIBLING_GOAL\n").unwrap();
     let objective=protocol::action_history::Objective{id:"active".into(),workspace:roots[0].to_string_lossy().into_owned(),goal:"Playable local game with keyboard controls".into(),bounded_outcome:true,queued_after:None,editable_paths:vec![],basis:protocol::action_history::DiscoveryBasis{revision:protocol::revision::Revision{head:"initial".into(),fingerprint:"exact".into(),branch:None,content_fingerprint:None},direction:protocol::direction::Snapshot{authoritative:None,legacy:None}},stage:protocol::action_history::ObjectiveStage::Implementing,step:1,detail:"Building the game now; not yet verified".into(),previous_turn:None,previous_session:None,verified_milestone:None,seen_work:vec![],stop_requested:false};
     protocol::action_history::record_objective(&desk,&objective).unwrap();
+    let session_id="20260101-120000-001-1111";
+    let session=desk.join("sessions").join(session_id);std::fs::create_dir_all(&session).unwrap();
+    let proposal=Proposal::Dispatch{workspace:objective.workspace.clone(),action:protocol::desk::DispatchAction::Complete,prompt:Some(objective.goal.clone()),expected_direction:None,expected_revision:Some(objective.basis.revision.clone())};
+    let origin=[
+        Event::DeskForegroundUser{turn_id:1,prompt:"Build the Tetris game.".into()},
+        Event::DeskEffectRequested{turn_id:1,proposal_id:"active".into(),invocation_id:"actual-native".into(),deadline_ms:0,effect:protocol::desk::ForegroundEffect::Proposal{proposal:Box::new(proposal.clone()),editable_paths:vec![],start_objective:None,bounded_outcome:true,continuation:None,observed_active_job:None}},
+        Event::DeskDecision{proposal_id:"active".into(),outcome:"Dispatched Complete project to Tetris".into(),admitted_workspace:Some(objective.workspace.clone())},
+        Event::TurnCompleted{turn_id:1},
+    ];
+    std::fs::write(session.join("events.ndjson"),origin.iter().map(|e|e.to_line().unwrap()+"\n").collect::<String>()).unwrap();
+    protocol::action_history::record_decision(&desk,&protocol::action_history::Decision{proposal_id:"active".into(),workspace:objective.workspace.clone(),session:session_id.into(),proposal,outcome:"Dispatched Complete project to Tetris".into(),at:1,notify:true,continuation_of:None,editable_paths:vec![],known_no_effect:false}).unwrap();
+
     let mut queued=objective.clone();queued.id="queued".into();queued.goal="A separate future correction".into();queued.stage=protocol::action_history::ObjectiveStage::Queued;queued.queued_after=Some("active".into());
     protocol::action_history::record_objective(&desk,&queued).unwrap();
     let status=serde_json::json!({"registered":2,"workspaces":[{"workspace":roots[0],"runtime":"Running","active_objective_id":"active"},{"workspace":roots[1],"runtime":"UNREQUESTED_SIBLING_RUNTIME"}]});
     let prompt=format!("well i just wanna knoww the plan{}{}",protocol::desk::CONTEXT_MARKER,status);
     let mut server=MockServer::start(vec![
-        Reply{text:Some(r#"{"intent":"inspect","holds":[],"lift_for":[],"evidence_for":["Tetris"],"readback":true,"planning_for":[]}"#),tool_call:None},
-        Reply{text:Some("We're building a playable local game with keyboard controls. It's still being built; the technology and visual style haven't been recorded yet."),tool_call:None},
+        Reply{text:Some(r#"{"intent":"inspect","holds":[],"lift_for":[],"evidence_for":["Tetris"],"evidence_needs":[{"workspace":"Tetris","kind":"state"}],"reply":"We are building a playable local game with keyboard controls. It is still being built; the technology and visual style have not been recorded yet."}"#),tool_call:None},
     ],false);
-    let requests=[Request::StartDeskTurn{prompt,invocation_id:"readback".into(),active_work:vec![protocol::desk::ActiveWork{workspace:roots[0].to_string_lossy().into_owned(),session:Some("worker".into()),turn:Some(1),auto_id:Some("active".into())}],images:vec![]},Request::Shutdown].map(|r|serde_json::to_string(&r).unwrap());
+    let requests=[Request::OpenSession{session_id:session_id.into()},Request::StartDeskTurn{prompt,invocation_id:"readback".into(),active_work:vec![protocol::desk::ActiveWork{workspace:roots[0].to_string_lossy().into_owned(),session:Some("worker".into()),turn:Some(1),auto_id:Some("active".into())}],images:vec![]},Request::Shutdown].map(|r|serde_json::to_string(&r).unwrap());
     let (events,code,_)=run_stdin_with_env(&desk,&server.base_url,&requests,&[("HOME",home.path().display().to_string())]);
     assert_eq!(code,Some(0));
     assert!(!events.iter().any(|e|matches!(e,Event::DeskEffectRequested{..}|Event::ToolCall{..})));
     assert!(events.iter().any(|e|matches!(e,Event::AssistantDelta{text,..}if text.contains("still being built"))));
-    let first=request_from(&mut server);let second=request_from(&mut server);
-    assert!(first.get("tools").is_none()&&second.get("tools").is_none());
-    let evidence=second["messages"].to_string();
+    let first=request_from(&mut server);
+    assert!(first.get("tools").is_none());
+    let evidence=first["messages"].to_string();
     assert!(evidence.contains("Playable local game with keyboard controls")&&evidence.contains("Building the game now; not yet verified"));
     assert!(evidence.contains("queued_objectives")&&evidence.contains("A separate future correction"));
     assert!(!evidence.contains("UNREQUESTED_PRIVATE_SIBLING_GOAL")&&!evidence.contains("UNREQUESTED_SIBLING_RUNTIME"));
     assert!(server.requests.try_iter().next().is_none());
     let blocked=Box::leak(serde_json::json!({"workspace":roots[0],"question":"Invent a source job"}).to_string().into_boxed_str());
     let mut malicious=MockServer::start(vec![
-        Reply{text:Some(r#"{"intent":"inspect","holds":[],"lift_for":[],"evidence_for":["Tetris"],"readback":true}"#),tool_call:None},
+        Reply{text:Some(r#"{"intent":"inspect","holds":[],"lift_for":[],"evidence_for":["Tetris"],"evidence_needs":[{"workspace":"Tetris","kind":"state"}]}"#),tool_call:None},
         Reply{text:None,tool_call:Some(("investigate_workspace",blocked))},
         Reply{text:Some("The local game is being built. The current goal is playable keyboard controls."),tool_call:None},
     ],false);
     let prompt=format!("What are we aiming for while that runs?{}{}",protocol::desk::CONTEXT_MARKER,status);
-    let requests=[Request::StartDeskTurn{prompt,invocation_id:"readback-malformed".into(),active_work:vec![],images:vec![]},Request::Shutdown].map(|r|serde_json::to_string(&r).unwrap());
+    let requests=[Request::OpenSession{session_id:session_id.into()},Request::StartDeskTurn{prompt,invocation_id:"readback-malformed".into(),active_work:vec![protocol::desk::ActiveWork{workspace:roots[0].to_string_lossy().into_owned(),session:Some("worker".into()),turn:Some(1),auto_id:Some("active".into())}],images:vec![]},Request::Shutdown].map(|r|serde_json::to_string(&r).unwrap());
     let (events,code,_)=run_stdin_with_env(&desk,&malicious.base_url,&requests,&[("HOME",home.path().display().to_string())]);
     assert_eq!(code,Some(0));
     assert!(!events.iter().any(|e|matches!(e,Event::DeskEffectRequested{..}|Event::ToolCall{..})));
-    let wires:Vec<_>=(0..3).map(|_|request_from(&mut malicious)).collect();
+    let wires:Vec<_>=(0..2).map(|_|request_from(&mut malicious)).collect();
     assert!(wires.iter().all(|r|r.get("tools").is_none()));
-    assert!(wires[2]["messages"].to_string().contains("Playable local game with keyboard controls"));
+    assert!(wires[1]["messages"].to_string().contains("Playable local game with keyboard controls"));
     assert!(malicious.requests.try_iter().next().is_none());
 }
 
@@ -1241,10 +1252,10 @@ fn explaining_an_existing_design_never_selects_a_new_planning_job(){
     assert_eq!(code,Some(0));
     assert!(!events.iter().any(|e|matches!(e,Event::DeskEffectRequested{..})));
     assert!(events.iter().any(|e|matches!(e,Event::AssistantDelta{text,..}if text.contains("dark colors"))));
-    let requests:Vec<_>=(0..4).map(|_|request_from(&mut server)).collect();
-    let selector:serde_json::Value=serde_json::from_str(requests[1]["messages"][1]["content"].as_str().unwrap()).unwrap();
+    let requests:Vec<_>=(0..3).map(|_|request_from(&mut server)).collect();
+    let selector:serde_json::Value=serde_json::from_str(requests[0]["messages"][1]["content"].as_str().unwrap()).unwrap();
     assert!(selector["capabilities"].as_array().unwrap().iter().all(|c|c["name"]!="plan_project"));
-    assert!(requests[3]["messages"].to_string().contains("A browser game with dark colors and arrow controls"));
+    assert!(requests[2]["messages"].to_string().contains("A browser game with dark colors and arrow controls"));
     assert!(server.requests.try_iter().next().is_none());
 }
 
@@ -1273,7 +1284,7 @@ fn inspected_status_does_not_cover_requested_source_or_sibling(){
     assert!(!events.iter().any(|e|matches!(e,Event::DeskEffectRequested{..})));
     assert!(!events.iter().any(|e|matches!(e,Event::AssistantDelta{text,..}if text.contains("FALSE_SECOND"))));
     assert!(events.iter().any(|e|matches!(e,Event::AssistantDelta{text,..}if text.contains("Second (source details)"))));
-    let wires:Vec<_>=(0..5).map(|_|request_from(&mut server)).collect();
-    assert!(wires[3]["messages"][0]["content"].as_str().unwrap().starts_with("Select actual project operations"));
+    let wires:Vec<_>=(0..4).map(|_|request_from(&mut server)).collect();
+    assert!(wires[2]["messages"][0]["content"].as_str().unwrap().starts_with("You are Agent Max's conversational decision engine"));
     assert!(server.requests.try_iter().next().is_none());
 }

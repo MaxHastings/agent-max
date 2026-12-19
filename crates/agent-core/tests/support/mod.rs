@@ -50,7 +50,8 @@ impl MockServer {
 
         let (sender, requests) = mpsc::channel();
         let handle = thread::spawn(move || {
-            for (i,reply) in replies.into_iter().enumerate() {
+            let mut replies=replies.into_iter().peekable();let mut i=0;
+            while let Some(mut reply)=replies.next() {
                 let (mut stream, _) = match listener.accept() {
                     Ok(pair) => pair,
                     Err(_) => return,
@@ -59,13 +60,18 @@ impl MockServer {
                     Ok(body) => body,
                     Err(_) => return,
                 };
-                let selection=selection_request(&body);
+                let primary=primary_request(&body);
                 let _ = sender.send(body);
-                hook(i);
-                let reply=if selection{if let Some((name,args))=reply.tool_call{
-                    let text=serde_json::json!({"calls":[{"name":name,"arguments":serde_json::from_str::<serde_json::Value>(args).unwrap_or(serde_json::Value::Null)}]}).to_string();
-                    Reply{text:Some(Box::leak(text.into_boxed_str())),tool_call:None}
-                }else{reply}}else{reply};
+                hook(i);i+=1;
+                if primary{
+                    let scope=reply.text.and_then(scope_fixture);
+                    if let Some(scope)=scope.filter(|scope|scope["reply"].is_null()&&scope["reaction"].is_null()){
+                        reply=replies.next().expect("scope fixture needs its first response");
+                        reply=primary_fixture_reply(scope,reply);
+                    }else{
+                        reply=primary_fixture_reply(serde_json::json!({}),reply);
+                    }
+                }
                 let _ = write_sse(&mut stream, &reply, chunked);
             }
         });
@@ -78,12 +84,19 @@ impl MockServer {
         let base_url=format!("http://{}",listener.local_addr().unwrap());
         let (sender,requests)=mpsc::channel();
         let handle=thread::spawn(move||{
-            for reply in replies {
+            let mut replies=replies.into_iter();
+            while let Some(mut reply)=replies.next() {
                 let Ok((mut stream,_))=listener.accept()else{return;};
                 let Ok(body)=read_request(&mut stream)else{return;};
-                let selection=selection_request(&body);
+                let primary=primary_request(&body);
                 let _=sender.send(body);
-                let reply=if selection{structured_fixture_reply(reply)}else{reply};
+                if primary{
+                    let scope=raw_scope(&reply);
+                    if let Some(scope)=scope.filter(|scope|scope["reply"].is_null()&&scope["reaction"].is_null()){
+                        reply=replies.next().expect("scope fixture needs first raw response");
+                        reply=primary_raw_reply(scope,reply);
+                    }else{reply=primary_raw_reply(serde_json::json!({}),reply);}
+                }
                 let mut payload=reply.iter().map(event).collect::<String>();payload.push_str("data: [DONE]\n\n");
                 let _=write!(stream,"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\n\r\n{}",payload.len(),payload);
                 let _=stream.flush();
@@ -121,13 +134,52 @@ impl MockServer {
     }
 }
 
-/// Test fixtures express proposed operations with the historic Reply helper.
-/// On a selection request the mock emits the actual new visible JSON wire,
-/// never production-side compatibility or raw tool-call acceptance.
-fn selection_request(body:&str)->bool{
-    serde_json::from_str::<serde_json::Value>(body).ok().and_then(|r|r["messages"][0]["content"].as_str().map(|s|s.starts_with("Select actual project operations"))).unwrap_or(false)
+/// Test-side adapter only: legacy fixture pairs describe one initial
+/// decision, now serialized as a single actual provider response. Recorded
+/// requests remain actual network traffic, never synthetic assessor traces.
+fn primary_request(body:&str)->bool{
+    serde_json::from_str::<serde_json::Value>(body).ok().and_then(|r|r["messages"][0]["content"].as_str().map(|s|s.starts_with("You are Agent Max's conversational decision engine"))).unwrap_or(false)
 }
-fn structured_fixture_reply(reply:Vec<serde_json::Value>)->Vec<serde_json::Value>{
+fn scope_fixture(text:&str)->Option<serde_json::Value>{
+    let value=serde_json::from_str::<serde_json::Value>(text).ok()?;
+    value.get("intent").is_some().then_some(value)
+}
+fn raw_scope(chunks:&[serde_json::Value])->Option<serde_json::Value>{
+    chunks.iter().find_map(|c|c["choices"][0]["delta"]["content"].as_str().and_then(scope_fixture))
+}
+fn primary_value(mut scope:serde_json::Value,response:serde_json::Value)->serde_json::Value{
+    use serde_json::json;
+    if scope["intent"]=="act"&&scope.get("action_for").is_none(){
+        let mut targets=scope["evidence_for"].as_array().cloned().unwrap_or_default();
+        if let Some(calls)=response["calls"].as_array(){for c in calls{
+            let target=if c["name"]=="create_workspace"{&c["arguments"]["name"]}else{&c["arguments"]["workspace"]};
+            if target.is_string()&&!targets.contains(target){targets.push(target.clone());}
+        }}
+        scope["action_for"]=json!(targets);
+    }
+    let mut result=json!({"holds":[],"lift_for":[],"action_for":[],"evidence_for":[],"evidence_needs":[],"portfolio_status":false,"planning_for":[],"stop_for":[],"response":response});
+    for key in ["holds","lift_for","action_for","evidence_for","evidence_needs","portfolio_status","planning_for","stop_for"]{if let Some(value)=scope.get(key){result[key]=value.clone();}}
+    result
+}
+fn wire_reply(value:serde_json::Value)->Reply{
+    Reply{text:Some(Box::leak(value.to_string().into_boxed_str())),tool_call:None}
+}
+fn primary_fixture_reply(mut scope:serde_json::Value,reply:Reply)->Reply{
+    use serde_json::{json,Value};
+    if let Some((name,args))=reply.tool_call{
+        return wire_reply(primary_value(scope,json!({"kind":"operations","calls":[{"name":name,"arguments":serde_json::from_str::<Value>(args).unwrap_or(Value::Null)}]})));
+    }
+    let Some(text)=reply.text else{return reply;};
+    if let Ok(v)=serde_json::from_str::<Value>(text){
+        if v.get("response").is_some(){return reply;}
+        if let Some(calls)=v.get("calls"){return wire_reply(primary_value(scope,json!({"kind":"operations","calls":calls})));}
+        if v.get("intent").is_some(){scope=v;}
+    }
+    if let Some(emoji)=scope["reaction"].as_str(){return wire_reply(primary_value(scope.clone(),json!({"kind":"reaction","emoji":emoji})));}
+    let text=scope["reply"].as_str().unwrap_or(text);
+    wire_reply(primary_value(scope.clone(),json!({"kind":"reply","text":text})))
+}
+fn primary_raw_reply(scope:serde_json::Value,reply:Vec<serde_json::Value>)->Vec<serde_json::Value>{
     use serde_json::{json,Value};
     let mut calls=std::collections::BTreeMap::<u64,(String,String)>::new();
     for chunk in &reply {
@@ -139,9 +191,16 @@ fn structured_fixture_reply(reply:Vec<serde_json::Value>)->Vec<serde_json::Value
             }
         }
     }
-    if calls.is_empty(){return reply;}
-    let calls:Vec<_>=calls.into_values().map(|(name,args)|json!({"name":name,"arguments":serde_json::from_str::<Value>(&args).unwrap_or(Value::Null)})).collect();
-    vec![json!({"choices":[{"delta":{"content":json!({"calls":calls}).to_string()},"finish_reason":"stop"}]})]
+    let value=if !calls.is_empty(){
+        let calls:Vec<_>=calls.into_values().map(|(name,args)|json!({"name":name,"arguments":serde_json::from_str::<Value>(&args).unwrap_or(Value::Null)})).collect();
+        primary_value(scope,json!({"kind":"operations","calls":calls}))
+    }else{
+        let mut text=String::new();for chunk in &reply{if let Some(delta)=chunk["choices"][0]["delta"]["content"].as_str(){text.push_str(delta);}}
+        if text.is_empty(){return reply;}
+        let converted=primary_fixture_reply(scope,Reply{text:Some(Box::leak(text.into_boxed_str())),tool_call:None});
+        serde_json::from_str(converted.text.unwrap()).unwrap()
+    };
+    vec![json!({"choices":[{"delta":{"content":value.to_string()},"finish_reason":"stop"}]})]
 }
 pub fn capability_schemas(request:&serde_json::Value)->serde_json::Value {
     if let Some(tools)=request.get("tools"){return tools.clone();}
