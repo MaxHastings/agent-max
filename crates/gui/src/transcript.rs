@@ -184,7 +184,8 @@ impl Transcript {
                 // persisted native result, never copied into provider context.
                 let count=receipt.lookup.candidates.len();
                 let coverage=if receipt.lookup.truncated{" Search was incomplete."}else{""};
-                self.rows.push(Row::DeskOutcome(format!("Found {count} matching project folder(s) in the checked locations.{coverage}")));
+                let headline=match count{0=>"No matching project folders found in the checked locations.".into(),1=>"Found one matching project folder.".into(),_=>format!("Found {count} matching project folders.")};
+                self.rows.push(Row::DeskOutcome(format!("{headline}{coverage}")));
                 for (index,candidate) in receipt.lookup.candidates.iter().enumerate(){
                     let path=std::path::Path::new(&candidate.path);
                     let relative=std::env::var_os("HOME").and_then(|home|path.strip_prefix(std::path::Path::new(&home)).ok().map(|part|format!("~/{}",part.display())));
