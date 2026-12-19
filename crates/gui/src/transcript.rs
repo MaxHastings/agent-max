@@ -38,6 +38,9 @@ pub enum Row {
     DeskProposal { proposal_id: String, proposal: protocol::desk::Proposal, outcome: Option<String> },
     DeskReaction(String),
     DeskOutcome(String),
+    /// A native foreground receipt presented as an ordinary conversational reply.
+    /// Separate from streamed assistant text and technical/late outcome cards.
+    DeskAcknowledgment(String),
     DeskJobOutcome{proposal_id:String,text:String},
     /// The workspace's saved direction, reported by the agent at launch and after
     /// the operator sets a new one.
@@ -63,6 +66,28 @@ pub enum Decision {
 pub struct Transcript {
     rows: Vec<Row>,
     last_prompt_turn: Option<u64>,
+    direct_effects: std::collections::BTreeMap<String,Option<(protocol::desk::DispatchAction,String)>>,
+    direct_receipts: std::collections::BTreeMap<String,String>,
+}
+
+fn foreground_ack(effect:&Option<(protocol::desk::DispatchAction,String)>,outcome:&str)->String{
+    use protocol::desk::DispatchAction;
+    if let Some((action,name))=effect{
+            if outcome==format!("Dispatched {} to {}",action.label(),name){
+                return match action{
+                    DispatchAction::Complete|DispatchAction::Task|DispatchAction::Auto=>format!("I've handed the work to {name}. I'll let you know how it goes."),
+                    DispatchAction::Build|DispatchAction::Maintain=>format!("I've asked {name}'s worker to look into this. I'll report back with what it finds."),
+                    DispatchAction::Verify=>format!("I've requested the check for {name}. I'll report its actual result."),
+                };
+            }
+            if outcome=="Queued the requested follow-up after the current job. No second writer started."{
+                return format!("I've queued this for {name} after its current work finishes.");
+            }
+    }
+    // Unknown, partial or blocked outcomes retain their full exact native
+    // wording. Never convert a refusal, partial success or pending dispatch
+    // into a claim of implementation, verification or completion.
+    outcome.to_owned()
 }
 
 impl Transcript {
@@ -84,12 +109,12 @@ impl Transcript {
             },
 
             Event::ToolCall { name, input, .. } => {
-                if matches!(name.as_str(), "propose_direction_update" | "propose_workspace_dispatch" | "propose_workspace_create" | "create_workspace" | "dispatch_workspace" | "work_on_project" | "plan_project" | "verify_workspace" | "stop_workspace" | "react") { return; }
+                if matches!(name.as_str(), "propose_direction_update" | "propose_workspace_dispatch" | "propose_workspace_create" | "create_workspace" | "dispatch_workspace" | "work_on_project" | "plan_project" | "verify_workspace" | "stop_workspace" | "append_milestone" | "accept_roadmap" | "accept_task" | "accept_advance" | "answer_decision" | "react") { return; }
                 self.rows.push(Row::ToolCall { name: name.clone(), input: input.clone() });
             }
 
             Event::ToolResult { name, output, .. } => {
-                if matches!(name.as_str(), "propose_direction_update" | "propose_workspace_dispatch" | "propose_workspace_create" | "create_workspace" | "dispatch_workspace" | "work_on_project" | "plan_project" | "verify_workspace" | "stop_workspace" | "react") { return; }
+                if matches!(name.as_str(), "propose_direction_update" | "propose_workspace_dispatch" | "propose_workspace_create" | "create_workspace" | "dispatch_workspace" | "work_on_project" | "plan_project" | "verify_workspace" | "stop_workspace" | "append_milestone" | "accept_roadmap" | "accept_task" | "accept_advance" | "answer_decision" | "react") { return; }
                 self.rows.push(Row::ToolResult { name: name.clone(), output: output.clone() });
             }
 
@@ -122,7 +147,17 @@ impl Transcript {
             Event::MilestoneAdvanced{..}=>self.rows.push(Row::DeskOutcome("Saved verification passed; milestone advanced.".into())),
             Event::DeskJobOutcome { proposal_id,message,.. } => self.rows.push(Row::DeskJobOutcome{proposal_id:proposal_id.clone(),text:message.clone()}),
             Event::DeskTrustedCheckDecision{outcome,..}=>self.rows.push(Row::DeskOutcome(outcome.clone())),
-            Event::DeskEffectRequested{..} | Event::DeskActionRequested { .. } | Event::DeskStopRequested{..} | Event::DeskAnswerRequested{..} | Event::DeskForegroundUser{..} | Event::DeskConversationAssessed{..} => {},
+            Event::DeskEffectRequested{proposal_id,effect,..}=>{
+                let dispatch=match effect{
+                    protocol::desk::ForegroundEffect::Proposal{proposal,..}=>match proposal.as_ref(){
+                        protocol::desk::Proposal::Dispatch{workspace,action,..}=>Some((*action,std::path::Path::new(workspace).file_name().unwrap_or_default().to_string_lossy().into_owned())),
+                        _=>None,
+                    },
+                    _=>None,
+                };
+                self.direct_effects.insert(proposal_id.clone(),dispatch);
+            },
+            Event::DeskActionRequested { .. } | Event::DeskStopRequested{..} | Event::DeskAnswerRequested{..} | Event::DeskForegroundUser{..} | Event::DeskConversationAssessed{..} => {},
             Event::DeskProposal { proposal_id, proposal, .. } => self.rows.push(Row::DeskProposal {
                 proposal_id: proposal_id.clone(), proposal: proposal.clone(), outcome: None,
             }),
@@ -134,7 +169,14 @@ impl Transcript {
                         if id == proposal_id {found=true;completed_queue=result.as_deref()==Some(protocol::desk::QUEUED_DIRECTION)&&outcome!=protocol::desk::QUEUED_DIRECTION;*result = Some(outcome.clone());}
                     }
                 }
-                if completed_queue || !found {self.rows.push(Row::DeskOutcome(outcome.clone()));}
+                if let Some(effect)=self.direct_effects.get(proposal_id){
+                    // The exact effect/receipt join is a presentation choice,
+                    // not authorization or a substitute for terminal evidence.
+                    if self.direct_receipts.get(proposal_id)!=Some(outcome){
+                        self.direct_receipts.insert(proposal_id.clone(),outcome.clone());
+                        self.rows.push(Row::DeskAcknowledgment(foreground_ack(effect,outcome)));
+                    }
+                }else if completed_queue || !found {self.rows.push(Row::DeskOutcome(outcome.clone()));}
             }
 
             // The saved direction gets its own row so the window shows the direction
@@ -379,5 +421,44 @@ mod tests {
         // The diff follows the write it describes, as its own review row.
         assert_eq!(transcript.rows()[2], Row::Diff { path: "verification-input.txt".to_string(), diff });
         assert_eq!(transcript.rows().len(), 3);
+    }
+}
+
+#[cfg(test)]
+mod desk_ack_tests{
+    use super::*;
+    use protocol::desk::{ForegroundEffect,Proposal,DispatchAction};
+    fn dispatch(id:&str,action:DispatchAction)->Event{
+        Event::DeskEffectRequested{turn_id:1,proposal_id:id.into(),invocation_id:"native-invocation".into(),deadline_ms:0,effect:ForegroundEffect::Proposal{proposal:Box::new(Proposal::Dispatch{workspace:"/fixture/Tetris".into(),action,prompt:None,expected_direction:None,expected_revision:None}),editable_paths:vec![],start_objective:None,bounded_outcome:true,continuation:None,observed_active_job:None}}
+    }
+    fn receipt(id:&str,text:&str)->Event{Event::DeskDecision{proposal_id:id.into(),outcome:text.into(),admitted_workspace:None}}
+    #[test]
+    fn direct_ack_is_conversational_once_but_later_terminal_is_separate(){
+        let mut t=Transcript::default();
+        t.apply(&Event::TurnStarted{turn_id:1,prompt:"Make it".into()});
+        t.apply(&dispatch("work",DispatchAction::Complete));
+        let accepted=receipt("work",&format!("Dispatched {} to Tetris",DispatchAction::Complete.label()));
+        t.apply(&accepted);t.apply(&accepted);
+        assert_eq!(t.rows().len(),2);
+        assert!(matches!(&t.rows()[1],Row::DeskAcknowledgment(text)if text.contains("handed the work to Tetris")&&!text.contains("completed")));
+        t.apply(&Event::AssistantDelta{turn_id:1,text:"Other topic".into()});
+        assert!(matches!(&t.rows()[2],Row::Assistant(text)if text=="Other topic"));
+        t.apply(&Event::DeskJobOutcome{proposal_id:"work".into(),message:"Actual verification failed".into(),model_receipt:"failed".into()});
+        assert!(matches!(&t.rows()[3],Row::DeskJobOutcome{text,..}if text=="Actual verification failed"));
+    }
+    #[test]
+    fn only_typed_foreground_receipts_get_ack_and_blocker_stays_exact(){
+        let mut t=Transcript::default();
+        t.apply(&receipt("reviewed","Dispatched Complete project to Tetris"));
+        assert!(matches!(&t.rows()[0],Row::DeskOutcome(_)));
+        t.apply(&dispatch("busy",DispatchAction::Complete));
+        t.apply(&receipt("busy","Queued the requested follow-up after the current job. No second writer started."));
+        assert!(matches!(&t.rows()[1],Row::DeskAcknowledgment(text)if text.contains("queued this")));
+        t.apply(&dispatch("plan",DispatchAction::Build));
+        t.apply(&receipt("plan",&format!("Dispatched {} to Tetris",DispatchAction::Build.label())));
+        assert!(matches!(&t.rows()[2],Row::DeskAcknowledgment(text)if text.contains("look into this")));
+        t.apply(&dispatch("blocked",DispatchAction::Verify));
+        t.apply(&receipt("blocked","Not dispatched: worker unavailable"));
+        assert!(matches!(&t.rows()[3],Row::DeskAcknowledgment(text)if text=="Not dispatched: worker unavailable"));
     }
 }

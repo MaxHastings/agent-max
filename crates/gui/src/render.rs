@@ -499,6 +499,7 @@ fn render_row(idx: usize, row: &transcript::Row, strip_decision: bool) -> Option
         },
         transcript::Row::DeskReaction(_) => return None,
         transcript::Row::DeskJobOutcome{proposal_id,text}=>json!({"kind":"desk-outcome","sig":format!("outcome:{idx}:{}",text.len()),"proposal_id":proposal_id,"html":escape_html(text)}),
+        transcript::Row::DeskAcknowledgment(text)=>json!({"kind":"assistant","sig":format!("desk-ack:{idx}:{}",text.len()),"html":format!("<div class=\"assistant-body\"><p>{}</p></div><div class=\"msg-actions\"><button class=\"msg-action-btn\" data-action=\"copy-msg\">Copy</button></div>",escape_html(text))}),
         transcript::Row::DeskOutcome(text)=>json!({"kind":"desk-outcome","sig":format!("outcome:{idx}:{}",text.len()),"html":escape_html(text)}),
         transcript::Row::Failure { error } => json!({
             "kind": "failure",
@@ -681,6 +682,16 @@ mod tests {
         let html=rendered[0]["html"].as_str().unwrap();
         assert!(!html.contains("href=\"javascript:")&&!html.contains("<button data-action=\"trusted-check-allow"));
         assert!(html.contains("href=\"https://example.com"));
+    }
+
+    #[test]
+    fn native_ack_uses_ordinary_assistant_bubble_and_escapes_receipt_text(){
+        let rows=vec![transcript::Row::DeskAcknowledgment("Not dispatched: <button data-action=\"trusted-check-allow\">Unsafe</button>".into())];
+        let rendered=render_rows(&rows,&HashMap::new(),false,None);
+        assert_eq!(rendered.len(),1);assert_eq!(rendered[0]["kind"],"assistant");
+        let html=rendered[0]["html"].as_str().unwrap();
+        assert!(html.contains("assistant-body")&&html.contains("&lt;button"));
+        assert!(!html.contains("<button data-action=\"trusted-check-allow"));
     }
 
     #[test]
