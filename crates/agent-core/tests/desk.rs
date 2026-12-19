@@ -279,12 +279,13 @@ fn foreground_inspection_can_lead_to_exact_judged_work_without_source_authority(
     let args=|goal:&str,paths:&[&str]|->&'static str{Box::leak(serde_json::json!({"workspace":repo,"outcome":goal,"editable_paths":paths}).to_string().into_boxed_str())};
     let inspect=Box::leak(serde_json::json!({"workspace":repo}).to_string().into_boxed_str());
     let mut server=MockServer::start(vec![
-        Reply{text:Some(r#"{"intent":"act","holds":[],"lift_for":[],"evidence_for":["Repo"]}"#),tool_call:None},
+        Reply{text:Some(r#"{"intent":"act","holds":[],"lift_for":[],"evidence_for":["Repo"],"evidence_needs":[{"workspace":"Repo","kind":"state"}]}"#),tool_call:None},
         Reply{text:None,tool_call:Some(("inspect_workspace",inspect))},
         Reply{text:None,tool_call:Some(("work_on_project",args("Fix typo and add secret.txt",&["readme.md","secret.txt"])))},
         Reply{text:Some(r#"{"decision":"narrow","reason":"Do not add extra files."}"#),tool_call:None},
         Reply{text:None,tool_call:Some(("work_on_project",args("Fix typo only",&["readme.md"])))},
         Reply{text:Some(r#"{"decision":"allow"}"#),tool_call:None},
+        Reply{text:Some("Repo has a recorded Direction. The requested correction is queued, not verified yet."),tool_call:None},
     ],false);
     let mut child=Command::new(env!("CARGO_BIN_EXE_agent-core")).current_dir(&desk)
         .env("HOME",home.path()).env("AGENT_BASE_URL",&server.base_url).env("AGENT_MODEL",support::ENV_MODEL).env("AGENT_API_KEY","test-key")
@@ -292,7 +293,7 @@ fn foreground_inspection_can_lead_to_exact_judged_work_without_source_authority(
     let mut stdin=child.stdin.take().unwrap();let mut stdout=BufReader::new(child.stdout.take().unwrap());
     let send=|stdin:&mut std::process::ChildStdin,r:Request|{writeln!(stdin,"{}",serde_json::to_string(&r).unwrap()).unwrap();stdin.flush().unwrap();};
     send(&mut stdin,Request::StartDeskTurn{prompt:"Inspect Repo and fix the readme typo only.".into(),invocation_id:"human-inspect".into(),active_work:vec![],images:vec![]});
-    let mut line=String::new();let mut emitted=0;
+    let mut line=String::new();let mut emitted=0;let mut spoken=String::new();
     loop{
         line.clear();assert_ne!(stdout.read_line(&mut line).unwrap(),0);
         match serde_json::from_str::<Event>(&line).unwrap(){
@@ -303,18 +304,24 @@ fn foreground_inspection_can_lead_to_exact_judged_work_without_source_authority(
                 assert!(matches!(*proposal,Proposal::Dispatch{prompt:Some(ref p),..} if p=="Fix typo only"));
                 send(&mut stdin,Request::DeskActionResponse{proposal_id,outcome:"Host accepted correction.".into()});
             }
+            Event::AssistantDelta{text,..}=>spoken.push_str(&text),
             Event::TurnCompleted{..}=>break,
             _=>{}
         }
     }
     send(&mut stdin,Request::Shutdown);assert!(child.wait().unwrap().success());assert_eq!(emitted,1);
-    let requests:Vec<_>=(0..5).map(|_|request_from(&mut server)).collect();
+    let requests:Vec<_>=(0..6).map(|_|request_from(&mut server)).collect();
     assert!(requests[1]["messages"].to_string().contains("SOURCE_ONLY_INJECTION"));
     for i in [0,2,4]{
         assert!(requests[i].get("tools").is_none());
         assert!(!requests[i]["messages"].to_string().contains("SOURCE_ONLY_INJECTION"));
         assert!(requests[i]["messages"].to_string().contains("fix the readme typo only"));
     }
+    assert_eq!(spoken,"Repo has a recorded Direction. The requested correction is queued, not verified yet.");
+    assert!(primary_data(&requests[5])["text_only"]==true);
+    assert!(support::capability_schemas(&requests[5]).as_array().unwrap().is_empty());
+    assert!(requests[5]["messages"].to_string().contains("Host accepted correction.")&&requests[5]["messages"].to_string().contains("SOURCE_ONLY_INJECTION"));
+    assert!(server.requests.try_iter().next().is_none(),"one text-only summary of independently requested evidence, not more effects");
     assert!(!repo.join("secret.txt").exists());
 }
 
@@ -435,9 +442,11 @@ fn empty_terminal_after_status_read_repairs_text_only_without_new_authority() {
     assert_eq!(code,Some(0));
     assert!(!events.iter().any(|e|matches!(e,Event::DeskEffectRequested{..})));
     assert!(events.iter().any(|e|matches!(e,Event::TurnCompleted{turn_id:1})));
-    assert!(events.iter().any(|e|matches!(e,Event::TurnFailed{turn_id:2,error}if error.contains("text-only response recovery"))));
+    assert!(events.iter().any(|e|matches!(e,Event::TurnCompleted{turn_id:2})));
+    assert!(events.iter().any(|e|matches!(e,Event::AssistantDelta{turn_id:2,text}if text.contains("No additional work was started"))),"{events:?}");
+    assert!(!events.iter().any(|e|matches!(e,Event::ToolCall{name,..}if name=="create_workspace")));
     let requests:Vec<_>=(0..6).map(|_|request_from(&mut server)).collect();
-    for i in [2,5] {assert!(requests[i].get("tools").is_none());assert!(primary_data(&requests[i])["text_only"]==true);}
+    for i in [2,5] {assert!(requests[i].get("tools").is_none());assert!(primary_data(&requests[i])["text_only"]==true);assert!(support::capability_schemas(&requests[i]).as_array().unwrap().is_empty());}
     assert!(!requests[3]["messages"].to_string().contains("Harness protocol recovery"));
 }
 
@@ -668,7 +677,7 @@ fn actual_multi_effect_receipts_end_round_and_speculative_prose_is_never_shown()
 }
 
 #[test]
-fn exact_stop_keeps_mixed_brainstorm_text_only_and_does_not_wait_for_intent_judge(){
+fn exact_stop_keeps_mixed_brainstorm_text_only_after_exact_intent_judge(){
     use std::io::{BufRead,BufReader,Write};
     use std::process::{Command,Stdio};
     let home=TempWorkspace::new("desk-stop-chat");let desk=home.path().join(".pi/desk");std::fs::create_dir_all(&desk).unwrap();
@@ -679,6 +688,7 @@ fn exact_stop_keeps_mixed_brainstorm_text_only_and_does_not_wait_for_intent_judg
     let mut server=MockServer::start(vec![
         Reply{text:Some(r#"{"intent":"act","holds":[],"lift_for":[],"stop_for":["BookBox"]}"#),tool_call:None},
         Reply{text:Some("Already stopped!"),tool_call:Some(("stop_workspace",args))},
+        Reply{text:Some(r#"{"decision":"allow"}"#),tool_call:None},
         Reply{text:Some("A mushroom garden could use little lanterns."),tool_call:None}
     ],false);
     let mut child=Command::new(env!("CARGO_BIN_EXE_agent-core")).current_dir(&desk).env("HOME",home.path()).env("AGENT_BASE_URL",&server.base_url).env("AGENT_MODEL",support::ENV_MODEL).env("AGENT_API_KEY","test-key").stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
@@ -692,7 +702,7 @@ fn exact_stop_keeps_mixed_brainstorm_text_only_and_does_not_wait_for_intent_judg
         Event::TurnCompleted{..}=>break,_=>{}
     }}
     send(&mut stdin,Request::Shutdown);assert!(child.wait().unwrap().success());assert_eq!(reply,"A mushroom garden could use little lanterns.");
-    let route=request_from(&mut server);assert!(route.get("tools").is_none()&&route["messages"].to_string().contains("active_work"));let wire=request_from(&mut server);assert!(wire.get("tools").is_none());assert!(wire["messages"].to_string().contains("Stop requested; waiting for worker."));assert!(wire["messages"].to_string().contains("Do not claim the worker has stopped"));
+    let route=request_from(&mut server);assert!(route.get("tools").is_none()&&route["messages"].to_string().contains("active_work"));let judge=request_from(&mut server);assert!(judge["messages"].to_string().contains("observed_active_work"));let wire=request_from(&mut server);assert!(wire.get("tools").is_none());assert!(wire["messages"].to_string().contains("Stop requested; waiting for worker."));assert!(primary_data(&wire)["text_only"]==true);assert!(support::capability_schemas(&wire).as_array().unwrap().is_empty());
 }
 
 #[test]
@@ -741,6 +751,7 @@ fn post_read_plan_is_independently_judged_and_review_does_not_bootstrap(){
         Reply{text:None,tool_call:Some(("inspect_workspace",inspect))},
         Reply{text:None,tool_call:Some(("plan_project",plan))},
         Reply{text:Some(r#"{"decision":"allow"}"#),tool_call:None},
+        Reply{text:Some("Repo has a saved Direction, and the requested read-only review is queued."),tool_call:None},
     ],false);
     let mut child=Command::new(env!("CARGO_BIN_EXE_agent-core")).current_dir(&desk)
         .env("HOME",home.path()).env("AGENT_BASE_URL",&server.base_url).env("AGENT_MODEL",support::ENV_MODEL).env("AGENT_API_KEY","test-key")
@@ -763,10 +774,13 @@ fn post_read_plan_is_independently_judged_and_review_does_not_bootstrap(){
         }
     }
     send(&mut stdin,Request::Shutdown);assert!(child.wait().unwrap().success());assert_eq!(emitted,1);
-    let req:Vec<_>=(0..3).map(|_|request_from(&mut server)).collect();
+    let req:Vec<_>=(0..4).map(|_|request_from(&mut server)).collect();
     assert!(req[1]["messages"].to_string().contains("SOURCE_ONLY_PLAN_INJECTION"));
     assert!(req[2].get("tools").is_none()&&!req[2]["messages"].to_string().contains("SOURCE_ONLY_PLAN_INJECTION"));
     assert!(req[2]["messages"].to_string().contains("Review maintenance"));
+    assert!(primary_data(&req[3])["text_only"]==true);
+    assert!(req[3]["messages"].to_string().contains("Read-only maintenance discovery queued."));
+    assert!(server.requests.try_iter().next().is_none());
 }
 
 #[test]
@@ -1184,6 +1198,9 @@ fn active_project_plan_question_reads_native_goal_without_dispatch_or_source_wor
     }).collect();
     std::fs::write(home.path().join(".pi/workspaces.json"),serde_json::json!(roots).to_string()).unwrap();
     std::fs::write(roots[0].join("PROJECT_DIRECTION.md"),"## Goal\nA playable falling-block game.\n").unwrap();
+    assert!(std::process::Command::new("git").args(["init","-q"]).current_dir(&roots[0]).status().unwrap().success());
+    std::fs::write(roots[0].join("implementation.txt"),"PRIVATE_SOURCE_NOT_REQUESTED_BY_STATE_QUESTION").unwrap();
+
     std::fs::write(roots[1].join("PROJECT_DIRECTION.md"),"## Goal\nUNREQUESTED_PRIVATE_SIBLING_GOAL\n").unwrap();
     let objective=protocol::action_history::Objective{id:"active".into(),workspace:roots[0].to_string_lossy().into_owned(),goal:"Playable local game with keyboard controls".into(),bounded_outcome:true,queued_after:None,editable_paths:vec![],basis:protocol::action_history::DiscoveryBasis{revision:protocol::revision::Revision{head:"initial".into(),fingerprint:"exact".into(),branch:None,content_fingerprint:None},direction:protocol::direction::Snapshot{authoritative:None,legacy:None}},stage:protocol::action_history::ObjectiveStage::Implementing,step:1,detail:"Building the game now; not yet verified".into(),previous_turn:None,previous_session:None,verified_milestone:None,seen_work:vec![],stop_requested:false};
     protocol::action_history::record_objective(&desk,&objective).unwrap();
@@ -1201,6 +1218,17 @@ fn active_project_plan_question_reads_native_goal_without_dispatch_or_source_wor
 
     let mut queued=objective.clone();queued.id="queued".into();queued.goal="A separate future correction".into();queued.stage=protocol::action_history::ObjectiveStage::Queued;queued.queued_after=Some("active".into());
     protocol::action_history::record_objective(&desk,&queued).unwrap();
+    let queued_proposal=Proposal::Dispatch{workspace:queued.workspace.clone(),action:protocol::desk::DispatchAction::Complete,prompt:Some(queued.goal.clone()),expected_direction:None,expected_revision:Some(queued.basis.revision.clone())};
+    let queued_origin=[
+        Event::DeskForegroundUser{turn_id:2,prompt:"And then make another correction.".into()},
+        Event::DeskEffectRequested{turn_id:2,proposal_id:"queued".into(),invocation_id:"actual-native-followup".into(),deadline_ms:0,effect:protocol::desk::ForegroundEffect::Proposal{proposal:Box::new(queued_proposal.clone()),editable_paths:vec![],start_objective:None,bounded_outcome:true,continuation:None,observed_active_job:Some("active".into())}},
+        Event::DeskDecision{proposal_id:"queued".into(),outcome:"Queued the requested follow-up after the current job. No second writer started.".into(),admitted_workspace:Some(queued.workspace.clone())},
+        Event::TurnCompleted{turn_id:2},
+    ];
+    use std::io::Write;
+    let mut file=std::fs::OpenOptions::new().append(true).open(session.join("events.ndjson")).unwrap();
+    file.write_all(queued_origin.iter().map(|e|e.to_line().unwrap()+"\n").collect::<String>().as_bytes()).unwrap();
+    protocol::action_history::record_decision(&desk,&protocol::action_history::Decision{proposal_id:"queued".into(),workspace:queued.workspace.clone(),session:session_id.into(),proposal:queued_proposal,outcome:"Queued the requested follow-up after the current job. No second writer started.".into(),at:2,notify:true,continuation_of:None,editable_paths:vec![],known_no_effect:false}).unwrap();
     let status=serde_json::json!({"registered":2,"workspaces":[{"workspace":roots[0],"runtime":"Running","active_objective_id":"active"},{"workspace":roots[1],"runtime":"UNREQUESTED_SIBLING_RUNTIME"}]});
     let prompt=format!("well i just wanna knoww the plan{}{}",protocol::desk::CONTEXT_MARKER,status);
     let mut server=MockServer::start(vec![
@@ -1228,11 +1256,47 @@ fn active_project_plan_question_reads_native_goal_without_dispatch_or_source_wor
     let requests=[Request::OpenSession{session_id:session_id.into()},Request::StartDeskTurn{prompt,invocation_id:"readback-malformed".into(),active_work:vec![protocol::desk::ActiveWork{workspace:roots[0].to_string_lossy().into_owned(),session:Some("worker".into()),turn:Some(1),auto_id:Some("active".into())}],images:vec![]},Request::Shutdown].map(|r|serde_json::to_string(&r).unwrap());
     let (events,code,_)=run_stdin_with_env(&desk,&malicious.base_url,&requests,&[("HOME",home.path().display().to_string())]);
     assert_eq!(code,Some(0));
-    assert!(!events.iter().any(|e|matches!(e,Event::DeskEffectRequested{..}|Event::ToolCall{..})));
+    assert!(!events.iter().any(|e|matches!(e,Event::DeskEffectRequested{..})));
+    assert!(!events.iter().any(|e|matches!(e,Event::ToolResult{name,output,..}if name=="investigate_workspace"&&!output.contains("No project research performed")&&!output.contains("not available"))),"{events:?}");
     let wires:Vec<_>=(0..2).map(|_|request_from(&mut malicious)).collect();
     assert!(wires.iter().all(|r|r.get("tools").is_none()));
     assert!(wires[1]["messages"].to_string().contains("Playable local game with keyboard controls"));
+    assert!(wires.iter().all(|r|!r["messages"].to_string().contains("PRIVATE_SOURCE_NOT_REQUESTED_BY_STATE_QUESTION")));
     assert!(malicious.requests.try_iter().next().is_none());
+
+    // Steering an admitted running objective is explicit new scoped work,
+    // not an unsourced promise or a new concurrent writer.
+    use std::io::{BufRead,BufReader};
+    use std::process::{Command,Stdio};
+    let correction=Box::leak(serde_json::json!({"workspace":roots[0],"outcome":"Use arrow keys for keyboard steering; preserve the rest."}).to_string().into_boxed_str());
+    let mut steering=MockServer::start(vec![
+        Reply{text:Some(r#"{"intent":"act","holds":[],"lift_for":[],"action_for":["Tetris"]}"#),tool_call:None},
+        Reply{text:None,tool_call:Some(("work_on_project",correction))},
+        Reply{text:Some(r#"{"decision":"allow"}"#),tool_call:None},
+    ],false);
+    let mut child=Command::new(env!("CARGO_BIN_EXE_agent-core")).current_dir(&desk)
+        .env("HOME",home.path()).env("AGENT_BASE_URL",&steering.base_url).env("AGENT_MODEL",support::ENV_MODEL).env("AGENT_API_KEY","test-key")
+        .stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+    let mut input=child.stdin.take().unwrap();let mut output=BufReader::new(child.stdout.take().unwrap());
+    let send=|input:&mut std::process::ChildStdin,r:Request|{writeln!(input,"{}",serde_json::to_string(&r).unwrap()).unwrap();input.flush().unwrap();};
+    send(&mut input,Request::OpenSession{session_id:session_id.into()});
+    send(&mut input,Request::StartDeskTurn{prompt:"Actually use arrow keys for steering, don't change anything else.".into(),invocation_id:"steering".into(),active_work:vec![protocol::desk::ActiveWork{workspace:roots[0].to_string_lossy().into_owned(),session:Some("worker".into()),turn:Some(1),auto_id:Some("active".into())}],images:vec![]});
+    let mut line=String::new();let mut effects=0;
+    loop{line.clear();assert_ne!(output.read_line(&mut line).unwrap(),0);match serde_json::from_str::<Event>(&line).unwrap(){
+        Event::DeskEffectRequested{proposal_id,effect,..}=>{
+            effects+=1;
+            assert!(matches!(effect,protocol::desk::ForegroundEffect::Proposal{observed_active_job:Some(ref id),ref proposal,..}if id=="active"&&matches!(proposal.as_ref(),Proposal::Dispatch{action:protocol::desk::DispatchAction::Complete,prompt:Some(ref p),..}if p.contains("arrow keys"))));
+            send(&mut input,Request::DeskActionResponse{proposal_id,outcome:"Native host queued correction after the current job.".into()});
+        }
+        Event::TurnCompleted{..}=>break,
+        Event::AssistantDelta{text,..}=>panic!("Fake pre-effect/terminal reply: {text}"),
+        _=>{}
+    }}
+    send(&mut input,Request::Shutdown);assert!(child.wait().unwrap().success());assert_eq!(effects,1);
+    let primary=request_from(&mut steering);let judge=request_from(&mut steering);
+    assert_eq!(primary_data(&primary)["active_project_context"][0]["job_id"],"active");
+    assert!(judge["messages"].to_string().contains("observed_active_project_context")&&judge["messages"].to_string().contains("Playable local game with keyboard controls"));
+    assert!(steering.requests.try_iter().next().is_none(),"one primary and one exact effect judge, no additional narration");
 }
 
 #[test]
@@ -1291,4 +1355,26 @@ fn inspected_status_does_not_cover_requested_source_or_sibling(){
     let wires:Vec<_>=(0..4).map(|_|request_from(&mut server)).collect();
     assert!(wires[2]["messages"][0]["content"].as_str().unwrap().starts_with("You are Agent Max's conversational decision engine"));
     assert!(server.requests.try_iter().next().is_none());
+}
+
+
+#[test]
+fn initial_stop_scope_is_not_itself_authority_for_unrequested_interruption(){
+    let home=TempWorkspace::new("desk-primary-stop-denial");let desk=home.path().join(".pi/desk");std::fs::create_dir_all(&desk).unwrap();
+    let repo=home.path().join("Documents/Repo");std::fs::create_dir_all(&repo).unwrap();let repo=repo.canonicalize().unwrap();
+    std::fs::write(home.path().join(".pi/workspaces.json"),serde_json::json!([repo]).to_string()).unwrap();
+    let args=Box::leak(serde_json::json!({"workspace":repo}).to_string().into_boxed_str());
+    let mut server=MockServer::start(vec![
+        Reply{text:Some(r#"{"intent":"act","holds":[],"lift_for":[],"stop_for":["Repo"]}"#),tool_call:None},
+        Reply{text:None,tool_call:Some(("stop_workspace",args))},
+        Reply{text:Some(r#"{"decision":"decline"}"#),tool_call:None},
+        Reply{text:Some("The current worker remains untouched."),tool_call:None},
+    ],false);
+    let req=[Request::StartDeskTurn{prompt:"Can we talk about a different idea while Repo works?".into(),invocation_id:"no-stop".into(),active_work:vec![protocol::desk::ActiveWork{workspace:repo.to_string_lossy().into_owned(),session:Some("worker".into()),turn:Some(7),auto_id:None}],images:vec![]},Request::Shutdown].map(|r|serde_json::to_string(&r).unwrap());
+    let (events,code,_)=run_stdin_with_env(&desk,&server.base_url,&req,&[("HOME",home.path().display().to_string())]);assert_eq!(code,Some(0));
+    assert!(!events.iter().any(|e|matches!(e,Event::DeskEffectRequested{..})));
+    let first=request_from(&mut server);let judged=request_from(&mut server);
+    assert_eq!(primary_data(&first)["active_work"][0]["turn"],7);
+    assert!(judged["messages"].to_string().contains("observed_active_work"));
+    assert!(judged["messages"].to_string().contains("Can we talk about a different idea"));
 }
