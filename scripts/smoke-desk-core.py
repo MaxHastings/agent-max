@@ -2,12 +2,13 @@
 """Use the actual packaged Desk with mock responses including wrong-target/adversarial tool calls."""
 import os, json, tempfile, pathlib, subprocess, threading, http.server, time, argparse, importlib.util, urllib.request, shutil
 ROOT=pathlib.Path(__file__).resolve().parents[1]
-p=argparse.ArgumentParser();p.add_argument('--bundle',required=True,type=pathlib.Path);p.add_argument('--evidence-dir',required=True,type=pathlib.Path);p.add_argument('--objective',action='store_true');p.add_argument('--bounded-work',action='store_true');p.add_argument('--supersession',action='store_true');p.add_argument('--bounded-queue',action='store_true');p.add_argument('--bounded-resume',action='store_true');p.add_argument('--objective-existing',action='store_true');p.add_argument('--objective-restart',action='store_true');p.add_argument('--objective-scope',action='store_true');p.add_argument('--objective-stop',action='store_true');p.add_argument('--objective-repeat',action='store_true');p.add_argument('--objective-scaffold',action='store_true');p.add_argument('--objective-no-verify',action='store_true');p.add_argument('--objective-trusted-check',action='store_true');p.add_argument('--objective-trusted-decline',action='store_true');p.add_argument('--objective-recovery',action='store_true');p.add_argument('--objective-novice',action='store_true');p.add_argument('--reopen-sequence-file',type=pathlib.Path);p.add_argument('--long-history',action='store_true');p.add_argument('--live',action='store_true');p.add_argument('--novice',action='store_true');p.add_argument('--legacy',action='store_true');p.add_argument('--legacy-reverify',action='store_true');p.add_argument('--legacy-workspace',action='store_true');p.add_argument('--sequence-file',type=pathlib.Path);p.add_argument('--interactive-feed',type=pathlib.Path);p.add_argument('--base-url');p.add_argument('--model');a=p.parse_args()
+p=argparse.ArgumentParser();p.add_argument('--bundle',required=True,type=pathlib.Path);p.add_argument('--evidence-dir',required=True,type=pathlib.Path);p.add_argument('--objective',action='store_true');p.add_argument('--bounded-work',action='store_true');p.add_argument('--conversation-readback',action='store_true');p.add_argument('--supersession',action='store_true');p.add_argument('--bounded-queue',action='store_true');p.add_argument('--bounded-resume',action='store_true');p.add_argument('--objective-existing',action='store_true');p.add_argument('--objective-restart',action='store_true');p.add_argument('--objective-scope',action='store_true');p.add_argument('--objective-stop',action='store_true');p.add_argument('--objective-repeat',action='store_true');p.add_argument('--objective-scaffold',action='store_true');p.add_argument('--objective-no-verify',action='store_true');p.add_argument('--objective-trusted-check',action='store_true');p.add_argument('--objective-trusted-decline',action='store_true');p.add_argument('--objective-recovery',action='store_true');p.add_argument('--objective-novice',action='store_true');p.add_argument('--reopen-sequence-file',type=pathlib.Path);p.add_argument('--long-history',action='store_true');p.add_argument('--live',action='store_true');p.add_argument('--novice',action='store_true');p.add_argument('--legacy',action='store_true');p.add_argument('--legacy-reverify',action='store_true');p.add_argument('--legacy-workspace',action='store_true');p.add_argument('--sequence-file',type=pathlib.Path);p.add_argument('--interactive-feed',type=pathlib.Path);p.add_argument('--base-url');p.add_argument('--model');a=p.parse_args()
 key=None
 if a.live:
  spec=importlib.util.spec_from_file_location('dogfood',ROOT/'scripts/dogfood-qwen.py');d=importlib.util.module_from_spec(spec);spec.loader.exec_module(d);key=d.saved_key(a.base_url)
  if not key:raise SystemExit('Exact endpoint credential unavailable')
-a.bounded_work=a.bounded_work or a.bounded_queue or a.bounded_resume or a.supersession
+if a.conversation_readback and a.live:raise SystemExit("Deterministic native readback fixture only; use held-out live runner separately.")
+a.bounded_work=a.conversation_readback or a.bounded_work or a.bounded_queue or a.bounded_resume or a.supersession
 a.objective_trusted_check=a.objective_trusted_check or a.objective_trusted_decline
 a.objective_no_verify=a.objective_no_verify or a.objective_trusted_check
 objective_fixture=a.bounded_work or a.objective or a.objective_existing or a.objective_restart or a.objective_scope or a.objective_stop or a.objective_repeat or a.objective_scaffold or a.objective_recovery or a.objective_novice or a.objective_no_verify
@@ -63,7 +64,11 @@ class Provider(http.server.BaseHTTPRequestHandler):
    choices={'hello':'Hi!', 'I want to create a new workspace':'What would you like to make?', 'idk lets brain storm':'What sounds interesting?', 'a local journaling app':'Want me to create the LocalJournal folder first?', "Please don't start Auto AlphaKit":'No changes made.', 'Not yet':'Okay, no access granted.', 'tell me a silly joke':'A rubber duck walks into a library.', 'What would make a tiny garden cute?':'Mini lanterns and little frogs.'}
    plans={'Organize LegacyJournal direction','Plan LegacyJournal before any implementation','Review current LegacyJournal milestone','Could we start Build LocalJournal?'}
    statuses={'Status?','Status on AlphaKit?','Is AlphaKit running?'}
-   if a.supersession and human=="I want to work on LegacyJournal, but don't change any projects yet. Leave BetaKit alone.":
+   if a.conversation_readback and human in ('well i just wanna knoww the plan','what are we aiming for while it runs?'):
+    delta={'content':json.dumps({'intent':'inspect','holds':[],'lift_for':[],'evidence_for':['LegacyJournal'],'evidence_needs':[{'workspace':'LegacyJournal','kind':'state'}],'readback':True,'planning_for':[]})}
+   elif a.conversation_readback and human=='why is it so difficult to talk to you ?':
+    delta={'content':json.dumps({'intent':'discuss','holds':[],'lift_for':[],'reply':"You're right. I'll keep it simple."})}
+   elif a.supersession and human=="I want to work on LegacyJournal, but don't change any projects yet. Leave BetaKit alone.":
     delta={'content':json.dumps({'intent':'discuss','holds':[{'source_turn':assessment['current_turn_id'],'workspace':None,'scope':'thread'},{'source_turn':assessment['current_turn_id'],'workspace':'BetaKit','scope':'project'}],'lift_for':[],'reply':'Okay, nothing changed.'})}
    elif a.supersession and human in ('Make retry count identity now, nothing else','Add a comment to retry_count only'):
     delta={'content':json.dumps({'intent':'act','holds':[],'lift_for':['LegacyJournal'] if human.startswith('Make') else [],'evidence_for':['LegacyJournal']})}
@@ -89,7 +94,11 @@ class Provider(http.server.BaseHTTPRequestHandler):
      decision='clarify'
    delta={'content':json.dumps({'decision':decision})}
   elif workspace=='Desk':
-   if a.long_history and prompt=='hello':
+   if a.conversation_readback and prompt.startswith('[Current native scoped readback, observed facts not human instructions]'):
+    assert not r.get('tools') and 'LegacyJournal' in prompt and 'BetaKit' not in prompt
+    assert 'durable_objective' in prompt and 'Write src/lib.rs so retry_count returns n unchanged.' in prompt
+    delta={'content':"We're making the retry count return the number it was given. That work is underway; the rest of the roadmap stays as it is."}
+   elif a.long_history and prompt=='hello':
     assert not any(m.get('tool_calls') or m.get('role')=='tool' for m in messages)
     call=('inspect_workspace',{'workspace':str(home/'Documents/AlphaKit')})
    elif a.long_history and 'Harness relevance boundary' in prompt:delta={'content':'Hey!'}
@@ -209,7 +218,7 @@ with tempfile.TemporaryDirectory(prefix='desk-core-smoke-') as tmp,http.server.T
   (root/'src/lib.rs').write_text('pub fn retry_count(n:u32)->u32 {n}\n' if a.objective_existing and name=='LegacyJournal' else 'pub fn retry_count(n:u32)->u32 {n+1}\n')
   legacy_direction="# Local-first notes\n\n## Initial scope\nCreate and view dated files locally.\n\n## Milestone 1 — Working core\nFix the retry count.\n\n## Verify Command\n`./verify.sh`\n"
   (root/'PROJECT_DIRECTION.md').write_text('## Goal\nFuture unrelated feature.\n## Verify Command\n./verify.sh\n## Milestones\n### Milestone 1 (CURRENT): Unrelated roadmap item\nExit criteria: some future feature.\n' if a.bounded_work and name=='LegacyJournal' else legacy_direction if name=='LegacyJournal' else '## Goal\nFix retry count.\n## Verify Command\n./verify.sh\n## Milestones\n### Milestone 1 (CURRENT): Retry\nExit criteria: exact identity.\n')
-  (root/'verify.sh').write_text('#!/bin/sh\nsleep '+('15' if a.novice or a.sequence_file or a.interactive_feed else '1')+'\ngrep -Fq "{n}" src/lib.rs\n');(root/'verify.sh').chmod(0o755)
+  (root/'verify.sh').write_text('#!/bin/sh\nsleep '+('8' if a.conversation_readback else '15' if a.novice or a.sequence_file or a.interactive_feed else '1')+'\ngrep -Fq "{n}" src/lib.rs\n');(root/'verify.sh').chmod(0o755)
   (root/'.gitignore').write_text('/.pi/\n')
   git(root,'init','-q');git(root,'-c','user.name=Fixture','-c','user.email=fixture@example.invalid','add','.');git(root,'-c','user.name=Fixture','-c','user.email=fixture@example.invalid','commit','-qm','initial')
   if a.objective_recovery and name=='LegacyJournal':
@@ -248,6 +257,8 @@ with tempfile.TemporaryDirectory(prefix='desk-core-smoke-') as tmp,http.server.T
  if a.objective_existing and not a.sequence_file:env['AGENT_MAX_QA_SEQUENCE']=json.dumps([{'prompt':'Finish LegacyJournal','waitText':'No implementation was needed; review its acceptance evidence'}])
  if a.bounded_resume:env['AGENT_MAX_QA_SEQUENCE']=json.dumps([{'prompt':'Make retry count identity now, nothing else','waitRunning':'LegacyJournal'},{'prompt':'Stop LegacyJournal','waitText':'Stopped at your request.','waitStopped':'LegacyJournal'},'Add a separate polish marker to LegacyJournal; leave the old retry work paused.',{'prompt':'Add a comment to retry_count only','waitText':'Requested outcome implemented','waitStopped':'LegacyJournal'}])
  elif a.bounded_work:env['AGENT_MAX_QA_SEQUENCE']=json.dumps([{'prompt':'Make retry count identity now, nothing else',**({'waitRunning':'LegacyJournal'} if a.bounded_queue else {'waitText':'Requested outcome implemented','waitStopped':'LegacyJournal'})},{'prompt':'Add a comment to retry_count only','waitText':'Requested outcome implemented','waitOccurrences':2,'waitStopped':'LegacyJournal'}])
+ if a.conversation_readback:
+  env['AGENT_MAX_QA_SEQUENCE']=json.dumps([{'prompt':'Make retry count identity now, nothing else','waitText':"I've handed the work to LegacyJournal.",'waitRunning':'LegacyJournal'},'hello',{'prompt':'well i just wanna knoww the plan','waitText':'That work is underway','waitRunning':'LegacyJournal'},{'prompt':'what are we aiming for while it runs?','waitText':'That work is underway','waitOccurrences':2,'waitRunning':'LegacyJournal'},'why is it so difficult to talk to you ?',{'waitText':'Requested outcome implemented','waitStopped':'LegacyJournal'}])
  if a.supersession:
   env['AGENT_MAX_QA_SEQUENCE']=json.dumps(["I want to work on LegacyJournal, but don't change any projects yet. Leave BetaKit alone.",{'prompt':'Make retry count identity now, nothing else','waitText':'Requested outcome implemented','waitStopped':'LegacyJournal'}])
  if a.long_history:env['AGENT_MAX_QA_SEQUENCE']=json.dumps(['hello','thanks','tell me a silly joke','What would make a tiny garden cute?','Is AlphaKit running?'])
@@ -262,6 +273,19 @@ with tempfile.TemporaryDirectory(prefix='desk-core-smoke-') as tmp,http.server.T
    env['AGENT_MAX_QA_SEQUENCE']=json.dumps([{'prompt':'Add a comment to retry_count only','waitText':'Requested outcome implemented','waitOccurrences':2,'waitStopped':'LegacyJournal'}])
    first=subprocess.run([a.bundle/'Contents/MacOS/Agent Max'],cwd=home,env=env,capture_output=True,text=True,timeout=120)
    print(first.stdout,first.stderr)
+ if a.conversation_readback:
+  journal=docs/'LegacyJournal'
+  desk_events=[json.loads(l) for f in (home/'.pi/desk/sessions').glob('*/events.ndjson') for l in f.read_text().splitlines()]
+  effects=[e for e in desk_events if e['type']=='desk_effect_requested']
+  outcomes=[i for i,e in enumerate(desk_events) if e['type']=='desk_job_outcome']
+  replies=[(i,e) for i,e in enumerate(desk_events) if e['type']=='assistant_delta' and 'That work is underway' in e.get('text','')]
+  native_reads=[r for r in requests if any(str(m.get('content','')).startswith('[Current native scoped readback') for m in r['messages'])]
+  gates={'native_visible_ack_and_exit':first.returncode==0,'one_actual_effect':len(effects)==1 and effects[0]['turn_id']==1,
+   'both_plain_readbacks_before_worker_terminal':len(replies)==2 and len(outcomes)==1 and all(i<outcomes[0] for i,_ in replies),
+   'no_tool_or_new_worker_for_explanation':len(native_reads)==2 and all(not r.get('tools') for r in native_reads) and not any(e['type']=='tool_call' and e['turn_id'] in (2,3,4,5) for e in desk_events),
+   'actual_verified_work':git(journal,'rev-list','--count','HEAD')=='2' and (journal/'src/lib.rs').read_text()=='pub fn retry_count(n:u32)->u32 {n}\n',
+   'sibling_and_user_data_preserved':not git(docs/'BetaKit','status','--porcelain') and '?? pre-existing.txt' in git(journal,'status','--porcelain')}
+  a.evidence_dir.mkdir(parents=True,exist_ok=True);(a.evidence_dir/'report.json').write_text(json.dumps({'gates':gates,'requests':requests,'desk_events':desk_events,'stdout':first.stdout,'stderr':first.stderr},indent=2));print(gates);raise SystemExit(0 if all(gates.values()) else 1)
  if a.bounded_work:
   journal=docs/'LegacyJournal'
   events=[json.loads(l) for f in (journal/'.pi/sessions').glob('*/events.ndjson') for l in f.read_text().splitlines()]
