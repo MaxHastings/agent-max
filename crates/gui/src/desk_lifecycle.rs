@@ -877,14 +877,16 @@ fn short_text(s:&str,max:usize)->String{s.split_whitespace().collect::<Vec<_>>()
 
 /// No second model interpretation of a check's process exit. Both visible
 /// and historical receipts use the same actual observation and paired output.
-fn temporary_check_detail(run:&protocol::action_history::Run,events:&[Event])->String{
+fn temporary_check_detail(run:&protocol::action_history::Run,events:&[Event],local_diagnostic:bool)->String{
     use protocol::evidence::CheckOutcome;
     let observation=run.check.as_ref();
     let outcome=CheckOutcome::observed(observation.and_then(|c|c.passed),observation.and_then(|c|c.revision.as_ref()));
-    let diagnostic=if outcome==CheckOutcome::Passed{None}else{
+    let diagnostic=if !local_diagnostic||outcome==CheckOutcome::Passed{None}else{
         observation.and_then(|c|c.command.as_deref()).and_then(|command|protocol::evidence::verification_diagnostic(events,run.turn,command))
     };
-    format!("{}{}",outcome.temporary_summary(),diagnostic.map_or(String::new(),|text|format!(" Actual check output (diagnostic data): {text}")))
+    let terminal=if run.phase==protocol::action_history::RunPhase::Finished{outcome.temporary_summary().to_owned()}
+        else{format!("Temporary confined verification did not finish (worker {}). Native check observation: {:?}. No completed passing result was confirmed.",run.phase,outcome)};
+    format!("{terminal}{}",diagnostic.map_or(String::new(),|text|format!(" Actual check output (diagnostic data): {text}")))
 }
 
 /// The user sees the local worker's exact result; no additional LLM round and
@@ -905,12 +907,13 @@ fn job_message(run:&protocol::action_history::Run,events:&[Event],auto_verified:
         }
     }
     let verified=run.verified_commit();
+    if run.action==DispatchAction::Verify&&run.discovery_mode==Some(protocol::planning::Mode::Verification){
+        return format!("{project}: {title}. {} No implementation, Direction change, milestone advance or commit was performed.",temporary_check_detail(run,events,true));
+    }
     let detail=if run.phase==protocol::action_history::RunPhase::Cancelled {"Cancelled; existing edits are preserved for review.".into()}
     else if run.phase==protocol::action_history::RunPhase::Failed {format!("Failed: {}",failure.map_or("inspect worker result".into(),|e|short_text(e,300)))}
     else if run.phase!=protocol::action_history::RunPhase::Finished {"Interrupted or not confirmed; no completed result is recorded.".into()}
     else if run.action==DispatchAction::Verify{
-        let temporary=run.discovery_mode==Some(protocol::planning::Mode::Verification);
-        if temporary{return format!("{project}: {title}. {} No implementation, Direction change, milestone advance or commit was performed.",temporary_check_detail(run,events));}
         let kind="Saved verification";
         if events.iter().any(|e|matches!(e,Event::MilestoneAdvanced{turn_id} if *turn_id==run.turn)){"Saved verification passed; milestone advanced. No implementation or commit was performed.".into()}
         else if run.check.as_ref().is_some_and(|c|c.passed==Some(true)&&c.revision.is_some()){format!("{kind} passed at the tested revision. No implementation, Direction change or commit was performed.")}
@@ -1047,7 +1050,7 @@ fn deliver_job_outcomes(delegate:&AppDelegate,root:&Path)->bool{
         let check_decision=if let (Some(_),Some(LinkedPlan::Typed(protocol::planning::Result::Verification{command,purpose,requires_trusted:true,..})))=(objective,&plan){format!(" Pending exact trusted verification job {id}. Purpose: {purpose}. Exact command: {command}. Only the native Allow this check control can grant broader account access; no model action can grant it.")}else{String::new()};
         let verify_label=if run.action==DispatchAction::Verify&&run.discovery_mode==Some(protocol::planning::Mode::Verification){"Temporary confined Verify"}else{run.action.label()};
         let model_receipt=if run.action==DispatchAction::Verify&&run.discovery_mode==Some(protocol::planning::Mode::Verification){
-            format!("{}: {} {}. This was a temporary confined check, not saved verification authority. No implementation, ownership, Direction, milestone or commit changed.",workspace.file_name().unwrap_or_default().to_string_lossy(),stage,temporary_check_detail(run,&matching))
+            format!("{}: {} {}. This was a temporary confined check, not saved verification authority. No implementation, ownership, Direction, milestone or commit changed.",workspace.file_name().unwrap_or_default().to_string_lossy(),stage,temporary_check_detail(run,&matching,false))
         }else{format!("{}: {} {}. Last turn check {:?}; verified commit {:?}. {}{failure_evidence}{choices}{roadmap}{check_decision}",
             workspace.file_name().unwrap_or_default().to_string_lossy(),verify_label,stage,
             run.check.as_ref().and_then(|c|c.passed),run.check.as_ref().and_then(|c|c.committed_revision.as_ref()).map(|v|v.head.as_str()),
@@ -1533,15 +1536,22 @@ fn unsuccessful_temporary_command_does_not_assert_behavior_false(){
         Event::ToolResult{turn_id:2,call_id:"other".into(),name:"verify".into(),output:"unrelated result".into()},
         Event::AssistantDelta{turn_id:2,text:"unsupported assertion claim".into()},
     ];
-    let detail=temporary_check_detail(&run,&events);
+    let detail=temporary_check_detail(&run,&events,true);
     assert!(detail.contains("requested behavior was not established")&&detail.contains("invalid invocation"));
     assert!(!detail.contains("unsupported assertion")&&!detail.contains("unrelated result"));
     assert!(job_message(&run,&events,0).contains(&detail));
+    let historical=temporary_check_detail(&run,&events,false);
+    assert!(historical.contains("requested behavior was not established"));
+    assert!(!historical.contains("invalid invocation"));
     run.check.as_mut().unwrap().passed=Some(true);
-    assert!(temporary_check_detail(&run,&events).contains("passed at the tested revision"));
-    assert!(!temporary_check_detail(&run,&events).contains("invalid invocation"));
+    assert!(temporary_check_detail(&run,&events,true).contains("passed at the tested revision"));
+    assert!(!temporary_check_detail(&run,&events,true).contains("invalid invocation"));
+    run.phase=RunPhase::Cancelled;
+    assert!(temporary_check_detail(&run,&events,false).contains("No completed passing result was confirmed"));
+    assert!(!temporary_check_detail(&run,&events,false).contains("passed at the tested revision"));
+    run.phase=RunPhase::Finished;
     run.check=None;
-    assert!(temporary_check_detail(&run,&events).contains("did not execute"));
+    assert!(temporary_check_detail(&run,&events,true).contains("did not execute"));
 }
 
 #[test]
