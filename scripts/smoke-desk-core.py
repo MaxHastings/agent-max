@@ -245,7 +245,7 @@ class Provider(http.server.BaseHTTPRequestHandler):
   elif workspace=='AlphaKit':
    if a.capabilities:
     assert 'Human-requested temporary verification' in prompt
-    command="printf 'invalid checker invocation' >&2; exit 2" if a.capability_check_fails else "grep -Fq '{n+1}' src/lib.rs"
+    command="printf 'invalid checker invocation' >&2; exit 2" if a.capability_check_fails else '''mkdir "$TMPDIR/check-output" && { cat src/lib.rs; printf 'fn main(){ assert_eq!(retry_count(0),1); assert_eq!(retry_count(9),10); println!("actual private scratch check passed"); }\\n'; } > "$TMPDIR/check-output/check.rs" && rustc --edition 2021 "$TMPDIR/check-output/check.rs" -o "$TMPDIR/check-output/check" && "$TMPDIR/check-output/check"''' 
     call=('propose_verification',{'command':command,'purpose':'Inspect actual retained plus-one implementation.'})
    elif 'Run the auto direction loop' in prompt:
     auto_discovery+=1
@@ -377,6 +377,8 @@ with tempfile.TemporaryDirectory(prefix='desk-core-smoke-') as tmp,http.server.T
   blocked="Only change AlphaKit's goal; don't add any milestone."
   blocked_turn=next(e['turn_id'] for e in events if e['type']=='desk_foreground_user' and e['prompt']==blocked)
   gates['denied_direction_effect_no_reword_or_substitute']=len(calls_for(blocked))==1 and sum(d.get('current_human')==blocked for d in judge_wires)==1 and not any(e['type']=='desk_effect_requested' and e['turn_id']==blocked_turn for e in events)
+  if not a.capability_check_fails:
+   gates['actual_private_temp_compiler_output']=any(e['type']=='tool_result' and e.get('name')=='verify' and 'actual private scratch check passed' in e.get('output','') for e in worker) and not (docs/'AlphaKit/check-output').exists()
   if a.capability_check_fails:
    outcome=next(e for e in events if e['type']=='desk_job_outcome' and 'Temporary confined verification failed to pass' in e['message'])
    gates['actual_failed_diagnostic_local_only']='invalid checker invocation' in outcome['message'] and 'invalid checker invocation' not in outcome['model_receipt']
