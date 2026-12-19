@@ -55,7 +55,7 @@ class Provider(http.server.BaseHTTPRequestHandler):
    assert len(messages)==2 and not r.get('tools') and 'tool_choice' not in r
    data=json.loads(messages[-1]['content']);primary_scope={'holds':[],'lift_for':[],'action_for':[],'evidence_for':[],'evidence_needs':[],'portfolio_status':False,'planning_for':[],'stop_for':[],'reply_after_receipt':False}
    human=data['current_human'];initial=data.get('current_scope') is None
-   if a.terminal_evidence and initial and human=='Add a comment to retry_count only':time.sleep(.7)
+   if a.terminal_evidence and initial and human=='Add a comment to retry_count only':time.sleep(5)
    if initial:
     paths=[w['path'] for w in data.get('registered_workspaces',[])]
     plans={'Organize LegacyJournal direction','Plan LegacyJournal before any implementation','Review current LegacyJournal milestone','Could we start Build LocalJournal?'};statuses={'Status?','Status on AlphaKit?','Is AlphaKit running?'}
@@ -84,7 +84,7 @@ class Provider(http.server.BaseHTTPRequestHandler):
   delta={'content':'Okay.'}
   call=None
   if 'Independently decide whether the actual current human message' in system:
-   if a.terminal_evidence and json.loads(prompt)['current_human']=='Add a comment to retry_count only':time.sleep(.7)
+   if a.terminal_evidence and json.loads(prompt)['current_human']=='Add a comment to retry_count only':time.sleep(5)
    decision='allow'
    if a.bounded_resume:
     judged=json.loads(prompt)
