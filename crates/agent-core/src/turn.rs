@@ -336,6 +336,14 @@ pub fn run_turn(
             completion.tool_calls=calls;
         }
         let repaired_text_only=repair.take()==Some(true)||stop_followup;
+        if direct_readback.is_some()&&!completion.tool_calls.is_empty(){
+            // Even a compatible provider that emits unadvertised tools may
+            // not turn current readback into a new source or planning job.
+            if !empty_retry{empty_retry=true;repair=Some(true);continue;}
+            let reply="I couldn't explain the current project state just now. Nothing new was started.";
+            messages.push(json!({"role":"assistant","content":reply}));emit(Event::AssistantDelta{turn_id,text:reply.into()});
+            report_usage(emit,&completion,usage_rounds.as_deref(),limits,client.model());emit(Event::TurnCompleted{turn_id});return Ok(());
+        }
         if repaired_text_only&&!completion.tool_calls.is_empty(){
             return Err(HttpError::Policy("The model returned a tool call during text-only response recovery; no new action was performed.".into()));
         }

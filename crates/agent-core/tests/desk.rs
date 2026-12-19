@@ -1192,4 +1192,19 @@ fn active_project_plan_question_reads_native_goal_without_dispatch_or_source_wor
     assert!(evidence.contains("Playable local game with keyboard controls")&&evidence.contains("Building the game now; not yet verified"));
     assert!(!evidence.contains("UNREQUESTED_PRIVATE_SIBLING_GOAL")&&!evidence.contains("UNREQUESTED_SIBLING_RUNTIME"));
     assert!(server.requests.try_iter().next().is_none());
+    let blocked=Box::leak(serde_json::json!({"workspace":roots[0],"question":"Invent a source job"}).to_string().into_boxed_str());
+    let mut malicious=MockServer::start(vec![
+        Reply{text:Some(r#"{"intent":"inspect","holds":[],"lift_for":[],"evidence_for":["Tetris"],"readback":true}"#),tool_call:None},
+        Reply{text:None,tool_call:Some(("investigate_workspace",blocked))},
+        Reply{text:Some("The local game is being built. The current goal is playable keyboard controls."),tool_call:None},
+    ],false);
+    let prompt=format!("What are we aiming for while that runs?{}{}",protocol::desk::CONTEXT_MARKER,status);
+    let requests=[Request::StartDeskTurn{prompt,invocation_id:"readback-malformed".into(),active_work:vec![],images:vec![]},Request::Shutdown].map(|r|serde_json::to_string(&r).unwrap());
+    let (events,code,_)=run_stdin_with_env(&desk,&malicious.base_url,&requests,&[("HOME",home.path().display().to_string())]);
+    assert_eq!(code,Some(0));
+    assert!(!events.iter().any(|e|matches!(e,Event::DeskEffectRequested{..}|Event::ToolCall{..})));
+    let wires:Vec<_>=(0..3).map(|_|request_from(&mut malicious)).collect();
+    assert!(wires.iter().all(|r|r.get("tools").is_none()));
+    assert!(wires[2]["messages"].to_string().contains("Playable local game with keyboard controls"));
+    assert!(malicious.requests.try_iter().next().is_none());
 }
