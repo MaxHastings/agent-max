@@ -436,7 +436,7 @@ pub fn registration_scope_permits(assessment:&ConversationAssessment,selection:&
     if requested.is_some_and(|id|assessment.register_for.iter().any(|allowed|allowed==id)){
         // A fresh ID is not yet a human-visible selection, even if the
         // provider guessed its predictable ordinal during the first decision.
-        if selection.explicit_path||requested.is_some_and(|id|!current.iter().any(|r|r.candidate(id).is_some())){return true;}
+        if selection.explicit_path||args["candidate_id"].as_str().is_some_and(|id|selection.candidate_id.as_deref()==Some(id)&&!current.iter().any(|r|r.candidate(id).is_some())){return true;}
     }
     let Some(id)=selection.candidate_id.as_deref().filter(|id|requested==Some(*id))else{return false;};
     let Some(receipt)=current.iter().find(|receipt|receipt.candidate(id).is_some())else{return false;};
