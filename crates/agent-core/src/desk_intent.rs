@@ -138,7 +138,7 @@ impl Dialogue {
         let mut latest=BTreeMap::new();
         for run in runs{latest.insert(run.workspace.clone(),run);}
         for run in latest.values(){
-            if run.phase!=protocol::action_history::RunPhase::Finished||run.discovery_mode.is_none()
+            if run.phase!=protocol::action_history::RunPhase::Finished||run.discovery_mode.is_none()||run.action==protocol::desk::DispatchAction::Verify
                 ||!decisions.iter().any(|d|d.proposal_id==run.proposal_id&&d.session==session&&d.workspace==run.workspace&&d.notify)
                 ||protocol::action_history::continuation_consumed(&decisions,&run.proposal_id){continue;}
             if let (Some(display),Some(origin))=(self.jobs.get(&run.proposal_id),self.job_origins.get(&run.proposal_id)){

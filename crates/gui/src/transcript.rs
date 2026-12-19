@@ -123,10 +123,17 @@ impl Transcript {
             Event::DeskJobOutcome { proposal_id,message,.. } => self.rows.push(Row::DeskJobOutcome{proposal_id:proposal_id.clone(),text:message.clone()}),
             Event::DeskTrustedCheckDecision{outcome,..}=>self.rows.push(Row::DeskOutcome(outcome.clone())),
             Event::DeskProjectLookup{receipt,..}=>{
-                for id in &receipt.changed{
-                    if let Some(candidate)=receipt.candidate(id){
-                        self.rows.push(Row::DeskOutcome(format!("This folder changed since the earlier lookup: {}. The previous selection will not be registered. Confirm the newly found folder if intended.",candidate.path)));
-                    }
+                // These path labels are rendered locally from the exact
+                // persisted native result, never copied into provider context.
+                let count=receipt.lookup.candidates.len();
+                let coverage=if receipt.lookup.truncated{" Search was incomplete."}else{""};
+                self.rows.push(Row::DeskOutcome(format!("Found {count} matching project folder(s) in the checked locations.{coverage}")));
+                for (index,candidate) in receipt.lookup.candidates.iter().enumerate(){
+                    let path=std::path::Path::new(&candidate.path);
+                    let relative=std::env::var_os("HOME").and_then(|home|path.strip_prefix(std::path::Path::new(&home)).ok().map(|part|format!("~/{}",part.display())));
+                    let location=relative.unwrap_or_else(||candidate.path.clone());
+                    let changed=if receipt.changed.contains(&receipt.candidate_id(index)){" (folder identity changed; confirm this newly found candidate before registration)"}else{""};
+                    self.rows.push(Row::DeskOutcome(format!("{}. {location}{changed}",index+1)));
                 }
             }
             Event::DeskEffectRequested{..} | Event::DeskActionRequested { .. } | Event::DeskStopRequested{..} | Event::DeskAnswerRequested{..} | Event::DeskForegroundUser{..} | Event::DeskConversationAssessed{..} => {},
@@ -312,6 +319,18 @@ mod tests {
         // A later turn's text starts a fresh row instead of joining anything.
         transcript.apply(&Event::AssistantDelta { turn_id: 2, text: "next turn".to_string() });
         assert_eq!(transcript.rows().last().unwrap(), &Row::Assistant("next turn".to_string()));
+    }
+
+    #[test]
+    fn duplicate_lookup_names_have_distinct_local_numbered_paths(){
+        let mut transcript=Transcript::default();
+        let home=std::env::var_os("HOME").map(std::path::PathBuf::from).unwrap();
+        let candidate=|parent:&str,inode|protocol::desk::ExistingWorkspace{path:home.join("Documents").join(parent).join("BookBox").to_string_lossy().into_owned(),device:1,inode};
+        let receipt=protocol::desk::ProjectLookupReceipt{id:"lookup-1".into(),lookup:protocol::desk::ProjectLookup{candidates:vec![candidate("Personal",1),candidate("Work",2)],truncated:false,checked_roots:vec!["Documents".into()],max_depth:6},changed:vec!["lookup-1:2".into()]};
+        transcript.apply(&Event::DeskProjectLookup{turn_id:1,receipt});
+        assert!(matches!(&transcript.rows()[0],Row::DeskOutcome(text)if text.contains("Found 2")));
+        assert!(matches!(&transcript.rows()[1],Row::DeskOutcome(text)if text=="1. ~/Documents/Personal/BookBox"));
+        assert!(matches!(&transcript.rows()[2],Row::DeskOutcome(text)if text.starts_with("2. ~/Documents/Work/BookBox")&&text.contains("identity changed")));
     }
 
     #[test]

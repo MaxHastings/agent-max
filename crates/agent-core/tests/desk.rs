@@ -1370,3 +1370,53 @@ fn explicit_direction_pivot_dispatches_the_original_exact_snapshot_without_code_
     for _ in 0..3{let _=request_from(&mut server);}
     assert!(server.requests.try_iter().next().is_none());
 }
+
+#[test]
+fn duplicate_lookup_names_register_the_exact_human_selected_ordinal_after_reopen(){
+    use std::{io::{BufRead,BufReader,Write},process::{Command,Stdio}};
+    let home=TempWorkspace::new("desk-duplicate-lookup");
+    let desk=home.path().join(".pi/desk");std::fs::create_dir_all(&desk).unwrap();
+    for name in ["Personal","Work"]{
+        let root=home.path().join("Documents").join(name).join("BookBox");
+        std::fs::create_dir_all(&root).unwrap();std::fs::write(root.join("user.txt"),name).unwrap();
+    }
+    let mut provider=MockServer::start(vec![
+        Reply{text:Some(r#"{"intent":"inspect","holds":[],"lift_for":[],"lookup_for":["BookBox"]}"#),tool_call:None},
+        Reply{text:None,tool_call:Some(("find_project",r#"{"name":"BookBox"}"#))},
+        Reply{text:Some("I found two BookBox folders. Which numbered folder should I register?"),tool_call:None},
+    ],false);
+    let request=Request::StartDeskTurn{prompt:"Find BookBox, but don't register anything yet.".into(),invocation_id:"lookup".into(),active_work:vec![],images:vec![]};
+    let (events,code,_)=run_stdin_with_env(&desk,&provider.base_url,&[serde_json::to_string(&request).unwrap(),r#"{"type":"shutdown"}"#.into()],&[("HOME",home.path().display().to_string())]);
+    assert_eq!(code,Some(0));assert!(!events.iter().any(|e|matches!(e,Event::DeskEffectRequested{..})));
+    let receipt=events.iter().find_map(|e|if let Event::DeskProjectLookup{receipt,..}=e{Some(receipt.clone())}else{None}).unwrap();
+    assert_eq!(receipt.lookup.candidates.len(),2);
+    assert_ne!(receipt.lookup.candidates[0],receipt.lookup.candidates[1]);
+    let selected=receipt.candidate_id(1);
+    for _ in 0..3{let wire=request_from(&mut provider);for c in &receipt.lookup.candidates{assert!(!wire["messages"].to_string().contains(&c.path));}}
+    let args=Box::leak(serde_json::json!({"candidate_id":selected}).to_string().into_boxed_str());
+    let mut provider=MockServer::start(vec![
+        Reply{text:Some(r#"{"intent":"act","holds":[],"lift_for":[],"lookup_receipts":true}"#),tool_call:None},
+        Reply{text:None,tool_call:Some(("register_workspace",args))},
+        Reply{text:Some(r#"{"decision":"allow"}"#),tool_call:None},
+    ],false);
+    let mut child=Command::new(env!("CARGO_BIN_EXE_agent-core")).current_dir(&desk).env("HOME",home.path())
+      .env("AGENT_BASE_URL",&provider.base_url).env("AGENT_MODEL",support::ENV_MODEL).env("AGENT_API_KEY","test-key").stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+    let mut stdin=child.stdin.take().unwrap();let mut stdout=BufReader::new(child.stdout.take().unwrap());
+    let send=|stdin:&mut std::process::ChildStdin,r:Request|{writeln!(stdin,"{}",serde_json::to_string(&r).unwrap()).unwrap();stdin.flush().unwrap();};
+    send(&mut stdin,Request::StartDeskTurn{prompt:"Register the second one only. Don't modify its files.".into(),invocation_id:"new-human".into(),active_work:vec![],images:vec![]});
+    let mut line=String::new();let mut effects=0;
+    loop{line.clear();assert_ne!(stdout.read_line(&mut line).unwrap(),0);match serde_json::from_str::<Event>(&line).unwrap(){
+        Event::DeskEffectRequested{proposal_id,effect,..}=>{
+            let protocol::desk::ForegroundEffect::Proposal{proposal,..}=effect else{panic!("wrong effect")};
+            let Proposal::RegisterWorkspace{identity,..}=proposal.as_ref()else{panic!("wrong proposal")};
+            assert_eq!(identity,&receipt.lookup.candidates[1]);effects+=1;
+            send(&mut stdin,Request::DeskActionResponse{proposal_id,outcome:"Native fixture accepted the second exact folder.".into()});
+        },
+        Event::DeskProjectLookup{..}=>panic!("Historical selection should not rescan"),
+        Event::TurnCompleted{..}=>break,
+        Event::TurnFailed{error,..}=>panic!("Selection failed: {error}"),
+        _=>()
+    }}
+    assert_eq!(effects,1);send(&mut stdin,Request::Shutdown);assert!(child.wait().unwrap().success());
+    for _ in 0..3{let wire=request_from(&mut provider);for c in &receipt.lookup.candidates{assert!(!wire["messages"].to_string().contains(&c.path));}}
+}
