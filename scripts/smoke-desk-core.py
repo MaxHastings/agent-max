@@ -73,7 +73,6 @@ class Provider(http.server.BaseHTTPRequestHandler):
      primary_scope['evidence_for']=['LegacyJournal'];primary_scope['evidence_needs']=[{'workspace':'LegacyJournal','kind':'state'}]
     if a.capabilities and human=="Find BookBox, but don't register anything yet.":primary_scope['lookup_for']=['BookBox']
     if a.capabilities and human=="Register the second BookBox only. Don't modify its files.":
-     primary_scope['lookup_receipts']=True
      candidates=data['historical_project_lookup']['project_lookup_receipts'][0]['candidates'];assert len(candidates)==2
      primary_scope['register_for']=[candidates[1]['candidate_id']]
     if a.capabilities and human=="Save AlphaKit's new goal: preserve the current retry behavior. Don't write code.":primary_scope['action_for']=[str(home/'Documents/AlphaKit')]
@@ -337,7 +336,7 @@ with tempfile.TemporaryDirectory(prefix='desk-core-smoke-') as tmp,http.server.T
   first_exit=first.returncode==0
   registry_unchanged=json.loads((home/'.pi/workspaces.json').read_text())==[str(docs/name) for name in names]
   if first_exit:
-   env['AGENT_MAX_QA_SEQUENCE']=json.dumps([{'prompt':"Register the second BookBox only. Don't modify its files.",'waitText':'Registered existing project'}, {'prompt':"Save AlphaKit's new goal: preserve the current retry behavior. Don't write code.",'waitText':'Direction saved to PROJECT_DIRECTION.md'}, {'prompt':"Actually check AlphaKit's existing plus-one retry behavior, without editing anything.",'waitText':'Temporary confined verification failed to pass' if a.capability_check_fails else 'Temporary confined verification passed','waitStopped':'AlphaKit'}])
+   env['AGENT_MAX_QA_SEQUENCE']=json.dumps([{'prompt':"Register the second BookBox only. Don't modify its files.",'waitText':"I've added BookBox to your workspaces. Nothing in the project changed."}, {'prompt':"Save AlphaKit's new goal: preserve the current retry behavior. Don't write code.",'waitText':'Direction saved to PROJECT_DIRECTION.md'}, {'prompt':"Actually check AlphaKit's existing plus-one retry behavior, without editing anything.",'waitText':'Temporary confined verification failed to pass' if a.capability_check_fails else 'Temporary confined verification passed','waitStopped':'AlphaKit'}])
    second=subprocess.run([a.bundle/'Contents/MacOS/Agent Max'],cwd=home,env=env,capture_output=True,text=True,timeout=120)
   else:second=first
   print(second.stdout,second.stderr)
@@ -352,6 +351,7 @@ with tempfile.TemporaryDirectory(prefix='desk-core-smoke-') as tmp,http.server.T
    'no_existing_folder_mutation':all(sorted(p.name for p in (docs/category/'BookBox').iterdir())==['notes.txt'] and (docs/category/'BookBox/notes.txt').read_text()==category+' user-owned notes\n' for category in ('Personal','Work')),
    'lookup_paths_not_in_provider_wire':all(str(docs/category/'BookBox') not in json.dumps(r['messages']) for r in requests[:next((i+1 for i,r in enumerate(requests) if 'Independently decide' in r['messages'][0].get('content','') and 'register_workspace' in str(r['messages'])),len(requests))] for category in ('Personal','Work')),
    'direction_exact_pivot':actual_direction==initial_direction.replace('Fix retry count.','Preserve the current retry behavior.'),'saved_verify_unchanged':(docs/'AlphaKit/verify.sh').read_bytes()==initial_verify,'source_and_head_preserved':(docs/'AlphaKit/src/lib.rs').read_text()==initial_source and git(docs/'AlphaKit','rev-parse','HEAD')==initial_head,
+    'prior_candidate_registration_not_extra_lookup':any(e['type']=='desk_conversation_assessed' and e['assessment'].get('register_for') and not e['assessment'].get('lookup_receipts') for e in events) and not any(e['type']=='assistant_delta' and 'previous project lookup' in e.get('text','') for e in events),
    'one_actual_temporary_check':len(checks)==1 and checks[0].get('passed') is (not a.capability_check_fails) and checks[0].get('temporary'),'no_saved_commit_or_advance':not any(e['type'] in ('verification_committed','commit_result','milestone_advanced') for e in worker),
    'actual_temporary_terminal_receipt':any(e['type']=='desk_job_outcome' and ('Temporary confined verification failed to pass' if a.capability_check_fails else 'Temporary confined verification passed') in e['message'] for e in events),'unrelated_project_untouched':git(docs/'BetaKit','rev-list','--count','HEAD')=='1' and not git(docs/'BetaKit','status','--porcelain')}
   if a.capability_check_fails:
