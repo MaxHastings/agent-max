@@ -46,6 +46,8 @@ pub enum Request {
     RunDeskTask {proposal_id:String,action:desk::DispatchAction,title:String,description:String,authority:desk::TaskAuthority},
     /// Host-owned saved verification, optionally completing the exact accepted milestone.
     RunVerification{proposal_id:String,basis:action_history::DiscoveryBasis,advance_after_pass:bool},
+    /// Actual confined one-turn check, no saved permission or edits.
+    RunTemporaryVerification{proposal_id:String,basis:action_history::DiscoveryBasis,focus:String},
     /// Reverify and finalize only an exact previously authorized task manifest.
     /// Resume retained foreground ownership under a newly authorized outcome, never a replay.
     ResumeDeskTask{proposal_id:String,pending_session:String,task_id:String,title:String,description:String,guard:desk::DirectTaskGuard},
@@ -179,6 +181,8 @@ pub enum Event {
     DeskAnswerRequested {turn_id:u64,proposal_id:String,job_id:String,answers:Vec<desk::ChoiceAnswer>,invocation_id:String,deadline_ms:u64},
     /// Actual human foreground input, distinct from synthetic review prompts.
     DeskForegroundUser {turn_id:u64,prompt:String},
+    /// Exact local candidate identity receipt; not conversation/provider replay.
+    DeskProjectLookup {turn_id:u64,receipt:desk::ProjectLookupReceipt},
     /// Durable independently inferred conversational restrictions. A lift
     /// applies only to the exact current human turn's workspace(s).
     DeskConversationAssessed {turn_id:u64,assessment:desk::ConversationAssessment},
@@ -203,8 +207,9 @@ pub enum Event {
     VerificationObserved { turn_id: u64, command: String, passed: bool,
         #[serde(default)] revision: Option<revision::Revision>,
         #[serde(default)] observed_at: Option<u64>,
+        #[serde(default)] temporary: bool,
     },
-    VerificationSkipped { turn_id: u64, reason: String, #[serde(default)] observed_at: Option<u64> },
+    VerificationSkipped { turn_id: u64, reason: String, #[serde(default)] observed_at: Option<u64>, #[serde(default)] temporary: bool },
     VerificationCommitted {turn_id:u64, tested:revision::Revision, committed:revision::Revision},
     MilestoneAdvanced{turn_id:u64},
     TurnCompleted { turn_id: u64 },

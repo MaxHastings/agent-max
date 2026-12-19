@@ -628,6 +628,10 @@ pub fn source_receipt(output: &str) -> String {
     let Ok(mut result) = serde_json::from_str::<Value>(output) else {
         return output.to_owned();
     };
+    if result.get("candidates").is_some()&&result.get("searched").is_some(){
+        let candidates:Vec<_>=result["candidates"].as_array().into_iter().flatten().filter_map(|c|c["candidate_id"].as_str().map(|id|{let mut label=if let Some(path)=c["path"].as_str(){protocol::desk::compact_project_candidate(path,id)}else{json!({"candidate_id":id,"name":c["name"],"root":c["root"]})};label["already_registered"]=c["already_registered"].clone();label})).collect();
+        return json!({"project_lookup_receipt":result["lookup_id"],"candidate_ids":candidates,"incomplete":result["truncated"],"note":"Existing folders inspected locally in an earlier turn; raw unregistered paths omitted. Use the exact candidate_id for a human-selected registration."}).to_string();
+    }
     if result.get("workspace_status").is_some(){result["workspace_status"]=json!("Runtime snapshot inspected in an earlier turn; call workspace_status again for current state.");}
     if result.get("data").is_some() {
         result["data"] = json!("Source inspected this turn; re-read to inspect current contents.");
@@ -654,9 +658,8 @@ pub fn source_receipt(output: &str) -> String {
     // Retain only native structural state/provenance across turns, not raw
     // direction, commit prose, path lists, branch names or shell commands.
     if result.get("coherent").is_some() && result.get("commits").is_some(){
-        let v=&result["verification"];
-        let verification=if v.is_object(){json!({"session":v["session"],"turn":v["turn"],"passed":v["passed"],"terminal":v["terminal"],"observed_at":v["observed_at"]})}else{Value::Null};
-        return json!({"head":result["head"],"dirty":result["dirty"],"verification":verification,"verification_current":result["verification_current"],"pending_recovery":result["pending_recovery"],"coherent":result["coherent"],"direction_state_at_observation":result["project_plan"]["state"],"current_milestone_number_at_observation":result["project_plan"]["current"]["number"],"linked_outcome_at_observation":result["linked_outcome"],"last_verified_commit_at_observation":result["last_verified_commit"],"note":"Workspace inspected in an earlier turn. Re-read for current Git facts and source."}).to_string();
+        let compact_verification=|v:&Value|if v.is_object(){json!({"session":v["session"],"turn":v["turn"],"passed":v["passed"],"terminal":v["terminal"],"observed_at":v["observed_at"],"temporary":v["temporary"]})}else{Value::Null};
+        return json!({"head":result["head"],"dirty":result["dirty"],"verification":compact_verification(&result["verification"]),"temporary_verification":compact_verification(&result["temporary_verification"]),"temporary_verification_current":result["temporary_verification_current"],"verification_current":result["verification_current"],"pending_recovery":result["pending_recovery"],"coherent":result["coherent"],"direction_state_at_observation":result["project_plan"]["state"],"current_milestone_number_at_observation":result["project_plan"]["current"]["number"],"linked_outcome_at_observation":result["linked_outcome"],"last_verified_commit_at_observation":result["last_verified_commit"],"note":"Workspace inspected in an earlier turn. Re-read for current Git facts and source."}).to_string();
     }
     if result["latest_worker_report"].is_object() {
         let report = &result["latest_worker_report"];
@@ -666,18 +669,20 @@ pub fn source_receipt(output: &str) -> String {
 }
 pub fn redact_prior_source_results(messages: &mut [Value]) {
     let mut ids = BTreeSet::new();
+    let mut lookup_ids=BTreeSet::new();
     for message in messages {
         match message["role"].as_str() {
             Some("assistant") => {
-                ids.clear();
+                ids.clear();lookup_ids.clear();
                 if let Some(calls) = message["tool_calls"].as_array() {
                     for call in calls {
                         if matches!(
                             call["function"]["name"].as_str(),
-                            Some("source_workspace" | "investigate_workspace" | "workspace_history" | "inspect_workspace" | "workspace_status")
+                            Some("find_project" | "source_workspace" | "investigate_workspace" | "workspace_history" | "inspect_workspace" | "workspace_status")
                         ) {
                             if let Some(id) = call["id"].as_str() {
                                 ids.insert(id.to_owned());
+                                if call["function"]["name"]=="find_project"{lookup_ids.insert(id.to_owned());}
                             }
                         }
                     }
@@ -689,12 +694,33 @@ pub fn redact_prior_source_results(messages: &mut [Value]) {
                     .is_some_and(|id| ids.contains(id))
                 {
                     if let Some(output) = message["content"].as_str() {
-                        message["content"] = json!(source_receipt(output));
+                        let receipt=source_receipt(output);
+                        if message["tool_call_id"].as_str().is_some_and(|id|lookup_ids.contains(id))&&!serde_json::from_str::<Value>(&receipt).is_ok_and(|v|v.get("project_lookup_receipt").is_some()||v.get("project_lookup_receipts").is_some()){
+                            message["content"]=json!("Prior project lookup omitted; exact local receipt required for registration.");
+                        }else{message["content"] = json!(receipt);}
                     }
                 }
             }
-            _ => ids.clear(),
+            _ => {ids.clear();lookup_ids.clear();},
         }
+    }
+}
+
+/// Replace locally observed raw project paths in historical provider context.
+/// The stable native candidate identifier is sufficient for a later exact
+/// registration; the local receipt (including inode and device) is not replayed.
+pub fn redact_project_paths(value:&mut Value,paths:&[(&str,String)]){
+    match value{
+        Value::String(text)=>{
+            for (path,id) in paths{
+                let replacement=format!("[project candidate {id}]");
+                *text=text.replace(path,&replacement);
+                if let Ok(quoted)=serde_json::to_string(path){let escaped=&quoted[1..quoted.len()-1];if escaped!=*path{*text=text.replace(escaped,&replacement);}}
+            }
+        },
+        Value::Array(items)=>for item in items{redact_project_paths(item,paths);},
+        Value::Object(items)=>for value in items.values_mut(){redact_project_paths(value,paths);},
+        _=>(),
     }
 }
 
@@ -749,8 +775,15 @@ pub fn current_work_state(desk:&Path,workspace:&Path,current:Option<&protocol::r
         let owned=pending.as_ref().and_then(|p|p.ownership.as_ref()).map(|m|m.owned.len());
         let passed=r.check.as_ref().and_then(|c|c.passed);
         let committed=r.verified_commit();
-        let tested_current=passed==Some(true)&&r.check.as_ref().is_some_and(|c|current.is_some_and(|rev|c.committed_revision.as_ref()==Some(rev)||c.revision.as_ref()==Some(rev)));
-        let status=if passed==Some(false){
+        let tested_current=r.phase==protocol::action_history::RunPhase::Finished&&passed==Some(true)&&r.check.as_ref().is_some_and(|c|current.is_some_and(|rev|c.committed_revision.as_ref()==Some(rev)||c.revision.as_ref()==Some(rev)));
+        let temporary=r.action==protocol::desk::DispatchAction::Verify&&r.discovery_mode==Some(protocol::planning::Mode::Verification);
+        let status=if temporary&&passed==Some(false){
+            "Latest temporary confined check failed. No saved Verify, ownership or code changed."
+        }else if temporary&&tested_current{
+            "Latest temporary confined check passed at this exact source. It is not saved verification authority; no ownership, code or commit changed."
+        }else if temporary{
+            "No current passing temporary confined check was confirmed. No saved Verify, ownership or code changed."
+        }else if passed==Some(false){
             "Latest request FAILED actual verification. No verified commit for this request; existing pending edits are not verified. Earlier passing commits are historical."
         }else if pending.as_ref().is_some_and(|p|p.verified_uncommitted.is_some()&&p.verified_uncommitted.as_ref()==current)&&tested_current{
             "Actual check passed; the exact owned changes are intentionally uncommitted because auto-commit was disabled."
@@ -763,7 +796,7 @@ pub fn current_work_state(desk:&Path,workspace:&Path,current:Option<&protocol::r
         }else if passed==Some(true)&&tested_current{
             "Actual check passed at the current revision. This worker step did not confirm an implementation commit."
         }else{"No current verified implementation result was confirmed by the latest worker step."};
-        json!({"id":r.proposal_id,"session":r.session,"turn":r.turn,"phase":r.phase,"check_passed":passed,"tested_revision":r.check.as_ref().and_then(|c|c.revision.as_ref()).map(|v|v.head.clone()),"commit":r.commit,"verified_commit":committed,"commit_blocked":r.commit_error.is_some(),"current_revision_verified":tested_current,"pending_exact_task":pending.is_some(),"pending_owned_file_count":owned,"host_status":status})
+        json!({"id":r.proposal_id,"session":r.session,"turn":r.turn,"phase":r.phase,"check_passed":passed,"temporary_check":temporary,"tested_revision":r.check.as_ref().and_then(|c|c.revision.as_ref()).map(|v|v.head.clone()),"commit":r.commit,"verified_commit":committed,"commit_blocked":r.commit_error.is_some(),"current_revision_verified":tested_current,"pending_exact_task":pending.is_some(),"pending_owned_file_count":owned,"host_status":status})
     });
     let prior=last_verified.map_or(Value::Null,|r|json!({"head":r.commit,"session":r.session,"turn":r.turn,"at":r.at,"belongs_to_latest_step":latest.is_some_and(|l|l.session==r.session&&l.turn==r.turn&&l.proposal_id==r.proposal_id)}));
     json!({"linked_outcome":linked,"last_verified_commit":prior,"pending_recovery":unresolved})

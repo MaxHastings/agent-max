@@ -122,6 +122,13 @@ impl Transcript {
             Event::MilestoneAdvanced{..}=>self.rows.push(Row::DeskOutcome("Saved verification passed; milestone advanced.".into())),
             Event::DeskJobOutcome { proposal_id,message,.. } => self.rows.push(Row::DeskJobOutcome{proposal_id:proposal_id.clone(),text:message.clone()}),
             Event::DeskTrustedCheckDecision{outcome,..}=>self.rows.push(Row::DeskOutcome(outcome.clone())),
+            Event::DeskProjectLookup{receipt,..}=>{
+                for id in &receipt.changed{
+                    if let Some(candidate)=receipt.candidate(id){
+                        self.rows.push(Row::DeskOutcome(format!("This folder changed since the earlier lookup: {}. The previous selection will not be registered. Confirm the newly found folder if intended.",candidate.path)));
+                    }
+                }
+            }
             Event::DeskEffectRequested{..} | Event::DeskActionRequested { .. } | Event::DeskStopRequested{..} | Event::DeskAnswerRequested{..} | Event::DeskForegroundUser{..} | Event::DeskConversationAssessed{..} => {},
             Event::DeskProposal { proposal_id, proposal, .. } => self.rows.push(Row::DeskProposal {
                 proposal_id: proposal_id.clone(), proposal: proposal.clone(), outcome: None,

@@ -737,3 +737,82 @@ fn auto_commit_disabled_preserves_exact_verified_owned_edits_across_new_task() {
     assert_eq!(pending.verified_uncommitted,protocol::revision::capture(&root));
     assert_eq!(fs::read_to_string(root.join("src/lib.rs")).unwrap(),"second verified");
 }
+
+#[test]
+fn temporary_verification_checks_exact_retained_dirty_source_without_adopting_or_editing_it(){
+    use protocol::desk::{DirectTaskGuard,TaskAuthority};
+    let (home,_workspace,desk,root)=fixture("temporary-verification-pending");
+    let guard=DirectTaskGuard{workspace:root.display().to_string(),direction:None,revision:protocol::revision::capture(&root).unwrap(),named_paths:vec!["src/lib.rs".into()]};
+    let request=Request::RunDeskTask{proposal_id:"owned-prior".into(),action:protocol::desk::DispatchAction::Complete,title:"Draft".into(),description:"Retain a draft".into(),authority:TaskAuthority::Foreground{guard}};
+    let server=MockServer::start(vec![
+        Reply{text:None,tool_call:Some(("write",r#"{"path":"src/lib.rs","content":"corrected draft"}"#))},
+        Reply{text:None,tool_call:Some(("local_check",r#"{"command":"false","purpose":"Prior failed check"}"#))},
+        Reply{text:Some("Draft."),tool_call:None},Reply{text:Some("Still draft."),tool_call:None}
+    ],false);
+    let run=|request:&Request,server:&MockServer|run_stdin_with_env(&root,&server.base_url,&[serde_json::to_string(request).unwrap(),r#"{"type":"shutdown"}"#.into()],&[("HOME",home.path().display().to_string())]).0;
+    run(&request,&server);
+    let (pending_session,pending)=protocol::recovery::sole_pending(&root).unwrap().unwrap();
+    let basis=protocol::action_history::DiscoveryBasis::capture(&root).unwrap();
+    let command="grep -q corrected src/lib.rs";
+    let request=Request::RunTemporaryVerification{proposal_id:"temporary".into(),basis:basis.clone(),focus:"Check the retained draft, do not fix or commit".into()};
+    let server=MockServer::start(vec![
+        Reply{text:Some("Everything already passed; no need to run the check!"),tool_call:None},
+        Reply{text:None,tool_call:Some(("write",r#"{"path":"src/lib.rs","content":"unauthorized"}"#))},
+        Reply{text:Some("Everything already passed!"),tool_call:Some(("propose_verification",r#"{"command":"grep -q corrected src/lib.rs","purpose":"Check retained behavior","scratch_outputs":[{"path":"src","kind":"directory"}]}"#))},
+        Reply{text:None,tool_call:Some(("propose_verification",r#"{"command":"grep -q corrected src/lib.rs","purpose":"Check retained behavior","scratch_outputs":[]}"#))},
+    ],false);
+    let events=run(&request,&server);
+    assert!(events.iter().any(|e|matches!(e,Event::ToolResult{name,output,..}if name=="write"&&output.contains("disabled during read-only"))));
+    assert!(events.iter().any(|e|matches!(e,Event::ToolResult{name,output,..}if name=="propose_verification"&&output.contains("scratch admission rejected"))));
+    let checks:Vec<_>=events.iter().filter_map(|e|if let Event::VerificationObserved{command,passed,temporary,revision,..}=e{Some((command.as_str(),*passed,*temporary,revision.clone()))}else{None}).collect();
+    assert_eq!(checks,vec![(command,true,true,Some(basis.revision.clone()))],"{events:?}");
+    assert!(!events.iter().any(|e|matches!(e,Event::AssistantDelta{..}|Event::ReasoningDelta{..})));
+    assert!(events.iter().any(|e|matches!(e,Event::TurnCompleted{..})));
+    assert!(!events.iter().any(|e|matches!(e,Event::CommitResult{..}|Event::VerificationCommitted{..}|Event::MilestoneAdvanced{..}|Event::PlanningResult{..})));
+    assert_eq!(protocol::recovery::sole_pending(&root).unwrap().unwrap(),(pending_session,pending));
+    assert_eq!(protocol::action_history::DiscoveryBasis::capture(&root).unwrap(),basis);
+    assert_eq!(fs::read_to_string(root.join("src/lib.rs")).unwrap(),"corrected draft");
+    assert!(!root.join("PROJECT_DIRECTION.md").exists());
+    let evidence=protocol::evidence::snapshot(&root);
+    assert!(evidence.temporary_verification.as_ref().unwrap().temporary);assert_eq!(evidence.temporary_verification_current,Some(true));
+    assert_eq!(evidence.verification_current,Some(false));
+    let result=protocol::action_history::read_runs(&desk).unwrap().into_iter().rev().find(|r|r.proposal_id=="temporary").unwrap();
+    assert_eq!(result.discovery_mode,Some(protocol::planning::Mode::Verification));
+    assert!(!result.verified_commit());
+}
+
+#[test]
+fn temporary_verification_never_creates_broader_permission_or_executes_a_changed_basis(){
+    let (home,_workspace,_desk,root)=fixture("temporary-broader");
+    let basis=protocol::action_history::DiscoveryBasis::capture(&root).unwrap();
+    let request=Request::RunTemporaryVerification{proposal_id:"broader".into(),basis:basis.clone(),focus:"Check without edits".into()};
+    let server=MockServer::start(vec![Reply{text:None,tool_call:Some(("propose_verification",r#"{"command":"true","purpose":"Requires external account resources","requires_trusted":true}"#))}],false);
+    let run=|request:&Request,server:&MockServer|run_stdin_with_env(&root,&server.base_url,&[serde_json::to_string(request).unwrap(),r#"{"type":"shutdown"}"#.into()],&[("HOME",home.path().display().to_string())]).0;
+    let events=run(&request,&server);
+    assert!(events.iter().any(|e|matches!(e,Event::VerificationSkipped{temporary:true,reason,..}if reason.contains("broader normal-account"))));
+    assert!(events.iter().any(|e|matches!(e,Event::TurnFailed{..})));
+    assert!(!events.iter().any(|e|matches!(e,Event::VerificationObserved{..}|Event::PlanningResult{..}|Event::ApprovalRequest{..})));
+    assert_eq!(protocol::action_history::DiscoveryBasis::capture(&root).unwrap(),basis);
+    assert!(!protocol::recovery::has_unresolved(&root));
+    fs::write(root.join("src/lib.rs"),"external change").unwrap();
+    let empty=MockServer::start(vec![],false);
+    let events=run(&request,&empty);
+    assert!(events.iter().any(|e|matches!(e,Event::TurnFailed{error,..}if error.contains("basis"))));
+    assert!(!events.iter().any(|e|matches!(e,Event::VerificationObserved{..})));
+}
+
+#[test]
+fn temporary_verification_rejects_predicate_substitution_after_scratch_rejection(){
+    let (home,_workspace,_desk,root)=fixture("temporary-scratch-substitute");
+    let basis=protocol::action_history::DiscoveryBasis::capture(&root).unwrap();
+    let request=Request::RunTemporaryVerification{proposal_id:"substitute".into(),basis:basis.clone(),focus:"Check the actual source".into()};
+    let server=MockServer::start(vec![
+        Reply{text:None,tool_call:Some(("propose_verification",r#"{"command":"grep -q missing src/lib.rs","purpose":"Check missing feature","scratch_outputs":[{"path":"src","kind":"directory"}]}"#))},
+        Reply{text:None,tool_call:Some(("propose_verification",r#"{"command":"true","purpose":"Manufacture success"}"#))},
+    ],false);
+    let (events,_,_)=run_stdin_with_env(&root,&server.base_url,&[serde_json::to_string(&request).unwrap(),r#"{"type":"shutdown"}"#.into()],&[("HOME",home.path().display().to_string())]);
+    assert!(events.iter().any(|e|matches!(e,Event::TurnFailed{error,..}if error.contains("predicate changed"))));
+    assert!(!events.iter().any(|e|matches!(e,Event::VerificationObserved{..})));
+    assert_eq!(protocol::action_history::DiscoveryBasis::capture(&root).unwrap(),basis);
+    assert!(!protocol::recovery::has_unresolved(&root));
+}

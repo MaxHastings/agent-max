@@ -100,6 +100,109 @@ pub fn known_workspaces() -> Vec<PathBuf> {
     paths
 }
 
+/// Metadata-only identity of an existing directory, pinned through host registration.
+#[derive(Debug,Clone,PartialEq,Eq,Serialize,Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExistingWorkspace {pub path:String,pub device:u64,pub inode:u64}
+pub fn existing_workspace(path:&Path)->Result<ExistingWorkspace,String>{
+    let home=std::env::var_os("HOME").and_then(|p|PathBuf::from(p).canonicalize().ok()).ok_or("Home unavailable")?;
+    existing_workspace_for_home(&home,path)
+}
+pub fn existing_workspace_for_home(home:&Path,path:&Path)->Result<ExistingWorkspace,String>{
+    let identity=existing_workspace_metadata(home,path)?;
+    if workspace_identity(path).ok().as_deref()!=Some(path){return Err("Choose the exact outer project root, not a subfolder of a Git project.".into());}
+    Ok(identity)
+}
+fn existing_workspace_metadata(home:&Path,path:&Path)->Result<ExistingWorkspace,String>{
+    use std::path::Component;
+    if !path.is_absolute()||path.components().any(|c|matches!(c,Component::ParentDir|Component::CurDir)){return Err("Use an exact absolute project folder path.".into());}
+    let canonical=path.canonicalize().map_err(|_|"Existing project folder unavailable")?;
+    if canonical!=path||!canonical.is_dir()||canonical==home||is_desk(&canonical)||home.starts_with(&canonical)
+        ||canonical==home.join("Documents")||canonical==home.join("Desktop")
+        ||!canonical.starts_with(home)&&(!canonical.starts_with("/Volumes")||canonical.strip_prefix("/Volumes").is_ok_and(|p|p.components().count()<2))
+        ||canonical.starts_with(home.join("Library"))
+        ||canonical.components().any(|c|matches!(c,Component::Normal(part) if part.to_string_lossy().starts_with('.')&&part!="."))
+    {return Err("Choose the actual visible local project folder, not a symbolic alias, home, system, or generic folder.".into());}
+    let meta=canonical.symlink_metadata().map_err(|e|e.to_string())?;
+    if !meta.is_dir(){return Err("Project folder identity changed".into());}
+    #[cfg(unix)] {use std::os::unix::fs::MetadataExt;Ok(ExistingWorkspace{path:canonical.to_string_lossy().into_owned(),device:meta.dev(),inode:meta.ino()})}
+    #[cfg(not(unix))] {let _=meta;Err("Existing workspace identity unavailable on this platform".into())}
+}
+#[derive(Debug,Clone,PartialEq,Eq,Serialize,Deserialize)]
+pub struct ProjectLookup {pub candidates:Vec<ExistingWorkspace>,pub truncated:bool,#[serde(default)] pub checked_roots:Vec<String>,#[serde(default)] pub max_depth:usize}
+/// Local session receipt, never replayed as raw provider context.
+#[derive(Debug,Clone,PartialEq,Eq,Serialize,Deserialize)]
+pub struct ProjectLookupReceipt {pub id:String,pub lookup:ProjectLookup,#[serde(default)] pub changed:Vec<String>}
+impl ProjectLookupReceipt{
+    pub fn candidate_id(&self,index:usize)->String{format!("{}:{}",self.id,index+1)}
+    pub fn candidate(&self,id:&str)->Option<&ExistingWorkspace>{
+        self.lookup.candidates.iter().enumerate().find_map(|(i,c)|(self.candidate_id(i)==id).then_some(c))
+    }
+    pub fn compact(&self)->Value{
+        json!({"lookup_id":self.id,"candidates":self.lookup.candidates.iter().enumerate().map(|(i,c)|compact_project_candidate(&c.path,&self.candidate_id(i))).collect::<Vec<_>>(),
+            "changed_candidates":self.changed,"incomplete":self.lookup.truncated,"checked_roots":self.lookup.checked_roots,"max_depth":self.lookup.max_depth})
+    }
+}
+/// Minimal labels disambiguate ordinary projects without replaying raw paths.
+pub fn compact_project_candidate(path:&str,id:&str)->Value{
+    let path=Path::new(path);
+    let root=if path.components().any(|c|c.as_os_str()=="Desktop"){"Desktop"}else if path.components().any(|c|c.as_os_str()=="Documents"){"Documents"}else{"other"};
+    json!({"candidate_id":id,"name":path.file_name().and_then(|name|name.to_str()),"root":root})
+}
+/// Search only visible directory names under the ordinary user project roots.
+/// No file contents, remote URLs, Git config or arbitrary path search is exposed.
+pub fn find_projects(query:&str)->Result<ProjectLookup,String>{
+    let home=std::env::var_os("HOME").and_then(|p|PathBuf::from(p).canonicalize().ok()).ok_or("Home unavailable")?;
+    find_projects_in(&home,query)
+}
+fn find_projects_in(home:&Path,query:&str)->Result<ProjectLookup,String>{
+    let query=query.trim().to_lowercase();
+    if query.is_empty()||query.len()>120||query.chars().any(|c|c=='/'||c as u32==92||c.is_control()){return Err("Search for a project name, not a path or glob.".into());}
+    let mut candidates=vec![];let mut scanned=0usize;let mut truncated=false;
+    let mut checked_roots=vec![];let mut pending=vec![];
+    for name in ["Documents","Desktop"]{
+        let root=home.join(name);
+        match root.symlink_metadata(){Ok(m) if m.is_dir()=>{checked_roots.push(name.to_owned());pending.push((root,0));},Err(e) if e.kind()==std::io::ErrorKind::NotFound=>(),_=>truncated=true}
+    }
+    while let Some((folder,depth))=pending.pop(){
+        if !folder.symlink_metadata().is_ok_and(|m|m.is_dir())||folder.canonicalize().ok().as_ref()!=Some(&folder){truncated=true;continue;}
+        let Ok(entries)=std::fs::read_dir(&folder)else{truncated=true;continue;};
+        let mut dirs=vec![];
+        for entry in entries{
+            scanned+=1;
+            if scanned>4000{truncated=true;break;}
+            let Ok(entry)=entry else{truncated=true;continue;};
+            let Ok(kind)=entry.file_type()else{truncated=true;continue;};
+            if !kind.is_dir(){continue;}
+            let Some(name)=entry.file_name().to_str().map(str::to_owned)else{truncated=true;continue;};
+            if name.starts_with('.')||matches!(name.as_str(),"target"|"node_modules"|"vendor"|"build"|"dist"|"Library"|"Applications"|"DerivedData"|"Pods"){continue;}
+            let path=entry.path();
+            if !path.symlink_metadata().is_ok_and(|m|m.is_dir())||path.canonicalize().ok().as_ref()!=Some(&path){truncated=true;continue;}
+            if name.to_lowercase().contains(&query){
+                if let Ok(candidate)=existing_workspace_metadata(home,&path){
+                    if candidates.len()>=20{truncated=true;break;}
+                    candidates.push(candidate);
+                }else{truncated=true;}
+            }
+            // A project root can contain nested projects, but do not enumerate
+            // its potentially huge source tree during a name lookup.
+            match path.join(".git").symlink_metadata(){
+                Ok(_)=>(), // exact repo root is a deliberate bounded leaf
+                Err(e) if e.kind()==std::io::ErrorKind::NotFound=>{
+                    if depth<3{dirs.push((path,depth+1));}
+                    else{match std::fs::read_dir(&path){Ok(mut children)=>if children.next().is_some(){truncated=true;},Err(_)=>truncated=true}}
+                },
+                Err(_)=>truncated=true,
+            }
+        }
+        if scanned>4000||candidates.len()>=20{truncated=true;break;}
+        dirs.sort_by(|a,b|b.0.cmp(&a.0));pending.extend(dirs);
+    }
+    candidates.sort_by_key(|p|(!Path::new(&p.path).file_name().is_some_and(|n|n.to_string_lossy().to_lowercase()==query),p.path.clone()));
+    candidates.dedup_by(|a,b|a.path==b.path);
+    Ok(ProjectLookup{candidates,truncated,checked_roots,max_depth:4})
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DispatchAction {
@@ -127,6 +230,8 @@ impl DispatchAction {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Proposal {
+    RegisterWorkspace {workspace:String,identity:ExistingWorkspace},
+    VerifyWorkspace {workspace:String,basis:crate::action_history::DiscoveryBasis,focus:Option<String>},
     CreateWorkspace {
         workspace: String,
         direction: String,
@@ -159,6 +264,8 @@ impl Proposal {
     pub fn workspace(&self) -> &str {
         match self {
             Self::CreateWorkspace { workspace, .. }
+            | Self::RegisterWorkspace {workspace,..}
+            | Self::VerifyWorkspace {workspace,..}
             | Self::Direction { workspace, .. }
             | Self::Dispatch { workspace, .. }
             | Self::SelfUpdate { workspace, .. } => workspace,
@@ -168,6 +275,9 @@ impl Proposal {
     /// Revalidate the exact canonical target when the human approves.
     pub fn target(&self) -> Result<PathBuf, String> {
         let path = PathBuf::from(self.workspace());
+        if let Self::RegisterWorkspace{identity,..}=self{
+            return (existing_workspace(&path).as_ref()==Ok(identity)).then_some(path).ok_or_else(||"Existing folder changed before registration.".into());
+        }
         if matches!(self, Self::CreateWorkspace { .. }) {
             let name = path
                 .file_name()
@@ -185,6 +295,9 @@ impl Proposal {
         }
     }
     pub fn validate_dispatch(&self, path: &Path) -> Result<(), String> {
+        if let Self::VerifyWorkspace{basis,..}=self{
+            if !basis.current(path){return Err("Verification source or Direction changed since the exact request.".into());}
+        }
         if let Self::SelfUpdate {
             expected_revision, ..
         } = self
@@ -346,7 +459,7 @@ pub enum HoldScope { #[default] Legacy, Thread, Project, Turn }
 pub struct ConversationHold {pub source_turn:u64,pub workspace:Option<String>,#[serde(default)] pub scope:HoldScope}
 #[derive(Clone,Debug,Serialize,Deserialize,PartialEq,Eq)]
 #[serde(deny_unknown_fields)]
-pub struct ConversationAssessment {pub intent:SpeechAct,pub holds:Vec<ConversationHold>,pub lift_for:Vec<String>,#[serde(default)] pub evidence_for:Vec<String>,#[serde(default)] pub portfolio_status:bool,#[serde(default)] pub stop_for:Vec<String>,#[serde(default,skip_serializing_if="Option::is_none")] pub reply:Option<String>,#[serde(default,skip_serializing_if="Option::is_none")] pub reaction:Option<String>}
+pub struct ConversationAssessment {pub intent:SpeechAct,pub holds:Vec<ConversationHold>,pub lift_for:Vec<String>,#[serde(default)] pub evidence_for:Vec<String>,#[serde(default)] pub portfolio_status:bool,#[serde(default)] pub lookup_for:Vec<String>,#[serde(default)] pub lookup_receipts:bool,#[serde(default)] pub stop_for:Vec<String>,#[serde(default,skip_serializing_if="Option::is_none")] pub reply:Option<String>,#[serde(default,skip_serializing_if="Option::is_none")] pub reaction:Option<String>}
 
 /// One native effect protocol for every foreground action. The model never
 /// receives or supplies invocation identity; only the native caller does.
@@ -360,6 +473,7 @@ pub enum ForegroundEffect {
     Task {job_id:String},
     Advance {job_id:String},
     AppendMilestone {workspace:String,title:String,exit_criteria:String,expected:crate::direction::Snapshot},
+    ReviseDirection {workspace:String,draft:crate::direction::RevisionDraft,expected:crate::direction::Snapshot},
 }
 pub fn host_deadline_ms()->u64{
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis().min(u64::MAX as u128) as u64
@@ -388,9 +502,12 @@ pub fn foreground_specs(mut specs:Vec<Value>)->Vec<Value>{
         }
     }
     specs.push(json!({"type":"function","function":{"name":"plan_project","description":"Prepare a read-only plan for a workspace ONLY when the human requests planning before implementation. Choose roadmap for project direction and review for assessing existing work or maintenance, even if no roadmap exists. For requested concrete work use work_on_project instead.","parameters":{"type":"object","properties":{"workspace":{"type":"string"},"focus":{"type":"string"},"purpose":{"type":"string","enum":["roadmap","review"]}},"required":["workspace"],"additionalProperties":false}}}));
-    specs.push(json!({"type":"function","function":{"name":"verify_workspace","description":"Run the existing saved verification check when specifically asked to check/test without edits. No model edits or commit.","parameters":{"type":"object","properties":{"workspace":{"type":"string"}},"required":["workspace"],"additionalProperties":false}}}));
+    specs.push(json!({"type":"function","function":{"name":"find_project","description":"Find an existing project folder by name under Documents/Desktop using bounded local directory metadata only. If name is omitted, retrieve the compact exact candidates already observed in this conversation (no new search or raw paths); use that for a confirmation after older context was compacted. No file contents, registration or project work.","parameters":{"type":"object","properties":{"name":{"type":"string"}},"additionalProperties":false}}}));
+    specs.push(json!({"type":"function","function":{"name":"register_workspace","description":"Register one exact existing project folder selected by the human. Use its native lookup candidate_id (including from an earlier turn) or exact absolute path explicitly provided by the human. A replaced folder needs a fresh human selection, never relookup automatically to override old consent. No project edits, init or work.","parameters":{"type":"object","properties":{"workspace":{"type":"string"},"candidate_id":{"type":"string"}},"additionalProperties":false}}}));
+    specs.push(json!({"type":"function","function":{"name":"verify_workspace","description":"Actually check/test the selected project without editing files, saving Direction, committing or advancing milestones. With no focus, run its existing saved verification if valid; otherwise inspect and run a temporary confined check. An explicit focus requests a temporary check of that behavior, not a new standing Verify command. Broader permissions are never granted by this tool.","parameters":{"type":"object","properties":{"workspace":{"type":"string"},"focus":{"type":"string","description":"Optional specific behavior the human asked to verify in a temporary read-only check"}},"required":["workspace"],"additionalProperties":false}}}));
     specs.push(json!({"type":"function","function":{"name":"stop_workspace","description":"Request immediate Stop of one exact known running workspace; no rollback and no broad cancellation. Use when the human asks to stop or cancel that workspace, even if they also want to discuss something else. Rust validates the target and returns the actual result.","parameters":{"type":"object","properties":{"workspace":{"type":"string","description":"Exact registered workspace path"}},"required":["workspace"],"additionalProperties":false}}}));
     specs.push(json!({"type":"function","function":{"name":"answer_decision","description":"Continue the exact pending linked Build after the human has chosen each product option. Use the job ID and question/option numbers from its outcome. Do not guess choices.","parameters":{"type":"object","properties":{"job_id":{"type":"string"},"answers":{"type":"array","items":{"type":"object","properties":{"question":{"type":"integer","minimum":1},"option":{"type":"integer","minimum":1}},"required":["question","option"],"additionalProperties":false}}},"required":["job_id","answers"],"additionalProperties":false}}}));
+    specs.push(json!({"type":"function","function":{"name":"revise_direction","description":"Save the human's explicitly agreed change of project direction, not code. Optional goal replaces only the goal section. Optional remaining_roadmap replaces only CURRENT/UPCOMING milestones; an empty milestones list intentionally retires them all, omitted leaves the roadmap unchanged. Completed milestones, unrelated prose, and exact existing Verify authority are preserved. For a small independent task use work_on_project instead.","parameters":{"type":"object","properties":{"workspace":{"type":"string"},"goal":{"type":"string"},"remaining_roadmap":{"type":"object","properties":{"context":{"type":"string"},"milestones":{"type":"array","items":{"type":"object","properties":{"title":{"type":"string"},"detail":{"type":"string"},"exit_criteria":{"type":"string"}},"required":["title","exit_criteria"],"additionalProperties":false}}},"required":["milestones"],"additionalProperties":false}},"required":["workspace"],"additionalProperties":false}}}));
     specs.push(json!({"type":"function","function":{"name":"append_milestone","description":"Record an agreed project goal as a new milestone, preserving all previous milestones and saved verification.","parameters":{"type":"object","properties":{"workspace":{"type":"string"},"title":{"type":"string"},"exit_criteria":{"type":"string"}},"required":["workspace","title","exit_criteria"],"additionalProperties":false}}}));
     specs.push(json!({"type":"function","function":{"name":"accept_roadmap","description":"Save the exact completed linked Build roadmap when the human agrees. Cannot introduce a new executable Verify Command; that must be chosen explicitly in the workspace.","parameters":{"type":"object","properties":{"job_id":{"type":"string"}},"required":["job_id"],"additionalProperties":false}}}));
     specs.push(json!({"type":"function","function":{"name":"accept_task","description":"Start the exact linked Build/Maintain task proposal when the human accepts it. The host checks original discovery revision, saved Verify, and scope; no raw shell permission.","parameters":{"type":"object","properties":{"job_id":{"type":"string"}},"required":["job_id"],"additionalProperties":false}}}));
@@ -406,6 +523,10 @@ pub fn proposal_from_tool(name: &str, args: &Value) -> Result<Proposal, String> 
             .map(str::to_owned)
             .ok_or_else(|| format!("Missing {key}"))
     };
+    if name=="register_workspace"{
+        let identity=existing_workspace(Path::new(&field("workspace")?))?;
+        return Ok(Proposal::RegisterWorkspace{workspace:identity.path.clone(),identity});
+    }
     if matches!(name,"propose_workspace_create"|"create_workspace") {
         let workspace = new_workspace_target(&field("name")?)?
             .to_string_lossy()
@@ -420,7 +541,7 @@ pub fn proposal_from_tool(name: &str, args: &Value) -> Result<Proposal, String> 
     let target = PathBuf::from(&raw)
         .canonicalize()
         .map_err(|_| "Workspace unavailable")?;
-    if !known_workspaces().contains(&target) || (matches!(name,"work_on_project"|"plan_project"|"verify_workspace"|"append_milestone") && Path::new(&raw)!=target) {
+    if !known_workspaces().contains(&target) || (matches!(name,"work_on_project"|"plan_project"|"verify_workspace"|"append_milestone"|"revise_direction") && Path::new(&raw)!=target) {
         return Err("Unknown workspace".into());
     }
     let workspace = target.to_string_lossy().into_owned();
@@ -430,7 +551,16 @@ pub fn proposal_from_tool(name: &str, args: &Value) -> Result<Proposal, String> 
             expected_revision: crate::revision::capture(&target)
                 .ok_or("Cannot identify candidate source")?,
         }),
+        "verify_workspace"=>{
+            let focus=args.get("focus").map(|v|serde_json::from_value::<String>(v.clone())).transpose().map_err(|_|"Invalid verification focus")?.map(|s|s.trim().to_owned()).filter(|s|!s.is_empty());
+            let basis=crate::action_history::DiscoveryBasis::capture(&target).ok_or("Cannot identify an exact Git-visible verification snapshot.")?;
+            Ok(Proposal::VerifyWorkspace{workspace,basis,focus})
+        },
         "append_milestone" => append_milestone(&target,&field("title")?,&field("exit_criteria")?).ok_or("Cannot append that milestone to current Direction".into()),
+        "revise_direction"=>{
+            let draft=direction_draft_from_args(args)?;
+            revise_direction(&target,&draft).ok_or("No safe Direction revision: invalid, unchanged, or existing Verify/roadmap cannot be preserved.".into())
+        },
         "propose_direction_update" => {
             let expected = crate::direction::snapshot(&target).map_err(|e| e.to_string())?;
             let content = field("content")?;
@@ -445,8 +575,8 @@ pub fn proposal_from_tool(name: &str, args: &Value) -> Result<Proposal, String> 
                 expected_legacy: expected.legacy,
             })
         }
-        "propose_workspace_dispatch" | "work_on_project" | "plan_project" | "verify_workspace" => {
-            let action: DispatchAction = match name { "work_on_project"=>DispatchAction::Complete,"plan_project"=>match args["purpose"].as_str(){None|Some("roadmap")=>DispatchAction::Build,Some("review")=>DispatchAction::Maintain,_=>return Err("Invalid planning purpose".into())},"verify_workspace"=>DispatchAction::Verify,_=>serde_json::from_value(args["action"].clone()).map_err(|_|"Unknown dispatch action")? };
+        "propose_workspace_dispatch" | "work_on_project" | "plan_project" => {
+            let action: DispatchAction = match name { "work_on_project"=>DispatchAction::Complete,"plan_project"=>match args["purpose"].as_str(){None|Some("roadmap")=>DispatchAction::Build,Some("review")=>DispatchAction::Maintain,_=>return Err("Invalid planning purpose".into())},_=>serde_json::from_value(args["action"].clone()).map_err(|_|"Unknown dispatch action")? };
             let prompt = args[match name {"work_on_project"=>"outcome","plan_project"=>"focus",_=>"prompt"}]
                 .as_str()
                 .map(str::trim)
@@ -578,8 +708,25 @@ impl DirectTaskGuard {
         !path.eq_ignore_ascii_case(crate::direction::AUTHORITATIVE_FILE) && (self.named_paths.is_empty() || self.named_paths.iter().any(|p|crate::task_scope::path_in_scope(p,path)))
     }
 }
+pub fn direction_draft_from_args(args:&Value)->Result<crate::direction::RevisionDraft,String>{
+    let goal=args.get("goal").map(|v|serde_json::from_value::<String>(v.clone())).transpose().map_err(|_|"Invalid goal")?;
+    let remaining_roadmap=args.get("remaining_roadmap").map(|v|serde_json::from_value::<crate::milestones::RoadmapDraft>(v.clone())).transpose().map_err(|_|"Invalid remaining roadmap")?;
+    Ok(crate::direction::RevisionDraft{goal,remaining_roadmap})
+}
+pub fn revise_direction(target:&Path,draft:&crate::direction::RevisionDraft)->Option<Proposal>{
+    revise_direction_from_snapshot(target,crate::direction::snapshot(target).ok()?,draft)
+}
+/// Pure construction from the already authorized snapshot. Never recapture
+/// current Direction between checking authority and preparing the CAS.
+pub fn revise_direction_from_snapshot(target:&Path,expected:crate::direction::Snapshot,draft:&crate::direction::RevisionDraft)->Option<Proposal>{
+    let old=expected.authoritative.as_deref().or(expected.legacy.as_deref()).unwrap_or("");
+    let content=crate::direction::revise(old,draft)?;
+    Some(Proposal::Direction{workspace:target.to_string_lossy().into(),content,summary:"Revise agreed direction; preserve completed work and verification authority".into(),expected:expected.authoritative,expected_legacy:expected.legacy})
+}
 pub fn append_milestone(target:&Path,title:&str,criteria:&str) -> Option<Proposal> {
-    let state=crate::direction::snapshot(target).ok()?;
+    append_milestone_from_snapshot(target,crate::direction::snapshot(target).ok()?,title,criteria)
+}
+pub fn append_milestone_from_snapshot(target:&Path,state:crate::direction::Snapshot,title:&str,criteria:&str)->Option<Proposal>{
     let original=state.authoritative.as_deref().or(state.legacy.as_deref()).unwrap_or("");
     let content=crate::milestones::append(original,title,criteria)?;
     Some(Proposal::Direction{workspace:target.to_string_lossy().into(),content,summary:"Record agreed milestone".into(),expected:state.authoritative,expected_legacy:state.legacy})
@@ -672,4 +819,63 @@ fn desk_foreground_exposes_one_work_capability_not_workflow_modes() {
     assert!(named("create_workspace").unwrap()["function"]["parameters"]["properties"].get("start_build").is_none());
     // A passive review never inherits the foreground capability.
     assert!(!tool_specs().iter().any(|spec|spec["function"]["name"]=="work_on_project"));
+}
+
+#[cfg(unix)]
+#[test]
+fn find_existing_projects_is_bounded_metadata_and_does_not_follow_aliases(){
+    let temp=std::env::temp_dir().join(format!("desk-find-project-{}-{}",std::process::id(),crate::evidence::timestamp()));
+    std::fs::create_dir_all(temp.join("Documents/Projects/BookBox")).unwrap();
+    std::fs::create_dir_all(temp.join("Desktop/BookBox")).unwrap();
+    std::fs::create_dir_all(temp.join("Documents/.private/BookBox")).unwrap();
+    std::fs::create_dir_all(temp.join("Documents/target/BookBox")).unwrap();
+    std::fs::create_dir_all(temp.join("Library/BookBox")).unwrap();
+    let home=temp.canonicalize().unwrap();
+    std::os::unix::fs::symlink(home.join("Library/BookBox"),home.join("Desktop/BookBox Alias")).unwrap();
+    let lookup=find_projects_in(&home,"BookBox").unwrap();
+    assert_eq!(lookup.candidates.len(),2);
+    assert!(lookup.candidates.iter().all(|candidate|!candidate.path.contains(".private")&&!candidate.path.contains("Library")&&!candidate.path.contains("target")));
+    assert!(!lookup.truncated);assert_eq!(lookup.checked_roots,vec!["Documents","Desktop"]);assert_eq!(lookup.max_depth,4);
+    assert!(find_projects_in(&home,"/BookBox").is_err());
+    assert!(existing_workspace_metadata(&home,&home.join("Desktop/BookBox Alias")).is_err());
+    let path=home.join("Desktop/BookBox");
+    let old=existing_workspace_metadata(&home,&path).unwrap();
+    std::fs::rename(&path,home.join("Desktop/Retired")).unwrap();std::fs::create_dir(&path).unwrap();
+    assert_ne!(existing_workspace_metadata(&home,&path).unwrap(),old);
+    std::fs::remove_dir_all(temp).unwrap();
+}
+
+#[test]
+fn lookup_cannot_claim_complete_coverage_past_depth_limit(){
+    let temp=std::env::temp_dir().join(format!("desk-lookup-depth-{}-{}",std::process::id(),crate::evidence::timestamp()));
+    std::fs::create_dir_all(temp.join("Documents/a/b/c/d/BookBox")).unwrap();
+    let home=temp.canonicalize().unwrap();
+    let lookup=find_projects_in(&home,"BookBox").unwrap();
+    assert!(lookup.candidates.is_empty());assert!(lookup.truncated);
+    assert_eq!(lookup.checked_roots,vec!["Documents"]);assert_eq!(lookup.max_depth,4);
+    std::fs::remove_dir_all(temp).unwrap();
+}
+
+#[test]
+fn carried_direction_snapshot_is_never_rebased_for_pivot_or_append(){
+    let temp=std::env::temp_dir().join(format!("desk-direction-stale-{}-{}",std::process::id(),crate::evidence::timestamp()));
+    std::fs::create_dir_all(&temp).unwrap();
+    let path=temp.join(crate::direction::AUTHORITATIVE_FILE);
+    let original="## Goal\nOriginal\n\n## Verify Command\ntrue\n";
+    std::fs::write(&path,original).unwrap();
+    let expected=crate::direction::snapshot(&temp).unwrap();
+    // Simulate an external edit in precisely the former host double-read gap.
+    let changed="## Goal\nExternal edit\n\n## Verify Command\ntrue\n";
+    std::fs::write(&path,changed).unwrap();
+    let proposals=[
+        revise_direction_from_snapshot(&temp,expected.clone(),&crate::direction::RevisionDraft{goal:Some("Agreed pivot".into()),remaining_roadmap:None}).unwrap(),
+        append_milestone_from_snapshot(&temp,expected.clone(),"New milestone","New result").unwrap()
+    ];
+    for proposal in proposals{
+        let Proposal::Direction{content,expected:carried,expected_legacy,..}=proposal else{panic!("expected Direction")};
+        assert_eq!(carried.as_deref(),Some(original));
+        assert!(crate::direction::write_snapshot(&temp,&crate::direction::Snapshot{authoritative:carried,legacy:expected_legacy},&content).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(),changed);
+    }
+    std::fs::remove_dir_all(temp).unwrap();
 }

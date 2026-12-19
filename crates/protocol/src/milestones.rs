@@ -269,6 +269,53 @@ impl RoadmapDraft {
         initial_section(&out).then_some(out)
     }
 }
+/// Replace only the unfinished plan, preserving completed milestone blocks
+/// byte-for-byte. The prior full document remains in the accepted Direction
+/// decision. Empty draft explicitly retires all unfinished milestones.
+pub fn replace_remaining(document:&str,draft:&RoadmapDraft)->Option<String>{
+    let bounds=section_bounds(document).ok()?;
+    let prior_state=state(document);
+    if prior_state==State::Invalid{return None;}
+    let mut done_blocks=String::new();let mut last=0;
+    if let Some((a,b))=bounds{
+        let section=&document[a..b];
+        let positions:Vec<_>=structural_lines(section).into_iter().filter_map(|(offset,line)|heading(line).map(|item|(offset,item))).collect();
+        for (index,(offset,item)) in positions.iter().enumerate(){
+            if item.status!=MilestoneStatus::Done{break;}
+            let end=positions.get(index+1).map_or(section.len(),|(offset,_)|*offset);
+            done_blocks.push_str(&section[*offset..end]);last=item.number;
+        }
+    }
+    let mut replacement=String::new();
+    if !done_blocks.is_empty()||!draft.milestones.is_empty(){
+        replacement.push_str("## Milestones\n<!-- agent-max roadmap:v1 -->\n");
+        let context=line(&draft.context);
+        if !context.is_empty(){replacement.push_str(&format!("\nAgreed project decisions: {context}\n"));}
+        if !done_blocks.is_empty(){replacement.push('\n');replacement.push_str(&done_blocks);}
+        for (index,item) in draft.milestones.iter().enumerate(){
+            let title=line(&item.title);let criteria=line(&item.exit_criteria);let detail=line(&item.detail);
+            if title.is_empty()||criteria.is_empty(){return None;}
+            let number=last.checked_add(u32::try_from(index+1).ok()?)?;
+            if !replacement.ends_with('\n'){replacement.push('\n');}
+            replacement.push_str(&format!("\n### Milestone {number} ({}): {title}\n",if index==0{"CURRENT"}else{"UPCOMING"}));
+            if !detail.is_empty(){replacement.push_str(&format!("Detail: {detail}\n"));}
+            replacement.push_str(&format!("Exit criteria: {criteria}\n"));
+        }
+        if !replacement.ends_with('\n'){replacement.push('\n');}
+    }
+    let out=if let Some((a,b))=bounds{format!("{}{replacement}{}",&document[..a],&document[b..])}
+    else if replacement.is_empty(){document.to_owned()}
+    else{
+        // Insert before an existing Verify section, including one at EOF,
+        // rather than changing any byte of its authoritative command block.
+        let insert=named_section_bounds(document,"## Verify Command").ok()?.map_or(document.len(),|(a,_)|a);
+        let (before,after)=document.split_at(insert);
+        let gap=if before.is_empty()||before.ends_with('\n'){""}else{"\n"};
+        format!("{before}{gap}{replacement}{after}")
+    };
+    let state=state(&out);
+    (!matches!(state,State::Invalid)).then_some(out)
+}
 pub fn initial_section(section: &str) -> bool {
     if section_bounds(section) != Ok(Some((0, section.len()))) {
         return false;
