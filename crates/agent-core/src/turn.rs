@@ -927,12 +927,12 @@ pub fn run_turn(
             messages.push(json!({"role":"assistant","content":receipt}));
             emit(Event::AssistantDelta{turn_id,text:receipt});
         }
-        if tools.is_desk()&&interactive_desk&&round_host_effect{
+        if tools.is_desk()&&interactive_desk&&(round_host_effect||round_stop_effect){
             // The effect already has a native acknowledgment. A separate
             // explicitly requested factual question may still deserve a
             // bounded text-only answer from actual observed evidence.
             let separate_read=conversation_assessment.as_ref().is_some_and(|route|!route.evidence_needs.is_empty()||route.portfolio_status);
-            if round_stop_effect||separate_read&&conversation_assessment.as_ref().is_some_and(|route|evidence_coverage.complete(route)){
+            if separate_read&&conversation_assessment.as_ref().is_some_and(|route|evidence_coverage.complete(route))||round_stop_effect&&!separate_read{
                 receipt_followup=true;continue;
             }
             if separate_read{
@@ -952,7 +952,6 @@ pub fn run_turn(
             messages.push(json!({"role":"assistant","content":reply}));emit(Event::AssistantDelta{turn_id,text:reply});
             report_usage(emit,&completion,usage_rounds.as_deref(),limits,client.model());emit(Event::TurnCompleted{turn_id});return Ok(());
         }
-        if round_stop_effect{receipt_followup=true;}
         // A typed planning result is a terminal host transition, not another
         // conversation turn for the worker to retry competing result tools.
         if planning_mode.is_some()&&submitted_plan {
@@ -1084,7 +1083,7 @@ fn scoped_workspace_status(prompt:&str,scope:Option<&protocol::desk::Conversatio
     let workspaces=value.get_mut("workspaces")?.as_array_mut()?;
     if let Some(assessment)=scope{
         if !assessment.portfolio_status{
-            workspaces.retain(|w|w["workspace"].as_str().is_some_and(|p|assessment.evidence_for.iter().any(|s|s==p)));
+            workspaces.retain(|w|w["workspace"].as_str().is_some_and(|p|crate::desk_intent::evidence_operation_permits(assessment,"inspect_workspace",&json!({"workspace":p}))));
             if workspaces.is_empty(){return None;}
         }
         let registered=protocol::desk::known_workspaces();

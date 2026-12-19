@@ -344,7 +344,7 @@ pub fn evidence_operation_permits(assessment:&ConversationAssessment,name:&str,a
     let target=args["workspace"].as_str();
     let scoped=name!="workspace_status";
     if !evidence_permits(assessment,if scoped{target}else{None})||scoped&&target.is_none(){return false;}
-    if assessment.intent==SpeechAct::Act{return true;}
+    if assessment.intent==SpeechAct::Act&&if scoped{target.is_some_and(|p|assessment.action_for.iter().any(|scope|scope==p))}else{assessment.action_for.iter().any(|scope|assessment.evidence_for.contains(scope))}{return true;}
     let Some(kind)=operation_evidence_kind(name,args)else{return false;};
     if name=="workspace_status"&&assessment.portfolio_status{return true;}
     assessment.evidence_needs.iter().any(|need|(!scoped||target==Some(need.workspace.as_str()))&&(need.kind==EvidenceKind::Project||need.kind==kind||need.kind==EvidenceKind::Source&&kind==EvidenceKind::Files))
