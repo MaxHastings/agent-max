@@ -57,6 +57,47 @@ pub struct Verification {
     #[serde(default)]
     pub temporary:bool,
 }
+/// A process's unsuccessful exit is not an assertion verdict. These are
+/// derived from the existing native observation, not another authoritative log.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all="snake_case")]
+pub enum CheckOutcome { Passed, Unsuccessful, NotExecuted, Unconfirmed }
+impl CheckOutcome {
+    pub fn observed(passed:Option<bool>,revision:Option<&crate::revision::Revision>)->Self{
+        match (passed,revision){
+            (Some(true),Some(_))=>Self::Passed,
+            (Some(false),Some(_))=>Self::Unsuccessful,
+            (None,_)=>Self::NotExecuted,
+            _=>Self::Unconfirmed,
+        }
+    }
+    pub fn temporary_summary(self)->&'static str{
+        match self{
+            Self::Passed=>"Temporary confined verification passed at the tested revision.",
+            Self::Unsuccessful=>"Temporary confined verification failed to pass. The requested behavior was not established; command failure alone does not disprove it.",
+            Self::NotExecuted=>"Temporary confined verification did not execute an actual check.",
+            Self::Unconfirmed=>"Temporary confined verification did not establish a result on the exact authorized source snapshot.",
+        }
+    }
+}
+
+/// The native executor's paired output, not arbitrary model prose. Bounded
+/// diagnostic evidence remains untrusted data and never extends authorization.
+pub fn verification_diagnostic(events:&[Event],turn:u64,command:&str)->Option<String>{
+    let mut call_id=None;
+    let mut result=None;
+    for event in events{
+        match event{
+            Event::ToolCall{turn_id,call_id:id,name,input} if *turn_id==turn&&name=="verify"&&input==command=>{call_id=Some(id);result=None;},
+            Event::ToolResult{turn_id,call_id:id,name,output} if *turn_id==turn&&name=="verify"&&call_id==Some(id)=>{
+                result=Some(output.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(480).collect());
+            },
+            _=>{}
+        }
+    }
+    result
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Observation {
     pub id: u64,
@@ -115,11 +156,14 @@ fn verification(path: &Path) -> (Option<Verification>,Option<Verification>) {
         let mut last: [Option<Verification>;2] = [None,None];
         let mut terminal = BTreeMap::new();
         let mut temporary_turns=std::collections::BTreeSet::new();
+        let mut native_check_events=Vec::new();
         for event in BufReader::new(file)
             .lines()
             .map_while(Result::ok)
             .filter_map(|line| serde_json::from_str::<Event>(&line).ok())
         {
+            if matches!(&event,Event::TurnStarted{..}){native_check_events.clear();}
+            if matches!(&event,Event::ToolCall{name,..}|Event::ToolResult{name,..} if name=="verify"){native_check_events.push(event.clone());}
             match event {
                 Event::DeskDispatchLinked{turn_id,action:crate::desk::DispatchAction::Verify,mode:Some(crate::planning::Mode::Verification),..}=>{temporary_turns.insert(turn_id);},
                 Event::VerificationObserved {
@@ -131,6 +175,10 @@ fn verification(path: &Path) -> (Option<Verification>,Option<Verification>) {
                     temporary,
                 } => {
                     let temporary=temporary||temporary_turns.contains(&turn_id);
+                    let reason=if temporary&&!passed{
+                        let summary=CheckOutcome::observed(Some(passed),revision.as_ref()).temporary_summary();
+                        Some(format!("{summary}{}",verification_diagnostic(&native_check_events,turn_id,&command).map_or(String::new(),|output|format!(" Actual check output (diagnostic data): {output}"))))
+                    }else{None};
                     last[usize::from(temporary)] = Some(Verification {
                         session: session.clone(),
                         turn: turn_id,
@@ -139,7 +187,7 @@ fn verification(path: &Path) -> (Option<Verification>,Option<Verification>) {
                         terminal: String::new(),
                         revision,
                         observed_at,
-                        reason: None,
+                        reason,
                         committed_revision: None,
                         temporary,
                     })

@@ -1341,7 +1341,8 @@ fn explicit_direction_pivot_dispatches_the_original_exact_snapshot_without_code_
     let old="## Goal\nKeep the old goal.\n\n## Verify Command\n\n```sh\ntrue\n```\n";
     std::fs::write(repo.join("PROJECT_DIRECTION.md"),old).unwrap();
     std::fs::write(repo.join("source.txt"),"user-owned source").unwrap();
-    std::fs::write(home.path().join(".pi/workspaces.json"),serde_json::json!([repo]).to_string()).unwrap();
+    let sibling=home.path().join("Documents/Other");std::fs::create_dir_all(&sibling).unwrap();let sibling=sibling.canonicalize().unwrap();
+    std::fs::write(home.path().join(".pi/workspaces.json"),serde_json::json!([repo,sibling]).to_string()).unwrap();
     let expected=protocol::direction::snapshot(&repo).unwrap();
     let args=Box::leak(serde_json::json!({"workspace":repo,"goal":"Preserve the old notes and make a local journal."}).to_string().into_boxed_str());
     let mut server=MockServer::start(vec![
@@ -1367,7 +1368,11 @@ fn explicit_direction_pivot_dispatches_the_original_exact_snapshot_without_code_
     assert_eq!(effects,1);send(&mut stdin,Request::Shutdown);assert!(child.wait().unwrap().success());
     assert_eq!(std::fs::read_to_string(repo.join("source.txt")).unwrap(),"user-owned source");
     assert_eq!(protocol::direction::snapshot(&repo).unwrap(),expected);
-    for _ in 0..3{let _=request_from(&mut server);}
+    let _=request_from(&mut server);let _=request_from(&mut server);
+    let judge=request_from(&mut server);
+    let evidence:serde_json::Value=serde_json::from_str(judge["messages"][1]["content"].as_str().unwrap()).unwrap();
+    assert_eq!(evidence["registered_effect_target"],serde_json::json!({"name":"Journal","path":repo}));
+    assert!(!evidence.to_string().contains(sibling.to_str().unwrap()));
     assert!(server.requests.try_iter().next().is_none());
 }
 

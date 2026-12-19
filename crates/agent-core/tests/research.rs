@@ -816,3 +816,22 @@ fn temporary_verification_rejects_predicate_substitution_after_scratch_rejection
     assert_eq!(protocol::action_history::DiscoveryBasis::capture(&root).unwrap(),basis);
     assert!(!protocol::recovery::has_unresolved(&root));
 }
+
+#[test]
+fn unsuccessful_temporary_invocation_is_inconclusive_with_actual_diagnostic(){
+    let (home,_workspace,desk,root)=fixture("temporary-inconclusive");
+    let basis=protocol::action_history::DiscoveryBasis::capture(&root).unwrap();
+    let request=Request::RunTemporaryVerification{proposal_id:"inconclusive".into(),basis:basis.clone(),focus:"Check actual source without editing".into()};
+    let server=MockServer::start(vec![Reply{text:None,tool_call:Some(("propose_verification",r#"{"command":"printf 'invalid checker invocation' >&2; exit 2","purpose":"Try the selected local check"}"#))}],false);
+    let (events,_,_)=run_stdin_with_env(&root,&server.base_url,&[serde_json::to_string(&request).unwrap(),r#"{"type":"shutdown"}"#.into()],&[("HOME",home.path().display().to_string())]);
+    assert_eq!(events.iter().filter(|e|matches!(e,Event::VerificationObserved{temporary:true,passed:false,..})).count(),1);
+    assert!(events.iter().any(|e|matches!(e,Event::ToolResult{name,output,..}if name=="verify"&&output.contains("invalid checker invocation"))));
+    let result=protocol::evidence::snapshot(&root).temporary_verification.unwrap();
+    assert_eq!(result.passed,Some(false));
+    assert_eq!(result.revision,Some(basis.revision.clone()));
+    let reason=result.reason.unwrap();
+    assert!(reason.contains("requested behavior was not established")&&reason.contains("invalid checker invocation"));
+    assert!(!protocol::action_history::read_runs(&desk).unwrap().into_iter().any(|r|r.verified_commit()));
+    assert_eq!(protocol::action_history::DiscoveryBasis::capture(&root).unwrap(),basis);
+    assert!(!protocol::recovery::has_unresolved(&root));
+}

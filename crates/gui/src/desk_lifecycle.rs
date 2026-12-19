@@ -875,6 +875,18 @@ pub(super) fn finish_auto_outcome(state:&mut WorkspaceRuntime,turn:Option<u64>){
 
 fn short_text(s:&str,max:usize)->String{s.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(max).collect()}
 
+/// No second model interpretation of a check's process exit. Both visible
+/// and historical receipts use the same actual observation and paired output.
+fn temporary_check_detail(run:&protocol::action_history::Run,events:&[Event])->String{
+    use protocol::evidence::CheckOutcome;
+    let observation=run.check.as_ref();
+    let outcome=CheckOutcome::observed(observation.and_then(|c|c.passed),observation.and_then(|c|c.revision.as_ref()));
+    let diagnostic=if outcome==CheckOutcome::Passed{None}else{
+        observation.and_then(|c|c.command.as_deref()).and_then(|command|protocol::evidence::verification_diagnostic(events,run.turn,command))
+    };
+    format!("{}{}",outcome.temporary_summary(),diagnostic.map_or(String::new(),|text|format!(" Actual check output (diagnostic data): {text}")))
+}
+
 /// The user sees the local worker's exact result; no additional LLM round and
 /// no raw worker text forwarded into the Desk provider's history.
 fn job_message(run:&protocol::action_history::Run,events:&[Event],auto_verified:usize)->String{
@@ -898,11 +910,11 @@ fn job_message(run:&protocol::action_history::Run,events:&[Event],auto_verified:
     else if run.phase!=protocol::action_history::RunPhase::Finished {"Interrupted or not confirmed; no completed result is recorded.".into()}
     else if run.action==DispatchAction::Verify{
         let temporary=run.discovery_mode==Some(protocol::planning::Mode::Verification);
-        let kind=if temporary{"Temporary confined verification"}else{"Saved verification"};
-        let command=if temporary{run.check.as_ref().and_then(|c|c.command.as_deref()).map_or(String::new(),|c|format!(" Exact command: `{}`.",short_text(c,220)))}else{String::new()};
+        if temporary{return format!("{project}: {title}. {} No implementation, Direction change, milestone advance or commit was performed.",temporary_check_detail(run,events));}
+        let kind="Saved verification";
         if events.iter().any(|e|matches!(e,Event::MilestoneAdvanced{turn_id} if *turn_id==run.turn)){"Saved verification passed; milestone advanced. No implementation or commit was performed.".into()}
-        else if run.check.as_ref().is_some_and(|c|c.passed==Some(true)&&c.revision.is_some()){format!("{kind} passed at the tested revision.{command} No implementation, Direction change or commit was performed.")}
-        else if run.check.as_ref().is_some_and(|c|c.passed==Some(false)){format!("{kind} failed.{command} No milestone advanced or commit was performed.")}
+        else if run.check.as_ref().is_some_and(|c|c.passed==Some(true)&&c.revision.is_some()){format!("{kind} passed at the tested revision. No implementation, Direction change or commit was performed.")}
+        else if run.check.as_ref().is_some_and(|c|c.passed==Some(false)){format!("{kind} failed. No milestone advanced or commit was performed.")}
         else{format!("{kind} did not execute an actual check. No implementation, Direction change or commit was performed.")}
     }
     else if verified {format!("Verification passed and changes were committed ({}).",run.commit.as_deref().unwrap_or_default())}
@@ -1034,10 +1046,12 @@ fn deliver_job_outcomes(delegate:&AppDelegate,root:&Path)->bool{
         let roadmap=if objective.is_some_and(|o|o.bounded_outcome)||objective.is_some()&&!choice&&!matches!(plan,Some(LinkedPlan::Typed(protocol::planning::Result::Advance{..}))){String::new()}else{plan.as_ref().map_or(String::new(),|p|if p.section().is_some(){format!(" Exact pending roadmap job {id}.")}else if let Some((title,description))=p.work(){format!(" Exact pending task job {id}: {} — {}.",short_text(&title,100),short_text(&description,260))}else if matches!(p,LinkedPlan::Typed(protocol::planning::Result::Advance{..})){format!(" Exact pending milestone transition job {id}.")}else{String::new()})};
         let check_decision=if let (Some(_),Some(LinkedPlan::Typed(protocol::planning::Result::Verification{command,purpose,requires_trusted:true,..})))=(objective,&plan){format!(" Pending exact trusted verification job {id}. Purpose: {purpose}. Exact command: {command}. Only the native Allow this check control can grant broader account access; no model action can grant it.")}else{String::new()};
         let verify_label=if run.action==DispatchAction::Verify&&run.discovery_mode==Some(protocol::planning::Mode::Verification){"Temporary confined Verify"}else{run.action.label()};
-        let model_receipt=format!("{}: {} {}. Last turn check {:?}; verified commit {:?}. {}{failure_evidence}{choices}{roadmap}{check_decision}",
+        let model_receipt=if run.action==DispatchAction::Verify&&run.discovery_mode==Some(protocol::planning::Mode::Verification){
+            format!("{}: {} {}. This was a temporary confined check, not saved verification authority. No implementation, ownership, Direction, milestone or commit changed.",workspace.file_name().unwrap_or_default().to_string_lossy(),stage,temporary_check_detail(run,&matching))
+        }else{format!("{}: {} {}. Last turn check {:?}; verified commit {:?}. {}{failure_evidence}{choices}{roadmap}{check_decision}",
             workspace.file_name().unwrap_or_default().to_string_lossy(),verify_label,stage,
             run.check.as_ref().and_then(|c|c.passed),run.check.as_ref().and_then(|c|c.committed_revision.as_ref()).map(|v|v.head.as_str()),
-            if run.action==DispatchAction::Verify&&run.discovery_mode==Some(protocol::planning::Mode::Verification){"This was a temporary confined check, not saved verification authority. No implementation, ownership, Direction, milestone or commit changed."}else if observed_advanced{"Worker interrupted after a recorded passing check; current Direction matches the exact authorized advance. No terminal/commit confirmation."}else if run.action==DispatchAction::Verify&&matching.iter().any(|e|matches!(e,Event::MilestoneAdvanced{turn_id}if *turn_id==run.turn)){"Saved verification passed and milestone advanced; no implementation or commit."}else if blocked{"Commit was blocked; existing changes need review."}else if choice||(proposed&&objective.is_none()){"Discovery awaits a product/work decision; no implementation in that turn."}else{""});
+            if observed_advanced{"Worker interrupted after a recorded passing check; current Direction matches the exact authorized advance. No terminal/commit confirmation."}else if run.action==DispatchAction::Verify&&matching.iter().any(|e|matches!(e,Event::MilestoneAdvanced{turn_id}if *turn_id==run.turn)){"Saved verification passed and milestone advanced; no implementation or commit."}else if blocked{"Commit was blocked; existing changes need review."}else if choice||(proposed&&objective.is_none()){"Discovery awaits a product/work decision; no implementation in that turn."}else{""})};
         if session::append_job_outcome_once(root,&d.session,&id,&message,&model_receipt).unwrap_or(false){
             ivars.desk_control.borrow_mut().delivered_outcomes.insert(id.clone());
             let event=Event::DeskJobOutcome{proposal_id:id,message,model_receipt};
@@ -1506,6 +1520,28 @@ fn linked_task_retry_requires_no_durable_objective_or_worker_run(){
     std::fs::write(root.join("runs.ndjson"),"malformed\n").unwrap();
     assert!(!linked_task_never_started(&root,"unstarted"));
     std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn unsuccessful_temporary_command_does_not_assert_behavior_false(){
+    use protocol::action_history::{Run,RunPhase,Check};
+    let revision=protocol::revision::Revision{head:"initial".into(),fingerprint:"exact".into(),branch:None,content_fingerprint:None};
+    let mut run=Run{proposal_id:"job".into(),workspace:"/fixture".into(),session:"worker".into(),turn:2,action:DispatchAction::Verify,phase:RunPhase::Finished,at:1,check:Some(Check{command:Some("check".into()),passed:Some(false),revision:Some(revision),committed_revision:None}),commit:None,commit_error:None,workflow_end:None,discovery_basis:None,discovery_mode:Some(protocol::planning::Mode::Verification)};
+    let events=[
+        Event::ToolCall{turn_id:2,call_id:"actual".into(),name:"verify".into(),input:"check".into()},
+        Event::ToolResult{turn_id:2,call_id:"actual".into(),name:"verify".into(),output:"command failed: invalid invocation".into()},
+        Event::ToolResult{turn_id:2,call_id:"other".into(),name:"verify".into(),output:"unrelated result".into()},
+        Event::AssistantDelta{turn_id:2,text:"unsupported assertion claim".into()},
+    ];
+    let detail=temporary_check_detail(&run,&events);
+    assert!(detail.contains("requested behavior was not established")&&detail.contains("invalid invocation"));
+    assert!(!detail.contains("unsupported assertion")&&!detail.contains("unrelated result"));
+    assert!(job_message(&run,&events,0).contains(&detail));
+    run.check.as_mut().unwrap().passed=Some(true);
+    assert!(temporary_check_detail(&run,&events).contains("passed at the tested revision"));
+    assert!(!temporary_check_detail(&run,&events).contains("invalid invocation"));
+    run.check=None;
+    assert!(temporary_check_detail(&run,&events).contains("did not execute"));
 }
 
 #[test]
