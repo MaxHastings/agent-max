@@ -171,6 +171,7 @@ pub fn run_turn(
     let mut desk_proposal_index = 0u64;
     let mut desk_seen = std::collections::HashSet::new();
     let mut current_lookups:Vec<protocol::desk::ProjectLookupReceipt>=vec![];
+    let mut current_lookup_queries:Vec<(String,String)>=vec![];
     let mut desk_attempts = std::collections::HashSet::new();
     let mut conversation_assessment:Option<protocol::desk::ConversationAssessment>=None;
     let mut route_repair=false;
@@ -589,7 +590,7 @@ pub fn run_turn(
                     // Stop is an interruption, not permission to write. The
                     // initial current Act and exact-effect judge are required;
                     // a read-only hold need not be lifted merely to stop work.
-                    if !assessment.is_some_and(|a|if call.name=="stop_workspace"{a.intent==protocol::desk::SpeechAct::Act}else if call.name=="verify_workspace"{args["workspace"].as_str().is_some_and(|target|a.verify_for.iter().any(|scope|scope==target))}else if call.name=="register_workspace"{a.intent==protocol::desk::SpeechAct::Act&&args.get("candidate_id").or_else(||args.get("workspace")).and_then(Value::as_str).is_some_and(|scope|a.register_for.iter().any(|allowed|allowed==scope))}else{(call.name!="revise_direction"||target.as_ref().is_some_and(|t|a.action_for.contains(t)))&&crate::desk_intent::conversation_permits(desk_dialogue,a,target.as_deref())}){
+                    if !assessment.is_some_and(|a|if call.name=="stop_workspace"{a.intent==protocol::desk::SpeechAct::Act}else if call.name=="verify_workspace"{args["workspace"].as_str().is_some_and(|target|a.verify_for.iter().any(|scope|scope==target))}else if call.name=="register_workspace"{registration.as_ref().and_then(|r|r.as_ref().ok()).is_some_and(|s|crate::desk_intent::registration_scope_permits(a,s,&args,&current_lookups,&current_lookup_queries))}else{(call.name!="revise_direction"||target.as_ref().is_some_and(|t|a.action_for.contains(t)))&&crate::desk_intent::conversation_permits(desk_dialogue,a,target.as_deref())}){
                         denied_targets.insert(target_key.clone());
                         public_refusal=Some("No new work started; the required authorization for this exact action was not established.".into());
                         refusal=Some(match assessment.map(|a|a.intent){
@@ -613,6 +614,9 @@ pub fn run_turn(
                             _=>&["job_id"],
                         };
                         let mut action=Value::Object(keys.iter().filter_map(|key|args.get(*key).map(|value|((*key).to_owned(),value.clone()))).collect());
+                        if call.name=="verify_workspace"{
+                            action["temporary"]=json!(proposal.as_ref().and_then(|p|p.as_ref().ok()).is_some_and(|p|matches!(p,protocol::desk::Proposal::VerifyWorkspace{basis,focus,..}if focus.is_some()||basis.direction.authoritative.as_deref().and_then(protocol::task_scope::verify_spec).is_none())));
+                        }
                         if call.name=="stop_workspace"{
                             if let Some(active)=desk_active_work.iter().find(|work|Some(work.workspace.as_str())==args["workspace"].as_str()){action["observed_active_work"]=json!(active);}
                         }
@@ -745,6 +749,7 @@ pub fn run_turn(
                             // candidate can be presented or authorized.
                             emit(Event::DeskProjectLookup{turn_id,receipt:receipt.clone()});
                             let result=json!({"lookup_id":receipt.id,"candidates":candidates,"changed_candidates":receipt.changed,"truncated":receipt.lookup.truncated,"checked_roots":receipt.lookup.checked_roots,"max_depth":receipt.lookup.max_depth,"searched":"Bounded visible folder metadata only, not a complete filesystem inventory. A changed candidate needs a fresh human selection. No project registration or work performed."}).to_string();
+                            current_lookup_queries.push((receipt.id.clone(),args["name"].as_str().unwrap_or_default().to_owned()));
                             current_lookups.push(receipt);
                             result
                         },
@@ -1044,7 +1049,7 @@ pub fn run_turn(
             // explicitly requested factual question may still deserve a
             // bounded text-only answer from actual observed evidence.
             let separate_read=conversation_assessment.as_ref().is_some_and(|route|!route.evidence_needs.is_empty()||route.portfolio_status||!route.lookup_for.is_empty()||route.lookup_receipts);
-            if separate_read&&conversation_assessment.as_ref().is_some_and(|route|evidence_coverage.complete(route))||conversational_followup&&!separate_read{
+            if separate_read&&conversation_assessment.as_ref().is_some_and(|route|evidence_coverage.reads_complete(route))||conversational_followup&&!separate_read{
                 receipt_followup=true;continue;
             }
             if separate_read{
