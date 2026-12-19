@@ -57,7 +57,7 @@ Native smoke runs one at a time with fresh isolated synthetic homes and
 unique evidence directories, no real model or production app:
 
     export AGENT_MAX_QA_BACKGROUND=1
-    for mode in conversation-readback supersession long-history bounded-work bounded-queue bounded-resume objective objective-restart objective-scope objective-stop objective-repeat objective-existing objective-scaffold objective-no-verify objective-trusted-check objective-trusted-decline objective-recovery legacy-reverify legacy-workspace legacy; do
+    for mode in conversation-readback terminal-evidence supersession long-history bounded-work bounded-queue bounded-resume objective objective-restart objective-scope objective-stop objective-repeat objective-existing objective-scaffold objective-no-verify objective-trusted-check objective-trusted-decline objective-recovery legacy-reverify legacy-workspace legacy; do
       python3 scripts/smoke-desk-core.py --bundle "$QA_BUNDLE" --evidence-dir "$SCRATCH/$mode" --"$mode" || exit 1
     done
     python3 scripts/smoke-desk-core.py --bundle "$QA_BUNDLE" --evidence-dir "$SCRATCH/default"
@@ -108,6 +108,8 @@ a distinct read-only job, not a replacement for explaining the current plan.
 | Continuity and privacy | Existing reopen/hold supersession/native receipt projection; native status selects exact scope, strict run/objective readers; deleted settled origin vs malformed existing log, append-once terminal retry tests | Ask again after reopen; show current evidence, no resurrection of stale agenda, sibling untouched; technical details only on request. |
 
 Run the packaged deterministic `scripts/smoke-desk-core.py --conversation-readback` gate in a uniquely named isolated background QA bundle. This deliberately exercises native visible acknowledgment and two active-worker plan explanations before one actual terminal completion; it is not a live language-quality score.
+
+The terminal-evidence gate uses two actual committed requests and recorded verified-file receipts, then checks direct one-primary path readback, genuinely missing regular path metadata, scoped actual source inspection without protocol names in the native transcript, and no new effects. The temporary path disappearance is confined to the synthetic fixture and restored.
 
 Record provider calls and elapsed wall time for each actual user-facing reply,
 the native effect/job count, whether reply appears before worker completion,

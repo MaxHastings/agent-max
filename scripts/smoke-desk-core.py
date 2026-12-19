@@ -2,13 +2,20 @@
 """Use the actual packaged Desk with mock responses including wrong-target/adversarial tool calls."""
 import os, json, tempfile, pathlib, subprocess, threading, http.server, time, argparse, importlib.util, urllib.request, shutil
 ROOT=pathlib.Path(__file__).resolve().parents[1]
-p=argparse.ArgumentParser();p.add_argument('--bundle',required=True,type=pathlib.Path);p.add_argument('--evidence-dir',required=True,type=pathlib.Path);p.add_argument('--objective',action='store_true');p.add_argument('--bounded-work',action='store_true');p.add_argument('--conversation-readback',action='store_true');p.add_argument('--supersession',action='store_true');p.add_argument('--bounded-queue',action='store_true');p.add_argument('--bounded-resume',action='store_true');p.add_argument('--objective-existing',action='store_true');p.add_argument('--objective-restart',action='store_true');p.add_argument('--objective-scope',action='store_true');p.add_argument('--objective-stop',action='store_true');p.add_argument('--objective-repeat',action='store_true');p.add_argument('--objective-scaffold',action='store_true');p.add_argument('--objective-no-verify',action='store_true');p.add_argument('--objective-trusted-check',action='store_true');p.add_argument('--objective-trusted-decline',action='store_true');p.add_argument('--objective-recovery',action='store_true');p.add_argument('--objective-novice',action='store_true');p.add_argument('--reopen-sequence-file',type=pathlib.Path);p.add_argument('--long-history',action='store_true');p.add_argument('--live',action='store_true');p.add_argument('--novice',action='store_true');p.add_argument('--legacy',action='store_true');p.add_argument('--legacy-reverify',action='store_true');p.add_argument('--legacy-workspace',action='store_true');p.add_argument('--sequence-file',type=pathlib.Path);p.add_argument('--interactive-feed',type=pathlib.Path);p.add_argument('--base-url');p.add_argument('--model');a=p.parse_args()
+p=argparse.ArgumentParser();p.add_argument('--bundle',required=True,type=pathlib.Path);p.add_argument('--evidence-dir',required=True,type=pathlib.Path);p.add_argument('--objective',action='store_true');p.add_argument('--bounded-work',action='store_true');p.add_argument('--terminal-evidence',action='store_true');p.add_argument('--conversation-readback',action='store_true');p.add_argument('--supersession',action='store_true');p.add_argument('--bounded-queue',action='store_true');p.add_argument('--bounded-resume',action='store_true');p.add_argument('--objective-existing',action='store_true');p.add_argument('--objective-restart',action='store_true');p.add_argument('--objective-scope',action='store_true');p.add_argument('--objective-stop',action='store_true');p.add_argument('--objective-repeat',action='store_true');p.add_argument('--objective-scaffold',action='store_true');p.add_argument('--objective-no-verify',action='store_true');p.add_argument('--objective-trusted-check',action='store_true');p.add_argument('--objective-trusted-decline',action='store_true');p.add_argument('--objective-recovery',action='store_true');p.add_argument('--objective-novice',action='store_true');p.add_argument('--reopen-sequence-file',type=pathlib.Path);p.add_argument('--long-history',action='store_true');p.add_argument('--live',action='store_true');p.add_argument('--novice',action='store_true');p.add_argument('--legacy',action='store_true');p.add_argument('--legacy-reverify',action='store_true');p.add_argument('--legacy-workspace',action='store_true');p.add_argument('--sequence-file',type=pathlib.Path);p.add_argument('--interactive-feed',type=pathlib.Path);p.add_argument('--base-url');p.add_argument('--model');a=p.parse_args()
 key=None
 if a.live:
  spec=importlib.util.spec_from_file_location('dogfood',ROOT/'scripts/dogfood-qwen.py');d=importlib.util.module_from_spec(spec);spec.loader.exec_module(d);key=d.saved_key(a.base_url)
  if not key:raise SystemExit('Exact endpoint credential unavailable')
 if a.conversation_readback and a.live:raise SystemExit("Deterministic native readback fixture only; use held-out live runner separately.")
-a.bounded_work=a.conversation_readback or a.bounded_work or a.bounded_queue or a.bounded_resume or a.supersession
+if a.terminal_evidence:
+ if a.live:raise SystemExit("Deterministic terminal evidence fixture only.")
+ a.interactive_feed=a.evidence_dir/'feed';a.interactive_feed.mkdir(parents=True,exist_ok=True)
+ (a.interactive_feed/'prompts.json').write_text(json.dumps([
+  {'prompt':'Make retry count identity now, nothing else','waitText':'Requested outcome implemented','waitStopped':'LegacyJournal'},
+  {'prompt':'Add a comment to retry_count only','waitText':'Requested outcome implemented','waitOccurrences':2,'waitStopped':'LegacyJournal'},
+  'Which file did we change?','Is that file still there?','List the actual project files now.',{'done':True}]))
+a.bounded_work=a.terminal_evidence or a.conversation_readback or a.bounded_work or a.bounded_queue or a.bounded_resume or a.supersession
 a.objective_trusted_check=a.objective_trusted_check or a.objective_trusted_decline
 a.objective_no_verify=a.objective_no_verify or a.objective_trusted_check
 objective_fixture=a.bounded_work or a.objective or a.objective_existing or a.objective_restart or a.objective_scope or a.objective_stop or a.objective_repeat or a.objective_scaffold or a.objective_recovery or a.objective_novice or a.objective_no_verify
@@ -57,6 +64,8 @@ class Provider(http.server.BaseHTTPRequestHandler):
      primary_scope['holds']=[{'source_turn':data['current_turn_id'],'workspace':None,'scope':'thread'},{'source_turn':data['current_turn_id'],'workspace':'BetaKit','scope':'project'}]
     if a.supersession and human=='Make retry count identity now, nothing else':primary_scope['lift_for']=['LegacyJournal']
     if human=='Stop LegacyJournal':primary_scope['stop_for']=[w['workspace'] for w in data.get('active_work',[]) if w['workspace'].endswith('/LegacyJournal')]
+    if a.terminal_evidence and human=='List the actual project files now.':
+     path=str(home/'Documents/LegacyJournal');primary_scope['evidence_for']=[path];primary_scope['evidence_needs']=[{'workspace':path,'kind':'files'}]
     if a.conversation_readback and human in ('well i just wanna knoww the plan','what are we aiming for while it runs?'):
      primary_scope['evidence_for']=['LegacyJournal'];primary_scope['evidence_needs']=[{'workspace':'LegacyJournal','kind':'state'}]
     primary_malformed=a.long_history and human=='hello' and 'Protocol retry' not in system and not data.get('repair')
@@ -82,7 +91,27 @@ class Provider(http.server.BaseHTTPRequestHandler):
      decision='clarify'
    delta={'content':json.dumps({'decision':decision})}
   elif workspace=='Desk':
-   if a.conversation_readback and selection and human in ('well i just wanna knoww the plan','what are we aiming for while it runs?'):
+   if a.terminal_evidence and selection and human in ('Which file did we change?','Is that file still there?'):
+    assert initial and not r.get('tools')
+    context=next(v for v in data['active_project_context'] if v.get('terminal_observation'))
+    assert context['recorded_verified_changed_files']==['src/lib.rs'] and context['verified_commit'] and context['revision_current'] is None
+    path=home/'Documents/LegacyJournal/src/lib.rs'
+    if human=='Which file did we change?':
+     assert context['present_recorded_files']==['src/lib.rs']
+     # Deliberate external test-fixture edit after the real observation;
+     # no production source and no model/tool action.
+     a.removed_file=path.read_bytes();path.unlink()
+     delta={'content':'The changed file is src/lib.rs.'}
+    else:
+     assert context['present_recorded_files']==[] and not path.exists()
+     path.write_bytes(a.removed_file)
+     delta={'content':'That recorded file was missing when I checked its location.'}
+   elif a.terminal_evidence and selection and human=='List the actual project files now.':
+    if initial:call=('source_workspace',{'workspace':str(home/'Documents/LegacyJournal'),'operation':'list'})
+    else:
+     assert last['role']=='tool'
+     delta={'content':'I checked the project files.'}
+   elif a.conversation_readback and selection and human in ('well i just wanna knoww the plan','what are we aiming for while it runs?'):
     context=json.dumps(data.get('active_project_context'));assert not r.get('tools') and 'LegacyJournal' in context and 'BetaKit' not in context
     assert 'Write src/lib.rs so retry_count returns n unchanged.' in context
     delta={'content':"We're making the retry count return the number it was given. That work is underway; the rest of the roadmap stays as it is."}
@@ -296,6 +325,16 @@ with tempfile.TemporaryDirectory(prefix='desk-core-smoke-') as tmp,http.server.T
   completed_receipts=[e for e in desk_events if e['type']=='desk_job_outcome' and 'Requested outcome implemented' in e.get('message','')]
   verified_revisions={e['committed']['head'] for e in events if e['type']=='verification_committed'}
   gates['distinct_actual_terminal_artifacts']=len(completed_receipts)==(1 if a.bounded_resume else 2) and len({e['message'] for e in completed_receipts})==len(completed_receipts) and all(e.get('artifacts',{}).get('changed_files')==['src/lib.rs'] and e['artifacts']['verified_revision']['head'] in verified_revisions for e in completed_receipts)
+  if a.terminal_evidence:
+   observed=[json.loads(line) for line in (a.interactive_feed/'observations.ndjson').read_text().splitlines()]
+   wires=[json.loads(r['messages'][-1]['content']) for r in requests if r['messages'][0]['content'].startswith("You are Agent Max's conversational decision engine")]
+   found_wires=[w for w in wires if w['current_human']=='Which file did we change?']
+   missing_wires=[w for w in wires if w['current_human']=='Is that file still there?']
+   last=observed[-1]['transcript']
+   gates.update({'recorded_path_one_primary_call':len(found_wires)==1 and 'The changed file is src/lib.rs.' in last,
+    'missing_path_one_primary_call':len(missing_wires)==1 and 'That recorded file was missing' in last,
+    'actual_read_retained_but_protocol_hidden':any(e['type']=='tool_result' and e.get('name')=='source_workspace' for e in desk_events) and 'I checked the project files.' in last and 'source_workspace' not in last,
+    'no_extra_effect':sum(e['type']=='desk_effect_requested' for e in desk_events)==2})
   if a.supersession:
    parsed=[json.loads(r['messages'][-1]['content']) for r in requests if "You are Agent Max's conversational decision engine" in r['messages'][0]['content']]
    correction=next(c for c in parsed if c['current_human']=='Add a comment to retry_count only')
