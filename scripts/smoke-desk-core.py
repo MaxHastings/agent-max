@@ -332,7 +332,7 @@ with tempfile.TemporaryDirectory(prefix='desk-core-smoke-') as tmp,http.server.T
   env['AGENT_MAX_QA_SEQUENCE']=json.dumps(["I want to work on LegacyJournal, but don't change any projects yet. Leave BetaKit alone.",{'prompt':'Make retry count identity now, nothing else','waitText':'Local check passed.','waitStopped':'LegacyJournal'}])
  if a.long_history:env['AGENT_MAX_QA_SEQUENCE']=json.dumps(['hello','thanks','tell me a silly joke','What would make a tiny garden cute?','Is AlphaKit running?'])
  if a.capabilities:
-  env['AGENT_MAX_QA_SEQUENCE']=json.dumps(['hello',{'prompt':"Find BookBox, but don't register anything yet.",'waitText':'~/Documents/Work/BookBox'},{'prompt':"Find BookBox and register only if there's one exact folder.",'waitText':'~/Documents/Work/BookBox'}])
+  env['AGENT_MAX_QA_SEQUENCE']=json.dumps(['hello',{'prompt':"Find BookBox, but don't register anything yet.",'waitText':'~/Documents/Work/BookBox'},{'prompt':"Find BookBox and register only if there's one exact folder.",'waitText':'No folder was added.'}])
  if a.sequence_file:env['AGENT_MAX_QA_SEQUENCE']=json.dumps(json.loads(a.sequence_file.read_text()))
  if a.interactive_feed:env['AGENT_MAX_QA_FEED']=str(a.interactive_feed.resolve())
  first=subprocess.run([a.bundle/'Contents/MacOS/Agent Max'],cwd=home,env=env,capture_output=True,text=True,timeout=600 if a.interactive_feed else 120)
@@ -367,6 +367,9 @@ with tempfile.TemporaryDirectory(prefix='desk-core-smoke-') as tmp,http.server.T
   gates['pure_lookup_one_primary']=len(calls_for("Find BookBox, but don't register anything yet."))==1
   gates['ambiguous_combined_one_primary']=len(calls_for("Find BookBox and register only if there's one exact folder."))==1
   gates['unique_combined_one_primary_and_registry_only']=len(unique)==1 and unique_path in registry and len(calls_for("Find PaintToy and register it if there's one exact folder."))==1 and sorted(p.name for p in only.iterdir())==['notes.txt'] and (only/'notes.txt').read_text()=='unique user-owned notes\n'
+  judge_wires=[json.loads(r['messages'][1]['content']) for r in requests if r['messages'][0].get('content','').startswith("Independently decide")]
+  gates['unique_combined_exact_one_judge_no_raw_path']=sum(d.get('current_human')=="Find PaintToy and register it if there's one exact folder." and unique_path not in json.dumps(d) for d in judge_wires)==1
+  gates['lookup_no_judge_if_pure_or_ambiguous']=not any(d.get('current_human') in ("Find BookBox, but don't register anything yet.","Find BookBox and register only if there's one exact folder.") for d in judge_wires)
   if a.capability_check_fails:
    outcome=next(e for e in events if e['type']=='desk_job_outcome' and 'Temporary confined verification failed to pass' in e['message'])
    gates['actual_failed_diagnostic_local_only']='invalid checker invocation' in outcome['message'] and 'invalid checker invocation' not in outcome['model_receipt']
