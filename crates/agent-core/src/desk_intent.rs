@@ -930,10 +930,13 @@ mod tests {
             line(Event::TurnCompleted{turn_id:1}),
         ]);
         let route:ConversationAssessment=serde_json::from_value(json!({"intent":"act","holds":[],"lift_for":[]})).unwrap();
-        let specs=vec![json!({"function":{"name":"work_on_project"}}),json!({"function":{"name":"plan_project"}})];
+        let specs=vec![json!({"function":{"name":"work_on_project"}}),json!({"function":{"name":"plan_project"}}),json!({"function":{"name":"inspect_workspace"}})];
+        let first=d.primary_wire("Do it again",2,None,&specs,&[],None,&[],&[],false,false,192*1024,&[]).unwrap();
+        let initial:Value=serde_json::from_str(first[1]["content"].as_str().unwrap()).unwrap();
+        assert_eq!(initial["capabilities"],json!([{"name":"work_on_project"},{"name":"plan_project"},{"name":"inspect_workspace"}]));
         let wire=d.primary_wire("Do it again",2,Some(&route),&specs,&[],None,&[],&[],false,false,192*1024,&[]).unwrap();
         let data:Value=serde_json::from_str(wire[1]["content"].as_str().unwrap()).unwrap();
-        assert_eq!(data["capabilities"],json!([{"name":"work_on_project"}]));
+        assert_eq!(data["capabilities"],json!([{"name":"inspect_workspace"}]));
         assert!(wire[1]["content"].as_str().unwrap().contains("Exact observed verified receipt"));
         assert!(!wire[1]["content"].as_str().unwrap().contains("SOURCE_SECRET"));
         assert!(available_operation(&route,"work_on_project",&specs));
