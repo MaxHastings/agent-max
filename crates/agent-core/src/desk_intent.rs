@@ -205,24 +205,29 @@ impl Dialogue {
     }
     /// A single primary conversational wire. Active same-thread objectives
     /// are actual accepted native state, not assistant guesses or raw source.
-    fn active_context(&self,active_work:&[protocol::desk::ActiveWork])->Vec<Value>{
+    pub fn active_context(&self,active_work:&[protocol::desk::ActiveWork])->Vec<Value>{
         let Some(root)=protocol::desk::root()else{return vec![];};
         let Ok(objectives)=protocol::action_history::read_objectives(&root)else{return vec![];};
         active_work.iter().filter_map(|work|{
             let id=work.auto_id.as_deref()?;
             if !self.job_origins.contains_key(id){return None;}
             let objective=objectives.iter().find(|o|o.id==id&&o.workspace==work.workspace)?;
-            Some(json!({"workspace":work.workspace,"job_id":id,"worker_session":work.session,"worker_turn":work.turn,"accepted_goal":objective.goal.chars().take(1800).collect::<String>(),"stage":objective.stage,"step":objective.step,"status":objective.detail.chars().take(420).collect::<String>(),"note":"Actual admitted requested outcome and current durable job state. Details not recorded here are undecided or require current source evidence; this is not a claim that implementation has finished."}))
+            let queued:Vec<_>=objectives.iter().filter(|o|o.workspace==work.workspace&&o.stage==protocol::action_history::ObjectiveStage::Queued&&self.job_origins.contains_key(&o.id)).take(8).map(|o|json!({"job_id":o.id,"queued_after":o.queued_after,"requested_goal":o.goal.chars().take(1200).collect::<String>(),"stage":o.stage})).collect();
+            Some(json!({"workspace":work.workspace,"job_id":id,"worker_session":work.session,"worker_turn":work.turn,"accepted_goal":objective.goal.chars().take(1800).collect::<String>(),"stage":objective.stage,"step":objective.step,"status":objective.detail.chars().take(420).collect::<String>(),"queued_objectives":queued,"note":"Actual admitted requested outcome and current durable job state. Queued goals are not applied yet. Details not recorded here are undecided or require current source evidence; this is not a claim that implementation has finished."}))
         }).take(8).collect()
     }
     #[allow(clippy::too_many_arguments)]
     pub fn primary_wire(&self,current:&str,turn_id:u64,route:Option<&ConversationAssessment>,specs:&[Value],current_results:&[Value],native_status:Option<&Value>,active_work:&[protocol::desk::ActiveWork],repair:bool,text_only:bool,budget:usize,images:&[String])->Option<Vec<Value>>{
+        let active_context=self.active_context(active_work);
         let registered:Vec<_>=protocol::desk::known_workspaces().iter().map(|p|{
-            let runtime=native_status.and_then(|status|status["workspaces"].as_array()).and_then(|rows|rows.iter().find(|row|row["workspace"].as_str()==p.to_str())).map(|row|json!({"runtime":row["runtime"],"active_objective_id":row["active_objective_id"],"objective_history":row["objective_history"],"run_history":row["run_history"]}));
+            // Other projects contribute only identity until the actual human
+            // scope is established; don't ship their runtime/state on chat.
+            let scoped=active_context.iter().any(|a|a["workspace"].as_str()==p.to_str())||route.is_some_and(|r|r.portfolio_status||r.evidence_for.iter().any(|scope|p.to_str()==Some(scope)));
+            let runtime=scoped.then(||native_status.and_then(|status|status["workspaces"].as_array()).and_then(|rows|rows.iter().find(|row|row["workspace"].as_str()==p.to_str())).map(|row|json!({"runtime":row["runtime"],"active_objective_id":row["active_objective_id"],"objective_history":row["objective_history"],"run_history":row["run_history"]}))).flatten();
             json!({"name":p.file_name().and_then(|n|n.to_str()),"path":p,"native_runtime":runtime})
         }).collect();
         let capabilities:Vec<_>=specs.iter().filter(|spec|!text_only&&spec["function"]["name"].as_str().is_some_and(|name|route.is_none_or(|route|available_operation(route,name,specs)))).map(|spec|&spec["function"]).collect();
-        let mut wire=self.wire(PRIMARY_POLICY,json!({"current_human":current,"current_turn_id":turn_id,"durable_holds":self.holds,"superseded_restrictions":self.superseded,"registered_workspaces":registered,"active_work":active_work,"active_project_context":self.active_context(active_work),"pending_linked_displays":self.pending_displays,"historical_host_receipts":self.observed_receipts(),"capabilities":capabilities,"current_operation_results":current_results,"current_scope":route,"repair":repair,"text_only":text_only}),budget)?;
+        let mut wire=self.wire(PRIMARY_POLICY,json!({"current_human":current,"current_turn_id":turn_id,"durable_holds":self.holds,"superseded_restrictions":self.superseded,"registered_workspaces":registered,"active_work":active_work,"active_project_context":active_context,"pending_linked_displays":self.pending_displays,"historical_host_receipts":self.observed_receipts(),"capabilities":capabilities,"current_operation_results":current_results,"current_scope":route,"repair":repair,"text_only":text_only}),budget)?;
         attach_current_images(&mut wire,images);
         Some(wire)
     }
@@ -334,6 +339,9 @@ impl EvidenceCoverage{
             self.portfolio=true;
             for row in rows{if let Some(workspace)=row["workspace"].as_str(){self.observed.insert((workspace.into(),EvidenceKind::State));}}
         }
+    }
+    pub fn active_context(&mut self,contexts:&[Value]){
+        for context in contexts{if let Some(workspace)=context["workspace"].as_str(){self.observed.insert((workspace.into(),EvidenceKind::State));}}
     }
     pub fn observe(&mut self,name:&str,args:&Value,output:&str){
         let Ok(value)=serde_json::from_str::<Value>(output)else{return;};

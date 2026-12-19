@@ -227,9 +227,9 @@ pub fn run_turn(
             specs.retain(|spec|matches!(spec["function"]["name"].as_str(),Some("workspace_status"|"source_workspace"|"investigate_workspace"|"workspace_history"|"inspect_workspace"|"plan_project")));
             if route.planning_for.is_empty(){specs.retain(|spec|spec["function"]["name"]!="plan_project");}
         }
-        // Actual compact native runtime status is already in the primary
-        // context. Only matching state needs can be fulfilled by it.
-        if let Some(status)=native_status.as_ref(){evidence_coverage.status(status);}
+        // Only exact native active same-thread evidence presented in the
+        // primary context can satisfy a current state need without a read.
+        evidence_coverage.active_context(&desk_dialogue.active_context(desk_active_work));
         primary_round_number=1;
         initial_primary=Some(decision.response.into_completion(last,turn_id,primary_round_number));
         conversation_assessment=Some(route);
