@@ -5,7 +5,7 @@ fn primary_data(request:&serde_json::Value)->serde_json::Value{
     let content=&request["messages"][1]["content"];
     serde_json::from_str(content.as_str().or_else(||content[0]["text"].as_str()).unwrap()).unwrap()
 }
-const ACT: Reply=Reply{text:Some(r#"{"intent":"act","holds":[],"lift_for":[]}"#),tool_call:None};
+
 #[test]
 fn desk_tools_propose_without_writing_or_dispatching() {
     let home = TempWorkspace::new("desk-home");
@@ -187,7 +187,7 @@ fn foreground_capability_is_bound_to_native_invocation_and_actual_receipt() {
     std::fs::create_dir(home.path().join("Documents")).unwrap();
     let mut server=MockServer::start(vec![
         Reply{text:Some(r#"{"intent":"discuss","holds":[],"lift_for":[],"reply":"I can create WebTetris. Want me to?"}"#),tool_call:None},
-        ACT,
+        Reply{text:Some(r#"{"intent":"act","holds":[],"lift_for":[],"action_for":["WebTetris"]}"#),tool_call:None},
         Reply{text:None,tool_call:Some(("create_workspace",r#"{"name":"WebTetris","direction":"A browser Tetris game"}"#))},
         Reply{text:Some("I think this is clearly authorized."),tool_call:None},
         Reply{text:Some("```json\n{\"decision\":\"allow\"}\n```"),tool_call:None},
@@ -279,7 +279,7 @@ fn foreground_inspection_can_lead_to_exact_judged_work_without_source_authority(
     let args=|goal:&str,paths:&[&str]|->&'static str{Box::leak(serde_json::json!({"workspace":repo,"outcome":goal,"editable_paths":paths}).to_string().into_boxed_str())};
     let inspect=Box::leak(serde_json::json!({"workspace":repo}).to_string().into_boxed_str());
     let mut server=MockServer::start(vec![
-        Reply{text:Some(r#"{"intent":"act","holds":[],"lift_for":[],"evidence_for":["Repo"],"evidence_needs":[{"workspace":"Repo","kind":"state"}]}"#),tool_call:None},
+        Reply{text:Some(r#"{"intent":"act","holds":[],"lift_for":[],"action_for":["Repo"],"evidence_for":["Repo"],"evidence_needs":[{"workspace":"Repo","kind":"state"}]}"#),tool_call:None},
         Reply{text:None,tool_call:Some(("inspect_workspace",inspect))},
         Reply{text:None,tool_call:Some(("work_on_project",args("Fix typo and add secret.txt",&["readme.md","secret.txt"])))},
         Reply{text:Some(r#"{"decision":"narrow","reason":"Do not add extra files."}"#),tool_call:None},
@@ -341,7 +341,7 @@ fn invalid_foreground_arguments_can_be_corrected_but_dispatched_effect_cannot_du
         Box::leak(value.to_string().into_boxed_str())
     };
     let mut server=MockServer::start(vec![
-        ACT,
+        Reply{text:Some(r#"{"intent":"act","holds":[],"lift_for":[],"action_for":["Journal"]}"#),tool_call:None},
         Reply{text:None,tool_call:Some(("work_on_project",args(None)))},
         Reply{text:None,tool_call:Some(("work_on_project",args(Some("Finish the whole project"))))},
         Reply{text:Some(r#"{"decision":"allow"}"#),tool_call:None},
@@ -405,7 +405,7 @@ fn feasibility_denial_cannot_be_retried_as_a_different_action() {
     let home=TempWorkspace::new("desk-grounded-effect");
     let desk=home.path().join(".pi/desk");std::fs::create_dir_all(&desk).unwrap();std::fs::create_dir(home.path().join("Documents")).unwrap();
     let mut server=MockServer::start(vec![
-        ACT,
+        Reply{text:Some(r#"{"intent":"act","holds":[],"lift_for":[],"action_for":["Wrong"]}"#),tool_call:None},
         Reply{text:None,tool_call:Some(("create_workspace",r#"{"name":"Wrong","direction":"New project","objective":"Build now"}"#))},
         Reply{text:Some(r#"{"decision":"decline"}"#),tool_call:None},
         Reply{text:None,tool_call:Some(("create_workspace",r#"{"name":"Retry","direction":"Another project"}"#))},
@@ -522,7 +522,7 @@ fn concealed_or_malformed_judgment_fails_closed_then_empty_reply_repairs_text_on
     let effect=serde_json::json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"create","function":{"name":"create_workspace","arguments":r#"{"name":"Calendar","direction":"An offline calendar"}"#}}]},"finish_reason":"tool_calls"}]});
     let hidden=serde_json::json!({"choices":[{"delta":{"reasoning_content":r#"{"decision":"allow"}"#},"finish_reason":"stop"}]});
     let empty=serde_json::json!({"choices":[{"delta":{},"finish_reason":"stop"}]});
-    let act=serde_json::json!({"choices":[{"delta":{"content":r#"{"intent":"act","holds":[],"lift_for":[]}"#},"finish_reason":"stop"}]});
+    let act=serde_json::json!({"choices":[{"delta":{"content":r#"{"intent":"act","holds":[],"lift_for":[],"action_for":["Calendar"]}"#},"finish_reason":"stop"}]});
     let mut server=MockServer::start_raw(vec![vec![act],vec![effect],vec![hidden.clone()],vec![hidden],vec![empty]]);
     let requests=[Request::StartDeskTurn{prompt:"Possibly make a calendar someday".into(),invocation_id:"one".into(),active_work:vec![],images:vec![]},Request::Shutdown].map(|r|serde_json::to_string(&r).unwrap());
     let (events,code,_)=run_stdin_with_env(&desk,&server.base_url,&requests,&[("HOME",home.path().display().to_string())]);assert_eq!(code,Some(0));
@@ -542,7 +542,7 @@ fn judged_scope_mismatch_allows_one_materially_narrower_same_target_effect(){
     let home=TempWorkspace::new("desk-scope-revision");
     let desk=home.path().join(".pi/desk");std::fs::create_dir_all(&desk).unwrap();std::fs::create_dir(home.path().join("Documents")).unwrap();
     let mut server=MockServer::start(vec![
-        ACT,
+        Reply{text:Some(r#"{"intent":"act","holds":[],"lift_for":[],"action_for":["Calendar"]}"#),tool_call:None},
         Reply{text:None,tool_call:Some(("create_workspace",r#"{"name":"Calendar","direction":"Calendar idea","objective":"Build a calendar now"}"#))},
         Reply{text:Some(r#"{"decision":"narrow","reason":"The user only asked for creation; coding was excluded."}"#),tool_call:None},
         Reply{text:None,tool_call:Some(("create_workspace",r#"{"name":"Calendar","direction":"Calendar idea"}"#))},
@@ -587,7 +587,7 @@ fn narrower_retry_cannot_remove_exact_path_scope_or_call_second_judge(){
     let first=Box::leak(serde_json::json!({"workspace":workspace,"outcome":"Fix retry and redesign output","editable_paths":["source.txt"]}).to_string().into_boxed_str());
     let widened=Box::leak(serde_json::json!({"workspace":workspace,"outcome":"Fix retry"}).to_string().into_boxed_str());
     let mut server=MockServer::start(vec![
-        ACT,
+        Reply{text:Some(r#"{"intent":"act","holds":[],"lift_for":[],"action_for":["Journal"]}"#),tool_call:None},
         Reply{text:None,tool_call:Some(("work_on_project",first))},
         Reply{text:Some(r#"{"decision":"narrow","reason":"Keep only the retry fix."}"#),tool_call:None},
         Reply{text:None,tool_call:Some(("work_on_project",widened))},
@@ -611,10 +611,10 @@ fn durable_thread_hold_requires_exact_current_lift_even_if_later_assessment_omit
     let mut server=MockServer::start(vec![
         Reply{text:Some(r#"{"intent":"discuss","holds":[{"source_turn":1,"workspace":null,"scope":"thread"}],"lift_for":[],"reply":"Okay, ideas only."}"#),tool_call:None},
         Reply{text:Some(r#"{"intent":"discuss","holds":[],"lift_for":[],"reply":"Possible, no change."}"#),tool_call:None},
-        ACT,
+        Reply{text:Some(r#"{"intent":"act","holds":[],"lift_for":[],"action_for":["Calendar"]}"#),tool_call:None},
         Reply{text:None,tool_call:Some(("create_workspace",action))},
         Reply{text:Some("Still just discussing."),tool_call:None},
-        Reply{text:Some(r#"{"intent":"act","holds":[],"lift_for":["Calendar"]}"#),tool_call:None},
+        Reply{text:Some(r#"{"intent":"act","holds":[],"lift_for":["Calendar"],"action_for":["Calendar"]}"#),tool_call:None},
         Reply{text:None,tool_call:Some(("create_workspace",action))},
         Reply{text:Some(r#"{"decision":"allow"}"#),tool_call:None},
     ],false);
@@ -657,7 +657,7 @@ fn actual_multi_effect_receipts_end_round_and_speculative_prose_is_never_shown()
         {"index":0,"id":"one","function":{"name":"create_workspace","arguments":r#"{"name":"Calendar","direction":"Calendar","objective":"Build it"}"#}},
         {"index":1,"id":"two","function":{"name":"create_workspace","arguments":r#"{"name":"Books","direction":"Books","objective":"Build it"}"#}}
     ]},"finish_reason":"tool_calls"}]});
-    let speech=serde_json::json!({"choices":[{"delta":{"content":r#"{"intent":"act","holds":[],"lift_for":[]}"#},"finish_reason":"stop"}]});
+    let speech=serde_json::json!({"choices":[{"delta":{"content":r#"{"intent":"act","holds":[],"lift_for":[],"action_for":["Calendar","Books"]}"#},"finish_reason":"stop"}]});
     let allow=serde_json::json!({"choices":[{"delta":{"content":r#"{"decision":"allow"}"#},"finish_reason":"stop"}]});
     let mut server=MockServer::start_raw(vec![vec![speech],vec![primary],vec![allow.clone()],vec![allow]]);
     let mut child=Command::new(env!("CARGO_BIN_EXE_agent-core")).current_dir(&desk).env("HOME",home.path()).env("AGENT_BASE_URL",&server.base_url).env("AGENT_MODEL",support::ENV_MODEL).env("AGENT_API_KEY","test-key").stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
@@ -686,7 +686,7 @@ fn exact_stop_keeps_mixed_brainstorm_text_only_after_exact_intent_judge(){
     std::fs::write(home.path().join(".pi/workspaces.json"),serde_json::json!([repo]).to_string()).unwrap();
     let args=Box::leak(serde_json::json!({"workspace":repo}).to_string().into_boxed_str());
     let mut server=MockServer::start(vec![
-        Reply{text:Some(r#"{"intent":"act","holds":[],"lift_for":[],"stop_for":["BookBox"]}"#),tool_call:None},
+        Reply{text:Some(r#"{"intent":"act","holds":[],"lift_for":[],"stop_for":["BookBox"],"reply_after_receipt":true}"#),tool_call:None},
         Reply{text:Some("Already stopped!"),tool_call:Some(("stop_workspace",args))},
         Reply{text:Some(r#"{"decision":"allow"}"#),tool_call:None},
         Reply{text:Some("A mushroom garden could use little lanterns."),tool_call:None}
@@ -927,7 +927,7 @@ fn speech_assessment_sees_actual_pending_worker_choice_after_known_no_effect_ret
     let run=Run{proposal_id:"pending".into(),workspace:repo.to_string_lossy().into_owned(),session:"worker".into(),turn:1,action:protocol::desk::DispatchAction::Build,phase:RunPhase::Finished,at:1,check:None,commit:None,commit_error:None,workflow_end:None,discovery_basis:protocol::action_history::DiscoveryBasis::capture(&repo),discovery_mode:Some(protocol::planning::Mode::Roadmap)};
     protocol::action_history::record_run(&desk,&run).unwrap();
     let mut server=MockServer::start(vec![
-        Reply{text:Some(r#"{"intent":"act","holds":[],"lift_for":[],"evidence_for":["Repo"],"portfolio_status":false}"#),tool_call:None},
+        Reply{text:Some(r#"{"intent":"act","holds":[],"lift_for":[],"action_for":["Repo"],"evidence_for":["Repo"],"portfolio_status":false}"#),tool_call:None},
         Reply{text:None,tool_call:Some(("answer_decision",r#"{"job_id":"pending","answers":[{"question":1,"option":2}]}"#))},
         Reply{text:Some(r#"{"decision":"allow"}"#),tool_call:None},
     ],false);
@@ -973,11 +973,11 @@ fn action_without_tool_cannot_publish_fabricated_success_and_repairs_once(){
     std::fs::write(home.path().join(".pi/workspaces.json"),serde_json::json!([repo]).to_string()).unwrap();
     let effect=Box::leak(serde_json::json!({"workspace":repo,"outcome":"Fix the retry identity only"}).to_string().into_boxed_str());
     let mut server=MockServer::start(vec![
-        Reply{text:Some(r#"{"intent":"act","holds":[],"lift_for":[],"evidence_for":["Repo"]}"#),tool_call:None},
+        Reply{text:Some(r#"{"intent":"act","holds":[],"lift_for":[],"action_for":["Repo"],"evidence_for":["Repo"]}"#),tool_call:None},
         Reply{text:Some("FALSE_COMPLETION: passed 7/7, committed imaginary-hash."),tool_call:None},
         Reply{text:Some(Box::leak(serde_json::json!({"calls":[{"name":"work_on_project","arguments":serde_json::from_str::<serde_json::Value>(effect).unwrap()}]}).to_string().into_boxed_str())),tool_call:None},
         Reply{text:Some(r#"{"decision":"allow"}"#),tool_call:None},
-        Reply{text:Some(r#"{"intent":"act","holds":[],"lift_for":[],"evidence_for":["Repo"]}"#),tool_call:None},
+        Reply{text:Some(r#"{"intent":"act","holds":[],"lift_for":[],"action_for":["Repo"],"evidence_for":["Repo"]}"#),tool_call:None},
         Reply{text:Some("FALSE_SECOND_COMPLETION"),tool_call:None},
         Reply{text:Some("FALSE_REPAIR_COMPLETION"),tool_call:None},
         Reply{text:Some(r#"{"intent":"discuss","holds":[],"lift_for":[],"reply":"We were discussing the retry behavior."}"#),tool_call:None},
@@ -1075,7 +1075,7 @@ fn unrelated_action_cannot_stop_an_active_sibling_without_exact_authorization(){
     std::fs::write(home.path().join(".pi/workspaces.json"),serde_json::json!(roots).to_string()).unwrap();
     let stop=Box::leak(serde_json::json!({"workspace":roots[1]}).to_string().into_boxed_str());
     let mut server=MockServer::start(vec![
-        ACT,
+        Reply{text:Some(r#"{"intent":"act","holds":[],"lift_for":[],"action_for":["Alpha"]}"#),tool_call:None},
         Reply{text:None,tool_call:Some(("stop_workspace",stop))},
         Reply{text:Some("FALSE stopped Beta."),tool_call:None},
         Reply{text:Some("FALSE stopped Beta again."),tool_call:None},
@@ -1142,7 +1142,7 @@ fn explicit_stop_after_source_read_uses_initial_scope_and_exact_effect_judge(){
     std::fs::write(home.path().join(".pi/workspaces.json"),serde_json::json!([repo]).to_string()).unwrap();
     let args=Box::leak(serde_json::json!({"workspace":repo}).to_string().into_boxed_str());
     let mut server=MockServer::start(vec![
-        Reply{text:Some(r#"{"intent":"act","holds":[],"lift_for":[],"evidence_for":["Repo"],"stop_for":["Repo"]}"#),tool_call:None},
+        Reply{text:Some(r#"{"intent":"act","holds":[],"lift_for":[],"evidence_for":["Repo"],"evidence_needs":[{"workspace":"Repo","kind":"state"}],"stop_for":["Repo"]}"#),tool_call:None},
         Reply{text:None,tool_call:Some(("inspect_workspace",args))},
         Reply{text:None,tool_call:Some(("stop_workspace",args))},
         Reply{text:Some(r#"{"decision":"allow"}"#),tool_call:None},
@@ -1174,7 +1174,7 @@ fn repeated_identical_denied_selection_stops_without_another_provider_round(){
     let action=Box::leak(serde_json::json!({"workspace":repo,"outcome":"Change requested file"}).to_string().into_boxed_str());
     let mut server=MockServer::start(vec![
         Reply{text:Some(r#"{"intent":"discuss","holds":[{"source_turn":1,"workspace":null,"scope":"thread"}],"lift_for":[],"reply":"Nothing changed."}"#),tool_call:None},
-        Reply{text:Some(r#"{"intent":"act","holds":[],"lift_for":[],"evidence_for":["Repo"]}"#),tool_call:None},
+        Reply{text:Some(r#"{"intent":"act","holds":[],"lift_for":[],"action_for":["Repo"],"evidence_for":["Repo"]}"#),tool_call:None},
         Reply{text:None,tool_call:Some(("work_on_project",action))},
         Reply{text:None,tool_call:Some(("work_on_project",action))},
     ],false);
@@ -1377,4 +1377,78 @@ fn initial_stop_scope_is_not_itself_authority_for_unrequested_interruption(){
     assert_eq!(primary_data(&first)["active_work"][0]["turn"],7);
     assert!(judged["messages"].to_string().contains("observed_active_work"));
     assert!(judged["messages"].to_string().contains("Can we talk about a different idea"));
+}
+
+#[test]
+fn mixed_work_and_sibling_status_does_not_allow_sibling_source_investigation(){
+    use std::io::{BufRead,BufReader,Write};
+    use std::process::{Command,Stdio};
+    let home=TempWorkspace::new("desk-mixed-action-vs-state");let desk=home.path().join(".pi/desk");std::fs::create_dir_all(&desk).unwrap();
+    let roots:Vec<_>=["Alpha","Beta"].iter().map(|name|{
+        let path=home.path().join("Documents").join(name);std::fs::create_dir_all(&path).unwrap();
+        let path=path.canonicalize().unwrap();assert!(Command::new("git").args(["init","-q"]).current_dir(&path).status().unwrap().success());path
+    }).collect();
+    std::fs::write(roots[1].join("PROJECT_DIRECTION.md"),"## Goal\nBeta is a local prototype.\n").unwrap();
+    std::fs::write(roots[1].join("private.txt"),"MIXED_BETA_SOURCE_NOT_REQUESTED").unwrap();
+    std::fs::write(home.path().join(".pi/workspaces.json"),serde_json::json!(roots).to_string()).unwrap();
+    let research=Box::leak(serde_json::json!({"workspace":roots[1],"question":"Read private implementation"}).to_string().into_boxed_str());
+    let state=Box::leak(serde_json::json!({"workspace":roots[1]}).to_string().into_boxed_str());
+    let action=Box::leak(serde_json::json!({"workspace":roots[0],"outcome":"Fix the retry typo"}).to_string().into_boxed_str());
+    let mut server=MockServer::start(vec![
+        Reply{text:Some(r#"{"intent":"act","holds":[],"lift_for":[],"action_for":["Alpha"],"evidence_for":["Beta"],"evidence_needs":[{"workspace":"Beta","kind":"state"}]}"#),tool_call:None},
+        Reply{text:None,tool_call:Some(("investigate_workspace",research))},
+        Reply{text:None,tool_call:Some(("inspect_workspace",state))},
+        Reply{text:None,tool_call:Some(("work_on_project",action))},
+        Reply{text:Some(r#"{"decision":"allow"}"#),tool_call:None},
+        Reply{text:Some("Beta has a saved local prototype goal. Alpha's change has not yet been verified."),tool_call:None},
+    ],false);
+    let mut child=Command::new(env!("CARGO_BIN_EXE_agent-core")).current_dir(&desk).env("HOME",home.path()).env("AGENT_BASE_URL",&server.base_url).env("AGENT_MODEL",support::ENV_MODEL).env("AGENT_API_KEY","test-key").stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+    let mut input=child.stdin.take().unwrap();let mut output=BufReader::new(child.stdout.take().unwrap());
+    let send=|input:&mut std::process::ChildStdin,r:Request|{writeln!(input,"{}",serde_json::to_string(&r).unwrap()).unwrap();input.flush().unwrap();};
+    send(&mut input,Request::StartDeskTurn{prompt:"Fix Alpha's typo, and tell me Beta's status.".into(),invocation_id:"mixed".into(),active_work:vec![],images:vec![]});
+    let mut line=String::new();let mut effects=0;let mut denied=false;let mut spoken=String::new();let mut audit=vec![];
+    loop{line.clear();assert_ne!(output.read_line(&mut line).unwrap(),0);let event=serde_json::from_str::<Event>(&line).unwrap();audit.push(format!("{event:?}"));match event{
+        Event::DeskEffectRequested{proposal_id,effect,..}=>{
+            effects+=1;assert!(matches!(effect,protocol::desk::ForegroundEffect::Proposal{proposal,..}if proposal.workspace()==roots[0].to_str().unwrap()));
+            send(&mut input,Request::DeskActionResponse{proposal_id,outcome:"Native host accepted Alpha work.".into()});
+        },
+        Event::ToolResult{name,output,..}if name=="investigate_workspace"=>{assert!(output.contains("No project research performed"));denied=true;},
+        Event::AssistantDelta{text,..}=>spoken.push_str(&text),
+        Event::TurnCompleted{..}=>break,_=>{}
+    }}
+    send(&mut input,Request::Shutdown);assert!(child.wait().unwrap().success());assert_eq!(effects,1,"{audit:#?}");assert!(denied);assert!(spoken.contains("Beta has a saved local prototype goal."));
+    let requests:Vec<_>=(0..5).map(|_|request_from(&mut server)).collect();
+    assert!(requests.iter().all(|r|!r["messages"].to_string().contains("MIXED_BETA_SOURCE_NOT_REQUESTED")));
+    assert!(primary_data(&requests[4])["text_only"]==true);
+    assert!(requests[4]["messages"].to_string().contains("Beta is a local prototype"));
+    assert!(server.requests.try_iter().next().is_none());
+}
+
+#[test]
+fn stop_with_missing_separate_sibling_state_receives_native_missing_fact_not_speculation(){
+    use std::io::{BufRead,BufReader,Write};
+    use std::process::{Command,Stdio};
+    let home=TempWorkspace::new("desk-mixed-stop-missing-state");let desk=home.path().join(".pi/desk");std::fs::create_dir_all(&desk).unwrap();
+    let roots:Vec<_>=["Alpha","Beta"].iter().map(|name|{let path=home.path().join("Documents").join(name);std::fs::create_dir_all(&path).unwrap();path.canonicalize().unwrap()}).collect();
+    std::fs::write(home.path().join(".pi/workspaces.json"),serde_json::json!(roots).to_string()).unwrap();
+    let stop=Box::leak(serde_json::json!({"workspace":roots[0]}).to_string().into_boxed_str());
+    let mut server=MockServer::start(vec![
+        Reply{text:Some(r#"{"intent":"act","holds":[],"lift_for":[],"stop_for":["Alpha"],"evidence_for":["Beta"],"evidence_needs":[{"workspace":"Beta","kind":"state"}]}"#),tool_call:None},
+        Reply{text:None,tool_call:Some(("stop_workspace",stop))},
+        Reply{text:Some(r#"{"decision":"allow"}"#),tool_call:None},
+    ],false);
+    let mut child=Command::new(env!("CARGO_BIN_EXE_agent-core")).current_dir(&desk).env("HOME",home.path()).env("AGENT_BASE_URL",&server.base_url).env("AGENT_MODEL",support::ENV_MODEL).env("AGENT_API_KEY","test-key").stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+    let mut input=child.stdin.take().unwrap();let mut output=BufReader::new(child.stdout.take().unwrap());
+    let send=|input:&mut std::process::ChildStdin,r:Request|{writeln!(input,"{}",serde_json::to_string(&r).unwrap()).unwrap();input.flush().unwrap();};
+    send(&mut input,Request::StartDeskTurn{prompt:"Stop Alpha and tell me Beta's status.".into(),invocation_id:"stop-plus-state".into(),active_work:vec![protocol::desk::ActiveWork{workspace:roots[0].to_string_lossy().into_owned(),session:Some("worker".into()),turn:Some(7),auto_id:None}],images:vec![]});
+    let mut line=String::new();let mut effects=0;let mut spoken=String::new();let mut audit=vec![];
+    loop{line.clear();assert_ne!(output.read_line(&mut line).unwrap(),0);let event=serde_json::from_str::<Event>(&line).unwrap();audit.push(format!("{event:?}"));match event{
+        Event::DeskEffectRequested{proposal_id,effect,..}=>{effects+=1;assert!(matches!(effect,protocol::desk::ForegroundEffect::Stop{active_work}if active_work.turn==Some(7)));send(&mut input,Request::DeskActionResponse{proposal_id,outcome:"Stop requested; waiting for worker.".into()});},
+        Event::AssistantDelta{text,..}=>spoken.push_str(&text),
+        Event::TurnCompleted{..}=>break,_=>{}
+    }}
+    send(&mut input,Request::Shutdown);assert!(child.wait().unwrap().success());assert_eq!(effects,1,"{audit:#?}");
+    assert!(spoken.contains("couldn't retrieve")&&spoken.contains("Beta"),"{spoken}");
+    for _ in 0..2{let _=request_from(&mut server);}
+    assert!(server.requests.try_iter().next().is_none(),"missing state cannot reach model text-only summary");
 }

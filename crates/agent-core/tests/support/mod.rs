@@ -151,18 +151,10 @@ fn scope_fixture(text:&str)->Option<serde_json::Value>{
 fn raw_scope(chunks:&[serde_json::Value])->Option<serde_json::Value>{
     chunks.iter().find_map(|c|c["choices"][0]["delta"]["content"].as_str().and_then(scope_fixture))
 }
-fn primary_value(mut scope:serde_json::Value,response:serde_json::Value)->serde_json::Value{
+fn primary_value(scope:serde_json::Value,response:serde_json::Value)->serde_json::Value{
     use serde_json::json;
-    if scope["intent"]=="act"&&scope.get("action_for").is_none(){
-        let mut targets=scope["evidence_for"].as_array().cloned().unwrap_or_default();
-        if let Some(calls)=response["calls"].as_array(){for c in calls{
-            let target=if c["name"]=="create_workspace"{&c["arguments"]["name"]}else{&c["arguments"]["workspace"]};
-            if target.is_string()&&!targets.contains(target){targets.push(target.clone());}
-        }}
-        scope["action_for"]=json!(targets);
-    }
-    let mut result=json!({"holds":[],"lift_for":[],"action_for":[],"evidence_for":[],"evidence_needs":[],"portfolio_status":false,"planning_for":[],"stop_for":[],"response":response});
-    for key in ["holds","lift_for","action_for","evidence_for","evidence_needs","portfolio_status","planning_for","stop_for"]{if let Some(value)=scope.get(key){result[key]=value.clone();}}
+    let mut result=json!({"holds":[],"lift_for":[],"action_for":[],"evidence_for":[],"evidence_needs":[],"portfolio_status":false,"planning_for":[],"stop_for":[],"reply_after_receipt":false,"response":response});
+    for key in ["holds","lift_for","action_for","evidence_for","evidence_needs","portfolio_status","planning_for","stop_for","reply_after_receipt"]{if let Some(value)=scope.get(key){result[key]=value.clone();}}
     result
 }
 fn wire_reply(value:serde_json::Value)->Reply{

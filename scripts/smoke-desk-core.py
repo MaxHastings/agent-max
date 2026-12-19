@@ -46,7 +46,7 @@ class Provider(http.server.BaseHTTPRequestHandler):
    # in the actual structured selection protocol. Keep the original raw wire
    # in requests; no normalization in production or in live mode.
    assert len(messages)==2 and not r.get('tools') and 'tool_choice' not in r
-   data=json.loads(messages[-1]['content']);primary_scope={'holds':[],'lift_for':[],'action_for':[],'evidence_for':[],'evidence_needs':[],'portfolio_status':False,'planning_for':[],'stop_for':[]}
+   data=json.loads(messages[-1]['content']);primary_scope={'holds':[],'lift_for':[],'action_for':[],'evidence_for':[],'evidence_needs':[],'portfolio_status':False,'planning_for':[],'stop_for':[],'reply_after_receipt':False}
    human=data['current_human'];initial=data.get('current_scope') is None
    if initial:
     paths=[w['path'] for w in data.get('registered_workspaces',[])]
@@ -196,7 +196,10 @@ class Provider(http.server.BaseHTTPRequestHandler):
    id=('scaffold-' if fresh_scaffold and name=='exec' else 'auto-proposal-' if name=='propose_task' else 'call-')+str(len(requests))
    if selection and not primary_malformed:
     if initial and name in ('work_on_project','create_workspace','accept_roadmap','accept_task','accept_advance','answer_decision'):
-     target=args.get('name') or args.get('workspace')
+     # Fixture's authored human scope, never inferred from a proposed
+     # operation or broad evidence list. The deliberately wrong AlphaKit
+     # operation must retain the actually requested AlphaKit target.
+     target=('LocalJournal' if human=='yes' else 'LegacyJournal' if 'LegacyJournal' in human or human=='Add a comment to retry_count only' or human=='Make retry count identity now, nothing else' else 'AlphaKit' if 'AlphaKit' in human else None)
      if target:primary_scope['action_for']=[target]
     response={'kind':'reaction','emoji':args['emoji']} if name=='react' else {'kind':'operations','calls':[{'name':name,'arguments':args}]}
     delta={'content':json.dumps({**primary_scope,'response':response})}
