@@ -22,6 +22,12 @@ use crate::http::CancelFlag;
 /// Largest tool output handed back to the model, in bytes.
 const MAX_OUTPUT_BYTES: usize = 256 * 1024;
 
+#[cfg(target_os="macos")]
+enum ConfinedInvocation<'a>{
+    Shell(&'a str),
+    Argv{program:&'a str,args:&'a [std::ffi::OsString],cwd:&'a Path},
+}
+
 /// Tools bound to one workspace root.
 pub struct ToolRegistry {
     root: PathBuf,
@@ -491,16 +497,20 @@ impl ToolRegistry {
     /// kernel restricts external writes and network; no original HOME/env.
     #[cfg(target_os="macos")]
     pub(crate) fn isolated_command(original:&Path,stage:&Path,scratch:&Path,command:&str,cancel:&CancelFlag)->Result<(bool,String),String>{
-        Self::confined_command(original,stage,scratch,command,cancel,None)
+        Self::confined_process(original,stage,scratch,ConfinedInvocation::Shell(command),cancel,None)
     }
     /// Model-proposed checks have an immutable source copy. Only explicitly
     /// declared scratch roots and the private home can receive writes.
     #[cfg(target_os="macos")]
     pub(crate) fn sandboxed_verify(original:&Path,stage:&Path,scratch:&Path,command:&str,cancel:&CancelFlag,outputs:&[(PathBuf,bool)])->Result<(bool,String),String>{
-        Self::confined_command(original,stage,scratch,command,cancel,Some(outputs))
+        Self::confined_process(original,stage,scratch,ConfinedInvocation::Shell(command),cancel,Some(outputs))
     }
     #[cfg(target_os="macos")]
-    fn confined_command(original:&Path,stage:&Path,scratch:&Path,command:&str,cancel:&CancelFlag,outputs:Option<&[(PathBuf,bool)]>)->Result<(bool,String),String>{
+    pub(crate) fn sandboxed_plan_step(original:&Path,stage:&Path,scratch:&Path,cwd:&Path,program:&str,args:&[std::ffi::OsString],cancel:&CancelFlag)->Result<(bool,String),String>{
+        Self::confined_process(original,stage,scratch,ConfinedInvocation::Argv{program,args,cwd},cancel,Some(&[]))
+    }
+    #[cfg(target_os="macos")]
+    fn confined_process(original:&Path,stage:&Path,scratch:&Path,invocation:ConfinedInvocation<'_>,cancel:&CancelFlag,outputs:Option<&[(PathBuf,bool)]>)->Result<(bool,String),String>{
         let home=std::env::var_os("HOME").map(PathBuf::from).ok_or("HOME unavailable")?;
         let tool_home=if home.join(".cargo/bin/cargo").is_file(){home.clone()}else{
             std::env::var_os("PATH").and_then(|v|std::env::split_paths(&v).find_map(|p|if p.ends_with(".cargo/bin")&&p.join("cargo").is_file(){p.parent()?.parent().map(Path::to_path_buf)}else{None})).unwrap_or_else(||home.clone())
@@ -515,11 +525,32 @@ impl ToolRegistry {
             Some(paths)=>std::iter::once(format!("(subpath {})",quote(&private_home))).chain(paths.iter().map(|(p,directory)|format!("({} {})",if *directory{"subpath"}else{"literal"},quote(p)))).collect::<Vec<_>>().join(" "),
         };
         let profile=format!("(version 1)(allow default)(deny network*)(deny appleevent-send)(deny mach-lookup)(deny signal)(deny file-write*)(deny file-read-data (subpath \"/Users\") (subpath \"/Volumes\") (subpath \"/private/tmp\") (subpath \"/private/var/folders\") (subpath {}) (subpath {}))(allow file-read-data (literal \"/private/tmp\") (literal \"/Users\") (literal {}) (literal {}) (literal {}) (subpath {}) (subpath {}) (subpath {}))(allow file-write* {} (literal \"/dev/null\"))",quote(original),quote(&home),quote(&home),quote(&tool_home),quote(&tool_home.join(".cargo")),quote(&scratch),quote(&tool_home.join(".rustup")),quote(&tool_home.join(".cargo/bin")),writable);
+        let path=format!("{}:/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin:/usr/local/bin",tool_home.join(".cargo/bin").display());
         let mut cmd=Command::new("/usr/bin/sandbox-exec");
-        cmd.arg("-p").arg(profile).arg("/bin/sh").arg("-c").arg(command).current_dir(&stage)
-            .env_clear().env("HOME",&private_home).env("TMPDIR",&private_home).env("CARGO_HOME",&private_home)
-            .env("RUSTUP_HOME",tool_home.join(".rustup")).env("PATH",format!("{}:/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin:/usr/local/bin",tool_home.join(".cargo/bin").display()))
+        cmd.arg("-p").arg(profile);
+        match &invocation{
+            ConfinedInvocation::Shell(command)=>{cmd.arg("/bin/sh").arg("-c").arg(command).current_dir(&stage);}
+            ConfinedInvocation::Argv{program,args,cwd}=>{
+                // The stage path is supplied as data by Rust. No shell is
+                // inserted and no textual interpolation of arguments occurs.
+                let cwd=cwd.canonicalize().map_err(|e|e.to_string())?;
+                if cwd!=private_home.join("check"){return Err("Invalid private check working directory".into());}
+                let executable=if let Some(relative)=program.strip_prefix("./"){
+                    let file=cwd.join(relative);
+                    if file.canonicalize().ok().as_ref()!=Some(&file)||!file.symlink_metadata().is_ok_and(|m|m.is_file()){return Err("Plan executable is not an exact private scratch file".into());}
+                    file
+                }else{
+                    std::env::split_paths(&path).map(|dir|dir.join(*program)).find(|file|file.is_file()).ok_or_else(||format!("Installed check program not found: {program}"))?
+                };
+                cmd.arg(executable).args(*args).current_dir(cwd);
+            }
+        }
+        cmd.env_clear().env("HOME",&private_home).env("TMPDIR",&private_home).env("CARGO_HOME",&private_home)
+            .env("RUSTUP_HOME",tool_home.join(".rustup")).env("PATH",path)
             .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        // env_clear above intentionally drops every inherited variable;
+        // native stage identity is added only for typed argv plans.
+        if matches!(invocation,ConfinedInvocation::Argv{..}){cmd.env("AGENT_MAX_SOURCE_ROOT",&stage);}
         let registry=Self{root:stage};registry.run_process(cmd,cancel,true)
     }
     #[cfg(not(target_os="macos"))]
@@ -527,6 +558,9 @@ impl ToolRegistry {
 
     #[cfg(not(target_os="macos"))]
     pub(crate) fn sandboxed_verify(_original:&Path,_stage:&Path,_scratch:&Path,_command:&str,_cancel:&CancelFlag,_outputs:&[(PathBuf,bool)])->Result<(bool,String),String>{Err("Sandboxed source verification is not supported on this platform".into())}
+
+    #[cfg(not(target_os="macos"))]
+    pub(crate) fn sandboxed_plan_step(_original:&Path,_stage:&Path,_scratch:&Path,_cwd:&Path,_program:&str,_args:&[std::ffi::OsString],_cancel:&CancelFlag)->Result<(bool,String),String>{Err("Sandboxed source verification is not supported on this platform".into())}
 
     /// The already user-trusted saved check keeps its normal account and
     /// installed dependencies, but cannot access the real project bytes. It

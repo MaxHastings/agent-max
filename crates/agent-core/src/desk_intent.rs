@@ -733,7 +733,7 @@ pub enum Decision {Allow,Decline,Clarify,Narrow}
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Verdict {pub decision:Decision,#[serde(default)] pub reason:Option<String>}
-fn parse_visible_json<T:serde::de::DeserializeOwned>(text:&str)->Option<T>{
+pub(crate) fn parse_visible_json<T:serde::de::DeserializeOwned>(text:&str)->Option<T>{
     let text=text.trim();
     // Exactly one JSON object, optionally wrapped in one conventional JSON
     // fence. Never extract a decision from arbitrary prose or hidden reasoning.

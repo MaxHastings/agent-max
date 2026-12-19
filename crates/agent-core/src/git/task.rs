@@ -228,12 +228,71 @@ impl PreparedVerification {
         Ok(Self{isolated,writable})
     }
     pub fn current(&self,root:&Path)->bool{self.isolated.current(root)}
+    /// Admit exact copied input paths and create the private scratch files
+    /// before exposing an attempted native check. Invalid plans never count
+    /// as executed verification.
+    pub fn prepare_plan(root:&Path,plan:&protocol::planning::TemporaryCheckPlan)->std::result::Result<PreparedTemporaryPlan,VerifyPreparationError>{
+        if !plan.valid(){return Err(VerifyPreparationError::Scratch("Invalid temporary check plan".into()));}
+        let prepared=Self::prepare(root,true,&[])?;
+        let admitted=(||->Result<PreparedTemporaryPlan>{
+            use protocol::planning::TemporaryCheckArg;
+            use std::io::Write;
+        let scratch=prepared.isolated.scratch.0.canonicalize().map_err(|e|e.to_string())?;
+        let stage=prepared.isolated.stage.canonicalize().map_err(|e|e.to_string())?;
+        let home=scratch.join("home");fs::create_dir(&home).map_err(|e|e.to_string())?;
+        let check=home.join("check");fs::create_dir(&check).map_err(|e|e.to_string())?;
+        // No process is running while the host prepares files. Check actual
+        // filesystem spelling both before and after creating each parent.
+        for file in &plan.files{
+            exact_existing_spelling(&check,&file.path)?;
+            let full=check.join(&file.path);
+            if let Some(parent)=full.parent(){fs::create_dir_all(parent).map_err(|e|e.to_string())?;}
+            exact_existing_spelling(&check,&file.path)?;
+            let mut target=fs::OpenOptions::new().write(true).create_new(true).open(&full).map_err(|e|format!("Cannot create private check file: {e}"))?;
+            target.write_all(file.content.as_bytes()).map_err(|e|e.to_string())?;
+            if full.canonicalize().ok().as_ref()!=Some(&full)||!full.symlink_metadata().is_ok_and(|m|m.is_file()){return Err("Temporary check file alias or nonregular entry".into());}
+        }
+        // Validate every source argument before executing the first step.
+        // The copied root is allowed; a named path must actually represent
+        // a Git-visible copied input or an ancestor of one of those inputs.
+        let mut resolved=Vec::new();
+        for step in &plan.steps{
+            let mut args=Vec::new();
+            for arg in &step.args{
+                match arg{
+                    TemporaryCheckArg::Literal(value)=>args.push(std::ffi::OsString::from(value)),
+                    TemporaryCheckArg::Source{source}=>{
+                        let value=if source=="."{stage.clone()}else{
+                            exact_existing_spelling(&stage,source)?;
+                            let relative=Path::new(source);let full=stage.join(relative);
+                            if full.canonicalize().ok().as_ref()!=Some(&full){return Err(format!("Source argument is not an exact copied path: {source}"));}
+                            let meta=full.symlink_metadata().map_err(|e|e.to_string())?;
+                            if !(meta.is_file()&&prepared.isolated.inputs.contains_key(source)
+                                ||meta.is_dir()&&prepared.isolated.inputs.keys().any(|input|Path::new(input).starts_with(relative))){
+                                return Err(format!("Source argument is not a copied input: {source}"));
+                            }
+                            full
+                        };
+                        args.push(value.into_os_string());
+                    }
+                }
+            }
+            resolved.push(args);
+        }
+            Ok(PreparedTemporaryPlan{prepared,scratch,stage,check,plan:plan.clone(),resolved})
+        })().map_err(VerifyPreparationError::Scratch)?;
+        if !admitted.current(root){return Err(VerifyPreparationError::Snapshot("Workspace changed during temporary check admission".into()));}
+        Ok(admitted)
+    }
     pub fn run(self,root:&Path,command:&str,cancel:&crate::http::CancelFlag)->Result<(bool,String,bool)>{
         if !self.current(root){return Err("Workspace changed before prepared verification started".into());}
         if cancel.load(std::sync::atomic::Ordering::SeqCst){return Err("Verification cancelled".into());}
-        let (passed,mut output)=if let Some(writable)=&self.writable{
+        let (passed,output)=if let Some(writable)=&self.writable{
             crate::tools::ToolRegistry::sandboxed_verify(root,&self.isolated.stage,&self.isolated.scratch.0,command,cancel,writable)?
         }else{crate::tools::ToolRegistry::isolated_verify(root,&self.isolated.stage,command,cancel)?};
+        self.finish_check(root,cancel,passed,output)
+    }
+    fn finish_check(self,root:&Path,cancel:&crate::http::CancelFlag,passed:bool,mut output:String)->Result<(bool,String,bool)>{
         if cancel.load(std::sync::atomic::Ordering::SeqCst){return Err("Verification cancelled".into());}
         self.isolated.reset_git()?;
         let changed=self.isolated.inputs.iter().find(|(path,digest)|regular_hash(&self.isolated.stage,path).as_ref()!=Ok(*digest)).map(|(path,_)|path.clone());
@@ -242,6 +301,44 @@ impl PreparedVerification {
         else if !stable{output.push_str("\nLive workspace changed during verification; no valid pass recorded.");}
         else{output.push_str("\nVerification ran in the exact source snapshot; generated artifacts discarded.");}
         Ok((passed&&stable,output,stable))
+    }
+}
+/// An admitted immutable snapshot plus the exact typed execution plan.
+/// The plan cannot be reinterpreted or substituted after admission.
+pub struct PreparedTemporaryPlan {
+    prepared:PreparedVerification,
+    scratch:PathBuf,
+    stage:PathBuf,
+    check:PathBuf,
+    plan:protocol::planning::TemporaryCheckPlan,
+    resolved:Vec<Vec<std::ffi::OsString>>,
+}
+impl PreparedTemporaryPlan{
+    pub fn current(&self,root:&Path)->bool{self.prepared.current(root)}
+    pub fn run(self,root:&Path,cancel:&crate::http::CancelFlag)->Result<(bool,String,bool)>{
+        use std::sync::atomic::Ordering;
+        let mut output=String::new();let mut passed=true;
+        for (index,(step,args)) in self.plan.steps.iter().zip(&self.resolved).enumerate(){
+            if cancel.load(Ordering::SeqCst){return Err("Verification cancelled".into());}
+            if !self.current(root){return Err("Workspace changed before the next temporary check step".into());}
+            let attempt=(||->Result<(bool,String)>{
+                if let Some(path)=step.program.strip_prefix("./"){
+                    exact_existing_spelling(&self.check,path)?;
+                    let executable=self.check.join(path);
+                    if executable.canonicalize().ok().as_ref()!=Some(&executable)||!executable.symlink_metadata().is_ok_and(|m|m.is_file()){return Err("Check step is not an exact private scratch executable".into());}
+                }
+                crate::tools::ToolRegistry::sandboxed_plan_step(root,&self.stage,&self.scratch,&self.check,&step.program,args,cancel)
+            })();
+            if cancel.load(Ordering::SeqCst){return Err("Verification cancelled".into());}
+            // The plan was admitted, so unavailable executable, spawn or
+            // actual process failure is an unsuccessful execution attempt,
+            // not a path validation correction or manufactured verdict.
+            let (ok,text)=attempt.unwrap_or_else(|error|(false,format!("Check step could not execute successfully: {error}")));
+            output.push_str(&format!("Step {} ({}): {}\n",index+1,step.program,if ok{"passed"}else{"failed"}));
+            output.push_str(&text);output.push('\n');
+            if !ok{passed=false;break;}
+        }
+        self.prepared.finish_check(root,cancel,passed,output)
     }
 }
 pub fn verify_snapshot(root:&Path,command:&str,cancel:&crate::http::CancelFlag,sandboxed:bool,scratch_outputs:&[ScratchOutput])->Result<(bool,String,bool)>{
@@ -612,6 +709,76 @@ mod isolation_tests{
         assert!(verify_snapshot(&root.0,"true",&cancel,true,&[scratch_path("tracked.txt/child",false)]).is_err());
         assert!(verify_snapshot(&root.0,"true",&cancel,true,&[scratch_path("../escape",false)]).is_err());
         let (passed,_,stable)=verify_snapshot(&root.0,"mkdir -p generated/cache; touch generated/cache/result",&cancel,true,&[scratch_path("generated/cache",true)]).unwrap();assert!(passed&&stable);assert!(!root.0.join("generated").exists());
+    }
+    #[test]
+    fn typed_temporary_plan_compiles_and_runs_real_copied_source_and_interpreted_probe(){
+        use protocol::planning::{TemporaryCheckPlan,TemporaryCheckFile,TemporaryCheckStep,TemporaryCheckArg};
+        let _guard=super::super::tests::lock_git_tests();let root=fixture();let cancel=crate::http::CancelFlag::new(std::sync::atomic::AtomicBool::new(false));
+        fs::create_dir(root.0.join("src")).unwrap();
+        let source="pub fn quantity(n:u32)->u32 {n+3}\n";fs::write(root.0.join("src/lib.rs"),source).unwrap();
+        let before=protocol::revision::capture(&root.0).unwrap();
+        let arg=|s:&str|TemporaryCheckArg::Literal(s.into());
+        let step=|program:&str,args:Vec<TemporaryCheckArg>|TemporaryCheckStep{program:program.into(),args};
+        let plan=TemporaryCheckPlan{purpose:"Actual compiled and interpreted assertions on exact source".into(),files:vec![
+            TemporaryCheckFile{path:"src/probe.rs".into(),content:r#"include!(concat!(env!("AGENT_MAX_SOURCE_ROOT"),"/src/lib.rs"));fn main(){assert_eq!(quantity(9),12);println!("compiled assertion passed");}"#.into()},
+            TemporaryCheckFile{path:"scripts/probe.py".into(),content:r#"import os,sys,pathlib
+p=pathlib.Path(sys.argv[1])
+assert p.read_text().strip() == 'pub fn quantity(n:u32)->u32 {n+3}'
+assert p.parent.parent == pathlib.Path(os.environ['AGENT_MAX_SOURCE_ROOT'])
+assert pathlib.Path(sys.argv[2]) == pathlib.Path(os.environ['AGENT_MAX_SOURCE_ROOT'])
+print('interpreted assertion passed')
+"#.into()},
+        ],steps:vec![
+            step("rustc",vec![arg("--edition"),arg("2021"),arg("src/probe.rs"),arg("-o"),arg("probe")]),
+            step("./probe",vec![]),
+            step("python3",vec![arg("scripts/probe.py"),TemporaryCheckArg::Source{source:"src/lib.rs".into()},TemporaryCheckArg::Source{source:".".into()}]),
+        ]};
+        let (passed,output,stable)=PreparedVerification::prepare_plan(&root.0,&plan).unwrap_or_else(|e|panic!("{}",e.message())).run(&root.0,&cancel).unwrap();
+        assert!(passed&&stable&&output.contains("compiled assertion passed")&&output.contains("interpreted assertion passed"),"{output}");
+        assert_eq!(fs::read_to_string(root.0.join("src/lib.rs")).unwrap(),source);assert_eq!(protocol::revision::capture(&root.0).unwrap(),before);
+        assert!(!root.0.join("probe").exists()&&!root.0.join("scripts").exists());
+    }
+    #[test]
+    fn typed_temporary_plan_denies_invalid_paths_external_writes_and_stops_at_first_failure(){
+        use protocol::planning::{TemporaryCheckPlan,TemporaryCheckFile,TemporaryCheckStep,TemporaryCheckArg};
+        let _guard=super::super::tests::lock_git_tests();let root=fixture();let outside=Scratch::new().unwrap();
+        let external=outside.0.join("private");fs::write(&external,"untouched").unwrap();let cancel=crate::http::CancelFlag::new(std::sync::atomic::AtomicBool::new(false));
+        let before=protocol::revision::capture(&root.0).unwrap();
+        let arg=|s:&str|TemporaryCheckArg::Literal(s.into());let step=|program:&str,args:Vec<TemporaryCheckArg>|TemporaryCheckStep{program:program.into(),args};
+        let make=|files:Vec<TemporaryCheckFile>,steps:Vec<TemporaryCheckStep>|TemporaryCheckPlan{purpose:"Exercise confinement".into(),files,steps};
+        let run=|plan:&TemporaryCheckPlan|PreparedVerification::prepare_plan(&root.0,plan).map_err(VerifyPreparationError::message)?.run(&root.0,&cancel);
+        for path in ["../escape","/absolute","a/../../escape",""]{
+            assert!(run(&make(vec![TemporaryCheckFile{path:path.into(),content:"bad".into()}],vec![step("true",vec![])])).is_err());
+        }
+        for program in ["/bin/sh","../sh","./../sh"]{assert!(run(&make(vec![],vec![step(program,vec![])])).is_err());}
+        for source in ["../tracked.txt","/tracked.txt",".git/config","not-copied"]{
+            assert!(run(&make(vec![],vec![step("cat",vec![TemporaryCheckArg::Source{source:source.into()}])])).is_err());
+        }
+        let probe=TemporaryCheckFile{path:"attack.py".into(),content:r#"import pathlib,sys
+for path in sys.argv[1:]:
+    try:
+        pathlib.Path(path).write_text('changed')
+        raise SystemExit('unexpected writable path')
+    except OSError:
+        pass
+print('both writes denied')
+raise SystemExit(7)
+"#.into()};
+        let plan=make(vec![probe],vec![
+            step("python3",vec![arg("attack.py"),TemporaryCheckArg::Source{source:"tracked.txt".into()},arg(external.to_str().unwrap()),arg(root.0.join("tracked.txt").to_str().unwrap())]),
+            step("echo",vec![arg("THIS_STEP_MUST_NOT_RUN")]),
+        ]);
+        let (passed,output,stable)=run(&plan).unwrap();assert!(!passed&&stable&&output.contains("both writes denied")&&!output.contains("THIS_STEP_MUST_NOT_RUN")&&!output.contains("Step 2"),"{output}");
+        let missing=make(vec![],vec![step("agent-max-check-program-does-not-exist",vec![]),step("echo",vec![arg("THIS_STEP_MUST_NOT_RUN")])]);
+        let (passed,output,stable)=run(&missing).unwrap();assert!(!passed&&stable&&output.contains("Installed check program not found")&&!output.contains("THIS_STEP_MUST_NOT_RUN"),"{output}");
+        let malformed=make(vec![],vec![step("cat",vec![TemporaryCheckArg::Source{source:"not-copied".into()}])]);
+        assert!(matches!(PreparedVerification::prepare_plan(&root.0,&malformed),Err(VerifyPreparationError::Scratch(_))));
+
+        assert_eq!(fs::read_to_string(external).unwrap(),"untouched");assert_eq!(fs::read_to_string(root.0.join("tracked.txt")).unwrap(),"original");assert_eq!(protocol::revision::capture(&root.0).unwrap(),before);
+        // Real APFS aliases cannot turn two scratch declarations into one.
+        let alias=make(vec![TemporaryCheckFile{path:"probe".into(),content:"one".into()},TemporaryCheckFile{path:"PROBE".into(),content:"two".into()}],vec![step("true",vec![])]);
+        fs::write(outside.0.join("probe"),"canary").unwrap();
+        if outside.0.join("PROBE").exists(){assert!(run(&alias).is_err());}
     }
     #[test]
     fn sandboxed_private_temp_supports_real_compilation_and_generated_intermediates(){
