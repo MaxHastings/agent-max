@@ -238,9 +238,9 @@ impl PreparedVerification {
         self.isolated.reset_git()?;
         let changed=self.isolated.inputs.iter().find(|(path,digest)|regular_hash(&self.isolated.stage,path).as_ref()!=Ok(*digest)).map(|(path,_)|path.clone());
         let stable=changed.is_none()&&self.isolated.current(root);
-        if let Some(path)=changed{output.push_str(&format!("\nSaved Verify modified or deleted source input {path}; no changes imported and no valid pass recorded."));}
+        if let Some(path)=changed{output.push_str(&format!("\nVerification modified or deleted source input {path}; no changes imported and no valid pass recorded."));}
         else if !stable{output.push_str("\nLive workspace changed during verification; no valid pass recorded.");}
-        else{output.push_str("\nSaved Verify ran in the exact source snapshot; generated artifacts discarded.");}
+        else{output.push_str("\nVerification ran in the exact source snapshot; generated artifacts discarded.");}
         Ok((passed&&stable,output,stable))
     }
 }
@@ -612,6 +612,27 @@ mod isolation_tests{
         assert!(verify_snapshot(&root.0,"true",&cancel,true,&[scratch_path("tracked.txt/child",false)]).is_err());
         assert!(verify_snapshot(&root.0,"true",&cancel,true,&[scratch_path("../escape",false)]).is_err());
         let (passed,_,stable)=verify_snapshot(&root.0,"mkdir -p generated/cache; touch generated/cache/result",&cancel,true,&[scratch_path("generated/cache",true)]).unwrap();assert!(passed&&stable);assert!(!root.0.join("generated").exists());
+    }
+    #[test]
+    fn sandboxed_private_temp_supports_real_compilation_and_generated_intermediates(){
+        let _guard=super::super::tests::lock_git_tests();let root=fixture();let cancel=crate::http::CancelFlag::new(std::sync::atomic::AtomicBool::new(false));
+        fs::create_dir(root.0.join("src")).unwrap();
+        let source="pub fn quantity(n:u32)->u32 {n+3}\n";
+        fs::write(root.0.join("src/lib.rs"),source).unwrap();
+        let before=protocol::revision::capture(&root.0).unwrap();
+        // An output directory is a generic compiler/tool contract: unknown
+        // intermediate siblings stay inside the existing private temp root.
+        // This compiles actual immutable copied input and executes assertions,
+        // without a project-relative scratch declaration.
+        let command=r#"mkdir "$TMPDIR/check-output" && { cat src/lib.rs; printf 'fn main(){ assert_eq!(quantity(0),3); assert_eq!(quantity(9),12); println!("actual check passed"); }\n'; } > "$TMPDIR/check-output/check.rs" && rustc --edition 2021 "$TMPDIR/check-output/check.rs" -o "$TMPDIR/check-output/check" && "$TMPDIR/check-output/check""#;
+        let (passed,output,stable)=verify_snapshot(&root.0,command,&cancel,true,&[]).unwrap();
+        assert!(passed&&stable&&output.contains("actual check passed"),"{output}");
+        assert_eq!(fs::read_to_string(root.0.join("src/lib.rs")).unwrap(),source);
+        assert_eq!(protocol::revision::capture(&root.0).unwrap(),before);
+        assert!(!root.0.join("check-output").exists());
+        // Private temp availability must not grant workspace-root writes.
+        let (passed,_,stable)=verify_snapshot(&root.0,"mkdir unexpected_root_sibling",&cancel,true,&[]).unwrap();
+        assert!(!passed&&stable&&!root.0.join("unexpected_root_sibling").exists());
     }
     #[test]
     fn sandboxed_fresh_cargo_verify_works_with_declared_transients(){
