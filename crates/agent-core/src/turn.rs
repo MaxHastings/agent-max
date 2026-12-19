@@ -803,7 +803,7 @@ pub fn run_turn(
                 // so a corrected parse can proceed but a launched action cannot duplicate.
                 if foreground_action&&desk_proposal_index==before{
                     let public=public_refusal.unwrap_or_else(||if call.name=="stop_workspace"{"No Stop was sent.".into()}else{"No action was started.".into()});
-                    last_blocker=Some(public.clone());
+                    if !repeat||last_blocker.is_none(){last_blocker=Some(public.clone());}
                     if !repeat {
                         let target=args["workspace"].as_str().and_then(|p|std::path::Path::new(p).file_name().and_then(|n|n.to_str())).or_else(||args["name"].as_str()).or_else(||args["job_id"].as_str()).unwrap_or("Requested action");
                         round_blocked_effects.push(format!("{target}: {public}"));

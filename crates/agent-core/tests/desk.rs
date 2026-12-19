@@ -1782,3 +1782,146 @@ fn duplicate_lookup_names_register_the_exact_human_selected_ordinal_after_reopen
     assert_eq!(effects,1);send(&mut stdin,Request::Shutdown);assert!(child.wait().unwrap().success());
     for _ in 0..2{let wire=request_from(&mut provider);for c in &receipt.lookup.candidates{assert!(!wire["messages"].to_string().contains(&c.path));}}
 }
+
+#[test]
+fn mixed_explicit_verify_and_sibling_state_yields_grounded_text_only_without_wrong_verify(){
+    use std::{io::{BufRead,BufReader,Write},process::{Command,Stdio}};
+    let home=TempWorkspace::new("desk-mixed-check-state");
+    let desk=home.path().join(".pi/desk");std::fs::create_dir_all(&desk).unwrap();
+    let roots:Vec<_>=["PaintToy","ClockToy"].iter().map(|name|{
+        let root=home.path().join("Documents").join(name);std::fs::create_dir_all(&root).unwrap();
+        let root=root.canonicalize().unwrap();
+        assert!(Command::new("git").args(["init","-q"]).current_dir(&root).status().unwrap().success());
+        std::fs::write(root.join("source.txt"),"user-owned original").unwrap();root
+    }).collect();
+    std::fs::write(roots[1].join("PROJECT_DIRECTION.md"),"## Goal\nClockToy is a local timer prototype.\n").unwrap();
+    std::fs::write(home.path().join(".pi/workspaces.json"),serde_json::json!(roots).to_string()).unwrap();
+    let expected:Vec<_>=roots.iter().map(|root|protocol::action_history::DiscoveryBasis::capture(root).unwrap()).collect();
+    let mut server=MockServer::start(vec![
+        Reply{text:Some(Box::leak(serde_json::json!({
+            "holds":[{"source_turn":1,"scope":"thread","workspace":null}],
+            "verify_for":[roots[0]],"evidence_for":[roots[1]],
+            "evidence_needs":[{"workspace":roots[1],"kind":"state"}],
+            "response":{"kind":"operations","calls":[
+                {"name":"verify_workspace","arguments":{"workspace":roots[0],"focus":"check original painting behavior"}},
+                {"name":"inspect_workspace","arguments":{"workspace":roots[1]}},
+                {"name":"verify_workspace","arguments":{"workspace":roots[1],"focus":"unrequested sibling check"}}
+            ]}
+        }).to_string().into_boxed_str())),tool_call:None},
+        Reply{text:Some(r#"{"decision":"allow"}"#),tool_call:None},
+        Reply{text:Some("ClockToy has a saved local timer prototype goal. PaintToy's check has been dispatched, not finished."),tool_call:None},
+    ],false);
+    let mut child=Command::new(env!("CARGO_BIN_EXE_agent-core")).current_dir(&desk)
+        .env("HOME",home.path()).env("AGENT_BASE_URL",&server.base_url).env("AGENT_MODEL",support::ENV_MODEL).env("AGENT_API_KEY","test-key")
+        .stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+    let mut input=child.stdin.take().unwrap();let mut output=BufReader::new(child.stdout.take().unwrap());
+    let send=|input:&mut std::process::ChildStdin,r:Request|{writeln!(input,"{}",serde_json::to_string(&r).unwrap()).unwrap();input.flush().unwrap();};
+    send(&mut input,Request::StartDeskTurn{prompt:"Do not edit anything. Check PaintToy's original painting behavior, and tell me ClockToy's status.".into(),invocation_id:"mixed-check".into(),active_work:vec![],images:vec![]});
+    let mut line=String::new();let mut effects=0;let mut spoken=String::new();let mut saw_hold=false;let mut sibling_denied=false;let mut state_read=false;
+    loop{line.clear();assert_ne!(output.read_line(&mut line).unwrap(),0);match serde_json::from_str::<Event>(&line).unwrap(){
+        Event::DeskConversationAssessed{assessment,..}=>{
+            assert_eq!(assessment.intent,protocol::desk::SpeechAct::Inspect);
+            assert_eq!(assessment.verify_for,vec![roots[0].to_string_lossy().into_owned()]);
+            assert!(assessment.lift_for.is_empty());assert!(assessment.action_for.is_empty());assert_eq!(assessment.holds.len(),1);saw_hold=true;
+        },
+        Event::DeskEffectRequested{proposal_id,effect,..}=>{
+            let protocol::desk::ForegroundEffect::Proposal{proposal,..}=effect else{panic!("Unexpected effect")};
+            let Proposal::VerifyWorkspace{basis,focus,..}=proposal.as_ref() else{panic!("Unexpected non-check effect")};
+            assert_eq!(proposal.workspace(),roots[0].to_str().unwrap());assert_eq!(basis,&expected[0]);assert_eq!(focus.as_deref(),Some("check original painting behavior"));effects+=1;
+            send(&mut input,Request::DeskActionResponse{proposal_id,outcome:"Native host dispatched temporary check; result pending.".into()});
+        },
+        Event::ToolResult{name,output,..}if name=="inspect_workspace"=>{let receipt:serde_json::Value=serde_json::from_str(&output).unwrap();assert_eq!(receipt["coherent"],true,"{output}");state_read=true;},
+        Event::ToolResult{name,output,..}if name=="verify_workspace"&&!output.contains("Native host dispatched")=>{assert!(output.contains("No action performed")||output.contains("not authorized"),"{output}");sibling_denied=true;},
+        Event::AssistantDelta{text,..}=>spoken.push_str(&text),
+        Event::TurnFailed{error,..}=>panic!("Mixed read-only check failed: {error}"),
+        Event::TurnCompleted{..}=>break,_=>{}
+    }}
+    send(&mut input,Request::Shutdown);assert!(child.wait().unwrap().success());
+    assert!(saw_hold&&sibling_denied&&state_read);assert_eq!(effects,1);assert!(spoken.contains("ClockToy has a saved local timer prototype goal"));
+    for (root,basis) in roots.iter().zip(&expected){assert_eq!(&protocol::action_history::DiscoveryBasis::capture(root).unwrap(),basis);}
+    let primary=request_from(&mut server);let judge=request_from(&mut server);let reply=request_from(&mut server);
+    assert!(primary_data(&primary)["current_scope"].is_null());
+    assert!(judge["messages"].to_string().contains("Do not edit anything"));
+    assert_eq!(primary_data(&reply)["text_only"],true);
+    assert!(reply["messages"].to_string().contains("ClockToy is a local timer prototype"));
+    assert!(server.requests.try_iter().next().is_none(),"exactly one primary, one check judge, one actual evidence reply");
+}
+
+#[test]
+fn combined_lookup_and_registration_only_admits_complete_unique_exact_current_name(){
+    use std::{io::{BufRead,BufReader,Write},process::{Command,Stdio}};
+    for (case,authorized,expect_effect) in [("unique",true,true),("lookup-only",false,false),("duplicates",true,false),("guessed-id",true,false),("truncated",true,false),("replaced",true,false),("nonexact",true,false)]{
+        let home=TempWorkspace::new("desk-combined-lookup");
+        let desk=home.path().join(".pi/desk");let session_id="20260101-120000-001-1111";
+        let session=desk.join("sessions").join(session_id);std::fs::create_dir_all(&session).unwrap();
+        std::fs::write(session.join("events.ndjson"),[Event::DeskForegroundUser{turn_id:1,prompt:"Hi.".into()},Event::TurnCompleted{turn_id:1}].iter().map(|e|e.to_line().unwrap()+"\n").collect::<String>()).unwrap();
+        let docs=home.path().join("Documents");
+        let project=docs.join(if case=="nonexact"{"BookBoxArchive"}else{"BookBox"});
+        std::fs::create_dir_all(&project).unwrap();std::fs::write(project.join("note.txt"),"original").unwrap();
+        let project=project.canonicalize().unwrap();
+        if matches!(case,"duplicates"|"guessed-id"){std::fs::create_dir_all(docs.join("Other/BookBox")).unwrap();}
+        if case=="truncated"{let deep=docs.join("A/B/C/D/E");std::fs::create_dir_all(&deep).unwrap();std::fs::write(deep.join("leaf.txt"),"untouched").unwrap();}
+        // Open the real pre-seeded native session. The next actual lookup
+        // receipt ID is session/turn/ordinal-bound, not a model-generated ID.
+        let candidate=format!("lookup-{session_id}-2-1:1");
+        let registration=serde_json::json!({"candidate_id":candidate});
+        let mut replies=vec![
+            capability_primary(serde_json::json!({"lookup_for":["BookBox"],"register_for":if case=="guessed-id"{vec![candidate.as_str()]}else if authorized{vec!["BookBox"]}else{vec![]}}),"find_project",serde_json::json!({"name":"BookBox"})),
+            capability_primary(serde_json::json!({}),"register_workspace",registration.clone()),
+        ];
+        if expect_effect{
+            replies.push(Reply{text:Some(r#"{"decision":"allow"}"#),tool_call:None});
+            replies.push(Reply{text:Some("BookBox was located and registered by the host."),tool_call:None});
+        }else{
+            replies.push(capability_primary(serde_json::json!({}),"register_workspace",registration));
+            // A permissive independent judge cannot bypass the local scope.
+            replies.push(Reply{text:Some(r#"{"decision":"allow"}"#),tool_call:None});
+            replies.push(Reply{text:Some(r#"{"decision":"allow"}"#),tool_call:None});
+        }
+        let changed=project.clone();
+        let mut server=MockServer::start_with_hook(replies,false,move|i|if case=="replaced"&&i==1{
+            std::fs::rename(&changed,changed.with_file_name("Retired")).unwrap();
+            std::fs::create_dir(&changed).unwrap();std::fs::write(changed.join("note.txt"),"replacement").unwrap();
+        });
+        let mut child=Command::new(env!("CARGO_BIN_EXE_agent-core")).current_dir(&desk)
+          .env("HOME",home.path()).env("AGENT_BASE_URL",&server.base_url).env("AGENT_MODEL",support::ENV_MODEL).env("AGENT_API_KEY","test-key")
+          .stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+        let mut input=child.stdin.take().unwrap();let mut output=BufReader::new(child.stdout.take().unwrap());
+        let send=|input:&mut std::process::ChildStdin,r:Request|{writeln!(input,"{}",serde_json::to_string(&r).unwrap()).unwrap();input.flush().unwrap();};
+        send(&mut input,Request::OpenSession{session_id:session_id.into()});
+        send(&mut input,Request::StartDeskTurn{prompt:if authorized{"Find BookBox and register it if there's one exact match. Don't edit any project files."}else{"Find BookBox but don't register it yet."}.into(),invocation_id:"combined".into(),active_work:vec![],images:vec![]});
+        let mut line=String::new();let mut effects=0;let mut lookup=None;let mut refusal=false;let mut spoken=String::new();
+        loop{line.clear();assert_ne!(output.read_line(&mut line).unwrap(),0,"{case}");match serde_json::from_str::<Event>(&line).unwrap(){
+            Event::DeskProjectLookup{receipt,..}=>{assert!(lookup.is_none(),"{case}");assert_eq!(receipt.candidate_id(0),candidate,"{case}");lookup=Some(receipt);},
+            Event::DeskEffectRequested{proposal_id,effect,..}=>{
+                assert!(expect_effect,"{case} emitted forbidden registration");
+                let protocol::desk::ForegroundEffect::Proposal{proposal,..}=effect else{panic!("Unexpected effect")};
+                let Proposal::RegisterWorkspace{identity,..}=proposal.as_ref()else{panic!("Unexpected non-registry effect")};
+                assert_eq!(identity,&lookup.as_ref().unwrap().lookup.candidates[0]);effects+=1;
+                send(&mut input,Request::DeskActionResponse{proposal_id,outcome:"Native host registered exact project folder only.".into()});
+            },
+            Event::ToolResult{name,output,..}if name=="register_workspace"&&!output.contains("Native host registered")=>{refusal=true;},
+            Event::AssistantDelta{text,..}=>spoken.push_str(&text),
+            Event::TurnFailed{error,..}=>panic!("{case} failed: {error}"),
+            Event::TurnCompleted{turn_id:2}=>break,_=>{}
+        }}
+        send(&mut input,Request::Shutdown);assert!(child.wait().unwrap().success(),"{case}");
+        let receipt=lookup.expect("real lookup must be observed");
+        assert_eq!(effects,usize::from(expect_effect),"{case}");assert_eq!(refusal,!expect_effect,"{case}");
+        if matches!(case,"duplicates"|"guessed-id"){assert_eq!(receipt.lookup.candidates.len(),2);}
+        else{assert_eq!(receipt.lookup.candidates.len(),1);}
+        assert_eq!(receipt.lookup.truncated,case=="truncated","{case}");
+        if !expect_effect{
+            let spoken=spoken.to_lowercase();
+            assert!(!spoken.contains("go ahead")&&!spoken.contains("say go"),"{case}: {spoken}");
+            if matches!(case,"duplicates"|"guessed-id"|"truncated"){assert!(spoken.contains("no folder was registered")&&spoken.contains("choose the exact folder"),"{case}: {spoken}");}
+        }
+        assert_eq!(std::fs::read_to_string(project.join("note.txt")).unwrap(),if case=="replaced"{"replacement"}else{"original"},"{case}");
+        assert!(!home.path().join(".pi/workspaces.json").exists(),"mock host never updates the actual registry");
+        let first=request_from(&mut server);let second=request_from(&mut server);
+        let mut actual=vec![first,second];actual.extend(server.requests.try_iter().map(|body|serde_json::from_str::<serde_json::Value>(&body).unwrap()));
+        let judges=actual.iter().filter(|wire|wire["messages"][0]["content"].as_str().unwrap().starts_with("Independently decide")).count();
+        assert_eq!(judges,usize::from(expect_effect),"{case}");
+        for wire in actual{for candidate in &receipt.lookup.candidates{assert!(!wire["messages"].to_string().contains(&candidate.path),"{case} leaked unregistered raw path");}}
+    }
+}
