@@ -303,7 +303,7 @@ pub fn run_turn(
     }
     loop {
         let primary_round=conversation_assessment.is_some();
-        let completion=if let Some(route)=conversation_assessment.as_ref(){
+        let mut completion=if let Some(route)=conversation_assessment.as_ref(){
             if let Some(first)=initial_primary.take(){first}else{
                 if primary_round_number>=8{
                     let reply=last_blocker.clone().unwrap_or_else(||"I couldn't complete the requested project operation. No new work was started.".into());
@@ -391,6 +391,9 @@ pub fn run_turn(
         // Only validated visible reply text reaches the Desk transcript;
         // hidden protocol reasoning is never an assistant message.
         if tools.is_desk()&&interactive_desk&&completion.tool_calls.is_empty()&&!completion.content.trim().is_empty(){
+            if !receipt_followup&&evidence_coverage.source_observed(){
+                completion.content.push_str("\n\nSource inspected; no runtime test ran for this answer.");
+            }
             emit(Event::AssistantDelta{turn_id,text:completion.content.clone()});
         }
         if completion.content.trim().is_empty()&&completion.tool_calls.is_empty()
@@ -677,16 +680,13 @@ pub fn run_turn(
                             "work_on_project"=>&["workspace","outcome","editable_paths","whole_roadmap"],
                             "append_milestone"=>&["workspace","title","exit_criteria"],
                             "revise_direction"=>&["workspace","goal","remaining_roadmap"],
-                            "verify_workspace"=>&["workspace","focus","exact_command"],
+                            "verify_workspace"=>&["workspace","check_mode","focus","exact_command"],
                             "stop_workspace"=>&["workspace"],
                             "register_workspace"=>&["candidate_id","workspace"],
                             "answer_decision"=>&["job_id","answers"],
                             _=>&["job_id"],
                         };
                         let mut action=Value::Object(keys.iter().filter_map(|key|args.get(*key).map(|value|((*key).to_owned(),value.clone()))).collect());
-                        if call.name=="verify_workspace"{
-                            action["temporary"]=json!(proposal.as_ref().and_then(|p|p.as_ref().ok()).is_some_and(|p|matches!(p,protocol::desk::Proposal::VerifyWorkspace{basis,focus,exact_command,..}if exact_command.is_some()||focus.is_some()||basis.direction.authoritative.as_deref().and_then(protocol::task_scope::verify_spec).is_none())));
-                        }
                         if call.name=="stop_workspace"{
                             if let Some(active)=desk_active_work.iter().find(|work|Some(work.workspace.as_str())==args["workspace"].as_str()){action["observed_active_work"]=json!(active);}
                         }

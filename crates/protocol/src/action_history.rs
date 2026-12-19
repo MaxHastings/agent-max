@@ -242,7 +242,8 @@ pub fn workspace_history(
                 Proposal::VerifyWorkspace{focus,..}=>("verify_workspace",Some(DispatchAction::Verify),focus.as_deref()),
                 Proposal::SelfUpdate{..}=>("self_update",None,None),
             };
-            json!({"proposal_id":d.proposal_id,"session":d.session,"at":d.at,"kind":kind,"action":action,
+            let check_mode=match &d.proposal{Proposal::VerifyWorkspace{check_mode,..}=>Some(*check_mode),_=>None};
+            json!({"proposal_id":d.proposal_id,"session":d.session,"at":d.at,"kind":kind,"action":action,"check_mode":check_mode,
                    "summary":summary.map(|s|s.chars().take(240).collect::<String>()),"outcome":d.outcome.chars().take(500).collect::<String>()})
         }
     }).collect();

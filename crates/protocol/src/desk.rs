@@ -227,11 +227,18 @@ impl DispatchAction {
     }
 }
 
+/// Exact distinction between ordinary behavior testing, reusing saved
+/// user-approved verification, and a literal human command. Legacy is only
+/// for reading old journal records and cannot dispatch a fresh check.
+#[derive(Debug,Clone,Copy,Default,PartialEq,Eq,Serialize,Deserialize)]
+#[serde(rename_all="snake_case")]
+pub enum VerificationMode { #[default] Legacy, Behavior, Saved, ExactCommand }
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Proposal {
     RegisterWorkspace {workspace:String,identity:ExistingWorkspace},
-    VerifyWorkspace {workspace:String,basis:Box<crate::action_history::DiscoveryBasis>,focus:Option<String>,#[serde(default)] exact_command:Option<String>},
+    VerifyWorkspace {workspace:String,basis:Box<crate::action_history::DiscoveryBasis>,#[serde(default)] check_mode:VerificationMode,focus:Option<String>,#[serde(default)] exact_command:Option<String>},
     CreateWorkspace {
         workspace: String,
         direction: String,
@@ -294,8 +301,18 @@ impl Proposal {
             Err("Workspace is no longer known to Desk. Review again.".into())
         }
     }
+    pub fn verification_mode_valid(&self)->bool{
+        let Self::VerifyWorkspace{basis,check_mode,focus,exact_command,..}=self else{return false;};
+        match check_mode{
+            VerificationMode::Legacy=>false,
+            VerificationMode::Behavior=>focus.as_ref().is_some_and(|s|!s.trim().is_empty())&&exact_command.is_none(),
+            VerificationMode::Saved=>focus.is_none()&&exact_command.is_none()&&basis.direction.authoritative.as_deref().and_then(crate::task_scope::verify_spec).is_some(),
+            VerificationMode::ExactCommand=>focus.is_none()&&exact_command.as_ref().is_some_and(|s|!s.trim().is_empty()&&s.len()<=32768&&!s.contains('\0')),
+        }
+    }
     pub fn validate_dispatch(&self, path: &Path) -> Result<(), String> {
         if let Self::VerifyWorkspace{basis,..}=self{
+            if !self.verification_mode_valid(){return Err("Verification mode is missing, incompatible, or its saved check is unavailable. A fresh explicit check is required.".into());}
             if !basis.current(path){return Err("Verification source or Direction changed since the exact request.".into());}
         }
         if let Self::SelfUpdate {
@@ -512,7 +529,7 @@ pub fn foreground_specs(mut specs:Vec<Value>)->Vec<Value>{
     specs.push(json!({"type":"function","function":{"name":"plan_project","description":"Start a NEW separate read-only strategic planning job ONLY when the human explicitly requests making a new or revised plan; never use to explain an existing plan, design, progress or current work. Choose roadmap for project direction and review for assessing existing work or maintenance, even if no roadmap exists. For requested concrete work use work_on_project instead.","parameters":{"type":"object","properties":{"workspace":{"type":"string"},"focus":{"type":"string"},"purpose":{"type":"string","enum":["roadmap","review"]}},"required":["workspace"],"additionalProperties":false}}}));
     specs.push(json!({"type":"function","function":{"name":"find_project","description":"Find an existing project folder by name under Documents/Desktop using bounded local directory metadata only. If name is omitted, retrieve the compact exact candidates already observed in this conversation (no new search or raw paths); use that for a confirmation after older context was compacted. No file contents or project work. Set register_if_unique=true only when the human explicitly asks to add the found folder to projects; the host registers only a complete, unique, unchanged exact-name match after independent authorization. Otherwise it just displays matching folders.","parameters":{"type":"object","properties":{"name":{"type":"string"},"register_if_unique":{"type":"boolean","default":false}},"additionalProperties":false}}}));
     specs.push(json!({"type":"function","function":{"name":"register_workspace","description":"Register one exact existing project folder selected by the human. Use its native lookup candidate_id (including from an earlier turn) or exact absolute path explicitly provided by the human. A replaced folder needs a fresh human selection, never relookup automatically to override old consent. No project edits, init or work.","parameters":{"type":"object","properties":{"workspace":{"type":"string"},"candidate_id":{"type":"string"}},"additionalProperties":false}}}));
-    specs.push(json!({"type":"function","function":{"name":"verify_workspace","description":"Actually check/test the selected project without editing files, saving Direction, committing or advancing milestones. With no focus, run its existing saved verification if valid; otherwise inspect and run a temporary confined check. An explicit focus requests a temporary model-chosen check of that behavior, not a new standing Verify command. If the human specifies an exact command to execute, copy its literal text into exact_command; the confined worker must use that exact command and cannot substitute or retry a different test. Broader permissions are never granted by this tool.","parameters":{"type":"object","properties":{"workspace":{"type":"string"},"focus":{"type":"string","description":"Optional specific behavior the human asked to verify in a temporary read-only check"},"exact_command":{"type":"string","description":"Only the literal exact command explicitly supplied by the current human to execute, never a model-generated command."}},"required":["workspace"],"additionalProperties":false}}}));
+    specs.push(json!({"type":"function","function":{"name":"verify_workspace","description":"Actually check the selected project without edits, saved Direction changes, commits or milestone advancement. Select explicit check_mode: behavior means verify the user's requested behavior through a temporary confined check, with a meaningful focus (no exact_command); saved means explicitly run the current authoritative saved Verify Command, no focus or exact_command and no fallback; exact_command means execute the current human's literal command in confinement, no focus, cannot substitute a different check. Broader permissions are never granted.","parameters":{"type":"object","properties":{"workspace":{"type":"string"},"check_mode":{"type":"string","enum":["behavior","saved","exact_command"]},"focus":{"type":"string","description":"Required only for behavior mode: specific behavior the human asked to verify."},"exact_command":{"type":"string","description":"Required only for exact_command mode: literal current human command, never model-written."}},"required":["workspace","check_mode"],"additionalProperties":false}}}));
     specs.push(json!({"type":"function","function":{"name":"stop_workspace","description":"Request immediate Stop of one exact known running workspace; no rollback and no broad cancellation. Use when the human asks to stop or cancel that workspace, even if they also want to discuss something else. Rust validates the target and returns the actual result.","parameters":{"type":"object","properties":{"workspace":{"type":"string","description":"Exact registered workspace path"}},"required":["workspace"],"additionalProperties":false}}}));
     specs.push(json!({"type":"function","function":{"name":"answer_decision","description":"Continue the exact pending linked Build after the human has chosen each product option. Use the job ID and question/option numbers from its outcome. Do not guess choices.","parameters":{"type":"object","properties":{"job_id":{"type":"string"},"answers":{"type":"array","items":{"type":"object","properties":{"question":{"type":"integer","minimum":1},"option":{"type":"integer","minimum":1}},"required":["question","option"],"additionalProperties":false}}},"required":["job_id","answers"],"additionalProperties":false}}}));
     specs.push(json!({"type":"function","function":{"name":"revise_direction","description":"Save the human's explicitly agreed change of project direction, not code. Optional goal replaces only the goal section. Optional remaining_roadmap replaces only CURRENT/UPCOMING milestones; an empty milestones list intentionally retires them all, omitted leaves the roadmap unchanged. Completed milestones, unrelated prose, and exact existing Verify authority are preserved. For a small independent task use work_on_project instead.","parameters":{"type":"object","properties":{"workspace":{"type":"string"},"goal":{"type":"string"},"remaining_roadmap":{"type":"object","properties":{"context":{"type":"string"},"milestones":{"type":"array","items":{"type":"object","properties":{"title":{"type":"string"},"detail":{"type":"string"},"exit_criteria":{"type":"string"}},"required":["title","exit_criteria"],"additionalProperties":false}}},"required":["milestones"],"additionalProperties":false}},"required":["workspace"],"additionalProperties":false}}}));
@@ -560,11 +577,14 @@ pub fn proposal_from_tool(name: &str, args: &Value) -> Result<Proposal, String> 
                 .ok_or("Cannot identify candidate source")?,
         }),
         "verify_workspace"=>{
-            let focus=args.get("focus").map(|v|serde_json::from_value::<String>(v.clone())).transpose().map_err(|_|"Invalid verification focus")?.map(|s|s.trim().to_owned()).filter(|s|!s.is_empty());
+            let check_mode=serde_json::from_value::<VerificationMode>(args.get("check_mode").cloned().ok_or("Choose an explicit verification mode: behavior, saved, or exact_command")?).map_err(|_|"Invalid verification mode")?;
+            let focus=args.get("focus").map(|v|serde_json::from_value::<String>(v.clone())).transpose().map_err(|_|"Invalid verification focus")?.map(|s|s.trim().to_owned());
             let basis=crate::action_history::DiscoveryBasis::capture(&target).ok_or("Cannot identify an exact Git-visible verification snapshot.")?;
             let exact_command=args.get("exact_command").map(|v|serde_json::from_value::<String>(v.clone())).transpose().map_err(|_|"Invalid exact verification command")?;
             if exact_command.as_ref().is_some_and(|s|s.trim().is_empty()||s.len()>32768){return Err("Invalid exact verification command".into());}
-            Ok(Proposal::VerifyWorkspace{workspace,basis:Box::new(basis),focus,exact_command})
+            let proposal=Proposal::VerifyWorkspace{workspace,basis:Box::new(basis),check_mode,focus,exact_command};
+            if !proposal.verification_mode_valid(){return Err("Verification mode and arguments do not match; saved mode requires a valid authoritative Verify Command, with no fallback.".into());}
+            Ok(proposal)
         },
         "append_milestone" => append_milestone(&target,&field("title")?,&field("exit_criteria")?).ok_or("Cannot append that milestone to current Direction".into()),
         "revise_direction"=>{
@@ -888,4 +908,31 @@ fn carried_direction_snapshot_is_never_rebased_for_pivot_or_append(){
         assert_eq!(std::fs::read_to_string(&path).unwrap(),changed);
     }
     std::fs::remove_dir_all(temp).unwrap();
+}
+
+
+#[cfg(test)]
+#[test]
+fn explicit_verification_modes_never_fall_back_or_replay_legacy(){
+    let basis=crate::action_history::DiscoveryBasis{revision:crate::revision::Revision{head:"head".into(),fingerprint:"exact".into(),branch:None,content_fingerprint:None},direction:crate::direction::Snapshot{authoritative:Some("## Goal\nTest\n## Verify Command\ntrue\n".into()),legacy:None}};
+    let proposal=|check_mode,focus:Option<&str>,exact_command:Option<&str>,basis:&crate::action_history::DiscoveryBasis|Proposal::VerifyWorkspace{workspace:"/fixture".into(),basis:Box::new(basis.clone()),check_mode,focus:focus.map(str::to_owned),exact_command:exact_command.map(str::to_owned)};
+    use VerificationMode::*;
+    assert!(proposal(Behavior,Some("Check expected behavior"),None,&basis).verification_mode_valid());
+    assert!(!proposal(Behavior,None,None,&basis).verification_mode_valid());
+    assert!(!proposal(Behavior,Some("Check"),Some("true"),&basis).verification_mode_valid());
+    assert!(proposal(Saved,None,None,&basis).verification_mode_valid());
+    assert!(!proposal(Saved,Some("extra behavior"),None,&basis).verification_mode_valid());
+    assert!(!proposal(Saved,None,Some("true"),&basis).verification_mode_valid());
+    let mut absent=basis.clone();absent.direction.authoritative=None;
+    // The old fallback would have turned this into a model-planned check.
+    assert!(!proposal(Saved,None,None,&absent).verification_mode_valid());
+    assert!(proposal(Behavior,Some("Check no saved command project"),None,&absent).verification_mode_valid());
+    assert!(proposal(ExactCommand,None,Some("cargo test --offline"),&basis).verification_mode_valid());
+    assert!(!proposal(ExactCommand,Some("other behavior"),Some("cargo test"),&basis).verification_mode_valid());
+    assert!(!proposal(ExactCommand,None,None,&basis).verification_mode_valid());
+    let mut old=serde_json::to_value(proposal(Behavior,Some("Check"),None,&basis)).unwrap();
+    old.as_object_mut().unwrap().remove("check_mode");
+    let legacy:Proposal=serde_json::from_value(old).unwrap();
+    assert!(matches!(&legacy,Proposal::VerifyWorkspace{check_mode:Legacy,..}));
+    assert!(!legacy.verification_mode_valid());
 }

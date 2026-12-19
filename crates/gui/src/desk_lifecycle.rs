@@ -529,14 +529,13 @@ fn execute_with_admission(
     if foreground&&matches!(proposal,Proposal::Dispatch{action:DispatchAction::Task,..})&&direct_guard.is_none(){return "Direct task state unavailable; no edit started.".into();}
     let original_request=if foreground&&matches!(proposal,Proposal::VerifyWorkspace{..}){original_verification_request(id,&proposal).unwrap_or_default()}else{String::new()};
     match proposal {
-        Proposal::VerifyWorkspace{basis,focus,exact_command,..}=>{
-            if !foreground{return "Not verified: an explicit foreground verification request is required.".into();}
+        Proposal::VerifyWorkspace{basis,check_mode,focus,exact_command,..}=>{
+            if !foreground||check_mode==protocol::desk::VerificationMode::Legacy{return "Not verified: an explicit foreground verification mode is required.".into();}
             ensure_workspace_runtime(delegate,target);
             desk_runtime(delegate,target,|runtime|{
                 if busy(runtime)||!basis.current(target){return "Not dispatched: workspace is busy or the exact check basis changed.".into();}
                 if runtime.agent.is_none(){start_runtime(runtime);}
-                let saved=basis.direction.authoritative.as_deref().and_then(protocol::task_scope::verify_spec);
-                let temporary=exact_command.is_some()||focus.is_some()||saved.is_none();
+                let temporary=check_mode!=protocol::desk::VerificationMode::Saved;
                 let queued=runtime.agent.as_ref().is_some_and(|h|if temporary{
                     h.run_temporary_verification(id,(*basis).clone(),focus.unwrap_or_else(||"Check the project's current agreed behavior with a meaningful local confined verification, without editing anything.".into()),original_request,exact_command)
                 }else{h.run_verification(id,*basis,false)});
@@ -1191,7 +1190,7 @@ fn same_active_work(runtime:&WorkspaceRuntime,active:&protocol::desk::ActiveWork
 fn foreground_proposal_allowed(proposal:&Proposal)->bool{
     match proposal {
         Proposal::RegisterWorkspace{workspace,identity}=>workspace==&identity.path,
-        Proposal::VerifyWorkspace{focus,..}=>focus.as_ref().is_none_or(|s|!s.trim().is_empty()),
+        Proposal::VerifyWorkspace{..}=>proposal.verification_mode_valid(),
         Proposal::CreateWorkspace{direction,..}=>direction.strip_prefix("## Goal\n").and_then(|d|d.strip_suffix('\n')).is_some_and(|goal|!goal.trim().is_empty()&&!goal.contains('\n')),
         Proposal::Dispatch{action:DispatchAction::Build|DispatchAction::Maintain,..}=>true,
         Proposal::Dispatch{action:DispatchAction::Complete,expected_revision:Some(_),prompt:Some(goal),..}=>!goal.trim().is_empty(),
@@ -1821,7 +1820,7 @@ fn diagnostic_followup_preserves_native_first_failure_and_hides_model_rationale_
 #[test]
 fn original_verification_text_requires_exact_unique_native_request_and_human_turn(){
     let basis=protocol::action_history::DiscoveryBasis{revision:protocol::revision::Revision{head:"exact".into(),fingerprint:"exact".into(),branch:None,content_fingerprint:None},direction:protocol::direction::Snapshot{authoritative:None,legacy:None}};
-    let mut proposal=Proposal::VerifyWorkspace{workspace:"/fixture".into(),basis:Box::new(basis),focus:None,exact_command:None};
+    let mut proposal=Proposal::VerifyWorkspace{workspace:"/fixture".into(),basis:Box::new(basis),check_mode:protocol::desk::VerificationMode::Behavior,focus:Some("Check local feature".into()),exact_command:None};
     let assessment=|single:bool,other:bool|Event::DeskConversationAssessed{turn_id:2,assessment:Box::new(serde_json::from_value(serde_json::json!({"intent":"inspect","holds":[],"lift_for":[],"verify_for":["/fixture"],"single_verification_request":single,"evidence_for":if other{vec!["/different"]}else{vec![]}})).unwrap())};
     let origin=|p:&Proposal|Event::DeskEffectRequested{turn_id:2,proposal_id:"id".into(),effect:ForegroundEffect::Proposal{proposal:Box::new(p.clone()),editable_paths:vec![],start_objective:None,bounded_outcome:false,continuation:None,observed_active_job:None},invocation_id:"actual".into(),deadline_ms:0};
     let human=Event::DeskForegroundUser{turn_id:2,prompt:"Check whether the local feature works.".into()};
@@ -1832,7 +1831,7 @@ fn original_verification_text_requires_exact_unique_native_request_and_human_tur
     let mut duplicate=events.clone();duplicate.push(assessment(true,false));assert!(exact_verification_request(&duplicate,"id",&proposal).is_none());
     events[2]=assessment(true,true);assert!(exact_verification_request(&events,"id",&proposal).is_none()); // inconsistent mixed scope fails closed
     events[2]=assessment(false,false);assert!(exact_verification_request(&events,"id",&proposal).is_none()); // old/legacy disposition
-    if let Proposal::VerifyWorkspace{exact_command,..}=&mut proposal{*exact_command=Some("cargo test --offline".into());}
+    if let Proposal::VerifyWorkspace{check_mode,focus,exact_command,..}=&mut proposal{*check_mode=protocol::desk::VerificationMode::ExactCommand;*focus=None;*exact_command=Some("cargo test --offline".into());}
     events[1]=Event::DeskForegroundUser{turn_id:2,prompt:"Run cargo test --offline; also tell me about PRIVATE_UNRELATED_PROJECT.".into()};
     events[2]=assessment(false,true);events[3]=origin(&proposal);
     assert_eq!(exact_verification_request(&events,"id",&proposal).as_deref(),Some("cargo test --offline"));
