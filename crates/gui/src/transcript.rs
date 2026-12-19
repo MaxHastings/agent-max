@@ -66,13 +66,23 @@ pub enum Decision {
 pub struct Transcript {
     rows: Vec<Row>,
     last_prompt_turn: Option<u64>,
-    direct_effects: std::collections::BTreeMap<String,Option<(protocol::desk::DispatchAction,String)>>,
+    direct_effects: std::collections::BTreeMap<String,ForegroundAck>,
     direct_receipts: std::collections::BTreeMap<String,String>,
 }
 
-fn foreground_ack(effect:&Option<(protocol::desk::DispatchAction,String)>,outcome:&str)->String{
+#[derive(Debug,Clone,PartialEq)]
+enum ForegroundAck { Dispatch(protocol::desk::DispatchAction,String), Create{workspace:String,name:String,objective:bool}, Other }
+fn foreground_ack(effect:&ForegroundAck,outcome:&str)->String{
     use protocol::desk::DispatchAction;
-    if let Some((action,name))=effect{
+    if let ForegroundAck::Create{workspace,name,objective}=effect{
+        if *objective&&outcome==format!("Created and registered {workspace}. Dispatched {} to {name}",DispatchAction::Complete.label()){
+            return format!("I've created {name} and started building it. I'll let you know how it goes.");
+        }
+        if !objective&&outcome==format!("Created and registered {workspace}; Git initialized and Direction saved."){
+            return format!("I've created {name}. It's ready for us to work on.");
+        }
+    }
+    if let ForegroundAck::Dispatch(action,name)=effect{
             if outcome==format!("Dispatched {} to {}",action.label(),name){
                 return match action{
                     DispatchAction::Complete|DispatchAction::Task|DispatchAction::Auto=>format!("I've handed the work to {name}. I'll let you know how it goes."),
@@ -149,11 +159,12 @@ impl Transcript {
             Event::DeskTrustedCheckDecision{outcome,..}=>self.rows.push(Row::DeskOutcome(outcome.clone())),
             Event::DeskEffectRequested{proposal_id,effect,..}=>{
                 let dispatch=match effect{
-                    protocol::desk::ForegroundEffect::Proposal{proposal,..}=>match proposal.as_ref(){
-                        protocol::desk::Proposal::Dispatch{workspace,action,..}=>Some((*action,std::path::Path::new(workspace).file_name().unwrap_or_default().to_string_lossy().into_owned())),
-                        _=>None,
+                    protocol::desk::ForegroundEffect::Proposal{proposal,start_objective,..}=>match proposal.as_ref(){
+                        protocol::desk::Proposal::Dispatch{workspace,action,..}=>ForegroundAck::Dispatch(*action,std::path::Path::new(workspace).file_name().unwrap_or_default().to_string_lossy().into_owned()),
+                        protocol::desk::Proposal::CreateWorkspace{workspace,..}=>ForegroundAck::Create{workspace:workspace.clone(),name:std::path::Path::new(workspace).file_name().unwrap_or_default().to_string_lossy().into_owned(),objective:start_objective.is_some()},
+                        _=>ForegroundAck::Other,
                     },
-                    _=>None,
+                    _=>ForegroundAck::Other,
                 };
                 self.direct_effects.insert(proposal_id.clone(),dispatch);
             },
@@ -445,6 +456,17 @@ mod desk_ack_tests{
         assert!(matches!(&t.rows()[2],Row::Assistant(text)if text=="Other topic"));
         t.apply(&Event::DeskJobOutcome{proposal_id:"work".into(),message:"Actual verification failed".into(),model_receipt:"failed".into()});
         assert!(matches!(&t.rows()[3],Row::DeskJobOutcome{text,..}if text=="Actual verification failed"));
+    }
+    #[test]
+    fn create_and_actual_dispatch_ack_is_conversational_but_partial_stays_exact(){
+        let mut t=Transcript::default();
+        let create=|id:&str|Event::DeskEffectRequested{turn_id:1,proposal_id:id.into(),invocation_id:"native".into(),deadline_ms:0,effect:ForegroundEffect::Proposal{proposal:Box::new(Proposal::CreateWorkspace{workspace:"/fixture/OrbitGame".into(),direction:"A game".into(),start_build:false}),editable_paths:vec![],start_objective:Some("Build a game".into()),bounded_outcome:true,continuation:None,observed_active_job:None}};
+        t.apply(&create("one"));
+        t.apply(&receipt("one","Created and registered /fixture/OrbitGame. Dispatched Complete project to OrbitGame"));
+        assert!(matches!(&t.rows()[0],Row::DeskAcknowledgment(text)if text.contains("created OrbitGame and started building it")&&!text.contains("/fixture")));
+        t.apply(&create("two"));
+        t.apply(&receipt("two","Created and registered /fixture/OrbitGame. Worker unavailable"));
+        assert!(matches!(&t.rows()[1],Row::DeskAcknowledgment(text)if text.contains("Worker unavailable")&&!text.contains("started building it")));
     }
     #[test]
     fn only_typed_foreground_receipts_get_ack_and_blocker_stays_exact(){
