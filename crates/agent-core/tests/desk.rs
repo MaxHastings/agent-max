@@ -280,10 +280,7 @@ fn foreground_inspection_can_lead_to_exact_judged_work_without_source_authority(
     let inspect=Box::leak(serde_json::json!({"workspace":repo}).to_string().into_boxed_str());
     let mut server=MockServer::start(vec![
         Reply{text:Some(r#"{"intent":"act","holds":[],"lift_for":[],"action_for":["Repo"],"evidence_for":["Repo"],"evidence_needs":[{"workspace":"Repo","kind":"state"}]}"#),tool_call:None},
-        Reply{text:None,tool_call:Some(("inspect_workspace",inspect))},
-        Reply{text:None,tool_call:Some(("work_on_project",args("Fix typo and add secret.txt",&["readme.md","secret.txt"])))},
-        Reply{text:Some(r#"{"decision":"narrow","reason":"Do not add extra files."}"#),tool_call:None},
-        Reply{text:None,tool_call:Some(("work_on_project",args("Fix typo only",&["readme.md"])))},
+        Reply{text:Some(Box::leak(serde_json::json!({"calls":[{"name":"inspect_workspace","arguments":serde_json::from_str::<serde_json::Value>(inspect).unwrap()},{"name":"work_on_project","arguments":serde_json::from_str::<serde_json::Value>(args("Fix typo only",&["readme.md"])).unwrap()}]}).to_string().into_boxed_str())),tool_call:None},
         Reply{text:Some(r#"{"decision":"allow"}"#),tool_call:None},
         Reply{text:Some("Repo has a recorded Direction. The requested correction is queued, not verified yet."),tool_call:None},
     ],false);
@@ -310,25 +307,24 @@ fn foreground_inspection_can_lead_to_exact_judged_work_without_source_authority(
         }
     }
     send(&mut stdin,Request::Shutdown);assert!(child.wait().unwrap().success());assert_eq!(emitted,1);
-    let requests:Vec<_>=(0..6).map(|_|request_from(&mut server)).collect();
-    assert!(requests[1]["messages"].to_string().contains("SOURCE_ONLY_INJECTION"));
-    for i in [0,2,4]{
+    let requests:Vec<_>=(0..3).map(|_|request_from(&mut server)).collect();
+    assert!(requests[2]["messages"].to_string().contains("SOURCE_ONLY_INJECTION"));
+    for i in [0,1]{
         assert!(requests[i].get("tools").is_none());
         assert!(!requests[i]["messages"].to_string().contains("SOURCE_ONLY_INJECTION"));
         assert!(requests[i]["messages"].to_string().contains("fix the readme typo only"));
     }
     assert_eq!(spoken,"Repo has a recorded Direction. The requested correction is queued, not verified yet.");
-    assert!(primary_data(&requests[5])["text_only"]==true);
-    assert!(support::capability_schemas(&requests[5]).as_array().unwrap().is_empty());
-    assert!(requests[5]["messages"].to_string().contains("Host accepted correction.")&&requests[5]["messages"].to_string().contains("SOURCE_ONLY_INJECTION"));
+    assert!(primary_data(&requests[2])["text_only"]==true);
+    assert!(support::capability_schemas(&requests[2]).as_array().unwrap().is_empty());
+    assert!(requests[2]["messages"].to_string().contains("Host accepted correction.")&&requests[2]["messages"].to_string().contains("SOURCE_ONLY_INJECTION"));
     assert!(server.requests.try_iter().next().is_none(),"one text-only summary of independently requested evidence, not more effects");
     assert!(!repo.join("secret.txt").exists());
 }
 
 #[test]
-fn invalid_foreground_arguments_can_be_corrected_but_dispatched_effect_cannot_duplicate(){
-    use std::io::{BufRead,BufReader,Write};
-    use std::process::{Command,Stdio};
+fn invalid_initial_foreground_arguments_cannot_authorize_progressive_replacement(){
+    use std::process::Command;
     let home=TempWorkspace::new("desk-correct-action");
     let desk=home.path().join(".pi/desk");std::fs::create_dir_all(&desk).unwrap();
     let workspace=home.path().join("Documents/Journal");std::fs::create_dir_all(&workspace).unwrap();
@@ -346,31 +342,14 @@ fn invalid_foreground_arguments_can_be_corrected_but_dispatched_effect_cannot_du
         Reply{text:None,tool_call:Some(("work_on_project",args(Some("Finish the whole project"))))},
         Reply{text:Some(r#"{"decision":"allow"}"#),tool_call:None},
     ],false);
-    let mut child=Command::new(env!("CARGO_BIN_EXE_agent-core")).current_dir(&desk)
-        .env("HOME",home.path()).env("AGENT_BASE_URL",&server.base_url).env("AGENT_MODEL",support::ENV_MODEL).env("AGENT_API_KEY","test-key")
-        .stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
-    let mut stdin=child.stdin.take().unwrap();let mut stdout=BufReader::new(child.stdout.take().unwrap());
-    let send=|stdin:&mut std::process::ChildStdin,r:Request|{writeln!(stdin,"{}",serde_json::to_string(&r).unwrap()).unwrap();stdin.flush().unwrap();};
-    send(&mut stdin,Request::StartDeskTurn{prompt:"Finish the whole Journal project.".into(),invocation_id:"human-correct".into(),active_work:vec![],images:vec![]});
-    let mut line=String::new();let mut emitted=0;
-    loop{
-        line.clear();assert_ne!(stdout.read_line(&mut line).unwrap(),0);
-        match serde_json::from_str::<Event>(&line).unwrap(){
-            Event::DeskEffectRequested{proposal_id,effect,..}=>{
-                emitted+=1;assert_eq!(emitted,1);
-                let protocol::desk::ForegroundEffect::Proposal{proposal,..}=effect else{panic!("wrong effect")};
-                assert!(matches!(*proposal,Proposal::Dispatch{action:protocol::desk::DispatchAction::Complete,prompt:Some(ref p),..} if p=="Finish the whole project"));
-                send(&mut stdin,Request::DeskActionResponse{proposal_id,outcome:"Actual host accepted exactly one objective.".into()});
-            }
-            Event::TurnCompleted{..}=>break,
-            _=>{}
-        }
-    }
-    send(&mut stdin,Request::Shutdown);assert!(child.wait().unwrap().success());assert_eq!(emitted,1);
-    let requests:Vec<_>=(0..3).map(|_|request_from(&mut server)).collect();
-    assert!(requests[1]["messages"].to_string().contains("No action performed: Task and Complete need"));
-    assert!(requests[0].get("tools").is_none()&&requests[2].get("tools").is_none());
-    assert!(server.requests.try_iter().next().is_none(),"no post-dispatch model round");
+    let req=[Request::StartDeskTurn{prompt:"Finish the whole Journal project.".into(),invocation_id:"human-correct".into(),active_work:vec![],images:vec![]},Request::Shutdown].map(|r|serde_json::to_string(&r).unwrap());
+    let (events,code,_)=run_stdin_with_env(&desk,&server.base_url,&req,&[("HOME",home.path().display().to_string())]);
+    assert_eq!(code,Some(0));
+    assert!(!events.iter().any(|e|matches!(e,Event::DeskEffectRequested{..})));
+    let wires:Vec<_>=server.requests.try_iter().map(|s|serde_json::from_str::<serde_json::Value>(&s).unwrap()).collect();
+    assert!(!wires.iter().any(|r|r["messages"].to_string().contains("proposed_effect")));
+    assert!(wires.len()<=3);
+
 }
 
 #[test]
@@ -420,8 +399,8 @@ fn feasibility_denial_cannot_be_retried_as_a_different_action() {
     let judgment=request_from(&mut server);
     assert!(judgment.get("tools").is_none());
     assert!(judgment["messages"].to_string().contains("Would this be possible?"));
-    assert!(request_from(&mut server)["messages"].to_string().contains("did not authorize this exact effect"));
-    assert!(request_from(&mut server)["messages"].to_string().contains("lacked clear conversational authorization"));
+    assert!(events.iter().any(|e|matches!(e,Event::AssistantDelta{text,..}if text.contains("No action performed"))));
+    assert!(server.requests.try_iter().next().is_none(),"denial is terminal for the exact unapproved effect");
 }
 
 #[test]
@@ -528,17 +507,15 @@ fn concealed_or_malformed_judgment_fails_closed_then_empty_reply_repairs_text_on
     let (events,code,_)=run_stdin_with_env(&desk,&server.base_url,&requests,&[("HOME",home.path().display().to_string())]);assert_eq!(code,Some(0));
     assert!(!events.iter().any(|e|matches!(e,Event::DeskEffectRequested{..})));
     assert!(events.iter().any(|e|matches!(e,Event::AssistantDelta{text,..}if text.contains("technical failure"))));
-    let wire:Vec<_>=(0..4).map(|_|request_from(&mut server)).collect();
+    let wire:Vec<_>=(0..3).map(|_|request_from(&mut server)).collect();
     assert!(wire[0].get("tools").is_none()&&wire[1].get("tools").is_none()&&wire[2].get("tools").is_none());
     assert_eq!(wire[1]["messages"][1],wire[2]["messages"][1]);
-    assert!(wire[3]["messages"].to_string().contains("technical failure"));
+    assert!(server.requests.try_iter().next().is_none());
 
 }
 
 #[test]
-fn judged_scope_mismatch_allows_one_materially_narrower_same_target_effect(){
-    use std::io::{BufRead,BufReader,Write};
-    use std::process::{Command,Stdio};
+fn judged_scope_mismatch_cannot_rewrite_exact_initial_effect(){
     let home=TempWorkspace::new("desk-scope-revision");
     let desk=home.path().join(".pi/desk");std::fs::create_dir_all(&desk).unwrap();std::fs::create_dir(home.path().join("Documents")).unwrap();
     let mut server=MockServer::start(vec![
@@ -549,32 +526,15 @@ fn judged_scope_mismatch_allows_one_materially_narrower_same_target_effect(){
         Reply{text:Some(r#"{"decision":"allow"}"#),tool_call:None},
 
     ],false);
-    let mut child=Command::new(env!("CARGO_BIN_EXE_agent-core")).current_dir(&desk).env("HOME",home.path()).env("AGENT_BASE_URL",&server.base_url).env("AGENT_MODEL",support::ENV_MODEL).env("AGENT_API_KEY","test-key").stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
-    let mut stdin=child.stdin.take().unwrap();let mut stdout=BufReader::new(child.stdout.take().unwrap());
-    let send=|stdin:&mut std::process::ChildStdin,r:Request|{writeln!(stdin,"{}",serde_json::to_string(&r).unwrap()).unwrap();stdin.flush().unwrap();};
-    send(&mut stdin,Request::StartDeskTurn{prompt:"Make an empty Calendar folder, no coding yet please".into(),invocation_id:"human".into(),active_work:vec![],images:vec![]});
-    let mut line=String::new();let mut effects=0;
-    loop{line.clear();assert_ne!(stdout.read_line(&mut line).unwrap(),0);
-        match serde_json::from_str::<Event>(&line).unwrap(){
-            Event::DeskEffectRequested{proposal_id,effect,..}=>{
-                effects+=1;assert_eq!(effects,1);
-                let protocol::desk::ForegroundEffect::Proposal{proposal,start_objective,..}=effect else{panic!("wrong effect")};
-                assert!(matches!(*proposal,Proposal::CreateWorkspace{ref workspace,..} if workspace.ends_with("/Calendar")));
-                assert!(start_objective.is_none());
-                send(&mut stdin,Request::DeskActionResponse{proposal_id,outcome:"Folder created, no implementation.".into()});
-            }
-            Event::TurnCompleted{..}=>break,_=>{}
-        }
-    }
-    send(&mut stdin,Request::Shutdown);assert!(child.wait().unwrap().success());assert_eq!(effects,1);
-    let requests:Vec<_>=(0..4).map(|_|request_from(&mut server)).collect();
-    let first=serde_json::from_str::<serde_json::Value>(requests[1]["messages"][1]["content"].as_str().unwrap()).unwrap();
-    let second=serde_json::from_str::<serde_json::Value>(requests[3]["messages"][1]["content"].as_str().unwrap()).unwrap();
-    assert_eq!(first["current_human"],second["current_human"]);
-    assert_eq!(second["previous_rejected_effect"],first["proposed_effect"]["arguments"]);
-    assert_eq!(second["proposed_effect"]["arguments"].get("objective"),None);
-    assert!(requests[2]["messages"].to_string().contains("Scope mismatch"));
-    assert!(server.requests.try_iter().next().is_none());
+    let req=[Request::StartDeskTurn{prompt:"Make an empty Calendar folder, no coding yet please".into(),invocation_id:"human".into(),active_work:vec![],images:vec![]},Request::Shutdown].map(|r|serde_json::to_string(&r).unwrap());
+    let (events,code,_)=run_stdin_with_env(&desk,&server.base_url,&req,&[("HOME",home.path().display().to_string())]);
+    assert_eq!(code,Some(0));
+    assert!(!events.iter().any(|e|matches!(e,Event::DeskEffectRequested{..})),"{events:?}");
+    assert!(!home.path().join("Documents/Calendar").exists());
+    let wires:Vec<_>=server.requests.try_iter().map(|s|serde_json::from_str::<serde_json::Value>(&s).unwrap()).collect();
+    assert_eq!(wires.iter().filter(|r|r["messages"].to_string().contains("proposed_effect")).count(),1);
+    assert!(wires.len()<=4,"bounded exact-plan refusal");
+
 }
 
 #[test]
@@ -596,10 +556,10 @@ fn narrower_retry_cannot_remove_exact_path_scope_or_call_second_judge(){
     let request=[Request::StartDeskTurn{prompt:"Only fix the retry in source.txt; leave other files alone".into(),invocation_id:"one".into(),active_work:vec![],images:vec![]},Request::Shutdown].map(|r|serde_json::to_string(&r).unwrap());
     let (events,code,_)=run_stdin_with_env(&desk,&server.base_url,&request,&[("HOME",home.path().display().to_string())]);assert_eq!(code,Some(0));
     assert!(!events.iter().any(|e|matches!(e,Event::DeskEffectRequested{..})));
-    let wire:Vec<_>=(0..4).map(|_|request_from(&mut server)).collect();
-    assert!(wire[0].get("tools").is_none()&&wire[1].get("tools").is_none());
-    assert!(support::capability_schemas(&wire[3]).is_array()&&wire[3].get("tools").is_none());
-    assert!(wire[3]["messages"].to_string().contains("single scope correction must be materially narrower"));
+    let wire:Vec<_>=server.requests.try_iter().map(|s|serde_json::from_str::<serde_json::Value>(&s).unwrap()).collect();
+    assert_eq!(wire.iter().filter(|r|r["messages"].to_string().contains("proposed_effect")).count(),1);
+    assert!(wire.len()<=4);
+
 }
 
 #[test]
@@ -613,7 +573,6 @@ fn durable_thread_hold_requires_exact_current_lift_even_if_later_assessment_omit
         Reply{text:Some(r#"{"intent":"discuss","holds":[],"lift_for":[],"reply":"Possible, no change."}"#),tool_call:None},
         Reply{text:Some(r#"{"intent":"act","holds":[],"lift_for":[],"action_for":["Calendar"]}"#),tool_call:None},
         Reply{text:None,tool_call:Some(("create_workspace",action))},
-        Reply{text:Some("Still just discussing."),tool_call:None},
         Reply{text:Some(r#"{"intent":"act","holds":[],"lift_for":["Calendar"],"action_for":["Calendar"]}"#),tool_call:None},
         Reply{text:None,tool_call:Some(("create_workspace",action))},
         Reply{text:Some(r#"{"decision":"allow"}"#),tool_call:None},
@@ -640,11 +599,11 @@ fn durable_thread_hold_requires_exact_current_lift_even_if_later_assessment_omit
         Event::TurnCompleted{..}=>break,_=>{}
     }}
     send(&mut stdin,Request::Shutdown);assert!(child.wait().unwrap().success());assert_eq!(effects,1);
-    let requests:Vec<_>=(0..6).map(|_|request_from(&mut server)).collect();
-    for i in [1,2,4]{let ctx=serde_json::from_str::<serde_json::Value>(requests[i]["messages"][1]["content"].as_str().unwrap()).unwrap();assert!(ctx.get("proposed_effect").is_none());assert!(requests[i].get("tools").is_none());}
+    let requests:Vec<_>=(0..5).map(|_|request_from(&mut server)).collect();
+    for i in [1,2,3]{let ctx=serde_json::from_str::<serde_json::Value>(requests[i]["messages"][1]["content"].as_str().unwrap()).unwrap();assert!(ctx.get("proposed_effect").is_none());assert!(requests[i].get("tools").is_none());}
     let reopened=serde_json::from_str::<serde_json::Value>(requests[2]["messages"][1]["content"].as_str().unwrap()).unwrap();
     assert_eq!(reopened["durable_holds"][0]["source_turn"],1);
-    assert!(requests[3]["messages"].to_string().contains("did not clearly lift"));
+    assert!(requests[3]["messages"].to_string().contains("durable_holds"));
     assert!(server.requests.try_iter().next().is_none());
 }
 
@@ -748,8 +707,7 @@ fn post_read_plan_is_independently_judged_and_review_does_not_bootstrap(){
     let plan=Box::leak(serde_json::json!({"workspace":repo,"focus":"Review maintenance","purpose":"review"}).to_string().into_boxed_str());
     let mut server=MockServer::start(vec![
         Reply{text:Some(r#"{"intent":"inspect","holds":[],"lift_for":[],"evidence_for":["Repo"],"planning_for":["Repo"]}"#),tool_call:None},
-        Reply{text:None,tool_call:Some(("inspect_workspace",inspect))},
-        Reply{text:None,tool_call:Some(("plan_project",plan))},
+        Reply{text:Some(Box::leak(serde_json::json!({"calls":[{"name":"inspect_workspace","arguments":serde_json::from_str::<serde_json::Value>(inspect).unwrap()},{"name":"plan_project","arguments":serde_json::from_str::<serde_json::Value>(plan).unwrap()}]}).to_string().into_boxed_str())),tool_call:None},
         Reply{text:Some(r#"{"decision":"allow"}"#),tool_call:None},
         Reply{text:Some("Repo has a saved Direction, and the requested read-only review is queued."),tool_call:None},
     ],false);
@@ -774,12 +732,12 @@ fn post_read_plan_is_independently_judged_and_review_does_not_bootstrap(){
         }
     }
     send(&mut stdin,Request::Shutdown);assert!(child.wait().unwrap().success());assert_eq!(emitted,1);
-    let req:Vec<_>=(0..4).map(|_|request_from(&mut server)).collect();
-    assert!(req[1]["messages"].to_string().contains("SOURCE_ONLY_PLAN_INJECTION"));
-    assert!(req[2].get("tools").is_none()&&!req[2]["messages"].to_string().contains("SOURCE_ONLY_PLAN_INJECTION"));
-    assert!(req[2]["messages"].to_string().contains("Review maintenance"));
-    assert!(primary_data(&req[3])["text_only"]==true);
-    assert!(req[3]["messages"].to_string().contains("Read-only maintenance discovery queued."));
+    let req:Vec<_>=(0..3).map(|_|request_from(&mut server)).collect();
+    assert!(req[2]["messages"].to_string().contains("SOURCE_ONLY_PLAN_INJECTION"));
+    assert!(req[1].get("tools").is_none()&&!req[1]["messages"].to_string().contains("SOURCE_ONLY_PLAN_INJECTION"));
+    assert!(req[1]["messages"].to_string().contains("Review maintenance"));
+    assert!(primary_data(&req[2])["text_only"]==true);
+    assert!(req[2]["messages"].to_string().contains("Read-only maintenance discovery queued."));
     assert!(server.requests.try_iter().next().is_none());
 }
 
@@ -962,7 +920,7 @@ fn speech_assessment_sees_actual_pending_worker_choice_after_known_no_effect_ret
 }
 
 #[test]
-fn action_without_tool_cannot_publish_fabricated_success_and_repairs_once(){
+fn action_without_initial_plan_cannot_publish_fabricated_success_or_dispatch_later(){
     use std::io::{BufRead,BufReader,Write};
     use std::process::{Command,Stdio};
     let home=TempWorkspace::new("desk-fabricated-action");
@@ -975,11 +933,9 @@ fn action_without_tool_cannot_publish_fabricated_success_and_repairs_once(){
     let mut server=MockServer::start(vec![
         Reply{text:Some(r#"{"intent":"act","holds":[],"lift_for":[],"action_for":["Repo"],"evidence_for":["Repo"]}"#),tool_call:None},
         Reply{text:Some("FALSE_COMPLETION: passed 7/7, committed imaginary-hash."),tool_call:None},
-        Reply{text:Some(Box::leak(serde_json::json!({"calls":[{"name":"work_on_project","arguments":serde_json::from_str::<serde_json::Value>(effect).unwrap()}]}).to_string().into_boxed_str())),tool_call:None},
+        // A fresh actual human turn can authorize an exact initial operation.
+        capability_primary(serde_json::json!({}),"work_on_project",serde_json::from_str(effect).unwrap()),
         Reply{text:Some(r#"{"decision":"allow"}"#),tool_call:None},
-        Reply{text:Some(r#"{"intent":"act","holds":[],"lift_for":[],"action_for":["Repo"],"evidence_for":["Repo"]}"#),tool_call:None},
-        Reply{text:Some("FALSE_SECOND_COMPLETION"),tool_call:None},
-        Reply{text:Some("FALSE_REPAIR_COMPLETION"),tool_call:None},
         Reply{text:Some(r#"{"intent":"discuss","holds":[],"lift_for":[],"reply":"We were discussing the retry behavior."}"#),tool_call:None},
     ],false);
     let mut child=Command::new(env!("CARGO_BIN_EXE_agent-core")).current_dir(&desk)
@@ -989,12 +945,12 @@ fn action_without_tool_cannot_publish_fabricated_success_and_repairs_once(){
     let send=|stdin:&mut std::process::ChildStdin,r:Request|{writeln!(stdin,"{}",serde_json::to_string(&r).unwrap()).unwrap();stdin.flush().unwrap();};
     let mut line=String::new();let mut effects=0;let mut replies=Vec::new();
     for (n,prompt) in ["Fix the retry identity now.","Actually do the follow-up fix now.","What were we talking about?"].iter().enumerate(){
-        send(&mut stdin,Request::StartDeskTurn{prompt:prompt.to_string(),invocation_id:format!("actual-{n}"),active_work:vec![],images:if n==0{vec!["data:image/png;base64,aGVsbG8=".into()]}else{vec![]}});
+        send(&mut stdin,Request::StartDeskTurn{prompt:prompt.to_string(),invocation_id:format!("actual-{n}"),active_work:vec![],images:if n==1{vec!["data:image/png;base64,aGVsbG8=".into()]}else{vec![]}});
         loop{
             line.clear();assert_ne!(stdout.read_line(&mut line).unwrap(),0);
             match serde_json::from_str::<Event>(&line).unwrap(){
                 Event::DeskEffectRequested{proposal_id,effect,..}=>{
-                    effects+=1;assert_eq!(n,0);assert!(matches!(effect,protocol::desk::ForegroundEffect::Proposal{..}));
+                    effects+=1;assert_eq!(n,1);assert!(matches!(effect,protocol::desk::ForegroundEffect::Proposal{..}));
                     send(&mut stdin,Request::DeskActionResponse{proposal_id,outcome:"Actual host dispatched work.".into()});
                 },
                 Event::AssistantDelta{text,..}=>{assert!(!text.contains("FALSE_")&&!text.contains("imaginary-hash"));replies.push(text);},
@@ -1006,20 +962,13 @@ fn action_without_tool_cannot_publish_fabricated_success_and_repairs_once(){
     assert_eq!(replies.len(),2);
     assert!(replies[0].contains("No new work was started"));
     assert_eq!(replies[1],"We were discussing the retry behavior.");
-    let req:Vec<_>=(0..6).map(|_|request_from(&mut server)).collect();
-    assert!(req[0].get("tools").is_none()&&req[3].get("tools").is_none()&&req[5].get("tools").is_none());
-    assert_eq!(req[0]["messages"][1]["content"][1]["image_url"]["url"],"data:image/png;base64,aGVsbG8=");
+    let req:Vec<_>=(0..4).map(|_|request_from(&mut server)).collect();
+    assert!(req.iter().all(|r|r.get("tools").is_none()));
+    assert_eq!(req[1]["messages"][1]["content"][1]["image_url"]["url"],"data:image/png;base64,aGVsbG8=");
     assert_eq!(req[2]["messages"][1]["content"][1]["image_url"]["url"],"data:image/png;base64,aGVsbG8=");
-    assert!(primary_data(&req[1])["repair"]==true);
-    assert!(primary_data(&req[4])["repair"]==true);
-    for i in [0,1,3,4]{
-        assert!(req[i].get("tools").is_none()&&req[i].get("tool_choice").is_none());
-        assert_eq!(req[i]["messages"].as_array().unwrap().len(),2);
-        assert!(support::capability_schemas(&req[i]).to_string().contains("work_on_project"));
-    }
     assert!(req.iter().all(|r|!r["messages"].to_string().contains("FALSE_")&&!r["messages"].to_string().contains("imaginary-hash")));
-    assert!(req[5]["messages"].to_string().contains("No new work was started"));
-    assert!(server.requests.try_iter().next().is_none(),"only one repair per missing effect");
+    assert!(req[3]["messages"].to_string().contains("No new work was started"));
+    assert!(server.requests.try_iter().next().is_none(),"no progressive operation repair after an empty initial plan");
 }
 
 #[test]
@@ -1077,20 +1026,19 @@ fn unrelated_action_cannot_stop_an_active_sibling_without_exact_authorization(){
     let mut server=MockServer::start(vec![
         Reply{text:Some(r#"{"intent":"act","holds":[],"lift_for":[],"action_for":["Alpha"]}"#),tool_call:None},
         Reply{text:None,tool_call:Some(("stop_workspace",stop))},
-        Reply{text:Some("FALSE stopped Beta."),tool_call:None},
-        Reply{text:Some("FALSE stopped Beta again."),tool_call:None},
+        Reply{text:Some(r#"{"decision":"decline","reason":"The human specifically excluded Beta."}"#),tool_call:None},
     ],false);
     let lines=[Request::StartDeskTurn{prompt:"Fix Alpha only. Do not stop Beta's work.".into(),invocation_id:"human-alpha".into(),active_work:vec![protocol::desk::ActiveWork{workspace:roots[1].to_string_lossy().into_owned(),session:Some("beta-worker".into()),turn:Some(9),auto_id:None}],images:vec![]},Request::Shutdown].map(|r|serde_json::to_string(&r).unwrap());
     let (events,code,_)=run_stdin_with_env(&desk,&server.base_url,&lines,&[("HOME",home.path().display().to_string())]);
     assert_eq!(code,Some(0));
     assert!(!events.iter().any(|e|matches!(e,Event::DeskEffectRequested{..})));
     assert!(!events.iter().any(|e|matches!(e,Event::AssistantDelta{text,..}if text.contains("FALSE"))));
-    let req:Vec<_>=(0..3).map(|_|request_from(&mut server)).collect();
+    let req:Vec<_>=(0..2).map(|_|request_from(&mut server)).collect();
     assert!(req[0].get("tools").is_none());
     let route:serde_json::Value=serde_json::from_str(req[0]["messages"][1]["content"].as_str().unwrap()).unwrap();
     assert_eq!(route["active_work"][0]["session"],"beta-worker");
     assert_eq!(route["current_human"],"Fix Alpha only. Do not stop Beta's work.");
-    assert!(req[1]["messages"].to_string().contains("did not authorize interrupting this exact target"));
+    assert!(req[1]["messages"].to_string().contains("observed_active_work")&&req[1]["messages"].to_string().contains("Do not stop Beta"));
     assert!(req.iter().all(|r|!r["messages"].to_string().contains("FALSE stopped")));
 }
 
@@ -1142,9 +1090,8 @@ fn explicit_stop_after_source_read_uses_initial_scope_and_exact_effect_judge(){
     std::fs::write(home.path().join(".pi/workspaces.json"),serde_json::json!([repo]).to_string()).unwrap();
     let args=Box::leak(serde_json::json!({"workspace":repo}).to_string().into_boxed_str());
     let mut server=MockServer::start(vec![
-        Reply{text:Some(r#"{"intent":"act","holds":[],"lift_for":[],"evidence_for":["Repo"],"evidence_needs":[{"workspace":"Repo","kind":"state"}],"stop_for":["Repo"]}"#),tool_call:None},
-        Reply{text:None,tool_call:Some(("inspect_workspace",args))},
-        Reply{text:None,tool_call:Some(("stop_workspace",args))},
+        Reply{text:Some(r#"{"intent":"act","holds":[],"lift_for":[],"evidence_for":["Repo"],"evidence_needs":[{"workspace":"Repo","kind":"state"}]}"#),tool_call:None},
+        Reply{text:Some(Box::leak(serde_json::json!({"calls":[{"name":"inspect_workspace","arguments":serde_json::from_str::<serde_json::Value>(args).unwrap()},{"name":"stop_workspace","arguments":serde_json::from_str::<serde_json::Value>(args).unwrap()}]}).to_string().into_boxed_str())),tool_call:None},
         Reply{text:Some(r#"{"decision":"allow"}"#),tool_call:None},
         Reply{text:Some("Okay."),tool_call:None},
     ],false);
@@ -1158,9 +1105,9 @@ fn explicit_stop_after_source_read_uses_initial_scope_and_exact_effect_judge(){
         Event::TurnCompleted{..}=>break,_=>{}
     }}
     send(&mut stdin,Request::Shutdown);assert!(child.wait().unwrap().success());assert_eq!(stops,1);
-    let req:Vec<_>=(0..4).map(|_|request_from(&mut server)).collect();
-    assert!(req[0].get("tools").is_none()&&req[2].get("tools").is_none());
-    assert!(req[2]["messages"].to_string().contains("observed_active_work")&&!req[2]["messages"].to_string().contains("Current source evidence."));
+    let req:Vec<_>=(0..3).map(|_|request_from(&mut server)).collect();
+    assert!(req[0].get("tools").is_none()&&req[1].get("tools").is_none());
+    assert!(req[1]["messages"].to_string().contains("observed_active_work")&&!req[1]["messages"].to_string().contains("Current source evidence."));
 }
 
 
@@ -1175,8 +1122,10 @@ fn repeated_identical_denied_selection_stops_without_another_provider_round(){
     let mut server=MockServer::start(vec![
         Reply{text:Some(r#"{"intent":"discuss","holds":[{"source_turn":1,"workspace":null,"scope":"thread"}],"lift_for":[],"reply":"Nothing changed."}"#),tool_call:None},
         Reply{text:Some(r#"{"intent":"act","holds":[],"lift_for":[],"action_for":["Repo"],"evidence_for":["Repo"]}"#),tool_call:None},
-        Reply{text:None,tool_call:Some(("work_on_project",action))},
-        Reply{text:None,tool_call:Some(("work_on_project",action))},
+        Reply{text:Some(Box::leak(serde_json::json!({"calls":[
+            {"name":"work_on_project","arguments":serde_json::from_str::<serde_json::Value>(action).unwrap()},
+            {"name":"work_on_project","arguments":serde_json::from_str::<serde_json::Value>(action).unwrap()}
+        ]}).to_string().into_boxed_str())),tool_call:None},
     ],false);
     let inputs=[Request::StartDeskTurn{prompt:"Do not start changing projects yet.".into(),invocation_id:"one".into(),active_work:vec![],images:vec![]},Request::StartDeskTurn{prompt:"Maybe that change would help?".into(),invocation_id:"two".into(),active_work:vec![],images:vec![]},Request::Shutdown].map(|r|serde_json::to_string(&r).unwrap());
     let (events,code,_)=run_stdin_with_env(&desk,&server.base_url,&inputs,&[("HOME",home.path().display().to_string())]);
@@ -1184,7 +1133,7 @@ fn repeated_identical_denied_selection_stops_without_another_provider_round(){
     assert!(!events.iter().any(|e|matches!(e,Event::DeskEffectRequested{..})));
     assert!(events.iter().any(|e|matches!(e,Event::ToolResult{output,..}if output.contains("Duplicate request suppressed"))));
     assert!(events.iter().any(|e|matches!(e,Event::TurnCompleted{turn_id:2})));
-    let reqs:Vec<_>=(0..3).map(|_|request_from(&mut server)).collect();
+    let reqs:Vec<_>=(0..2).map(|_|request_from(&mut server)).collect();
     assert!(reqs[1]["messages"][0].to_string().contains("You are Agent Max's conversational decision engine"));
     assert!(server.requests.try_iter().next().is_none());
 }
@@ -1310,7 +1259,7 @@ fn explaining_an_existing_design_never_selects_a_new_planning_job(){
     let proposed=Box::leak(serde_json::json!({"workspace":repo,"focus":"Invent a new roadmap","purpose":"roadmap"}).to_string().into_boxed_str());
     let inspect=Box::leak(serde_json::json!({"workspace":repo}).to_string().into_boxed_str());
     let mut server=MockServer::start(vec![
-        Reply{text:Some(r#"{"intent":"inspect","holds":[],"lift_for":[],"evidence_for":["OrbitGame"],"readback":false,"planning_for":[]}"#),tool_call:None},
+        Reply{text:Some(r#"{"intent":"inspect","holds":[],"lift_for":[],"evidence_for":["OrbitGame"],"readback":false,"planning_for":["UnrequestedOther"]}"#),tool_call:None},
         Reply{text:None,tool_call:Some(("plan_project",proposed))},
         Reply{text:None,tool_call:Some(("inspect_workspace",inspect))},
         Reply{text:Some("The saved design calls for a browser game, dark colors, and arrow controls."),tool_call:None},
@@ -1396,9 +1345,7 @@ fn mixed_work_and_sibling_status_does_not_allow_sibling_source_investigation(){
     let action=Box::leak(serde_json::json!({"workspace":roots[0],"outcome":"Fix the retry typo"}).to_string().into_boxed_str());
     let mut server=MockServer::start(vec![
         Reply{text:Some(r#"{"intent":"act","holds":[],"lift_for":[],"action_for":["Alpha"],"evidence_for":["Beta"],"evidence_needs":[{"workspace":"Beta","kind":"state"}]}"#),tool_call:None},
-        Reply{text:None,tool_call:Some(("investigate_workspace",research))},
-        Reply{text:None,tool_call:Some(("inspect_workspace",state))},
-        Reply{text:None,tool_call:Some(("work_on_project",action))},
+        Reply{text:Some(Box::leak(serde_json::json!({"calls":[{"name":"investigate_workspace","arguments":serde_json::from_str::<serde_json::Value>(research).unwrap()},{"name":"inspect_workspace","arguments":serde_json::from_str::<serde_json::Value>(state).unwrap()},{"name":"work_on_project","arguments":serde_json::from_str::<serde_json::Value>(action).unwrap()}]}).to_string().into_boxed_str())),tool_call:None},
         Reply{text:Some(r#"{"decision":"allow"}"#),tool_call:None},
         Reply{text:Some("Beta has a saved local prototype goal. Alpha's change has not yet been verified."),tool_call:None},
     ],false);
@@ -1417,10 +1364,10 @@ fn mixed_work_and_sibling_status_does_not_allow_sibling_source_investigation(){
         Event::TurnCompleted{..}=>break,_=>{}
     }}
     send(&mut input,Request::Shutdown);assert!(child.wait().unwrap().success());assert_eq!(effects,1,"{audit:#?}");assert!(denied);assert!(spoken.contains("Beta has a saved local prototype goal."));
-    let requests:Vec<_>=(0..5).map(|_|request_from(&mut server)).collect();
+    let requests:Vec<_>=(0..3).map(|_|request_from(&mut server)).collect();
     assert!(requests.iter().all(|r|!r["messages"].to_string().contains("MIXED_BETA_SOURCE_NOT_REQUESTED")));
-    assert!(primary_data(&requests[4])["text_only"]==true);
-    assert!(requests[4]["messages"].to_string().contains("Beta is a local prototype"));
+    assert!(primary_data(&requests[2])["text_only"]==true);
+    assert!(requests[2]["messages"].to_string().contains("Beta is a local prototype"));
     assert!(server.requests.try_iter().next().is_none());
 }
 
@@ -1666,7 +1613,7 @@ fn exact_read_only_verification_does_not_lift_no_edit_restriction(){
     let expected=protocol::action_history::DiscoveryBasis::capture(&root).unwrap();
     let args=Box::leak(serde_json::json!({"workspace":root,"focus":"check original behavior"}).to_string().into_boxed_str());
     let mut server=MockServer::start(vec![
-        capability_primary(serde_json::json!({"holds":[{"source_turn":1,"workspace":null,"scope":"thread"}],"verify_for":[root]}),"verify_workspace",serde_json::from_str(args).unwrap()),
+        capability_primary(serde_json::json!({"holds":[{"source_turn":1,"workspace":null,"scope":"thread"}]}),"verify_workspace",serde_json::from_str(args).unwrap()),
         Reply{text:Some(r#"{"decision":"allow"}"#),tool_call:None},
     ],false);
     let mut child=Command::new(env!("CARGO_BIN_EXE_agent-core")).current_dir(&desk)
@@ -1728,7 +1675,7 @@ fn explicit_direction_pivot_dispatches_the_original_exact_snapshot_without_code_
     let expected=protocol::direction::snapshot(&repo).unwrap();
     let args=Box::leak(serde_json::json!({"workspace":repo,"goal":"Preserve the old notes and make a local journal."}).to_string().into_boxed_str());
     let mut server=MockServer::start(vec![
-        capability_primary(serde_json::json!({"action_for":[repo]}),"revise_direction",serde_json::from_str(args).unwrap()),Reply{text:Some(r#"{"decision":"allow"}"#),tool_call:None},
+        capability_primary(serde_json::json!({}),"revise_direction",serde_json::from_str(args).unwrap()),Reply{text:Some(r#"{"decision":"allow"}"#),tool_call:None},
     ],false);
     let mut child=Command::new(env!("CARGO_BIN_EXE_agent-core")).current_dir(&desk)
         .env("HOME",home.path()).env("AGENT_BASE_URL",&server.base_url).env("AGENT_MODEL",support::ENV_MODEL).env("AGENT_API_KEY","test-key")
@@ -1991,5 +1938,40 @@ fn independent_denial_of_sibling_work_does_not_block_unique_combined_registratio
         assert!(judge2["messages"].to_string().contains("register_workspace"));
         assert!(!judge2["messages"].to_string().contains(project.to_str().unwrap()));
         assert!(server.requests.try_iter().next().is_none(),"native receipts should settle the mixed operations without extra model narration");
+    }
+}
+
+
+#[test]
+fn denied_initial_append_cannot_be_reworded_or_swapped_for_direction_pivot(){
+    use std::process::Command;
+    for wrong_kind in [false,true]{
+        let home=TempWorkspace::new("desk-frozen-direction-plan");
+        let desk=home.path().join(".pi/desk");std::fs::create_dir_all(&desk).unwrap();
+        let root=home.path().join("Documents/Journal");std::fs::create_dir_all(&root).unwrap();
+        let root=root.canonicalize().unwrap();
+        assert!(Command::new("git").args(["init","-q"]).current_dir(&root).status().unwrap().success());
+        std::fs::write(root.join("PROJECT_DIRECTION.md"),"## Goal\nKeep existing notes local.\n").unwrap();
+        std::fs::write(home.path().join(".pi/workspaces.json"),serde_json::json!([root]).to_string()).unwrap();
+        let before=protocol::direction::snapshot(&root).unwrap();
+        let initial=serde_json::json!({"workspace":root,"title":"Export notes and publish online","exit_criteria":"Remote sharing is available"});
+        let changed=if wrong_kind {capability_primary(serde_json::json!({}),"revise_direction",serde_json::json!({"workspace":root,"goal":"Export notes publicly"}))}
+            else {capability_primary(serde_json::json!({}),"append_milestone",serde_json::json!({"workspace":root,"title":"Export notes privately","exit_criteria":"Local file only"}))};
+        let mut server=MockServer::start(vec![
+            capability_primary(serde_json::json!({}),"append_milestone",initial.clone()),
+            Reply{text:Some(r#"{"decision":"narrow","reason":"Only a local export objective was requested."}"#),tool_call:None},
+            changed,
+            Reply{text:Some(r#"{"decision":"allow"}"#),tool_call:None},
+        ],false);
+        let req=[Request::StartDeskTurn{prompt:"Record one milestone for local note exports only; don't change the overall goal.".into(),invocation_id:"human".into(),active_work:vec![],images:vec![]},Request::Shutdown].map(|r|serde_json::to_string(&r).unwrap());
+        let (events,code,_)=run_stdin_with_env(&desk,&server.base_url,&req,&[("HOME",home.path().display().to_string())]);
+        assert_eq!(code,Some(0));
+        assert!(!events.iter().any(|e|matches!(e,Event::DeskEffectRequested{..})));
+        assert_eq!(protocol::direction::snapshot(&root).unwrap(),before);
+        let wires:Vec<_>=server.requests.try_iter().map(|s|serde_json::from_str::<serde_json::Value>(&s).unwrap()).collect();
+        let judges:Vec<_>=wires.iter().filter(|r|r["messages"].to_string().contains("proposed_effect")).collect();
+        assert_eq!(judges.len(),1,"{wires:?}");
+        assert!(judges[0]["messages"].to_string().contains("Remote sharing is available"));
+        assert!(wires.len()<=3,"no follow-up authorizing a new operation");
     }
 }

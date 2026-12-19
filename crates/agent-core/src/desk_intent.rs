@@ -488,7 +488,6 @@ pub fn evidence_operation_permits(assessment:&ConversationAssessment,name:&str,a
     let target=args["workspace"].as_str();
     let scoped=name!="workspace_status";
     if !evidence_permits(assessment,if scoped{target}else{None})||scoped&&target.is_none(){return false;}
-    if assessment.intent==SpeechAct::Act&&if scoped{target.is_some_and(|p|assessment.action_for.iter().any(|scope|scope==p))}else{assessment.action_for.iter().any(|scope|assessment.evidence_for.contains(scope))}{return true;}
     let Some(kind)=operation_evidence_kind(name,args)else{return false;};
     if name=="workspace_status"&&assessment.portfolio_status{return true;}
     assessment.evidence_needs.iter().any(|need|(!scoped||target==Some(need.workspace.as_str()))&&(need.kind==EvidenceKind::Project||need.kind==kind||need.kind==EvidenceKind::Source&&kind==EvidenceKind::Files))
@@ -600,6 +599,21 @@ pub enum PrimaryResponse{
 #[serde(deny_unknown_fields)]
 pub struct SelectedOperation { name:String, arguments:serde_json::Map<String,Value> }
 impl PrimaryDecision{
+    /// Bind an unambiguous known basename to the exact native registry
+    /// identity before freezing the first operations. Unknown and ambiguous
+    /// paths are never guessed, and registration retains its own identity
+    /// and explicit-path boundary.
+    pub fn normalize_initial(&mut self){
+        let registered=protocol::desk::known_workspaces();
+        if let PrimaryResponse::Operations{calls}=&mut self.response{
+            for call in calls{
+                if call.name=="register_workspace"{continue;}
+                let Some(raw)=call.arguments.get("workspace").and_then(Value::as_str)else{continue;};
+                let matches:Vec<_>=registered.iter().filter(|p|p.to_str()==Some(raw)||p.file_name().and_then(|n|n.to_str())==Some(raw)).collect();
+                if matches.len()==1{call.arguments.insert("workspace".into(),json!(matches[0]));}
+            }
+        }
+    }
     /// The durable assessment is a projection of the one decision, not a
     /// second model classification or a second execution path.
     pub fn assessment(&self,dialogue:&Dialogue,current:&str,turn:u64,active_work:&[protocol::desk::ActiveWork])->Option<ConversationAssessment>{
@@ -651,7 +665,7 @@ impl PrimaryDecision{
                     "work_on_project"|"revise_direction"|"append_milestone"=>{
                         if let Some(target)=target.filter(|p|allowed(&self.action_for,p)){action_for.push(target);}
                     },
-                    "create_workspace"=>{if let Some(target)=args["name"].as_str().and_then(exact_target).filter(|p|allowed(&self.action_for,p)){action_for.push(target);}},
+                    "create_workspace"=>{if let Some(name)=args["name"].as_str().filter(|name|exact_target(name).is_some_and(|target|allowed(&self.action_for,&target))){action_for.push(name.to_owned());}},
                     "accept_task"|"accept_advance"|"accept_roadmap"|"answer_decision"=>{
                         if let Some(target)=args["job_id"].as_str().and_then(|id|protocol::desk::root().and_then(|root|protocol::action_history::read_decisions(&root).ok()).and_then(|records|records.into_iter().rev().find(|d|d.proposal_id==id)).map(|d|d.workspace)).filter(|p|allowed(&self.action_for,p)){action_for.push(target);}
                     },

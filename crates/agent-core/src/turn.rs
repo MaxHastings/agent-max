@@ -219,11 +219,12 @@ pub fn run_turn(
         let last=judgment.completions.last().cloned().unwrap_or(crate::llm::Completion{prompt_tokens:None,completion_tokens:None,content:String::new(),tool_calls:vec![]});
         let decision=record_judgment_usage(judgment,&mut usage_rounds,client.model());
         check_cancelled(cancel,messages,current_user)?;
-        let Some(decision)=decision else{
+        let Some(mut decision)=decision else{
             let reply="I couldn't process that request just now. Nothing new was started.";
             messages.push(json!({"role":"assistant","content":reply}));emit(Event::AssistantDelta{turn_id,text:reply.into()});
             report_usage(emit,&last,usage_rounds.as_deref(),limits,client.model());emit(Event::TurnCompleted{turn_id});return Ok(());
         };
+        decision.normalize_initial();
         conversational_followup=decision.reply_after_receipt;
         let route=decision.assessment(desk_dialogue,visible_prompt,turn_id,desk_active_work).ok_or_else(||HttpError::Policy("Unable to establish the actual current scope.".into()))?;
         emit(Event::DeskConversationAssessed{turn_id,assessment:Box::new(route.clone())});
@@ -1098,7 +1099,7 @@ pub fn run_turn(
             emit(Event::TurnCompleted{turn_id});return Ok(());
         }
         if primary_round&&conversation_assessment.as_ref().is_some_and(|route|route.intent==protocol::desk::SpeechAct::Act){
-            let reply=last_blocker.clone().unwrap_or_else(||"No new action was started. The requested effect could not be authorized or dispatched.".into());
+            let reply=if round_blocked_effects.len()>1{round_blocked_effects.join("\n")}else{last_blocker.clone().unwrap_or_else(||"No new action was started. The requested effect could not be authorized or dispatched.".into())};
             messages.push(json!({"role":"assistant","content":reply}));emit(Event::AssistantDelta{turn_id,text:reply});
             if conversation_assessment.as_ref().is_some_and(|route|(!route.evidence_needs.is_empty()||route.portfolio_status||route.lookup_receipts)&&evidence_coverage.reads_complete(route)){
                 receipt_followup=true;continue;
