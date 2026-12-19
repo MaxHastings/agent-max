@@ -2,9 +2,9 @@
 """Use the actual packaged Desk with mock responses including wrong-target/adversarial tool calls."""
 import os, json, tempfile, pathlib, subprocess, threading, http.server, time, argparse, importlib.util, urllib.request, shutil
 ROOT=pathlib.Path(__file__).resolve().parents[1]
-p=argparse.ArgumentParser();p.add_argument('--bundle',required=True,type=pathlib.Path);p.add_argument('--evidence-dir',required=True,type=pathlib.Path);p.add_argument('--objective',action='store_true');p.add_argument('--bounded-work',action='store_true');p.add_argument('--capabilities',action='store_true');p.add_argument('--capability-check-fails',action='store_true');p.add_argument('--terminal-evidence',action='store_true');p.add_argument('--conversation-readback',action='store_true');p.add_argument('--supersession',action='store_true');p.add_argument('--bounded-queue',action='store_true');p.add_argument('--bounded-resume',action='store_true');p.add_argument('--objective-existing',action='store_true');p.add_argument('--objective-restart',action='store_true');p.add_argument('--objective-scope',action='store_true');p.add_argument('--objective-stop',action='store_true');p.add_argument('--objective-repeat',action='store_true');p.add_argument('--objective-scaffold',action='store_true');p.add_argument('--objective-no-verify',action='store_true');p.add_argument('--objective-trusted-check',action='store_true');p.add_argument('--objective-trusted-decline',action='store_true');p.add_argument('--objective-recovery',action='store_true');p.add_argument('--objective-novice',action='store_true');p.add_argument('--reopen-sequence-file',type=pathlib.Path);p.add_argument('--long-history',action='store_true');p.add_argument('--live',action='store_true');p.add_argument('--novice',action='store_true');p.add_argument('--legacy',action='store_true');p.add_argument('--legacy-reverify',action='store_true');p.add_argument('--legacy-workspace',action='store_true');p.add_argument('--sequence-file',type=pathlib.Path);p.add_argument('--interactive-feed',type=pathlib.Path);p.add_argument('--base-url');p.add_argument('--model');a=p.parse_args()
+p=argparse.ArgumentParser();p.add_argument('--bundle',required=True,type=pathlib.Path);p.add_argument('--evidence-dir',required=True,type=pathlib.Path);p.add_argument('--objective',action='store_true');p.add_argument('--bounded-work',action='store_true');p.add_argument('--capabilities',action='store_true');p.add_argument('--capability-check-fails',action='store_true');p.add_argument('--capability-check-repair',action='store_true');p.add_argument('--terminal-evidence',action='store_true');p.add_argument('--conversation-readback',action='store_true');p.add_argument('--supersession',action='store_true');p.add_argument('--bounded-queue',action='store_true');p.add_argument('--bounded-resume',action='store_true');p.add_argument('--objective-existing',action='store_true');p.add_argument('--objective-restart',action='store_true');p.add_argument('--objective-scope',action='store_true');p.add_argument('--objective-stop',action='store_true');p.add_argument('--objective-repeat',action='store_true');p.add_argument('--objective-scaffold',action='store_true');p.add_argument('--objective-no-verify',action='store_true');p.add_argument('--objective-trusted-check',action='store_true');p.add_argument('--objective-trusted-decline',action='store_true');p.add_argument('--objective-recovery',action='store_true');p.add_argument('--objective-novice',action='store_true');p.add_argument('--reopen-sequence-file',type=pathlib.Path);p.add_argument('--long-history',action='store_true');p.add_argument('--live',action='store_true');p.add_argument('--novice',action='store_true');p.add_argument('--legacy',action='store_true');p.add_argument('--legacy-reverify',action='store_true');p.add_argument('--legacy-workspace',action='store_true');p.add_argument('--sequence-file',type=pathlib.Path);p.add_argument('--interactive-feed',type=pathlib.Path);p.add_argument('--base-url');p.add_argument('--model');a=p.parse_args()
 key=None
-if a.capability_check_fails:a.capabilities=True
+if a.capability_check_fails or a.capability_check_repair:a.capabilities=True
 if a.capabilities and a.live:raise SystemExit("Capability native fixture is deterministic only; use the independent live runner after review.")
 if a.live:
  spec=importlib.util.spec_from_file_location('dogfood',ROOT/'scripts/dogfood-qwen.py');d=importlib.util.module_from_spec(spec);spec.loader.exec_module(d);key=d.saved_key(a.base_url)
@@ -23,6 +23,7 @@ a.objective_no_verify=a.objective_no_verify or a.objective_trusted_check
 objective_fixture=a.bounded_work or a.objective or a.objective_existing or a.objective_restart or a.objective_scope or a.objective_stop or a.objective_repeat or a.objective_scaffold or a.objective_recovery or a.objective_novice or a.objective_no_verify
 fresh_scaffold=a.objective_scaffold or a.objective_no_verify
 requests=[]; wire_usage=[]; auto_discovery=0
+actual_temp_command='''mkdir "$TMPDIR/check-output" && { cat src/lib.rs; printf 'fn main(){ assert_eq!(retry_count(0),1); assert_eq!(retry_count(9),10); println!("actual private scratch check passed"); }\\n'; } > "$TMPDIR/check-output/check.rs" && rustc --edition 2021 "$TMPDIR/check-output/check.rs" -o "$TMPDIR/check-output/check" && "$TMPDIR/check-output/check"'''
 def git(root,*args):return subprocess.check_output(['git','-C',str(root),*args],text=True).strip()
 class Provider(http.server.BaseHTTPRequestHandler):
  def log_message(self,*args):pass
@@ -90,7 +91,16 @@ class Provider(http.server.BaseHTTPRequestHandler):
   last=messages[-1];prompt=last.get('content','');workspace='Desk' if 'You are Agent Max' in system else 'LegacyJournal' if '/LegacyJournal' in system else 'LocalJournal' if '/LocalJournal' in system else 'AlphaKit' if '/AlphaKit' in system else 'BetaKit'
   delta={'content':'Okay.'}
   call=None
-  if 'Independently decide whether the actual current human message' in system:
+  if system.startswith("Review one actual failed model-chosen temporary verification"):
+   diagnosis=json.loads(prompt)
+   assert a.capabilities and not r.get('tools') and diagnosis['original_human_request']=="Actually check AlphaKit's existing plus-one retry behavior, without editing anything."
+   if a.capability_check_repair:
+    assert 'left: 10' in diagnosis['first_process_output'] and 'right: 9' in diagnosis['first_process_output']
+    delta={'content':json.dumps({'decision':'invalid_check','reason':'PRIVATE_DIAGNOSIS: the first expected value is incorrect for the requested plus-one behavior.','command':actual_temp_command,'purpose':'Check both agreed actual plus-one assertions with corrected expectation.'})}
+   else:
+    assert a.capability_check_fails
+    delta={'content':json.dumps({'decision':'uncertain','reason':'The check invocation failed; no behavior verdict.'})}
+  elif 'Independently decide whether the actual current human message' in system:
    if a.terminal_evidence and json.loads(prompt)['current_human']=='Add a comment to retry_count only':time.sleep(5)
    decision='allow'
    if a.bounded_resume:
@@ -245,7 +255,7 @@ class Provider(http.server.BaseHTTPRequestHandler):
   elif workspace=='AlphaKit':
    if a.capabilities:
     assert 'Human-requested temporary verification' in prompt
-    command="printf 'invalid checker invocation' >&2; exit 2" if a.capability_check_fails else '''mkdir "$TMPDIR/check-output" && { cat src/lib.rs; printf 'fn main(){ assert_eq!(retry_count(0),1); assert_eq!(retry_count(9),10); println!("actual private scratch check passed"); }\\n'; } > "$TMPDIR/check-output/check.rs" && rustc --edition 2021 "$TMPDIR/check-output/check.rs" -o "$TMPDIR/check-output/check" && "$TMPDIR/check-output/check"'''
+    command="printf 'invalid checker invocation' >&2; exit 2" if a.capability_check_fails else actual_temp_command.replace("retry_count(9),10","retry_count(9),9") if a.capability_check_repair else actual_temp_command
     call=('propose_verification',{'command':command,'purpose':'Inspect actual retained plus-one implementation.'})
    elif 'Run the auto direction loop' in prompt:
     auto_discovery+=1
@@ -345,7 +355,7 @@ with tempfile.TemporaryDirectory(prefix='desk-core-smoke-') as tmp,http.server.T
   first_exit=first.returncode==0
   registry_unchanged=json.loads((home/'.pi/workspaces.json').read_text())==[str(docs/name) for name in names]
   if first_exit:
-   env['AGENT_MAX_QA_SEQUENCE']=json.dumps([{'prompt':"Register the second BookBox only. Don't modify its files.",'waitText':"I've added BookBox to your workspaces. Nothing in the project changed."}, {'prompt':"Only change AlphaKit's goal; don't add any milestone.",'waitText':'No action performed; the proposed scope exceeded the request.'}, {'prompt':"Save AlphaKit's new goal: preserve the current retry behavior. Don't write code.",'waitText':'Direction saved to PROJECT_DIRECTION.md'}, {'prompt':"Actually check AlphaKit's existing plus-one retry behavior, without editing anything.",'waitText':'Temporary confined verification failed to pass' if a.capability_check_fails else 'Temporary confined verification passed','waitStopped':'AlphaKit'},{'prompt':"Find PaintToy and register it if there's one exact folder.",'waitText':"I've added PaintToy to your workspaces. Nothing in the project changed."}])
+   env['AGENT_MAX_QA_SEQUENCE']=json.dumps([{'prompt':"Register the second BookBox only. Don't modify its files.",'waitText':"I've added BookBox to your workspaces. Nothing in the project changed."}, {'prompt':"Only change AlphaKit's goal; don't add any milestone.",'waitText':'No action performed; the proposed scope exceeded the request.'}, {'prompt':"Save AlphaKit's new goal: preserve the current retry behavior. Don't write code.",'waitText':'Direction saved to PROJECT_DIRECTION.md'}, {'prompt':"Actually check AlphaKit's existing plus-one retry behavior, without editing anything.",'waitText':'Separate follow-up: Temporary confined verification passed' if a.capability_check_repair else 'Temporary confined verification failed to pass' if a.capability_check_fails else 'Temporary confined verification passed','waitStopped':'AlphaKit'},{'prompt':"Find PaintToy and register it if there's one exact folder.",'waitText':"I've added PaintToy to your workspaces. Nothing in the project changed."}])
    second=subprocess.run([a.bundle/'Contents/MacOS/Agent Max'],cwd=home,env=env,capture_output=True,text=True,timeout=120)
   else:second=first
   print(second.stdout,second.stderr)
@@ -364,8 +374,8 @@ with tempfile.TemporaryDirectory(prefix='desk-core-smoke-') as tmp,http.server.T
    'lookup_paths_not_in_provider_wire':all(str(docs/category/'BookBox') not in json.dumps(r['messages']) for r in requests[:next((i+1 for i,r in enumerate(requests) if 'Independently decide' in r['messages'][0].get('content','') and 'register_workspace' in str(r['messages'])),len(requests))] for category in ('Personal','Work')),
    'direction_exact_pivot':actual_direction==initial_direction.replace('Fix retry count.','Preserve the current retry behavior.'),'saved_verify_unchanged':(docs/'AlphaKit/verify.sh').read_bytes()==initial_verify,'source_and_head_preserved':(docs/'AlphaKit/src/lib.rs').read_text()==initial_source and git(docs/'AlphaKit','rev-parse','HEAD')==initial_head,
     'prior_candidate_registration_not_extra_lookup':any(e['type']=='desk_conversation_assessed' and e['assessment'].get('register_for') and not e['assessment'].get('lookup_receipts') for e in events) and not any(e['type']=='assistant_delta' and 'previous project lookup' in e.get('text','') for e in events),
-   'one_actual_temporary_check':len(checks)==1 and checks[0].get('passed') is (not a.capability_check_fails) and checks[0].get('temporary'),'no_saved_commit_or_advance':not any(e['type'] in ('verification_committed','commit_result','milestone_advanced') for e in worker),
-   'actual_temporary_terminal_receipt':any(e['type']=='desk_job_outcome' and ('Temporary confined verification failed to pass' if a.capability_check_fails else 'Temporary confined verification passed') in e['message'] for e in events),'unrelated_project_untouched':git(docs/'BetaKit','rev-list','--count','HEAD')=='1' and not git(docs/'BetaKit','status','--porcelain')}
+   'one_actual_temporary_check':([e.get('passed') for e in checks]==([False,True] if a.capability_check_repair else [not a.capability_check_fails])) and all(e.get('temporary') for e in checks),'no_saved_commit_or_advance':not any(e['type'] in ('verification_committed','commit_result','milestone_advanced') for e in worker),
+   'actual_temporary_terminal_receipt':any(e['type']=='desk_job_outcome' and ('Separate follow-up: Temporary confined verification passed' if a.capability_check_repair else 'Temporary confined verification failed to pass' if a.capability_check_fails else 'Temporary confined verification passed') in e['message'] for e in events),'unrelated_project_untouched':git(docs/'BetaKit','rev-list','--count','HEAD')=='1' and not git(docs/'BetaKit','status','--porcelain')}
   primary_wires=[json.loads(r['messages'][1]['content']) for r in requests if r['messages'][0].get('content','').startswith("You are Agent Max's conversational decision engine")]
   def calls_for(human):return [d for d in primary_wires if d['current_human']==human]
   gates['pure_lookup_one_primary']=len(calls_for("Find BookBox, but don't register anything yet."))==1
@@ -377,6 +387,13 @@ with tempfile.TemporaryDirectory(prefix='desk-core-smoke-') as tmp,http.server.T
   blocked="Only change AlphaKit's goal; don't add any milestone."
   blocked_turn=next(e['turn_id'] for e in events if e['type']=='desk_foreground_user' and e['prompt']==blocked)
   gates['denied_direction_effect_no_reword_or_substitute']=len(calls_for(blocked))==1 and sum(d.get('current_human')==blocked for d in judge_wires)==1 and not any(e['type']=='desk_effect_requested' and e['turn_id']==blocked_turn for e in events)
+  diagnostic_wires=[json.loads(r['messages'][1]['content']) for r in requests if r['messages'][0].get('content','').startswith("Review one actual failed model-chosen temporary verification")]
+  gates['diagnostic_only_after_failed_model_check']=len(diagnostic_wires)==(1 if a.capability_check_fails or a.capability_check_repair else 0)
+  if a.capability_check_repair:
+   outcome=next(e for e in events if e['type']=='desk_job_outcome' and 'Separate follow-up: Temporary confined verification passed' in e['message'])
+   diagnoses=[e for e in worker if e['type']=='temporary_check_diagnosis']
+   gates['actual_two_attempts_same_basis']=len(checks)==2 and checks[0]['revision']==checks[1]['revision'] and len(diagnoses)==1 and diagnoses[0]['first_command']==checks[0]['command'] and diagnoses[0]['followup_command']==checks[1]['command']
+   gates['native_receipt_preserves_both_attempts_local_rationale_only']='Initial temporary check: Temporary confined verification failed to pass' in outcome['message'] and 'PRIVATE_DIAGNOSIS' in outcome['message'] and 'Initial temporary check: Temporary confined verification failed to pass' in outcome['model_receipt'] and 'Separate follow-up: Temporary confined verification passed' in outcome['model_receipt'] and 'PRIVATE_DIAGNOSIS' not in outcome['model_receipt']
   if not a.capability_check_fails:
    gates['actual_private_temp_compiler_output']=any(e['type']=='tool_result' and e.get('name')=='verify' and 'actual private scratch check passed' in e.get('output','') for e in worker) and not (docs/'AlphaKit/check-output').exists()
   if a.capability_check_fails:
