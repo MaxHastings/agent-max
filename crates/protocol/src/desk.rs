@@ -231,7 +231,7 @@ impl DispatchAction {
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Proposal {
     RegisterWorkspace {workspace:String,identity:ExistingWorkspace},
-    VerifyWorkspace {workspace:String,basis:crate::action_history::DiscoveryBasis,focus:Option<String>},
+    VerifyWorkspace {workspace:String,basis:Box<crate::action_history::DiscoveryBasis>,focus:Option<String>},
     CreateWorkspace {
         workspace: String,
         direction: String,
@@ -562,7 +562,7 @@ pub fn proposal_from_tool(name: &str, args: &Value) -> Result<Proposal, String> 
         "verify_workspace"=>{
             let focus=args.get("focus").map(|v|serde_json::from_value::<String>(v.clone())).transpose().map_err(|_|"Invalid verification focus")?.map(|s|s.trim().to_owned()).filter(|s|!s.is_empty());
             let basis=crate::action_history::DiscoveryBasis::capture(&target).ok_or("Cannot identify an exact Git-visible verification snapshot.")?;
-            Ok(Proposal::VerifyWorkspace{workspace,basis,focus})
+            Ok(Proposal::VerifyWorkspace{workspace,basis:Box::new(basis),focus})
         },
         "append_milestone" => append_milestone(&target,&field("title")?,&field("exit_criteria")?).ok_or("Cannot append that milestone to current Direction".into()),
         "revise_direction"=>{

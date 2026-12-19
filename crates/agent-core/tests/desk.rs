@@ -1658,7 +1658,7 @@ fn exact_read_only_verification_does_not_lift_no_edit_restriction(){
         Event::DeskEffectRequested{proposal_id,effect,..}=>{
             let protocol::desk::ForegroundEffect::Proposal{proposal,..}=effect else{panic!("wrong effect")};
             let Proposal::VerifyWorkspace{basis,focus,..}=proposal.as_ref() else{panic!("wrong proposal")};
-            assert_eq!(basis,&expected);assert_eq!(focus.as_deref(),Some("check original behavior"));dispatched+=1;
+            assert_eq!(basis.as_ref(),&expected);assert_eq!(focus.as_deref(),Some("check original behavior"));dispatched+=1;
             send(&mut stdin,Request::DeskActionResponse{proposal_id,outcome:"Dispatched temporary confined check.".into()});
         },
         Event::TurnCompleted{..}=>break,
@@ -1827,7 +1827,7 @@ fn mixed_explicit_verify_and_sibling_state_yields_grounded_text_only_without_wro
         Event::DeskEffectRequested{proposal_id,effect,..}=>{
             let protocol::desk::ForegroundEffect::Proposal{proposal,..}=effect else{panic!("Unexpected effect")};
             let Proposal::VerifyWorkspace{basis,focus,..}=proposal.as_ref() else{panic!("Unexpected non-check effect")};
-            assert_eq!(proposal.workspace(),roots[0].to_str().unwrap());assert_eq!(basis,&expected[0]);assert_eq!(focus.as_deref(),Some("check original painting behavior"));effects+=1;
+            assert_eq!(proposal.workspace(),roots[0].to_str().unwrap());assert_eq!(basis.as_ref(),&expected[0]);assert_eq!(focus.as_deref(),Some("check original painting behavior"));effects+=1;
             send(&mut input,Request::DeskActionResponse{proposal_id,outcome:"Native host dispatched temporary check; result pending.".into()});
         },
         Event::ToolResult{name,output,..}if name=="inspect_workspace"=>{let receipt:serde_json::Value=serde_json::from_str(&output).unwrap();assert_eq!(receipt["coherent"],true,"{output}");state_read=true;},

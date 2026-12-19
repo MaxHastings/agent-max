@@ -537,8 +537,8 @@ fn execute_with_admission(
                 let saved=basis.direction.authoritative.as_deref().and_then(protocol::task_scope::verify_spec);
                 let temporary=focus.is_some()||saved.is_none();
                 let queued=runtime.agent.as_ref().is_some_and(|h|if temporary{
-                    h.run_temporary_verification(id,basis.clone(),focus.unwrap_or_else(||"Check the project's current agreed behavior with a meaningful local confined verification, without editing anything.".into()))
-                }else{h.run_verification(id,basis,false)});
+                    h.run_temporary_verification(id,(*basis).clone(),focus.unwrap_or_else(||"Check the project's current agreed behavior with a meaningful local confined verification, without editing anything.".into()))
+                }else{h.run_verification(id,*basis,false)});
                 if queued{runtime.dispatch_pending=true;runtime.notice=None;format!("Dispatched Verify to {} ({})",target.file_name().unwrap_or_default().to_string_lossy(),if temporary{"temporary confined check"}else{"saved check"})}
                 else{"Not dispatched: verification worker unavailable.".into()}
             }).unwrap_or_else(||"Not dispatched: verification worker unavailable.".into())
