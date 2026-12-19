@@ -595,10 +595,11 @@ pub fn run_turn(
                     });
                     let target_key=if call.name=="register_workspace"{args.get("candidate_id").or_else(||args.get("workspace")).and_then(Value::as_str).unwrap_or_default().to_owned()}else{target.clone().unwrap_or_else(||canonical.1.clone())};
                     let assessment=conversation_assessment.as_ref();
+                    let exact_registration_scope=call.name=="register_workspace"&&assessment.is_some_and(|a|registration.as_ref().and_then(|r|r.as_ref().ok()).is_some_and(|selection|crate::desk_intent::registration_scope_permits(a,selection,&args,&current_lookups,&current_lookup_queries,combined_calls.contains(&call.id))));
                     // Stop is an interruption, not permission to write. The
                     // initial current Act and exact-effect judge are required;
                     // a read-only hold need not be lifted merely to stop work.
-                    if !assessment.is_some_and(|a|if call.name=="stop_workspace"{a.intent==protocol::desk::SpeechAct::Act}else if call.name=="verify_workspace"{args["workspace"].as_str().is_some_and(|target|a.verify_for.iter().any(|scope|scope==target))}else if call.name=="register_workspace"{registration.as_ref().and_then(|r|r.as_ref().ok()).is_some_and(|s|crate::desk_intent::registration_scope_permits(a,s,&args,&current_lookups,&current_lookup_queries,combined_calls.contains(&call.id)))}else{(call.name!="revise_direction"||target.as_ref().is_some_and(|t|a.action_for.contains(t)))&&crate::desk_intent::conversation_permits(desk_dialogue,a,target.as_deref())}){
+                    if !assessment.is_some_and(|a|if call.name=="stop_workspace"{a.intent==protocol::desk::SpeechAct::Act}else if call.name=="verify_workspace"{args["workspace"].as_str().is_some_and(|target|a.verify_for.iter().any(|scope|scope==target))}else if call.name=="register_workspace"{exact_registration_scope}else{(call.name!="revise_direction"||target.as_ref().is_some_and(|t|a.action_for.contains(t)))&&crate::desk_intent::conversation_permits(desk_dialogue,a,target.as_deref())}){
                         denied_targets.insert(target_key.clone());
                         public_refusal=Some(if call.name=="register_workspace"{"No folder was registered. Choose the exact folder from the displayed lookup results, or provide its exact path.".into()}else{"No new work started; the required authorization for this exact action was not established.".into()});
                         refusal=Some(match assessment.map(|a|a.intent){
@@ -608,7 +609,7 @@ pub fn run_turn(
                             Some(protocol::desk::SpeechAct::Act)=>"No action performed: the current instruction did not clearly lift the existing read-only restriction for this exact workspace. Respect the restriction; no mutation of this target.",
                             None=>"No action performed: the independent conversation assessment did not return a usable result. This is a technical failure, not a request for repeated human confirmation.",
                         }.into());
-                    }else if denied_targets.contains(&target_key)||!denied_targets.is_empty()&&!assessment.is_some_and(|a|a.action_for.contains(&target_key)||a.register_for.contains(&target_key)||a.verify_for.contains(&target_key)||a.stop_for.contains(&target_key)) {refusal=Some("No action performed: the prior proposed effect lacked clear conversational authorization. Only a distinct independently identified explicitly requested target may proceed; do not retry or substitute another action.".into());}
+                    }else if denied_targets.contains(&target_key)||!denied_targets.is_empty()&&!exact_registration_scope&&!assessment.is_some_and(|a|a.action_for.contains(&target_key)||a.register_for.contains(&target_key)||a.verify_for.contains(&target_key)||a.stop_for.contains(&target_key)) {refusal=Some("No action performed: the prior proposed effect lacked clear conversational authorization. Only a distinct independently identified explicitly requested target may proceed; do not retry or substitute another action.".into());}
                     else {
                         let keys:&[&str]=match call.name.as_str(){
                             "create_workspace"=>&["name","direction","objective","whole_roadmap"],
