@@ -178,6 +178,7 @@ pub fn run_turn(
     let mut any_tool_call=false;
     let mut empty_retry=false;
     let mut receipt_followup=false;
+    let mut conversational_followup=false;
     let mut repair:Option<bool>=None; // Some(true) is a text-only retry after prior tool use.
     let mut submitted_plan=false;
     // The permitted tool set belongs to this turn's actual authority/phase.
@@ -211,6 +212,7 @@ pub fn run_turn(
             messages.push(json!({"role":"assistant","content":reply}));emit(Event::AssistantDelta{turn_id,text:reply.into()});
             report_usage(emit,&last,usage_rounds.as_deref(),limits,client.model());emit(Event::TurnCompleted{turn_id});return Ok(());
         };
+        conversational_followup=decision.reply_after_receipt;
         let route=decision.assessment(desk_dialogue,turn_id,desk_active_work).ok_or_else(||HttpError::Policy("Unable to establish the actual current scope.".into()))?;
         emit(Event::DeskConversationAssessed{turn_id,assessment:Box::new(route.clone())});
         use protocol::desk::SpeechAct;
@@ -932,7 +934,7 @@ pub fn run_turn(
             // explicitly requested factual question may still deserve a
             // bounded text-only answer from actual observed evidence.
             let separate_read=conversation_assessment.as_ref().is_some_and(|route|!route.evidence_needs.is_empty()||route.portfolio_status);
-            if separate_read&&conversation_assessment.as_ref().is_some_and(|route|evidence_coverage.complete(route))||round_stop_effect&&!separate_read{
+            if separate_read&&conversation_assessment.as_ref().is_some_and(|route|evidence_coverage.complete(route))||conversational_followup&&!separate_read{
                 receipt_followup=true;continue;
             }
             if separate_read{
