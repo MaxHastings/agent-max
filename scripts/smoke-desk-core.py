@@ -290,9 +290,8 @@ with tempfile.TemporaryDirectory(prefix='desk-core-smoke-') as tmp,http.server.T
   journal=docs/'LegacyJournal'
   events=[json.loads(l) for f in (journal/'.pi/sessions').glob('*/events.ndjson') for l in f.read_text().splitlines()]
   desk_events=[json.loads(l) for f in (home/'.pi/desk/sessions').glob('*/events.ndjson') for l in f.read_text().splitlines()]
-  latest={}
-  for l in (home/'.pi/desk/objectives.ndjson').read_text().splitlines():
-   o=json.loads(l);latest[o['id']]=o
+  objective_history=[json.loads(l) for l in (home/'.pi/desk/objectives.ndjson').read_text().splitlines()]
+  latest={o['id']:o for o in objective_history}
   gates={'exit':first.returncode==0,'two_requested_outcomes':len(latest)==2 and all(o['stage']=='completed' and o['bounded_outcome'] for o in latest.values()),'exact_two_verified_commits':sum(e['type']=='verification_committed' for e in events)==2,'no_roadmap_mutation':git(journal,'diff','HEAD','--','PROJECT_DIRECTION.md')=='' and 'Unrelated roadmap item' in (journal/'PROJECT_DIRECTION.md').read_text() and '(CURRENT)' in (journal/'PROJECT_DIRECTION.md').read_text(),'no_milestone_advance':not any(e['type']=='milestone_advanced' for e in events),'sentinel_preserved':(journal/'pre-existing.txt').read_text()=='user-owned untracked data, do not adopt\n','other_untouched':not git(docs/'BetaKit','status','--porcelain'),'two_receipts':sum(e['type']=='desk_job_outcome' for e in desk_events)==2,'edited_only_requested':git(journal,'diff','HEAD~1' if a.bounded_resume else 'HEAD~2','HEAD','--name-only')=='src/lib.rs' and (journal/'src/lib.rs').read_text().startswith('// Identity retry')}
   if a.supersession:
    parsed=[json.loads(r['messages'][-1]['content']) for r in requests if "You are Agent Max's conversational decision engine" in r['messages'][0]['content']]
@@ -308,7 +307,7 @@ with tempfile.TemporaryDirectory(prefix='desk-core-smoke-') as tmp,http.server.T
    steering=next(e for e in desk_events if e['type']=='desk_effect_requested' and e['effect'].get('observed_active_job'))
    predecessor=steering['effect']['observed_active_job']
    gates['first_steering_wire_has_exact_active_goal']=correction.get('current_scope') is None and any(o['job_id']==predecessor and 'retry_count returns n unchanged' in o['accepted_goal'] for o in correction['active_project_context'])
-   gates['steering_queued_behind_observed_job']=any(o['queued_after']==predecessor and o['id']==steering['proposal_id'] for o in latest.values())
+   gates['steering_queued_behind_observed_job']=any(o['stage']=='queued' and o['queued_after']==predecessor and o['id']==steering['proposal_id'] for o in objective_history)
 
   if a.bounded_resume:
    decisions=[json.loads(l) for l in (home/'.pi/desk/decisions.ndjson').read_text().splitlines()]
@@ -316,7 +315,7 @@ with tempfile.TemporaryDirectory(prefix='desk-core-smoke-') as tmp,http.server.T
    judged=[json.loads(r['messages'][-1]['content']) for r in requests if 'Independently decide whether the actual current human message' in r['messages'][0]['content']]
    retained=[v['proposed_effect']['arguments'].get('retained_interrupted_work') for v in judged if v['current_human'] in ('Add a separate polish marker to LegacyJournal; leave the old retry work paused.','Add a comment to retry_count only')]
    gates.update({'interrupted_scope_judged_before_effect':len(retained)==2 and bool(cancelled) and all(v and v['task_id']==cancelled[0]['id'] and v['owned_paths']==['src/lib.rs'] for v in retained),'unrelated_request_not_dispatched':not (journal/'polish.txt').exists() and not any(e['type']=='desk_effect_requested' and e['turn_id']==3 for e in desk_events),'two_requested_outcomes':len(latest)==2 and len(cancelled)==len(completed)==1,'exact_two_verified_commits':sum(e['type']=='verification_committed' for e in events)==1,'edited_only_requested':git(journal,'diff','HEAD~1','HEAD','--name-only')=='src/lib.rs' and (journal/'src/lib.rs').read_text().startswith('// Identity retry'),'durable_continuation':len(cancelled)==len(completed)==1 and any(d.get('continuation_of')==cancelled[0]['id'] and d['proposal_id']==completed[0]['id'] for d in decisions),'cancelled_after_owned_write':any(e['type']=='turn_cancelled' for e in events) and any(e['type']=='tool_result' and e.get('name')=='write' for e in events),'checkpoint_cleared':not any((journal/'.pi/sessions').glob('*/pending.json'))})
-  a.evidence_dir.mkdir(parents=True,exist_ok=True);(a.evidence_dir/'report.json').write_text(json.dumps({'gates':gates,'requests':requests,'worker_events':events,'desk_events':desk_events,'objectives':latest,'stdout':first.stdout,'stderr':first.stderr},indent=2));print(gates);raise SystemExit(0 if all(gates.values()) else 1)
+  a.evidence_dir.mkdir(parents=True,exist_ok=True);(a.evidence_dir/'report.json').write_text(json.dumps({'gates':gates,'requests':requests,'worker_events':events,'desk_events':desk_events,'objectives':latest,'objective_history':objective_history,'stdout':first.stdout,'stderr':first.stderr},indent=2));print(gates);raise SystemExit(0 if all(gates.values()) else 1)
  if a.objective_novice:
   journal=docs/'LegacyJournal'
   def desk_events_now():return [json.loads(l) for f in (home/'.pi/desk/sessions').glob('*/events.ndjson') for l in f.read_text().splitlines()]
