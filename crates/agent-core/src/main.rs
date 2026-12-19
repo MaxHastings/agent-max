@@ -1370,6 +1370,15 @@ fn seed_system_prompt(history: &mut Vec<Value>) {
 fn rebuild_history(lines: &[String]) -> Vec<Value> {
     let mut history: Vec<Value> = Vec::new();
     let mut turn: Option<TurnReplay> = None;
+    // A native temporary verification is a separate read-only execution,
+    // not ordinary workspace dialogue. Its exact human origin, generated
+    // test files, command/argv, source reads and diagnostics remain local
+    // audit evidence and must never be reconstructed for a later provider.
+    // Scan typed links first, including interrupted or later-linked records.
+    let temporary_turns:std::collections::BTreeSet<_>=lines.iter().filter_map(|line|match serde_json::from_str::<Event>(line).ok()?{
+        Event::DeskDispatchLinked{turn_id,action:protocol::desk::DispatchAction::Verify,mode:Some(protocol::planning::Mode::Verification),..}=>Some(turn_id),
+        _=>None,
+    }).collect();
 
     for line in lines {
         let event = match serde_json::from_str::<Event>(line) {
@@ -1381,7 +1390,8 @@ fn rebuild_history(lines: &[String]) -> Vec<Value> {
         };
 
         match event {
-            Event::TurnStarted { prompt, .. } => {
+            Event::TurnStarted { prompt, turn_id } => {
+                if temporary_turns.contains(&turn_id){turn=None;continue;}
                 // Any reply the previous turn left unreported is dropped, and its
                 // prompt stays in the history.
                 turn = Some(TurnReplay { text: String::new(), calls: Vec::new(), messages: Vec::new() });
