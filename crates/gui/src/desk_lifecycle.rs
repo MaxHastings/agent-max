@@ -889,6 +889,19 @@ fn observed_advanced_after_interruption(d:&protocol::action_history::Decision,ru
         &&protocol::milestones::advance(before).as_ref()==Some(content)
         &&protocol::direction::read_authoritative(workspace).ok().flatten().as_ref()==Some(content)
 }
+/// A deliberately removed conversation cannot receive another chat receipt.
+/// Distinguish a missing immediate session directory from an existing broken
+/// log, inaccessible sessions root, or unsettled worker identity.
+fn terminal_origin_missing(root:&Path,session_id:&str,live:bool,objective:Option<&protocol::action_history::Objective>,latest_run:Option<&protocol::action_history::Run>,dispatched:bool)->bool{
+    if live||objective.is_some_and(|o|o.stage.active()||o.stage==protocol::action_history::ObjectiveStage::Queued)
+        ||latest_run.is_some_and(|r|!r.phase.terminal())
+        ||latest_run.is_none()&&dispatched&&objective.is_none(){return false;}
+    let mut components=Path::new(session_id).components();
+    if !matches!(components.next(),Some(std::path::Component::Normal(_)))||components.next().is_some(){return false;}
+    let sessions=protocol::desk::sessions(root);
+    if !sessions.symlink_metadata().is_ok_and(|m|m.is_dir()){return false;}
+    matches!(sessions.join(session_id).symlink_metadata(),Err(e) if e.kind()==std::io::ErrorKind::NotFound)
+}
 fn deliver_job_outcomes(delegate:&AppDelegate,root:&Path)->bool{
     let ivars=delegate.ivars();
     let (first,fresh)={let mut c=ivars.desk_control.borrow_mut();let retry=c.outcome_retry.is_some_and(|t|t<=std::time::Instant::now());if retry{c.outcome_retry=None;}let first=!c.outcomes_initialized;(first,(first&&c.outcome_retry.is_none())||retry)};
@@ -916,6 +929,14 @@ fn deliver_job_outcomes(delegate:&AppDelegate,root:&Path)->bool{
             continue;
         }
         let Some(events)=session::strict_session_events(root,&d.session)else{
+            let latest_run=runs.iter().rev().find(|r|r.proposal_id==id&&r.workspace==d.workspace);
+            let objective=objectives.iter().find(|o|o.id==id);
+            if terminal_origin_missing(root,&d.session,target_busy(delegate,Path::new(&d.workspace)),objective,latest_run,dispatched.contains(&id)){
+                // Do not reconstruct a deleted thread or spin forever trying
+                // to append to it. Durable project history remains intact.
+                ivars.desk_control.borrow_mut().delivered_outcomes.insert(id.clone());
+                continue;
+            }
             if first{startup_reconciled=false;}
             if first||d.notify{retry();}
             continue;
@@ -1461,5 +1482,31 @@ fn linked_task_retry_requires_no_durable_objective_or_worker_run(){
     assert!(!linked_task_never_started(&root,"reserved"));
     std::fs::write(root.join("runs.ndjson"),"malformed\n").unwrap();
     assert!(!linked_task_never_started(&root,"unstarted"));
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+
+#[test]
+fn deleted_terminal_thread_does_not_request_outcome_retry_but_corrupt_or_uncertain_does(){
+    use protocol::action_history::{Run,RunPhase};
+    let root=std::env::temp_dir().join(format!("desk-missing-origin-{}-{}",std::process::id(),protocol::evidence::timestamp()));
+    let sessions=protocol::desk::sessions(&root);
+    std::fs::create_dir_all(&sessions).unwrap();
+    let mut run=Run{proposal_id:"job".into(),workspace:"/fixture".into(),session:"worker".into(),turn:1,action:DispatchAction::Task,phase:RunPhase::Finished,at:1,check:None,commit:None,commit_error:None,workflow_end:None,discovery_basis:None,discovery_mode:None};
+    assert!(terminal_origin_missing(&root,"deleted",false,None,Some(&run),true));
+    assert!(!terminal_origin_missing(&root,"deleted",true,None,Some(&run),true));
+    assert!(!terminal_origin_missing(&root,"deleted",false,None,None,true));
+    assert!(terminal_origin_missing(&root,"deleted",false,None,None,false));
+    run.phase=RunPhase::Started;
+    assert!(!terminal_origin_missing(&root,"deleted",false,None,Some(&run),true));
+    run.phase=RunPhase::Finished;
+    let existing=sessions.join("broken");
+    std::fs::create_dir(&existing).unwrap();
+    assert!(!terminal_origin_missing(&root,"broken",false,None,Some(&run),true)); // missing event log
+    std::fs::write(existing.join("events.ndjson"),"malformed").unwrap();
+    assert!(!terminal_origin_missing(&root,"broken",false,None,Some(&run),true));
+    assert!(!terminal_origin_missing(&root,"../deleted",false,None,Some(&run),true));
+    std::fs::remove_dir_all(&sessions).unwrap();
+    assert!(!terminal_origin_missing(&root,"deleted",false,None,Some(&run),true)); // uncertain parent
     std::fs::remove_dir_all(root).unwrap();
 }
