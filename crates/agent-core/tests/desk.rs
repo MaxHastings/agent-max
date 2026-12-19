@@ -1080,22 +1080,29 @@ fn unrelated_action_cannot_stop_an_active_sibling_without_exact_authorization(){
 fn mixed_accepted_and_denied_effect_round_displays_actual_partial_receipt(){
     use std::io::{BufRead,BufReader,Write};
     use std::process::{Command,Stdio};
+    for denied_first in [false,true]{
     let home=TempWorkspace::new("desk-partial-receipt");let desk=home.path().join(".pi/desk");std::fs::create_dir_all(&desk).unwrap();std::fs::create_dir(home.path().join("Documents")).unwrap();
-    let primary=serde_json::json!({"choices":[{"delta":{"content":"Both projects done!","tool_calls":[
+    let mut primary=serde_json::json!({"choices":[{"delta":{"content":"Both projects done!","tool_calls":[
         {"index":0,"id":"one","function":{"name":"create_workspace","arguments":r#"{"name":"Calendar","direction":"Calendar"}"#}},
         {"index":1,"id":"two","function":{"name":"create_workspace","arguments":r#"{"name":"Books","direction":"Books"}"#}}
     ]},"finish_reason":"tool_calls"}]});
     let speech=serde_json::json!({"choices":[{"delta":{"content":r#"{"intent":"act","holds":[],"lift_for":[]}"#},"finish_reason":"stop"}]});
     let allow=serde_json::json!({"choices":[{"delta":{"content":r#"{"decision":"allow"}"#},"finish_reason":"stop"}]});
     let deny=serde_json::json!({"choices":[{"delta":{"content":r#"{"decision":"decline"}"#},"finish_reason":"stop"}]});
-    let mut server=MockServer::start_raw(vec![vec![speech],vec![primary],vec![allow],vec![deny]]);
+    if denied_first{
+        let calls=primary["choices"][0]["delta"]["tool_calls"].as_array_mut().unwrap();
+        calls.swap(0,1);calls[0]["index"]=serde_json::json!(0);calls[1]["index"]=serde_json::json!(1);
+    }
+    let judgments=if denied_first{vec![vec![deny],vec![allow]]}else{vec![vec![allow],vec![deny]]};
+    let mut rounds=vec![vec![speech],vec![primary]];rounds.extend(judgments);
+    let mut server=MockServer::start_raw(rounds);
     let mut child=Command::new(env!("CARGO_BIN_EXE_agent-core")).current_dir(&desk).env("HOME",home.path()).env("AGENT_BASE_URL",&server.base_url).env("AGENT_MODEL",support::ENV_MODEL).env("AGENT_API_KEY","test-key").stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
     let mut stdin=child.stdin.take().unwrap();let mut stdout=BufReader::new(child.stdout.take().unwrap());
     let send=|stdin:&mut std::process::ChildStdin,r:Request|{writeln!(stdin,"{}",serde_json::to_string(&r).unwrap()).unwrap();stdin.flush().unwrap();};
     send(&mut stdin,Request::StartDeskTurn{prompt:"Create Calendar; leave Books alone.".into(),invocation_id:"human".into(),active_work:vec![],images:vec![]});
     let mut line=String::new();let mut effects=0;let mut partial=String::new();
     loop{line.clear();assert_ne!(stdout.read_line(&mut line).unwrap(),0);match serde_json::from_str::<Event>(&line).unwrap(){
-        Event::DeskEffectRequested{proposal_id,..}=>{effects+=1;send(&mut stdin,Request::DeskActionResponse{proposal_id,outcome:"Created Calendar.".into()});},
+        Event::DeskEffectRequested{proposal_id,effect,..}=>{effects+=1;assert!(matches!(effect,protocol::desk::ForegroundEffect::Proposal{proposal,..}if matches!(*proposal,Proposal::CreateWorkspace{workspace,..}if workspace.ends_with("/Calendar"))));send(&mut stdin,Request::DeskActionResponse{proposal_id,outcome:"Created Calendar.".into()});},
         Event::AssistantDelta{text,..}=>partial.push_str(&text),
         Event::TurnCompleted{..}=>break,_=>{}
     }}
@@ -1104,6 +1111,7 @@ fn mixed_accepted_and_denied_effect_round_displays_actual_partial_receipt(){
     assert!(!partial.contains("Both projects done"));
     for _ in 0..4{let _=request_from(&mut server);}
     assert!(server.requests.try_iter().next().is_none(),"no model narration after partial host dispatch");
+    }
 }
 
 #[test]
@@ -1234,5 +1242,35 @@ fn explaining_an_existing_design_never_selects_a_new_planning_job(){
     let selector:serde_json::Value=serde_json::from_str(requests[1]["messages"][1]["content"].as_str().unwrap()).unwrap();
     assert!(selector["capabilities"].as_array().unwrap().iter().all(|c|c["name"]!="plan_project"));
     assert!(requests[3]["messages"].to_string().contains("A browser game with dark colors and arrow controls"));
+    assert!(server.requests.try_iter().next().is_none());
+}
+
+#[test]
+fn inspected_status_does_not_cover_requested_source_or_sibling(){
+    let home=TempWorkspace::new("desk-multi-evidence");
+    let desk=home.path().join(".pi/desk");std::fs::create_dir_all(&desk).unwrap();
+    let roots:Vec<_>=["First","Second"].iter().map(|name|{
+        let path=home.path().join("Documents").join(name);std::fs::create_dir_all(&path).unwrap();path.canonicalize().unwrap()
+    }).collect();
+    std::fs::write(home.path().join(".pi/workspaces.json"),serde_json::json!(roots).to_string()).unwrap();
+    std::fs::write(roots[0].join("PROJECT_DIRECTION.md"),"First actual state").unwrap();
+    std::fs::write(roots[1].join("PROJECT_DIRECTION.md"),"Second actual state").unwrap();
+    let first=Box::leak(serde_json::json!({"workspace":roots[0]}).to_string().into_boxed_str());
+    let second=Box::leak(serde_json::json!({"workspace":roots[1]}).to_string().into_boxed_str());
+    let mut server=MockServer::start(vec![
+        Reply{text:Some(r#"{"intent":"inspect","holds":[],"lift_for":[],"evidence_for":["First","Second"],"evidence_needs":[{"workspace":"First","kind":"state"},{"workspace":"Second","kind":"source"}]}"#),tool_call:None},
+        Reply{text:None,tool_call:Some(("inspect_workspace",first))},
+        Reply{text:None,tool_call:Some(("inspect_workspace",second))},
+        Reply{text:Some("FALSE_SECOND_SOURCE_SUMMARY"),tool_call:None},
+        Reply{text:Some("FALSE_SECOND_SOURCE_SUMMARY_AGAIN"),tool_call:None},
+    ],false);
+    let requests=[Request::StartDeskTurn{prompt:"What's First's current plan and what does Second's actual implementation do?".into(),invocation_id:"verify-coverage".into(),active_work:vec![],images:vec![]},Request::Shutdown].map(|r|serde_json::to_string(&r).unwrap());
+    let (events,code,_)=run_stdin_with_env(&desk,&server.base_url,&requests,&[("HOME",home.path().display().to_string())]);
+    assert_eq!(code,Some(0));
+    assert!(!events.iter().any(|e|matches!(e,Event::DeskEffectRequested{..})));
+    assert!(!events.iter().any(|e|matches!(e,Event::AssistantDelta{text,..}if text.contains("FALSE_SECOND"))));
+    assert!(events.iter().any(|e|matches!(e,Event::AssistantDelta{text,..}if text.contains("Second (source details)"))));
+    let wires:Vec<_>=(0..5).map(|_|request_from(&mut server)).collect();
+    assert!(wires[3]["messages"][0]["content"].as_str().unwrap().starts_with("Select actual project operations"));
     assert!(server.requests.try_iter().next().is_none());
 }
