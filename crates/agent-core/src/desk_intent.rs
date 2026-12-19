@@ -217,8 +217,7 @@ impl Dialogue {
         }).take(8).collect()
     }
     #[allow(clippy::too_many_arguments)]
-    pub fn primary_wire(&self,current:&str,turn_id:u64,route:Option<&ConversationAssessment>,specs:&[Value],current_results:&[Value],native_status:Option<&Value>,active_work:&[protocol::desk::ActiveWork],repair:bool,text_only:bool,budget:usize,images:&[String])->Option<Vec<Value>>{
-        let active_context=self.active_context(active_work);
+    pub fn primary_wire(&self,current:&str,turn_id:u64,route:Option<&ConversationAssessment>,specs:&[Value],current_results:&[Value],native_status:Option<&Value>,active_work:&[protocol::desk::ActiveWork],active_context:&[Value],repair:bool,text_only:bool,budget:usize,images:&[String])->Option<Vec<Value>>{
         let registered:Vec<_>=protocol::desk::known_workspaces().iter().map(|p|{
             // Other projects contribute only identity until the actual human
             // scope is established; don't ship their runtime/state on chat.
@@ -521,8 +520,8 @@ pub fn authorize(dialogue:&Dialogue,current:&str,name:&str,args:&Value,previous:
     structured(wire,POLICY,budget,client,cancel,parse_visible_verdict)
 }
 #[allow(clippy::too_many_arguments)]
-pub fn primary(dialogue:&Dialogue,current:&str,turn:u64,route:Option<&ConversationAssessment>,specs:&[Value],current_results:&[Value],native_status:Option<&Value>,active_work:&[protocol::desk::ActiveWork],repair:bool,text_only:bool,budget:usize,images:&[String],client:&dyn Provider,cancel:&CancelFlag)->Result<Judgment<PrimaryDecision>,HttpError>{
-    structured(dialogue.primary_wire(current,turn,route,specs,current_results,native_status,active_work,repair,text_only,budget,images),PRIMARY_POLICY,budget,client,cancel,|text|{
+pub fn primary(dialogue:&Dialogue,current:&str,turn:u64,route:Option<&ConversationAssessment>,specs:&[Value],current_results:&[Value],native_status:Option<&Value>,active_work:&[protocol::desk::ActiveWork],active_context:&[Value],repair:bool,text_only:bool,budget:usize,images:&[String],client:&dyn Provider,cancel:&CancelFlag)->Result<Judgment<PrimaryDecision>,HttpError>{
+    structured(dialogue.primary_wire(current,turn,route,specs,current_results,native_status,active_work,active_context,repair,text_only,budget,images),PRIMARY_POLICY,budget,client,cancel,|text|{
         let decision=parse_primary(text)?;
         if route.is_none(){decision.assessment(dialogue,turn,active_work)?;}
         else if matches!(decision.response,PrimaryResponse::Reaction{..}){return None;}
@@ -676,7 +675,7 @@ mod tests {
         ]);
         let route:ConversationAssessment=serde_json::from_value(json!({"intent":"act","holds":[],"lift_for":[]})).unwrap();
         let specs=vec![json!({"function":{"name":"work_on_project"}}),json!({"function":{"name":"plan_project"}})];
-        let wire=d.primary_wire("Do it again",2,Some(&route),&specs,&[],None,&[],false,false,192*1024,&[]).unwrap();
+        let wire=d.primary_wire("Do it again",2,Some(&route),&specs,&[],None,&[],&[],false,false,192*1024,&[]).unwrap();
         let data:Value=serde_json::from_str(wire[1]["content"].as_str().unwrap()).unwrap();
         assert_eq!(data["capabilities"],json!([{"name":"work_on_project"}]));
         assert!(wire[1]["content"].as_str().unwrap().contains("Exact observed verified receipt"));

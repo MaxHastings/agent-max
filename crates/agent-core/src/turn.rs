@@ -172,6 +172,7 @@ pub fn run_turn(
     let mut evidence_coverage=crate::desk_intent::EvidenceCoverage::default();
     let mut initial_primary:Option<crate::llm::Completion>=None;
     let native_status=if tools.is_desk()&&interactive_desk{scoped_workspace_status(prompt,None)}else{None};
+    let active_context=if tools.is_desk()&&interactive_desk{desk_dialogue.active_context(desk_active_work)}else{vec![]};
     let mut last_blocker:Option<String>=None;
     let mut denied_targets=std::collections::BTreeSet::<String>::new();
     let mut semantic_revisions=std::collections::BTreeMap::<String,(String,Value)>::new();
@@ -202,7 +203,7 @@ pub fn run_turn(
         // and operation selection. Only an actual proposed effect receives the
         // separate exact authorization judgment below.
         if invocation_id.is_none(){return Err(HttpError::Policy("No active native foreground invocation.".into()));}
-        let judgment=crate::desk_intent::primary(desk_dialogue,visible_prompt,turn_id,None,&specs,&[],native_status.as_ref(),desk_active_work,false,false,budget,images,client,cancel)?;
+        let judgment=crate::desk_intent::primary(desk_dialogue,visible_prompt,turn_id,None,&specs,&[],native_status.as_ref(),desk_active_work,&active_context,false,false,budget,images,client,cancel)?;
         let last=judgment.completions.last().cloned().unwrap_or(crate::llm::Completion{prompt_tokens:None,completion_tokens:None,content:String::new(),tool_calls:vec![]});
         let decision=record_judgment_usage(judgment,&mut usage_rounds,client.model());
         check_cancelled(cancel,messages,current_user)?;
@@ -229,7 +230,7 @@ pub fn run_turn(
         }
         // Only exact native active same-thread evidence presented in the
         // primary context can satisfy a current state need without a read.
-        evidence_coverage.active_context(&desk_dialogue.active_context(desk_active_work));
+        evidence_coverage.active_context(&active_context);
         primary_round_number=1;
         initial_primary=Some(decision.response.into_completion(last,turn_id,primary_round_number));
         conversation_assessment=Some(route);
@@ -244,7 +245,7 @@ pub fn run_turn(
                 }
                 primary_round_number+=1;
                 let text_only=stop_followup||repair==Some(true);
-                let judgment=crate::desk_intent::primary(desk_dialogue,visible_prompt,turn_id,Some(route),&specs,&messages[current_user+1..],native_status.as_ref(),desk_active_work,route_repair,text_only,budget,images,client,cancel)?;
+                let judgment=crate::desk_intent::primary(desk_dialogue,visible_prompt,turn_id,Some(route),&specs,&messages[current_user+1..],native_status.as_ref(),desk_active_work,&active_context,route_repair,text_only,budget,images,client,cancel)?;
                 let last=judgment.completions.last().cloned().unwrap_or(crate::llm::Completion{prompt_tokens:None,completion_tokens:None,content:String::new(),tool_calls:vec![]});
                 let decision=record_judgment_usage(judgment,&mut usage_rounds,client.model());
                 check_cancelled(cancel,messages,current_user)?;
