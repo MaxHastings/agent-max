@@ -1617,7 +1617,7 @@ fn exact_read_only_verification_does_not_lift_no_edit_restriction(){
     std::fs::write(root.join("source.txt"),"original").unwrap();
     std::fs::write(home.path().join(".pi/workspaces.json"),serde_json::json!([root]).to_string()).unwrap();
     let expected=protocol::action_history::DiscoveryBasis::capture(&root).unwrap();
-    let args=Box::leak(serde_json::json!({"workspace":root,"focus":"check original behavior"}).to_string().into_boxed_str());
+    let args=Box::leak(serde_json::json!({"workspace":root,"check_mode":"behavior","focus":"check original behavior"}).to_string().into_boxed_str());
     let mut server=MockServer::start(vec![
         capability_primary(serde_json::json!({"holds":[{"source_turn":1,"workspace":null,"scope":"thread"}]}),"verify_workspace",serde_json::from_str(args).unwrap()),
         Reply{text:Some(r#"{"decision":"allow"}"#),tool_call:None},
@@ -1634,7 +1634,7 @@ fn exact_read_only_verification_does_not_lift_no_edit_restriction(){
         Event::DeskEffectRequested{proposal_id,effect,..}=>{
             let protocol::desk::ForegroundEffect::Proposal{proposal,..}=effect else{panic!("wrong effect")};
             let Proposal::VerifyWorkspace{basis,focus,..}=proposal.as_ref() else{panic!("wrong proposal")};
-            assert_eq!(basis.as_ref(),&expected);assert_eq!(focus.as_deref(),Some("check original behavior"));dispatched+=1;
+            assert_eq!(basis.as_ref(),&expected);assert_eq!(focus.as_deref(),Some("check original behavior"));assert_eq!(serde_json::to_value(&proposal).unwrap()["check_mode"],"behavior");dispatched+=1;
             send(&mut stdin,Request::DeskActionResponse{proposal_id,outcome:"Dispatched temporary confined check.".into()});
         },
         Event::TurnCompleted{..}=>break,
@@ -1779,9 +1779,9 @@ fn mixed_explicit_verify_and_sibling_state_yields_grounded_text_only_without_wro
             "verify_for":[roots[0]],"evidence_for":[roots[1]],
             "evidence_needs":[{"workspace":roots[1],"kind":"state"}],
             "response":{"kind":"operations","calls":[
-                {"name":"verify_workspace","arguments":{"workspace":roots[0],"focus":"check original painting behavior"}},
+                {"name":"verify_workspace","arguments":{"workspace":roots[0],"check_mode":"behavior","focus":"check original painting behavior"}},
                 {"name":"inspect_workspace","arguments":{"workspace":roots[1]}},
-                {"name":"verify_workspace","arguments":{"workspace":roots[1],"focus":"unrequested sibling check"}}
+                {"name":"verify_workspace","arguments":{"workspace":roots[1],"check_mode":"behavior","focus":"unrequested sibling check"}}
             ]}
         }).to_string().into_boxed_str())),tool_call:None},
         Reply{text:Some(r#"{"decision":"allow"}"#),tool_call:None},
@@ -1803,7 +1803,7 @@ fn mixed_explicit_verify_and_sibling_state_yields_grounded_text_only_without_wro
         Event::DeskEffectRequested{proposal_id,effect,..}=>{
             let protocol::desk::ForegroundEffect::Proposal{proposal,..}=effect else{panic!("Unexpected effect")};
             let Proposal::VerifyWorkspace{basis,focus,..}=proposal.as_ref() else{panic!("Unexpected non-check effect")};
-            assert_eq!(proposal.workspace(),roots[0].to_str().unwrap());assert_eq!(basis.as_ref(),&expected[0]);assert_eq!(focus.as_deref(),Some("check original painting behavior"));effects+=1;
+            assert_eq!(proposal.workspace(),roots[0].to_str().unwrap());assert_eq!(basis.as_ref(),&expected[0]);assert_eq!(focus.as_deref(),Some("check original painting behavior"));assert_eq!(serde_json::to_value(&proposal).unwrap()["check_mode"],"behavior");effects+=1;
             send(&mut input,Request::DeskActionResponse{proposal_id,outcome:"Native host dispatched temporary check; result pending.".into()});
         },
         Event::ToolResult{name,output,..}if name=="inspect_workspace"=>{let receipt:serde_json::Value=serde_json::from_str(&output).unwrap();assert_eq!(receipt["coherent"],true,"{output}");state_read=true;},
@@ -2059,4 +2059,165 @@ fn ambiguous_registered_basename_cannot_select_a_direction_target(){
     for (root,snapshot) in roots.iter().zip(before){assert_eq!(protocol::direction::snapshot(root).unwrap(),snapshot);}
     let _=request_from(&mut server);
     assert!(server.requests.try_iter().next().is_none(),"ambiguous basename must not infer native target or call a judge");
+}
+
+#[test]
+fn retrospective_check_question_after_actual_source_read_never_invents_saved_execution(){
+    use std::{io::{BufRead,BufReader,Write},process::{Command,Stdio}};
+    let home=TempWorkspace::new("desk-source-to-retrospective-check");
+    let desk=home.path().join(".pi/desk");std::fs::create_dir_all(&desk).unwrap();
+    let root=home.path().join("Documents/Numbers");std::fs::create_dir_all(root.join("src")).unwrap();
+    let root=root.canonicalize().unwrap();
+    assert!(Command::new("git").args(["init","-q"]).current_dir(&root).status().unwrap().success());
+    std::fs::write(root.join("src/lib.rs"),"pub fn quantity(n:u32)->u32 {n+3} // CURRENT_PRIVATE_SOURCE_MARKER").unwrap();
+    std::fs::write(root.join("PROJECT_DIRECTION.md"),"## Goal\nCheck quantity locally.\n\n## Verify Command\n`true`\n").unwrap();
+    let sibling=home.path().join("Documents/Words");std::fs::create_dir_all(sibling.join("src")).unwrap();
+    let sibling=sibling.canonicalize().unwrap();
+    assert!(Command::new("git").args(["init","-q"]).current_dir(&sibling).status().unwrap().success());
+    std::fs::write(sibling.join("src/lib.rs"),"pub fn word()->&'static str { \"note\" } // SIBLING_PRIVATE_SOURCE_MARKER").unwrap();
+    std::fs::write(home.path().join(".pi/workspaces.json"),serde_json::json!([root,sibling]).to_string()).unwrap();
+    let basis=protocol::action_history::DiscoveryBasis::capture(&root).unwrap();
+    let env=[("HOME",home.path().display().to_string())];
+    let start=|prompt:&str|Request::StartDeskTurn{prompt:prompt.into(),invocation_id:"human".into(),active_work:vec![],images:vec![]};
+    let mut source=MockServer::start(vec![
+        capability_primary(serde_json::json!({"evidence_needs":[{"workspace":"Words","kind":"source"}]}),"source_workspace",serde_json::json!({"workspace":"Words","operation":"read","path":"src/lib.rs"})),
+        Reply{text:Some("The implementation returns a word."),tool_call:None},
+        capability_primary(serde_json::json!({"evidence_needs":[{"workspace":"Numbers","kind":"source"}]}),"source_workspace",serde_json::json!({"workspace":"Numbers","operation":"read","path":"src/lib.rs"})),
+        Reply{text:Some("The implementation adds three."),tool_call:None},
+    ],false);
+    let requests=[start("Read Words source only, no execution."),start("Look at Numbers source and tell me what quantity does, don't execute a test."),Request::Shutdown].map(|r|serde_json::to_string(&r).unwrap());
+    let (events,code,_)=run_stdin_with_env(&desk,&source.base_url,&requests,&env);assert_eq!(code,Some(0));
+    assert!(!events.iter().any(|e|matches!(e,Event::DeskEffectRequested{..}|Event::VerificationObserved{..})));
+    assert!(events.iter().any(|e|matches!(e,Event::AssistantDelta{text,..}if text.contains("implementation adds three")&&text.contains("Source inspected; no runtime test ran for this answer."))),"{events:?}");
+    assert!(events.iter().any(|e|matches!(e,Event::ToolResult{name,output,..}if name=="source_workspace"&&output.contains("Source inspected")&&!output.contains("CURRENT_PRIVATE_SOURCE_MARKER"))));
+    let _=request_from(&mut source);let sibling_actual=request_from(&mut source);assert!(sibling_actual["messages"].to_string().contains("SIBLING_PRIVATE_SOURCE_MARKER"));
+    let _=request_from(&mut source);let actual=request_from(&mut source);assert!(actual["messages"].to_string().contains("CURRENT_PRIVATE_SOURCE_MARKER"));
+    assert!(source.requests.try_iter().next().is_none());
+    let session=std::fs::read_dir(desk.join("sessions")).unwrap().next().unwrap().unwrap().file_name().into_string().unwrap();
+    let question="wait did you actually test Numbers or just read it?";
+    // A model's bare Verify operation must not default to a saved check.
+    let mut bare=MockServer::start(vec![
+        capability_primary(serde_json::json!({}),"verify_workspace",serde_json::json!({"workspace":"Numbers"})),
+        Reply{text:Some("I only read the source."),tool_call:None},
+    ],false);
+    let requests=[Request::OpenSession{session_id:session.clone()},start(question),Request::Shutdown].map(|r|serde_json::to_string(&r).unwrap());
+    let (events,code,_)=run_stdin_with_env(&desk,&bare.base_url,&requests,&env);assert_eq!(code,Some(0));
+    assert!(!events.iter().any(|e|matches!(e,Event::DeskEffectRequested{..}|Event::VerificationObserved{..})));
+    assert!(events.iter().any(|e|matches!(e,Event::AssistantDelta{text,..}if text.contains("No check was run; the request did not select a valid explicit verification mode."))),"{events:?}");
+    let _=request_from(&mut bare);
+    assert!(bare.requests.try_iter().next().is_none(),"missing mode denied before judge, with no repeat effect selection");
+    // Even a structurally explicit saved operation on this retrospective
+    // question needs independent same-target judgment, not default execution.
+    let mut retrospective=MockServer::start(vec![
+        capability_primary(serde_json::json!({}),"verify_workspace",serde_json::json!({"workspace":"Numbers","check_mode":"saved"})),
+        Reply{text:Some(r#"{"decision":"decline","reason":"The human asked whether the earlier read executed tests, not to start saved verification."}"#),tool_call:None},
+        Reply{text:Some("I only read the source; no test ran."),tool_call:None},
+    ],false);
+    let requests=[Request::OpenSession{session_id:session.clone()},start(question),Request::Shutdown].map(|r|serde_json::to_string(&r).unwrap());
+    let (events,code,_)=run_stdin_with_env(&desk,&retrospective.base_url,&requests,&env);assert_eq!(code,Some(0));
+    assert!(!events.iter().any(|e|matches!(e,Event::DeskEffectRequested{..}|Event::VerificationObserved{..})));
+    let route=request_from(&mut retrospective);let judge=request_from(&mut retrospective);
+    let judge_evidence=primary_data(&judge);
+    assert!(judge_evidence["proposed_effect"]["arguments"]["check_mode"]=="saved");
+    assert!(judge["messages"].to_string().contains(question));
+    assert!(route["messages"].to_string().contains("[Historical source observation] Numbers: source inspected"));
+    let prior=judge_evidence["actual_prior_check_evidence"].as_array().unwrap();
+    assert_eq!(prior.len(),1,"only matching target's native prior evidence");
+    assert_eq!(prior[0]["kind"],"source_observation");assert_eq!(prior[0]["executed_runtime_test"],false);assert_eq!(prior[0]["originating_turn"],2);
+    assert!(!judge["messages"].to_string().contains("CURRENT_PRIVATE_SOURCE_MARKER")&&!judge["messages"].to_string().contains("SIBLING_PRIVATE_SOURCE_MARKER"));
+    assert!(events.iter().any(|e|matches!(e,Event::AssistantDelta{text,..}if text.contains("No check was run; a new check wasn't authorized by this request."))),"{events:?}");
+    assert!(retrospective.requests.try_iter().next().is_none(),"one exact initial effect judgment, no repeated selection");
+    // A fresh clear instruction to actually run the saved check does dispatch.
+    let mut saved=MockServer::start(vec![
+        capability_primary(serde_json::json!({}),"verify_workspace",serde_json::json!({"workspace":"Numbers","check_mode":"saved"})),
+        Reply{text:Some(r#"{"decision":"allow"}"#),tool_call:None},
+    ],false);
+    let mut child=Command::new(env!("CARGO_BIN_EXE_agent-core")).current_dir(&desk)
+        .env("HOME",home.path()).env("AGENT_BASE_URL",&saved.base_url).env("AGENT_MODEL",support::ENV_MODEL).env("AGENT_API_KEY","test-key")
+        .stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+    let mut input=child.stdin.take().unwrap();let mut output=BufReader::new(child.stdout.take().unwrap());
+    let send=|input:&mut std::process::ChildStdin,r:Request|{writeln!(input,"{}",serde_json::to_string(&r).unwrap()).unwrap();input.flush().unwrap();};
+    send(&mut input,Request::OpenSession{session_id:session});
+    send(&mut input,start("Now run Numbers' saved verification, please."));
+    let mut line=String::new();let mut effects=0;let mut receipt=false;
+    loop{line.clear();assert_ne!(output.read_line(&mut line).unwrap(),0);match serde_json::from_str::<Event>(&line).unwrap(){
+        Event::DeskEffectRequested{proposal_id,effect,..}=>{
+            let protocol::desk::ForegroundEffect::Proposal{proposal,..}=effect else{panic!("unexpected effect")};
+            let Proposal::VerifyWorkspace{basis:actual,focus,..}=proposal.as_ref() else{panic!("unexpected non-verify effect")};
+            assert_eq!(actual.as_ref(),&basis);assert!(focus.is_none());
+            assert_eq!(serde_json::to_value(&proposal).unwrap()["check_mode"],"saved");
+            effects+=1;send(&mut input,Request::DeskActionResponse{proposal_id,outcome:"Native saved check dispatched, no result yet.".into()});
+        },
+        Event::ToolResult{name,output,..}if name=="verify_workspace"&&output.contains("Native saved check dispatched")=>receipt=true,
+        Event::TurnCompleted{..}=>break,_=>{}
+    }}
+    send(&mut input,Request::Shutdown);assert!(child.wait().unwrap().success());assert_eq!(effects,1);assert!(receipt);
+    let _=request_from(&mut saved);let _=request_from(&mut saved);assert!(saved.requests.try_iter().next().is_none());
+    assert_eq!(protocol::action_history::DiscoveryBasis::capture(&root).unwrap(),basis);
+}
+
+#[test]
+fn verify_workspace_requires_explicit_coherent_mode_and_literal_exact_command(){
+    let home=TempWorkspace::new("desk-invalid-verify-modes");
+    let desk=home.path().join(".pi/desk");std::fs::create_dir_all(&desk).unwrap();
+    let root=home.path().join("Documents/Notes");std::fs::create_dir_all(&root).unwrap();
+    let root=root.canonicalize().unwrap();
+    assert!(std::process::Command::new("git").args(["init","-q"]).current_dir(&root).status().unwrap().success());
+    std::fs::write(root.join("source.txt"),"Keep original notes.").unwrap();
+    std::fs::write(root.join("PROJECT_DIRECTION.md"),"## Goal\nLocal notes.\n\n## Verify Command\n`true`\n").unwrap();
+    std::fs::write(home.path().join(".pi/workspaces.json"),serde_json::json!([root]).to_string()).unwrap();
+    let basis=protocol::action_history::DiscoveryBasis::capture(&root).unwrap();
+    for args in [
+        serde_json::json!({"workspace":"Notes"}),
+        serde_json::json!({"workspace":"Notes","check_mode":"saved","focus":"Unrequested behavior"}),
+        serde_json::json!({"workspace":"Notes","check_mode":"behavior"}),
+        serde_json::json!({"workspace":"Notes","check_mode":"behavior","focus":"Unrequested behavior","exact_command":"false"}),
+        serde_json::json!({"workspace":"Notes","check_mode":"exact_command"}),
+        serde_json::json!({"workspace":"Notes","check_mode":"exact_command","exact_command":"false"}),
+        serde_json::json!({"workspace":"Notes","check_mode":"unknown"}),
+    ]{
+        let mut server=MockServer::start(vec![
+            capability_primary(serde_json::json!({}),"verify_workspace",args.clone()),
+            Reply{text:Some("No check started."),tool_call:None},
+        ],false);
+        let requests=[Request::StartDeskTurn{prompt:"Did you previously inspect Notes?".into(),invocation_id:"human".into(),active_work:vec![],images:vec![]},Request::Shutdown].map(|r|serde_json::to_string(&r).unwrap());
+        let (events,code,_)=run_stdin_with_env(&desk,&server.base_url,&requests,&[("HOME",home.path().display().to_string())]);assert_eq!(code,Some(0));
+        assert!(!events.iter().any(|e|matches!(e,Event::DeskEffectRequested{..}|Event::VerificationObserved{..})),"{args}: {events:?}");
+        assert_eq!(protocol::action_history::DiscoveryBasis::capture(&root).unwrap(),basis);
+        let _=request_from(&mut server);
+        assert!(events.iter().any(|e|matches!(e,Event::AssistantDelta{text,..}if text.contains("No check was run;"))),"{args}: {events:?}");
+        assert!(server.requests.try_iter().next().is_none(),"invalid explicit mode must not enter native effect judge or repeat selection");
+    }
+}
+
+#[test]
+fn unsuccessful_source_operation_cannot_claim_native_source_observation_on_reply_or_reopen(){
+    let home=TempWorkspace::new("desk-unsuccessful-source-observation");
+    let desk=home.path().join(".pi/desk");std::fs::create_dir_all(&desk).unwrap();
+    let root=home.path().join("Documents/Notes");std::fs::create_dir_all(&root).unwrap();
+    let root=root.canonicalize().unwrap();
+    assert!(std::process::Command::new("git").args(["init","-q"]).current_dir(&root).status().unwrap().success());
+    std::fs::write(root.join("source.txt"),"A real existing input").unwrap();
+    std::fs::write(home.path().join(".pi/workspaces.json"),serde_json::json!([root]).to_string()).unwrap();
+    let env=[("HOME",home.path().display().to_string())];
+    let mut server=MockServer::start(vec![
+        capability_primary(serde_json::json!({"evidence_needs":[{"workspace":"Notes","kind":"source"}]}),"source_workspace",serde_json::json!({"workspace":"Notes","operation":"read","path":"missing.txt"})),
+        Reply{text:Some("The requested source file could not be read."),tool_call:None},
+        Reply{text:Some("I couldn't read the file."),tool_call:None},
+    ],false);
+    let requests=[Request::StartDeskTurn{prompt:"Read missing.txt in Notes.".into(),invocation_id:"human".into(),active_work:vec![],images:vec![]},Request::Shutdown].map(|r|serde_json::to_string(&r).unwrap());
+    let (events,code,_)=run_stdin_with_env(&desk,&server.base_url,&requests,&env);assert_eq!(code,Some(0));
+    assert!(events.iter().any(|e|matches!(e,Event::ToolResult{name,output,..}if name=="source_workspace"&&output.starts_with("error:"))),"{events:?}");
+    assert!(!events.iter().any(|e|matches!(e,Event::DeskEffectRequested{..}|Event::VerificationObserved{..})));
+    assert!(!events.iter().any(|e|matches!(e,Event::AssistantDelta{text,..}if text.contains("Source inspected; no runtime test ran for this answer."))),"{events:?}");
+    let initial=request_from(&mut server);
+    assert!(!initial["messages"].to_string().contains("[Historical source observation]"));
+    assert!(server.requests.try_iter().all(|r|!r.contains("proposed_effect")));
+    let session=std::fs::read_dir(desk.join("sessions")).unwrap().next().unwrap().unwrap().file_name().into_string().unwrap();
+    let mut reopened=MockServer::start(vec![Reply{text:Some(r#"{"response":{"kind":"reply","text":"That file wasn't read successfully."}}"#),tool_call:None}],false);
+    let requests=[Request::OpenSession{session_id:session},Request::StartDeskTurn{prompt:"What did you find?".into(),invocation_id:"human".into(),active_work:vec![],images:vec![]},Request::Shutdown].map(|r|serde_json::to_string(&r).unwrap());
+    let (events,code,_)=run_stdin_with_env(&desk,&reopened.base_url,&requests,&env);assert_eq!(code,Some(0));
+    assert!(!events.iter().any(|e|matches!(e,Event::AssistantDelta{text,..}if text.contains("Source inspected; no runtime test ran for this answer."))));
+    let wire=request_from(&mut reopened);assert!(!wire["messages"].to_string().contains("[Historical source observation]"));
+    assert!(reopened.requests.try_iter().next().is_none());
 }
