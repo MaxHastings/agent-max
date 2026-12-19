@@ -101,7 +101,7 @@ class Provider(http.server.BaseHTTPRequestHandler):
    if a.capabilities and prompt=="Find BookBox, but don't register anything yet.":
     call=('find_project',{'name':'BookBox'})
    elif a.capabilities and last['role']=='tool' and any(m.get('role')=='user' and m.get('content')=="Find BookBox, but don't register anything yet." for m in messages):
-    delta={'content':'Two folders found. Which numbered one should I register?'}
+    delta={'content':'Two folders found. Nothing registered.'}
    elif a.capabilities and prompt=="Register the second BookBox only. Don't modify its files.":
     assert selection and len(data['historical_project_lookup']['project_lookup_receipts'][0]['candidates'])==2
     call=('register_workspace',{'candidate_id':data['historical_project_lookup']['project_lookup_receipts'][0]['candidates'][1]['candidate_id']})
