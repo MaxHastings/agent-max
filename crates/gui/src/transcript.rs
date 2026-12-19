@@ -269,7 +269,7 @@ impl Transcript {
             | Event::FileTree { .. }
             | Event::FileContent { .. }
             | Event::PlanUpdated { .. }
-            | Event::ToolStreaming { .. } => {}
+            | Event::ToolStreaming { .. } | Event::TemporaryCheckDiagnosis{..} => {}
         }
     }
 

@@ -47,7 +47,7 @@ pub enum Request {
     /// Host-owned saved verification, optionally completing the exact accepted milestone.
     RunVerification{proposal_id:String,basis:action_history::DiscoveryBasis,advance_after_pass:bool},
     /// Actual confined one-turn check, no saved permission or edits.
-    RunTemporaryVerification{proposal_id:String,basis:action_history::DiscoveryBasis,focus:String},
+    RunTemporaryVerification{proposal_id:String,basis:action_history::DiscoveryBasis,focus:String,#[serde(default)] original_request:String,#[serde(default)] exact_command:Option<String>},
     /// Reverify and finalize only an exact previously authorized task manifest.
     /// Resume retained foreground ownership under a newly authorized outcome, never a replay.
     ResumeDeskTask{proposal_id:String,pending_session:String,task_id:String,title:String,description:String,guard:desk::DirectTaskGuard},
@@ -210,6 +210,9 @@ pub enum Event {
         #[serde(default)] temporary: bool,
     },
     VerificationSkipped { turn_id: u64, reason: String, #[serde(default)] observed_at: Option<u64>, #[serde(default)] temporary: bool },
+    /// Local-only diagnosis linking a failed model-chosen temporary attempt
+    /// to a separate corrected proposal. It is not itself a check result.
+    TemporaryCheckDiagnosis { turn_id:u64, first_command:String, reason:String, followup_command:Option<String> },
     VerificationCommitted {turn_id:u64, tested:revision::Revision, committed:revision::Revision},
     MilestoneAdvanced{turn_id:u64},
     TurnCompleted { turn_id: u64 },

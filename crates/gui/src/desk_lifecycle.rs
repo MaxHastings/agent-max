@@ -527,17 +527,18 @@ fn execute_with_admission(
     if matches!(proposal,Proposal::Dispatch{action:DispatchAction::Verify|DispatchAction::Complete,..})&&!foreground{return "Verify requires a foreground request.".into();}
     let direct_guard=if let Authority::Foreground{paths,..}=&authority{protocol::desk::DirectTaskGuard::from_proposal(&proposal,paths.clone())}else{None};
     if foreground&&matches!(proposal,Proposal::Dispatch{action:DispatchAction::Task,..})&&direct_guard.is_none(){return "Direct task state unavailable; no edit started.".into();}
+    let original_request=if foreground&&matches!(proposal,Proposal::VerifyWorkspace{..}){original_verification_request(id,&proposal).unwrap_or_default()}else{String::new()};
     match proposal {
-        Proposal::VerifyWorkspace{basis,focus,..}=>{
+        Proposal::VerifyWorkspace{basis,focus,exact_command,..}=>{
             if !foreground{return "Not verified: an explicit foreground verification request is required.".into();}
             ensure_workspace_runtime(delegate,target);
             desk_runtime(delegate,target,|runtime|{
                 if busy(runtime)||!basis.current(target){return "Not dispatched: workspace is busy or the exact check basis changed.".into();}
                 if runtime.agent.is_none(){start_runtime(runtime);}
                 let saved=basis.direction.authoritative.as_deref().and_then(protocol::task_scope::verify_spec);
-                let temporary=focus.is_some()||saved.is_none();
+                let temporary=exact_command.is_some()||focus.is_some()||saved.is_none();
                 let queued=runtime.agent.as_ref().is_some_and(|h|if temporary{
-                    h.run_temporary_verification(id,(*basis).clone(),focus.unwrap_or_else(||"Check the project's current agreed behavior with a meaningful local confined verification, without editing anything.".into()))
+                    h.run_temporary_verification(id,(*basis).clone(),focus.unwrap_or_else(||"Check the project's current agreed behavior with a meaningful local confined verification, without editing anything.".into()),original_request,exact_command)
                 }else{h.run_verification(id,*basis,false)});
                 if queued{runtime.dispatch_pending=true;runtime.notice=None;format!("Dispatched Verify to {} ({})",target.file_name().unwrap_or_default().to_string_lossy(),if temporary{"temporary confined check"}else{"saved check"})}
                 else{"Not dispatched: verification worker unavailable.".into()}
@@ -879,8 +880,68 @@ fn short_text(s:&str,max:usize)->String{s.split_whitespace().collect::<Vec<_>>()
 
 /// No second model interpretation of a check's process exit. Both visible
 /// and historical receipts use the same actual observation and paired output.
+fn original_verification_request(id:&str,proposal:&Proposal)->Option<String>{
+    let root=protocol::desk::root()?;
+    let decisions=protocol::action_history::read_decisions(&root).ok()?;
+    let decision=decisions.iter().rev().find(|d|d.proposal_id==id&&&d.proposal==proposal)?;
+    let events=session::strict_session_events(&root,&decision.session)?;
+    exact_verification_request(&events,id,proposal)
+}
+fn exact_verification_request(events:&[Event],id:&str,proposal:&Proposal)->Option<String>{
+    let mut origins=events.iter().filter_map(|e|match e{
+        Event::DeskEffectRequested{proposal_id,turn_id,effect:ForegroundEffect::Proposal{proposal:requested,..},invocation_id,..} if proposal_id==id&&requested.as_ref()==proposal&&!invocation_id.is_empty()=>Some(*turn_id),
+        _=>None,
+    });
+    let turn=origins.next()?;if origins.next().is_some(){return None;}
+    let mut humans=events.iter().filter_map(|e|match e{Event::DeskForegroundUser{turn_id,prompt}if *turn_id==turn&&!prompt.trim().is_empty()=>Some(prompt),_=>None});
+    let human=humans.next()?;if humans.next().is_some(){return None;}
+    let Proposal::VerifyWorkspace{workspace,exact_command,..}=proposal else{return None;};
+    let mut assessments=events.iter().filter_map(|e|match e{
+        Event::DeskConversationAssessed{turn_id,assessment}if *turn_id==turn=>Some(assessment),
+        _=>None,
+    });
+    let assessment=assessments.next();
+    let single=assessments.next().is_none()&&assessment.is_some_and(|a|
+        a.single_verification_request&&a.verify_for.len()==1&&a.verify_for[0]==*workspace
+        &&a.action_for.is_empty()&&a.evidence_for.is_empty()&&a.evidence_needs.is_empty()
+        &&a.planning_for.is_empty()&&a.stop_for.is_empty()&&a.register_for.is_empty()
+        &&a.lookup_for.is_empty()&&!a.lookup_receipts&&!a.portfolio_status&&!a.readback&&a.lift_for.is_empty()
+    );
+    if single{return Some(human.clone());}
+    // Mixed or older turns may contain unrelated human information. Only
+    // an exact already-pinned literal command can cross this provider
+    // boundary; no broad sentence or model-reconstructed intent is sent.
+    exact_command.as_ref().filter(|command|!command.is_empty()&&human.contains(command.as_str())).cloned()
+}
 fn temporary_check_detail(run:&protocol::action_history::Run,events:&[Event],local_diagnostic:bool)->String{
-    use protocol::evidence::CheckOutcome;
+    use protocol::evidence::{CheckOutcome,temporary_attempts};
+    let attempts=temporary_attempts(events,run.turn);
+    if let Some(first)=attempts.first().filter(|a|a.passed==Some(false)){
+        let diagnosis=events.iter().find_map(|e|match e{
+            Event::TemporaryCheckDiagnosis{turn_id,first_command,reason,followup_command}if *turn_id==run.turn&&Some(first_command)==first.command.as_ref()=>Some((reason,followup_command)),
+            _=>None,
+        });
+        if attempts.len()>1||diagnosis.is_some(){
+            let mut detail=format!("Initial temporary check: {} ",first.outcome().temporary_summary());
+            if local_diagnostic{
+                if let Some(command)=first.command.as_deref(){
+                    if let Some(output)=protocol::evidence::verification_diagnostic(events,run.turn,command){detail.push_str(&format!("Actual initial output (diagnostic data): {output}. "));}
+                }
+            }
+            if let Some((reason,followup))=diagnosis{
+                detail.push_str("The initial unsuccessful result was retained after diagnostic review. ");
+                if local_diagnostic{detail.push_str(&format!("Worker's diagnostic assessment (not an assertion verdict): {}. ",short_text(reason,480)));}
+                if followup.is_some()&&attempts.len()==1{detail.push_str("No actual follow-up result was recorded. ");}
+            }
+            if let Some(second)=attempts.get(1){
+                if run.phase==protocol::action_history::RunPhase::Finished{
+                    detail.push_str(&format!("Separate follow-up: {}",second.outcome().temporary_summary()));
+                }else{detail.push_str("Separate follow-up was interrupted; no completed passing result was confirmed.");}
+                if local_diagnostic&&second.passed!=Some(true){if let Some(output)=second.command.as_deref().and_then(|c|protocol::evidence::verification_diagnostic(events,run.turn,c)){detail.push_str(&format!(" Actual follow-up output (diagnostic data): {output}"));}}
+            }
+            return detail;
+        }
+    }
     let observation=run.check.as_ref();
     let outcome=CheckOutcome::observed(observation.and_then(|c|c.passed),observation.and_then(|c|c.revision.as_ref()));
     let diagnostic=if !local_diagnostic||outcome==CheckOutcome::Passed{None}else{
@@ -1733,4 +1794,48 @@ fn temporary_equal_command_does_not_authorize_saved_milestone_transition(){
     assert_eq!(snapshot.temporary_verification_current,Some(true));
     assert!(!verified_transition(&root,&basis));
     std::fs::remove_dir_all(root).unwrap();
+}
+
+
+#[test]
+fn diagnostic_followup_preserves_native_first_failure_and_hides_model_rationale_in_history(){
+    use protocol::action_history::{Run,RunPhase,Check};
+    let revision=protocol::revision::Revision{head:"exact".into(),fingerprint:"exact".into(),branch:None,content_fingerprint:None};
+    let mut run=Run{proposal_id:"job".into(),workspace:"/fixture".into(),session:"worker".into(),turn:9,action:DispatchAction::Verify,phase:RunPhase::Finished,at:1,check:Some(Check{command:Some("second".into()),passed:Some(true),revision:Some(revision.clone()),committed_revision:None}),commit:None,commit_error:None,workflow_end:None,discovery_basis:None,discovery_mode:Some(protocol::planning::Mode::Verification)};
+    let first_command="PRIVATE_FIRST_COMMAND".repeat(2200);let second_command="PRIVATE_SECOND_COMMAND".repeat(2200);
+    let events=[
+        Event::VerificationObserved{turn_id:9,command:first_command.clone(),passed:false,revision:Some(revision.clone()),observed_at:Some(1),temporary:true},
+        Event::TemporaryCheckDiagnosis{turn_id:9,first_command,reason:"LOCAL_ONLY_RATIONALE".into(),followup_command:Some(second_command.clone())},
+        Event::VerificationObserved{turn_id:9,command:second_command,passed:true,revision:Some(revision),observed_at:Some(2),temporary:true},
+    ];
+    let detail=temporary_check_detail(&run,&events,true);
+    assert!(detail.contains("Initial temporary check")&&detail.contains("failed to pass")&&detail.contains("Separate follow-up")&&detail.contains("passed at the tested revision")&&detail.contains("LOCAL_ONLY_RATIONALE"));
+    assert!(detail.len()<2000&&!detail.contains("PRIVATE_FIRST_COMMAND")&&!detail.contains("PRIVATE_SECOND_COMMAND"));
+    let historical=temporary_check_detail(&run,&events,false);
+    assert!(historical.contains("failed to pass")&&historical.contains("Separate follow-up")&&historical.contains("passed at the tested revision")&&!historical.contains("LOCAL_ONLY_RATIONALE"));
+    run.phase=RunPhase::Cancelled;
+    assert!(temporary_check_detail(&run,&events,false).contains("no completed passing result was confirmed"));
+}
+
+
+#[test]
+fn original_verification_text_requires_exact_unique_native_request_and_human_turn(){
+    let basis=protocol::action_history::DiscoveryBasis{revision:protocol::revision::Revision{head:"exact".into(),fingerprint:"exact".into(),branch:None,content_fingerprint:None},direction:protocol::direction::Snapshot{authoritative:None,legacy:None}};
+    let mut proposal=Proposal::VerifyWorkspace{workspace:"/fixture".into(),basis:Box::new(basis),focus:None,exact_command:None};
+    let assessment=|single:bool,other:bool|Event::DeskConversationAssessed{turn_id:2,assessment:Box::new(serde_json::from_value(serde_json::json!({"intent":"inspect","holds":[],"lift_for":[],"verify_for":["/fixture"],"single_verification_request":single,"evidence_for":if other{vec!["/different"]}else{vec![]}})).unwrap())};
+    let origin=|p:&Proposal|Event::DeskEffectRequested{turn_id:2,proposal_id:"id".into(),effect:ForegroundEffect::Proposal{proposal:Box::new(p.clone()),editable_paths:vec![],start_objective:None,bounded_outcome:false,continuation:None,observed_active_job:None},invocation_id:"actual".into(),deadline_ms:0};
+    let human=Event::DeskForegroundUser{turn_id:2,prompt:"Check whether the local feature works.".into()};
+    let mut events=vec![Event::DeskForegroundUser{turn_id:1,prompt:"Different human request".into()},human,assessment(true,false),origin(&proposal)];
+    assert_eq!(exact_verification_request(&events,"id",&proposal).as_deref(),Some("Check whether the local feature works."));
+    assert!(exact_verification_request(&events,"unknown",&proposal).is_none());
+    let mut duplicate=events.clone();duplicate.push(origin(&proposal));assert!(exact_verification_request(&duplicate,"id",&proposal).is_none());
+    let mut duplicate=events.clone();duplicate.push(assessment(true,false));assert!(exact_verification_request(&duplicate,"id",&proposal).is_none());
+    events[2]=assessment(true,true);assert!(exact_verification_request(&events,"id",&proposal).is_none()); // inconsistent mixed scope fails closed
+    events[2]=assessment(false,false);assert!(exact_verification_request(&events,"id",&proposal).is_none()); // old/legacy disposition
+    if let Proposal::VerifyWorkspace{exact_command,..}=&mut proposal{*exact_command=Some("cargo test --offline".into());}
+    events[1]=Event::DeskForegroundUser{turn_id:2,prompt:"Run cargo test --offline; also tell me about PRIVATE_UNRELATED_PROJECT.".into()};
+    events[2]=assessment(false,true);events[3]=origin(&proposal);
+    assert_eq!(exact_verification_request(&events,"id",&proposal).as_deref(),Some("cargo test --offline"));
+    events[1]=Event::DeskForegroundUser{turn_id:2,prompt:"Do a check; also tell me about PRIVATE_UNRELATED_PROJECT.".into()};
+    assert!(exact_verification_request(&events,"id",&proposal).is_none());
 }

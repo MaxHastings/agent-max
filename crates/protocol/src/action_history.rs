@@ -228,7 +228,7 @@ pub fn workspace_history(
             "id":r.id,"at":r.at,"head":r.snapshot.head,"dirty":r.snapshot.dirty,"coherent":r.snapshot.coherent,
             "verification":r.snapshot.verification.map(|v|json!({"session":v.session,"turn":v.turn,"passed":v.passed,"terminal":v.terminal,"temporary":v.temporary})),
             "verification_current_at_observation":r.snapshot.verification_current,
-            "temporary_verification":r.snapshot.temporary_verification.map(|v|json!({"session":v.session,"turn":v.turn,"passed":v.passed,"terminal":v.terminal,"temporary":true})),
+            "temporary_verification":r.snapshot.temporary_verification.map(|v|json!({"session":v.session,"turn":v.turn,"passed":v.passed,"terminal":v.terminal,"temporary":true,"first_attempt":v.first_attempt.map(|a|json!({"passed":a.passed,"observed_at":a.observed_at}))})),
             "temporary_verification_current_at_observation":r.snapshot.temporary_verification_current,
         })}
     }).collect();

@@ -460,7 +460,11 @@ pub fn run_stdin_with_env(
     // The watchdog: past the budget, a still-running agent is killed rather than waited on.
     // An agent that has already exited is left alone, so a fast launch is never disturbed.
     // Approved tasks launch Git and a real verification subprocess.
-    let budget = if stdin_lines.iter().any(|line| line.contains("run_approved_task") || line.contains("accept_proposal")) {
+    let budget = if stdin_lines.iter().any(|line| line.contains("run_temporary_verification")) {
+        // A temporary check may execute two actual isolated compiler/test
+        // invocations. This is a watchdog, not a model-latency assertion.
+        Duration::from_secs(12)
+    } else if stdin_lines.iter().any(|line| line.contains("run_approved_task") || line.contains("accept_proposal")) {
         Duration::from_secs(10)
     } else { RUN_BUDGET };
     let overrun = Arc::new(AtomicBool::new(false));

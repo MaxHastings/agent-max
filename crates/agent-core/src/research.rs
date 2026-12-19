@@ -627,7 +627,7 @@ pub fn source_receipt(output: &str) -> String {
     // Retain only native structural state/provenance across turns, not raw
     // direction, commit prose, path lists, branch names or shell commands.
     if result.get("coherent").is_some() && result.get("commits").is_some(){
-        let compact_verification=|v:&Value|if v.is_object(){json!({"session":v["session"],"turn":v["turn"],"passed":v["passed"],"terminal":v["terminal"],"observed_at":v["observed_at"],"temporary":v["temporary"]})}else{Value::Null};
+        let compact_verification=|v:&Value|if v.is_object(){json!({"session":v["session"],"turn":v["turn"],"passed":v["passed"],"terminal":v["terminal"],"observed_at":v["observed_at"],"temporary":v["temporary"],"first_attempt":if v["first_attempt"].is_object(){json!({"passed":v["first_attempt"]["passed"],"observed_at":v["first_attempt"]["observed_at"]})}else{Value::Null}})}else{Value::Null};
         return json!({"head":result["head"],"dirty":result["dirty"],"verification":compact_verification(&result["verification"]),"temporary_verification":compact_verification(&result["temporary_verification"]),"temporary_verification_current":result["temporary_verification_current"],"verification_current":result["verification_current"],"pending_recovery":result["pending_recovery"],"coherent":result["coherent"],"direction_state_at_observation":result["project_plan"]["state"],"current_milestone_number_at_observation":result["project_plan"]["current"]["number"],"linked_outcome_at_observation":result["linked_outcome"],"last_verified_commit_at_observation":result["last_verified_commit"],"note":"Workspace inspected in an earlier turn. Re-read for current Git facts and source."}).to_string();
     }
     if result["latest_worker_report"].is_object() {
@@ -735,7 +735,7 @@ fn latest_report(desk: &Path, workspace: &Path) -> Option<Value> {
 }
 /// Compact host facts for current status. Worker prose and earlier verified
 /// commits are not evidence that a later dirty/failed request passed.
-pub fn current_work_state(desk:&Path,workspace:&Path,current:Option<&protocol::revision::Revision>,unresolved:bool)->Value{
+pub fn current_work_state(desk:&Path,workspace:&Path,current:Option<&protocol::revision::Revision>,unresolved:bool,temporary_observation:Option<&protocol::evidence::Verification>)->Value{
     let Ok(runs)=protocol::action_history::read_runs(desk)else{return json!({"linked_outcome":null,"last_verified_commit":null,"pending_recovery":unresolved,"host_status":"Execution journal is unreadable; no current verification or completion claim can be made."});};
     let latest=runs.iter().rev().find(|r|Path::new(&r.workspace)==workspace);
     let last_verified=runs.iter().rev().find(|r|Path::new(&r.workspace)==workspace&&r.verified_commit());
@@ -746,7 +746,12 @@ pub fn current_work_state(desk:&Path,workspace:&Path,current:Option<&protocol::r
         let committed=r.verified_commit();
         let tested_current=r.phase==protocol::action_history::RunPhase::Finished&&passed==Some(true)&&r.check.as_ref().is_some_and(|c|current.is_some_and(|rev|c.committed_revision.as_ref()==Some(rev)||c.revision.as_ref()==Some(rev)));
         let temporary=r.action==protocol::desk::DispatchAction::Verify&&r.discovery_mode==Some(protocol::planning::Mode::Verification);
-        let status=if temporary&&passed==Some(false){
+        let first_temporary=temporary_observation.filter(|v|temporary&&v.session==r.session&&v.turn==r.turn).and_then(|v|v.first_attempt.as_ref()).and_then(|first|first.passed);
+        let status=if temporary&&first_temporary==Some(false)&&tested_current{
+            "The first temporary confined check failed; a separate follow-up check passed at this exact source. Both observations remain, not a proof that the first check passed. No saved Verify, ownership, code or commit changed."
+        }else if temporary&&first_temporary==Some(false)&&passed==Some(false){
+            "The first and separate follow-up temporary confined checks both failed to pass. No saved Verify, ownership or code changed."
+        }else if temporary&&passed==Some(false){
             "Latest temporary confined check failed. No saved Verify, ownership or code changed."
         }else if temporary&&tested_current{
             "Latest temporary confined check passed at this exact source. It is not saved verification authority; no ownership, code or commit changed."
@@ -765,7 +770,7 @@ pub fn current_work_state(desk:&Path,workspace:&Path,current:Option<&protocol::r
         }else if passed==Some(true)&&tested_current{
             "Actual check passed at the current revision. This worker step did not confirm an implementation commit."
         }else{"No current verified implementation result was confirmed by the latest worker step."};
-        json!({"id":r.proposal_id,"session":r.session,"turn":r.turn,"phase":r.phase,"check_passed":passed,"temporary_check":temporary,"tested_revision":r.check.as_ref().and_then(|c|c.revision.as_ref()).map(|v|v.head.clone()),"commit":r.commit,"verified_commit":committed,"commit_blocked":r.commit_error.is_some(),"current_revision_verified":tested_current,"pending_exact_task":pending.is_some(),"pending_owned_file_count":owned,"host_status":status})
+        json!({"id":r.proposal_id,"session":r.session,"turn":r.turn,"phase":r.phase,"check_passed":passed,"temporary_check":temporary,"first_temporary_check_passed":first_temporary,"tested_revision":r.check.as_ref().and_then(|c|c.revision.as_ref()).map(|v|v.head.clone()),"commit":r.commit,"verified_commit":committed,"commit_blocked":r.commit_error.is_some(),"current_revision_verified":tested_current,"pending_exact_task":pending.is_some(),"pending_owned_file_count":owned,"host_status":status})
     });
     let prior=last_verified.map_or(Value::Null,|r|json!({"head":r.commit,"session":r.session,"turn":r.turn,"at":r.at,"belongs_to_latest_step":latest.is_some_and(|l|l.session==r.session&&l.turn==r.turn&&l.proposal_id==r.proposal_id)}));
     json!({"linked_outcome":linked,"last_verified_commit":prior,"pending_recovery":unresolved})

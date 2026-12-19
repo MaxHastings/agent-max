@@ -754,7 +754,7 @@ fn temporary_verification_checks_exact_retained_dirty_source_without_adopting_or
     let (pending_session,pending)=protocol::recovery::sole_pending(&root).unwrap().unwrap();
     let basis=protocol::action_history::DiscoveryBasis::capture(&root).unwrap();
     let command="grep -q corrected src/lib.rs";
-    let request=Request::RunTemporaryVerification{proposal_id:"temporary".into(),basis:basis.clone(),focus:"Check the retained draft, do not fix or commit".into()};
+    let request=Request::RunTemporaryVerification{proposal_id:"temporary".into(),basis:basis.clone(),focus:"Check the retained draft, do not fix or commit".into(),original_request:String::new(),exact_command:None};
     let server=MockServer::start(vec![
         Reply{text:Some("Everything already passed; no need to run the check!"),tool_call:None},
         Reply{text:None,tool_call:Some(("write",r#"{"path":"src/lib.rs","content":"unauthorized"}"#))},
@@ -785,7 +785,7 @@ fn temporary_verification_checks_exact_retained_dirty_source_without_adopting_or
 fn temporary_verification_never_creates_broader_permission_or_executes_a_changed_basis(){
     let (home,_workspace,_desk,root)=fixture("temporary-broader");
     let basis=protocol::action_history::DiscoveryBasis::capture(&root).unwrap();
-    let request=Request::RunTemporaryVerification{proposal_id:"broader".into(),basis:basis.clone(),focus:"Check without edits".into()};
+    let request=Request::RunTemporaryVerification{proposal_id:"broader".into(),basis:basis.clone(),focus:"Check without edits".into(),original_request:String::new(),exact_command:None};
     let server=MockServer::start(vec![Reply{text:None,tool_call:Some(("propose_verification",r#"{"command":"true","purpose":"Requires external account resources","requires_trusted":true}"#))}],false);
     let run=|request:&Request,server:&MockServer|run_stdin_with_env(&root,&server.base_url,&[serde_json::to_string(request).unwrap(),r#"{"type":"shutdown"}"#.into()],&[("HOME",home.path().display().to_string())]).0;
     let events=run(&request,&server);
@@ -805,7 +805,7 @@ fn temporary_verification_never_creates_broader_permission_or_executes_a_changed
 fn temporary_verification_rejects_predicate_substitution_after_scratch_rejection(){
     let (home,_workspace,_desk,root)=fixture("temporary-scratch-substitute");
     let basis=protocol::action_history::DiscoveryBasis::capture(&root).unwrap();
-    let request=Request::RunTemporaryVerification{proposal_id:"substitute".into(),basis:basis.clone(),focus:"Check the actual source".into()};
+    let request=Request::RunTemporaryVerification{proposal_id:"substitute".into(),basis:basis.clone(),focus:"Check the actual source".into(),original_request:String::new(),exact_command:None};
     let server=MockServer::start(vec![
         Reply{text:None,tool_call:Some(("propose_verification",r#"{"command":"grep -q missing src/lib.rs","purpose":"Check missing feature","scratch_outputs":[{"path":"src","kind":"directory"}]}"#))},
         Reply{text:None,tool_call:Some(("propose_verification",r#"{"command":"true","purpose":"Manufacture success"}"#))},
@@ -821,7 +821,7 @@ fn temporary_verification_rejects_predicate_substitution_after_scratch_rejection
 fn unsuccessful_temporary_invocation_is_inconclusive_with_actual_diagnostic(){
     let (home,_workspace,desk,root)=fixture("temporary-inconclusive");
     let basis=protocol::action_history::DiscoveryBasis::capture(&root).unwrap();
-    let request=Request::RunTemporaryVerification{proposal_id:"inconclusive".into(),basis:basis.clone(),focus:"Check actual source without editing".into()};
+    let request=Request::RunTemporaryVerification{proposal_id:"inconclusive".into(),basis:basis.clone(),focus:"Check actual source without editing".into(),original_request:String::new(),exact_command:None};
     let server=MockServer::start(vec![Reply{text:None,tool_call:Some(("propose_verification",r#"{"command":"printf 'invalid checker invocation' >&2; exit 2","purpose":"Try the selected local check"}"#))}],false);
     let (events,_,_)=run_stdin_with_env(&root,&server.base_url,&[serde_json::to_string(&request).unwrap(),r#"{"type":"shutdown"}"#.into()],&[("HOME",home.path().display().to_string())]);
     assert_eq!(events.iter().filter(|e|matches!(e,Event::VerificationObserved{temporary:true,passed:false,..})).count(),1);
@@ -834,4 +834,172 @@ fn unsuccessful_temporary_invocation_is_inconclusive_with_actual_diagnostic(){
     assert!(!protocol::action_history::read_runs(&desk).unwrap().into_iter().any(|r|r.verified_commit()));
     assert_eq!(protocol::action_history::DiscoveryBasis::capture(&root).unwrap(),basis);
     assert!(!protocol::recovery::has_unresolved(&root));
+}
+
+#[test]
+fn failed_model_chosen_temporary_check_diagnoses_only_actual_invalid_invocation_and_preserves_both_observations(){
+    let (home,_workspace,desk,root)=fixture("temporary-diagnosis-repair");
+    let source=fs::read(root.join("src/lib.rs")).unwrap();
+    let saved="## Goal\nPreserve retry behavior.\n\n## Verify Command\n\n`true`\n";
+    // Keep saved standing authority independent from a temporary requested check.
+    fs::write(root.join("PROJECT_DIRECTION.md"),saved).unwrap();
+    let basis=protocol::action_history::DiscoveryBasis::capture(&root).unwrap();
+    let original="Actually check that retry_count(8) returns 9, without editing my source.";
+    let invalid="rustc --test - src/lib.rs";
+    let corrected=r#"set -e; cat src/lib.rs > "$TMPDIR/check.rs"; printf '\n#[test] fn plus_one(){ assert_eq!(retry_count(8),9); }\n' >> "$TMPDIR/check.rs"; rustc --test "$TMPDIR/check.rs" -o "$TMPDIR/check"; "$TMPDIR/check""#;
+    let request=Request::RunTemporaryVerification{proposal_id:"diagnosed".into(),basis:basis.clone(),focus:"Check retry_count(8) returns 9".into(),original_request:original.into(),exact_command:None};
+    let mut server=MockServer::start(vec![
+        Reply{text:None,tool_call:Some(("propose_verification",leak(json!({"command":invalid,"purpose":"Check actual retry result"}))))},
+        Reply{text:Some(leak(json!({"decision":"invalid_check","reason":"rustc received multiple input filenames before any test could run.","command":corrected,"purpose":"Check same retry_count(8) result with one actual test compilation","scratch_outputs":[]}))),tool_call:None},
+    ],false);
+    let (events,code,_)=run_stdin_with_env(&root,&server.base_url,&[serde_json::to_string(&request).unwrap(),r#"{"type":"shutdown"}"#.into()],&[("HOME",home.path().display().to_string())]);
+    assert_eq!(code,Some(0));
+    let checks:Vec<_>=events.iter().filter_map(|e|if let Event::VerificationObserved{command,passed,temporary,revision,..}=e{Some((command.as_str(),*passed,*temporary,revision.clone()))}else{None}).collect();
+    assert_eq!(checks,vec![(invalid,false,true,Some(basis.revision.clone())),(corrected,true,true,Some(basis.revision.clone()))],"{events:?}");
+    let first_result=events.iter().position(|e|matches!(e,Event::VerificationObserved{temporary:true,passed:false,..})).unwrap();
+    let diagnostic=events.iter().position(|e|matches!(e,Event::TemporaryCheckDiagnosis{first_command,followup_command:Some(command),..} if first_command==invalid&&command==corrected)).unwrap();
+    let second_result=events.iter().position(|e|matches!(e,Event::VerificationObserved{temporary:true,passed:true,..})).unwrap();
+    assert!(first_result<diagnostic&&diagnostic<second_result);
+    assert!(events.iter().any(|e|matches!(e,Event::ToolResult{name,output,..} if name=="verify"&&output.contains("multiple input filenames"))));
+    assert!(events.iter().any(|e|matches!(e,Event::ToolResult{name,output,..} if name=="verify"&&output.contains("1 passed"))));
+    assert!(events.iter().any(|e|matches!(e,Event::TurnCompleted{..})));
+    assert!(!events.iter().any(|e|matches!(e,Event::AssistantDelta{..}|Event::ReasoningDelta{..}|Event::CommitResult{..}|Event::VerificationCommitted{..}|Event::MilestoneAdvanced{..}|Event::PlanningResult{..}|Event::ApprovalRequest{..})));
+    assert_eq!(protocol::action_history::DiscoveryBasis::capture(&root).unwrap(),basis);
+    assert_eq!(fs::read(root.join("src/lib.rs")).unwrap(),source);
+    assert_eq!(fs::read_to_string(root.join("PROJECT_DIRECTION.md")).unwrap(),saved);
+    assert!(!protocol::recovery::has_unresolved(&root));
+    let result=protocol::evidence::snapshot(&root);
+    assert_eq!(result.temporary_verification.as_ref().unwrap().passed,Some(true));
+    assert_eq!(result.temporary_verification_current,Some(true));
+    assert!(!protocol::action_history::read_runs(&desk).unwrap().into_iter().any(|r|r.verified_commit()));
+    let planner=request_from(&mut server);let diagnosis=request_from(&mut server);
+    assert!(diagnosis["messages"][0]["content"].as_str().unwrap().starts_with("Review one actual failed model-chosen temporary verification"));
+    assert!(diagnosis.get("tools").is_none()||diagnosis["tools"].as_array().is_some_and(Vec::is_empty));
+    let diag=diagnosis["messages"].to_string();
+    assert!(diag.contains(original)&&diag.contains(invalid)&&diag.contains("multiple input filenames"),"{diag}");
+    assert!(!diag.contains("PRIVATE_HIDDEN_FIXTURE")&&!diag.contains("PRIVATE_CONFIG_FIXTURE"));
+    assert!(!planner["messages"].to_string().contains("multiple input filenames"));
+    assert!(server.requests.try_iter().next().is_none(),"single independent failure diagnosis, no third command or model round");
+}
+
+#[test]
+fn valid_behavior_failure_and_uncertain_temporary_check_are_terminal_without_repair(){
+    for (label,command,decision) in [
+        ("valid-failure","grep -q DOES_NOT_EXIST src/lib.rs","valid_failure"),
+        ("uncertain","printf 'diagnostic uncertain' >&2; exit 42","uncertain"),
+    ]{
+        let (home,_workspace,_desk,root)=fixture(label);
+        let basis=protocol::action_history::DiscoveryBasis::capture(&root).unwrap();
+        let request=Request::RunTemporaryVerification{proposal_id:label.into(),basis:basis.clone(),focus:"Check current retry implementation".into(),original_request:"Check the current retry implementation without editing.".into(),exact_command:None};
+        let mut server=MockServer::start(vec![
+            Reply{text:None,tool_call:Some(("propose_verification",leak(json!({"command":command,"purpose":"Check actual source"}))))},
+            // Even if an unnecessary alternative is supplied, neither verdict may authorize it.
+            Reply{text:Some(leak(json!({"decision":decision,"reason":"No established invalid invocation.","command":"true","purpose":"Unwarranted replacement"}))),tool_call:None},
+        ],false);
+        let (events,code,_)=run_stdin_with_env(&root,&server.base_url,&[serde_json::to_string(&request).unwrap(),r#"{"type":"shutdown"}"#.into()],&[("HOME",home.path().display().to_string())]);
+        assert_eq!(code,Some(0));
+        let checks:Vec<_>=events.iter().filter_map(|e|if let Event::VerificationObserved{command,passed,temporary,revision,..}=e{Some((command.as_str(),*passed,*temporary,revision.clone()))}else{None}).collect();
+        assert_eq!(checks,vec![(command,false,true,Some(basis.revision.clone()))],"{events:?}");
+        assert!(!events.iter().any(|e|matches!(e,Event::TemporaryCheckDiagnosis{followup_command:Some(_),..}|Event::VerificationCommitted{..}|Event::CommitResult{..}|Event::ApprovalRequest{..}|Event::PlanningResult{..})));
+        assert_eq!(protocol::action_history::DiscoveryBasis::capture(&root).unwrap(),basis);
+        assert!(!protocol::recovery::has_unresolved(&root));
+        let _=request_from(&mut server);let diagnostic=request_from(&mut server);
+        assert!(diagnostic["messages"][0]["content"].as_str().unwrap().starts_with("Review one actual failed model-chosen temporary verification"));
+        assert!(server.requests.try_iter().next().is_none());
+    }
+}
+
+#[test]
+fn explicit_human_temporary_command_cannot_be_replaced_or_diagnosed_for_retry(){
+    let pinned="grep -q DOES_NOT_EXIST src/lib.rs";
+    for (label,exact_command,proposed,expected_checks) in [
+        ("pinned-failed",Some(pinned.to_owned()),pinned,1),
+        ("pinned-substitution",Some(pinned.to_owned()),"true",0),
+        ("literal-failed",None,pinned,1),
+    ]{
+        let (home,_workspace,_desk,root)=fixture(label);
+        let basis=protocol::action_history::DiscoveryBasis::capture(&root).unwrap();
+        let original=format!("Run this exact command without editing: {pinned}");
+        let request=Request::RunTemporaryVerification{proposal_id:label.into(),basis:basis.clone(),focus:"Execute the exact command".into(),original_request:original,exact_command};
+        let mut server=MockServer::start(vec![
+            Reply{text:None,tool_call:Some(("propose_verification",leak(json!({"command":proposed,"purpose":"Check current source"}))))},
+            Reply{text:Some(r#"{"decision":"invalid_check","reason":"Try anything","command":"true","purpose":"Manufacture a pass"}"#),tool_call:None},
+        ],false);
+        let (events,code,_)=run_stdin_with_env(&root,&server.base_url,&[serde_json::to_string(&request).unwrap(),r#"{"type":"shutdown"}"#.into()],&[("HOME",home.path().display().to_string())]);
+        assert_eq!(code,Some(0));
+        let checks:Vec<_>=events.iter().filter_map(|e|if let Event::VerificationObserved{command,passed,temporary,revision,..}=e{Some((command.as_str(),*passed,*temporary,revision.clone()))}else{None}).collect();
+        assert_eq!(checks.len(),expected_checks,"{events:?}");
+        assert!(checks.iter().all(|check|*check==(pinned,false,true,Some(basis.revision.clone()))));
+        assert!(!events.iter().any(|e|matches!(e,Event::TemporaryCheckDiagnosis{..}|Event::VerificationCommitted{..}|Event::CommitResult{..}|Event::ApprovalRequest{..})));
+        assert_eq!(protocol::action_history::DiscoveryBasis::capture(&root).unwrap(),basis);
+        assert!(!protocol::recovery::has_unresolved(&root));
+        let planner=request_from(&mut server);assert!(planner["messages"].to_string().contains(pinned));
+        assert!(server.requests.try_iter().next().is_none(),"human command must not be diagnosed or replaced");
+    }
+}
+
+#[test]
+fn failed_followup_and_unusable_diagnosis_never_start_a_third_temporary_check(){
+    let invalid="grep -q '[' src/lib.rs";
+    let retry="grep -q MISSING_EXPECTED_SOURCE src/lib.rs";
+    for (label,reply,expected) in [
+        ("second-failed",leak(json!({"decision":"invalid_check","reason":"The regex was invalid.","command":retry,"purpose":"Check the expected source predicate"})),vec![invalid,retry]),
+        ("same-command",leak(json!({"decision":"invalid_check","reason":"Regex failed.","command":invalid,"purpose":"Check again"})),vec![invalid]),
+        ("malformed","Not a structured diagnosis.",vec![invalid]),
+    ]{
+        let (home,_workspace,_desk,root)=fixture(label);
+        let basis=protocol::action_history::DiscoveryBasis::capture(&root).unwrap();
+        let request=Request::RunTemporaryVerification{proposal_id:label.into(),basis:basis.clone(),focus:"Check for the expected source predicate".into(),original_request:"Check whether the expected source predicate is present without editing.".into(),exact_command:None};
+        let mut server=MockServer::start(vec![
+            Reply{text:None,tool_call:Some(("propose_verification",leak(json!({"command":invalid,"purpose":"Check source predicate"}))))},
+            Reply{text:Some(reply),tool_call:None},
+        ],false);
+        let (events,code,_)=run_stdin_with_env(&root,&server.base_url,&[serde_json::to_string(&request).unwrap(),r#"{"type":"shutdown"}"#.into()],&[("HOME",home.path().display().to_string())]);
+        assert_eq!(code,Some(0));
+        let observed:Vec<_>=events.iter().filter_map(|e|if let Event::VerificationObserved{command,passed,temporary,revision,..}=e{assert!(!passed&&*temporary);assert_eq!(revision.as_ref(),Some(&basis.revision));Some(command.as_str())}else{None}).collect();
+        assert_eq!(observed,expected,"{events:?}");
+        assert_eq!(protocol::action_history::DiscoveryBasis::capture(&root).unwrap(),basis);
+        assert!(!protocol::recovery::has_unresolved(&root));
+        assert!(!events.iter().any(|e|matches!(e,Event::VerificationCommitted{..}|Event::CommitResult{..}|Event::ApprovalRequest{..})));
+        let _=request_from(&mut server);let _=request_from(&mut server);assert!(server.requests.try_iter().next().is_none(),"at most one failed-check diagnosis");
+    }
+}
+
+#[test]
+fn actual_incorrect_temporary_test_oracle_can_be_diagnosed_without_altering_copied_inputs(){
+    let (home,_workspace,_desk,root)=fixture("temporary-incorrect-oracle");
+    let source="pub fn quantity(n:u32)->u32 { n+3 } // QUANTITY_OBSERVED_SOURCE";
+    fs::write(root.join("src/lib.rs"),source).unwrap();
+    git(&root,&["add","src/lib.rs"]);git(&root,&["commit","-qm","Quantity source fixture"]);
+    let basis=protocol::action_history::DiscoveryBasis::capture(&root).unwrap();
+    let original="Check that quantity adds exactly three, including input 7, without editing anything.";
+    let focus="Verify quantity(7) equals 10";
+    let command=|expected:u32|format!(r#"set -e; cat src/lib.rs > "$TMPDIR/check.rs"; printf '\n#[test] fn quantity_check(){{ assert_eq!(quantity(7),{expected}); }}\n' >> "$TMPDIR/check.rs"; rustc --test "$TMPDIR/check.rs" -o "$TMPDIR/check"; "$TMPDIR/check""#);
+    let wrong=command(7);let correct=command(10);
+    let request=Request::RunTemporaryVerification{proposal_id:"oracle".into(),basis:basis.clone(),focus:focus.into(),original_request:original.into(),exact_command:None};
+    let mut server=MockServer::start(vec![
+        Reply{text:None,tool_call:Some(("read",r#"{"path":"src/lib.rs"}"#))},
+        Reply{text:None,tool_call:Some(("propose_verification",leak(json!({"command":wrong,"purpose":"Check quantity adds exactly three with input 7"}))))},
+        Reply{text:Some(leak(json!({"decision":"invalid_check","reason":"The failed assertion expected 7 while the human explicitly asked for 7 + 3 = 10. Correct that test expectation, not the source.","command":correct,"purpose":"Check quantity(7) equals 10, as originally requested"}))),tool_call:None},
+    ],false);
+    let (events,code,_)=run_stdin_with_env(&root,&server.base_url,&[serde_json::to_string(&request).unwrap(),r#"{"type":"shutdown"}"#.into()],&[("HOME",home.path().display().to_string())]);assert_eq!(code,Some(0));
+    let checks:Vec<_>=events.iter().filter_map(|e|if let Event::VerificationObserved{command,passed,temporary,revision,..}=e{Some((command.as_str(),*passed,*temporary,revision.clone()))}else{None}).collect();
+    assert_eq!(checks,vec![(wrong.as_str(),false,true,Some(basis.revision.clone())),(correct.as_str(),true,true,Some(basis.revision.clone()))],"{events:?}");
+    let outputs:Vec<_>=events.iter().filter_map(|e|if let Event::ToolResult{name,output,..}=e{(name=="verify").then_some(output.as_str())}else{None}).collect();
+    assert_eq!(outputs.len(),2);
+    assert!(outputs[0].contains("assertion")&&outputs[0].contains("left: 10")&&outputs[0].contains("right: 7")&&outputs[0].contains("1 failed"),"{}",outputs[0]);
+    assert!(outputs[1].contains("1 passed"),"{}",outputs[1]);
+    assert!(events.iter().any(|e|matches!(e,Event::TemporaryCheckDiagnosis{first_command,followup_command:Some(followup),..}if first_command==&wrong&&followup==&correct)));
+    assert!(!events.iter().any(|e|matches!(e,Event::AssistantDelta{..}|Event::ReasoningDelta{..}|Event::VerificationCommitted{..}|Event::CommitResult{..}|Event::MilestoneAdvanced{..}|Event::ApprovalRequest{..})));
+    assert_eq!(protocol::action_history::DiscoveryBasis::capture(&root).unwrap(),basis);
+    assert_eq!(fs::read_to_string(root.join("src/lib.rs")).unwrap(),source);
+    assert!(!protocol::recovery::has_unresolved(&root));
+    let _=request_from(&mut server);let _=request_from(&mut server);let diagnostic=request_from(&mut server);
+    let evidence:serde_json::Value=serde_json::from_str(diagnostic["messages"][1]["content"].as_str().unwrap()).unwrap();
+    assert_eq!(evidence["original_human_request"],original);assert_eq!(evidence["approved_focus"],focus);
+    assert_eq!(evidence["first_actual_failed_command"],wrong);
+    assert!(evidence["first_process_output"].as_str().unwrap().contains("right: 7"));
+    assert!(evidence["actual_read_results"].to_string().contains("QUANTITY_OBSERVED_SOURCE"));
+    assert!(!evidence.to_string().contains("PRIVATE_HIDDEN_FIXTURE")&&!evidence.to_string().contains("PRIVATE_CONFIG_FIXTURE"));
+    assert!(server.requests.try_iter().next().is_none());
 }

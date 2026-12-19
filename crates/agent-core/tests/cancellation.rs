@@ -96,7 +96,7 @@ fn stopped_temporary_check_never_records_a_false_terminal_verification_or_edit()
         .stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap());
     let stdout=process.0.stdout.take().unwrap();let(tx,rx)=mpsc::channel();
     let reader=thread::spawn(move||for line in BufReader::new(stdout).lines().map_while(Result::ok){if let Ok(e)=serde_json::from_str(&line){if tx.send(e).is_err(){break;}}});
-    send(&mut process.0,Request::RunTemporaryVerification{proposal_id:"cancel".into(),basis:basis.clone(),focus:"Read-only test".into()});
+    send(&mut process.0,Request::RunTemporaryVerification{proposal_id:"cancel".into(),basis:basis.clone(),focus:"Read-only test".into(),original_request:String::new(),exact_command:None});
     let mut events=until(&rx,|e|matches!(e,Event::ToolCall{turn_id:1,name,..}if name=="verify"));
     send(&mut process.0,Request::Cancel{turn_id:1});
     events.extend(until(&rx,|e|matches!(e,Event::TurnCancelled{turn_id:1})));

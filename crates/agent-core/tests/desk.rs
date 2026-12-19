@@ -1630,7 +1630,7 @@ fn exact_read_only_verification_does_not_lift_no_edit_restriction(){
     send(&mut stdin,Request::StartDeskTurn{prompt:"Do not edit anything. Actually test the original behavior on this project now.".into(),invocation_id:"human".into(),active_work:vec![],images:vec![]});
     let mut line=String::new();let mut dispatched=0;
     loop{line.clear();assert_ne!(stdout.read_line(&mut line).unwrap(),0);match serde_json::from_str::<Event>(&line).unwrap(){
-        Event::DeskConversationAssessed{assessment,..}=>{assert_eq!(assessment.intent,protocol::desk::SpeechAct::Inspect);assert!(assessment.lift_for.is_empty());assert_eq!(assessment.holds.len(),1);},
+        Event::DeskConversationAssessed{assessment,..}=>{assert_eq!(assessment.intent,protocol::desk::SpeechAct::Inspect);assert!(assessment.single_verification_request);assert!(assessment.lift_for.is_empty());assert_eq!(assessment.holds.len(),1);},
         Event::DeskEffectRequested{proposal_id,effect,..}=>{
             let protocol::desk::ForegroundEffect::Proposal{proposal,..}=effect else{panic!("wrong effect")};
             let Proposal::VerifyWorkspace{basis,focus,..}=proposal.as_ref() else{panic!("wrong proposal")};
@@ -1796,7 +1796,7 @@ fn mixed_explicit_verify_and_sibling_state_yields_grounded_text_only_without_wro
     let mut line=String::new();let mut effects=0;let mut spoken=String::new();let mut saw_hold=false;let mut sibling_denied=false;let mut state_read=false;
     loop{line.clear();assert_ne!(output.read_line(&mut line).unwrap(),0);match serde_json::from_str::<Event>(&line).unwrap(){
         Event::DeskConversationAssessed{assessment,..}=>{
-            assert_eq!(assessment.intent,protocol::desk::SpeechAct::Inspect);
+            assert_eq!(assessment.intent,protocol::desk::SpeechAct::Inspect);assert!(!assessment.single_verification_request);
             assert_eq!(assessment.verify_for,vec![roots[0].to_string_lossy().into_owned()]);
             assert!(assessment.lift_for.is_empty());assert!(assessment.action_for.is_empty());assert_eq!(assessment.holds.len(),1);saw_hold=true;
         },

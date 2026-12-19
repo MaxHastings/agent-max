@@ -353,10 +353,10 @@ fn main() {
                 }
             }
 
-            Request::RunTemporaryVerification{basis,focus,..}=>{
+            Request::RunTemporaryVerification{basis,focus,original_request,exact_command,..}=>{
                 let turn_id=next_turn_id;next_turn_id+=1;
                 let _active=cancellation.start(turn_id);let tools=ToolRegistry::new();
-                if tools.is_desk()||!protocol::desk::registered_workspace(tools.root())||!basis.current(tools.root())||focus.trim().is_empty(){
+                if tools.is_desk()||!protocol::desk::registered_workspace(tools.root())||!basis.current(tools.root())||focus.trim().is_empty()||exact_command.as_ref().is_some_and(|command|command.trim().is_empty()||!original_request.contains(command)){
                     for event in [Event::TurnStarted{turn_id,prompt:"Temporary confined verification".into()},Event::TurnFailed{turn_id,error:"Verification basis, registration or focus changed; no check executed.".into()}]{
                         if !write_event(&mut stdout,&mut event_log,&event){std::process::exit(1);}
                     }
@@ -365,9 +365,10 @@ fn main() {
                 let client=match ChatClient::from_settings(&settings){Ok(client)=>client,Err(error)=>{
                     if !write_event(&mut stdout,&mut event_log,&Event::TurnFailed{turn_id,error:error.to_string()}){std::process::exit(1);}continue;
                 }};
-                let prompt=format!("Human-requested temporary verification (not implementation): {focus}\nInspect actual project inputs read-only. Choose one meaningful exact local command that checks the requested behavior using propose_verification. The harness will execute it in a confined disposable copy of this exact Git-visible source, with declared temporary outputs only. Do not edit any files, save or change the project's Verify Command, commit, request broader permissions, or advance a milestone. If the check truly cannot run confined, identify that with requires_trusted; nothing broader will execute. Never claim a result before the harness runs it.");
+                let prompt=format!("Human-requested temporary verification (not implementation): {focus}\nOriginal native human request: {original_request}\nPinned literal human command (if any): {}\nInspect actual project inputs read-only. Choose one meaningful exact local command that checks the requested behavior using propose_verification. The harness will execute it in a confined disposable copy of this exact Git-visible source, with declared temporary outputs only. Do not edit any files, save or change the project's Verify Command, commit, request broader permissions, or advance a milestone. If the check truly cannot run confined, identify that with requires_trusted; nothing broader will execute. Never claim a result before the harness runs it. If a literal human command is pinned, propose that exact command unchanged.",exact_command.as_deref().unwrap_or("none"));
+                let context=turn::TemporaryVerificationContext{basis:&basis,original_request:&original_request,focus:&focus,exact_command:exact_command.as_deref()};
                 let mut fresh_context=vec![];
-                let outcome=turn::run_turn(turn::Turn{turn_id,prompt:&prompt,images:&[],messages:&mut fresh_context,byte_budget,limits:&mut limits,client:&client,tools:&tools,cancel:&cancel,read_only:true,planning_mode:Some(protocol::planning::Mode::Verification),task:None,scope:None,direct_guard:None,caller_settings:Some(&settings),interactive_desk:false,invocation_id:None,desk_active_work:&[],desk_dialogue:&desk_intent::Dialogue::default(),desk_session_id:None,temporary_verify:Some(&basis)},
+                let outcome=turn::run_turn(turn::Turn{turn_id,prompt:&prompt,images:&[],messages:&mut fresh_context,byte_budget,limits:&mut limits,client:&client,tools:&tools,cancel:&cancel,read_only:true,planning_mode:Some(protocol::planning::Mode::Verification),task:None,scope:None,direct_guard:None,caller_settings:Some(&settings),interactive_desk:false,invocation_id:None,desk_active_work:&[],desk_dialogue:&desk_intent::Dialogue::default(),desk_session_id:None,temporary_verify:Some(&context)},
                     &mut |event|{if !write_event(&mut stdout,&mut event_log,&event){std::process::exit(1);}},
                     &mut |_|false,&mut |_,_|Err(HttpError::Policy("No foreground mutation in temporary verification.".into())));
                 // A read-only planning turn emits its own terminal success.
@@ -1419,7 +1420,7 @@ fn rebuild_history(lines: &[String]) -> Vec<Value> {
 
             // A proposal question, a changed-files report, and a per-file diff carry no
             // conversation either: they belong to the window's review, not the chat history.
-            Event::MilestoneAdvanced{..} | Event::PlanningResult{..} | Event::Proposal { .. } | Event::DeskProposal { .. } | Event::DeskDecision { .. } | Event::DeskEffectRequested{..} | Event::DeskActionRequested { .. } | Event::DeskStopRequested{..} | Event::DeskAnswerRequested{..} | Event::DeskForegroundUser{..} | Event::DeskProjectLookup{..} | Event::DeskConversationAssessed{..} | Event::DeskJobOutcome { .. } | Event::FilesChanged { .. } | Event::FileDiff { .. } => {}
+            Event::MilestoneAdvanced{..} | Event::PlanningResult{..} | Event::Proposal { .. } | Event::DeskProposal { .. } | Event::DeskDecision { .. } | Event::DeskEffectRequested{..} | Event::DeskActionRequested { .. } | Event::DeskStopRequested{..} | Event::DeskAnswerRequested{..} | Event::DeskForegroundUser{..} | Event::DeskProjectLookup{..} | Event::DeskConversationAssessed{..} | Event::DeskJobOutcome { .. } | Event::FilesChanged { .. } | Event::FileDiff { .. } | Event::TemporaryCheckDiagnosis{..} => {}
 
             // A session boundary carries no conversation: the log it opens is the one
             // being rebuilt, so replaying it adds nothing.

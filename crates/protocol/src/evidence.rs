@@ -56,6 +56,31 @@ pub struct Verification {
     /// A one-off confined check is actual evidence, never saved gate authority.
     #[serde(default)]
     pub temporary:bool,
+    /// First actual failed check, retained when an independently authorized
+    /// diagnostic follow-up is observed in the same temporary turn.
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    pub first_attempt:Option<TemporaryAttempt>,
+}
+#[derive(Clone,Debug,PartialEq,Eq,Serialize,Deserialize)]
+pub struct TemporaryAttempt{
+    pub command:Option<String>,
+    pub passed:Option<bool>,
+    pub revision:Option<crate::revision::Revision>,
+    pub observed_at:Option<u64>,
+}
+impl TemporaryAttempt{
+    fn observed(check:&Verification)->Self{
+        Self{command:check.command.clone(),passed:check.passed,revision:check.revision.clone(),observed_at:check.observed_at}
+    }
+    pub fn outcome(&self)->CheckOutcome{CheckOutcome::observed(self.passed,self.revision.as_ref())}
+}
+/// Actual temporary executor events for one exact turn, in execution order.
+/// A diagnosis is not an observation and never counts as a result.
+pub fn temporary_attempts(events:&[Event],turn:u64)->Vec<TemporaryAttempt>{
+    events.iter().filter_map(|e|match e{
+        Event::VerificationObserved{turn_id,command,passed,revision,observed_at,temporary:true}if *turn_id==turn=>Some(TemporaryAttempt{command:Some(command.clone()),passed:Some(*passed),revision:revision.clone(),observed_at:*observed_at}),
+        _=>None,
+    }).collect()
 }
 /// A process's unsuccessful exit is not an assertion verdict. These are
 /// derived from the existing native observation, not another authoritative log.
@@ -253,6 +278,7 @@ fn verification(path: &Path) -> (Option<Verification>,Option<Verification>) {
                         let summary=CheckOutcome::observed(Some(passed),revision.as_ref()).temporary_summary();
                         Some(format!("{summary}{}",verification_diagnostic(&native_check_events,turn_id,&command).map_or(String::new(),|output|format!(" Actual check output (diagnostic data): {output}"))))
                     }else{None};
+                    let first_attempt=if temporary{last[1].as_ref().filter(|prior|prior.turn==turn_id&&prior.passed==Some(false)).map(|prior|prior.first_attempt.clone().unwrap_or_else(||TemporaryAttempt::observed(prior))).or_else(||last[1].as_ref().filter(|prior|prior.turn==turn_id).and_then(|prior|prior.first_attempt.clone()))}else{None};
                     last[usize::from(temporary)] = Some(Verification {
                         session: session.clone(),
                         turn: turn_id,
@@ -263,7 +289,7 @@ fn verification(path: &Path) -> (Option<Verification>,Option<Verification>) {
                         observed_at,
                         reason,
                         committed_revision: None,
-                        temporary,
+                        temporary,first_attempt,
                     })
                 }
                 Event::VerificationSkipped {
@@ -273,6 +299,7 @@ fn verification(path: &Path) -> (Option<Verification>,Option<Verification>) {
                     temporary,
                 } => {
                     let temporary=temporary||temporary_turns.contains(&turn_id);
+                    let first_attempt=if temporary{last[1].as_ref().filter(|prior|prior.turn==turn_id&&prior.passed==Some(false)).map(|prior|prior.first_attempt.clone().unwrap_or_else(||TemporaryAttempt::observed(prior))).or_else(||last[1].as_ref().filter(|prior|prior.turn==turn_id).and_then(|prior|prior.first_attempt.clone()))}else{None};
                     last[usize::from(temporary)] = Some(Verification {
                         session: session.clone(),
                         turn: turn_id,
@@ -283,7 +310,7 @@ fn verification(path: &Path) -> (Option<Verification>,Option<Verification>) {
                         observed_at,
                         reason: Some(reason),
                         committed_revision: None,
-                        temporary,
+                        temporary,first_attempt,
                     })
                 }
                 Event::VerificationCommitted {
@@ -580,4 +607,27 @@ mod tests {
         assert_eq!(recent(&journal, &paths)[0].id, next[0].id);
         fs::remove_dir_all(root).unwrap();
     }
+}
+
+
+#[cfg(test)]
+#[test]
+fn same_turn_temporary_followup_does_not_shadow_first_actual_failure(){
+    let root=std::env::temp_dir().join(format!("temp-attempts-{}-{}",std::process::id(),timestamp()));
+    let logs=crate::desk::sessions(&root).join("fixture");
+    fs::create_dir_all(&logs).unwrap();
+    let revision=crate::revision::Revision{head:"exact".into(),fingerprint:"source".into(),branch:None,content_fingerprint:None};
+    let events=[
+        Event::VerificationObserved{turn_id:7,command:"first".into(),passed:false,revision:Some(revision.clone()),observed_at:Some(1),temporary:true},
+        Event::TemporaryCheckDiagnosis{turn_id:7,first_command:"first".into(),reason:"local rationale".into(),followup_command:Some("second".into())},
+        Event::VerificationObserved{turn_id:7,command:"second".into(),passed:true,revision:Some(revision),observed_at:Some(2),temporary:true},
+        Event::TurnCompleted{turn_id:7},
+    ];
+    fs::write(logs.join("events.ndjson"),events.iter().map(|e|e.to_line().unwrap()+"\n").collect::<String>()).unwrap();
+    let (ordinary,temporary)=verification(&root);assert!(ordinary.is_none());
+    let temporary=temporary.unwrap();assert_eq!(temporary.passed,Some(true));assert_eq!(temporary.command.as_deref(),Some("second"));
+    let first=temporary.first_attempt.as_ref().unwrap();assert_eq!(first.passed,Some(false));assert_eq!(first.command.as_deref(),Some("first"));
+    assert!(!serde_json::to_string(&temporary).unwrap().contains("local rationale"));
+    assert_eq!(temporary_attempts(&events,7).len(),2);
+    fs::remove_dir_all(root).unwrap();
 }
