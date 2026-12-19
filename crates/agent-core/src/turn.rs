@@ -543,7 +543,9 @@ pub fn run_turn(
                     proposal.as_ref().and_then(|p|p.as_ref().ok()).and_then(|p|desk_active_work.iter().find(|w|w.workspace==p.workspace())).and_then(|w|w.auto_id.clone())
                 }else{None};
                 let mut refusal:Option<String>=None;
-                let mut public_refusal:Option<String>=None;
+                let mut public_refusal:Option<String>=if eligible&&call.name=="register_workspace"&&!valid_candidate{
+                    Some("I couldn't use that exact folder selection. No folder was registered. Choose the exact folder from the displayed lookup results, or provide its exact path.".into())
+                }else{None};
                 let evidence_tool=matches!(call.name.as_str(),"source_workspace"|"investigate_workspace"|"workspace_history"|"inspect_workspace"|"workspace_status");
                 let plan=call.name=="plan_project";
                 if interactive_desk&&invocation_id.is_some()&&!repeat&&(evidence_tool||eligible&&valid_candidate&&plan){
