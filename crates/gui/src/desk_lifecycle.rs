@@ -27,6 +27,7 @@ pub(super) struct Control {
     pub policy: Policy,
     pub review: ReviewState,
     last_queue_check: Option<std::time::Instant>,
+    queue_unreadable:bool,
     outcomes_initialized:bool,
     delivered_outcomes:std::collections::HashSet<String>,
     outcome_retry:Option<std::time::Instant>,
@@ -297,11 +298,13 @@ fn accept_roadmap(delegate:&AppDelegate,root:&Path,desk_session:&str,id:&str,job
     let _=protocol::action_history::record_decision(root,&record(outcome.clone()));outcome
 }
 pub(super) fn verified_transition(target:&Path,basis:&protocol::action_history::DiscoveryBasis)->bool{
+    if protocol::recovery::has_unresolved(target){return false;}
     let command=basis.direction.authoritative.as_deref().and_then(protocol::task_scope::verify_command);
     let evidence=protocol::evidence::snapshot(target);
-    evidence.coherent&&command.is_some()&&evidence.verification_current==Some(true)&&evidence.verification.as_ref().and_then(|v|v.command.as_ref())==command.as_ref()
+    evidence.coherent&&command.is_some()&&evidence.verification_current==Some(true)&&evidence.verification.as_ref().filter(|v|!v.temporary).and_then(|v|v.command.as_ref())==command.as_ref()
 }
 pub(super) fn save_advance(target:&Path,basis:&protocol::action_history::DiscoveryBasis)->Result<String,String>{
+    if protocol::recovery::has_unresolved(target){return Err("Retained work must settle before advancing a milestone.".into());}
     if !basis.current(target){return Err("Direction or workspace changed since discovery.".into());}
     if !verified_transition(target,basis){return Err("No passing saved verification for this exact workspace revision. Run the check before advancing.".into());}
     let old=basis.direction.authoritative.as_deref().ok_or("No canonical Direction")?;
@@ -477,6 +480,21 @@ pub(super) fn update_desk_receipt(
 pub(super) type ResumeCandidate=protocol::recovery::ForegroundContinuation;
 
 pub(super) enum Authority{Foreground{paths:Vec<String>,create_objective:Option<String>,bounded_outcome:bool,resume:Option<ResumeCandidate>},Reviewed,Standing(Box<Option<protocol::task_scope::Scope>>)}
+fn ensure_workspace_runtime(delegate:&AppDelegate,target:&Path){
+    if desk_runtime(delegate, target, |_| ()).is_none() {
+        let mut transcript = transcript::Transcript::default();
+        session::replay_latest(target, &mut transcript);
+        delegate.ivars().background.borrow_mut().insert(
+            target.to_owned(),
+            WorkspaceRuntime {
+                workspace: Some(target.to_owned()),
+                active_session: session::latest_session(target),
+                transcript,
+                ..Default::default()
+            },
+        );
+    }
+}
 pub(super) fn execute(
     delegate: &AppDelegate,
     proposal: Proposal,
@@ -510,6 +528,30 @@ fn execute_with_admission(
     let direct_guard=if let Authority::Foreground{paths,..}=&authority{protocol::desk::DirectTaskGuard::from_proposal(&proposal,paths.clone())}else{None};
     if foreground&&matches!(proposal,Proposal::Dispatch{action:DispatchAction::Task,..})&&direct_guard.is_none(){return "Direct task state unavailable; no edit started.".into();}
     match proposal {
+        Proposal::VerifyWorkspace{basis,focus,..}=>{
+            if !foreground{return "Not verified: an explicit foreground verification request is required.".into();}
+            ensure_workspace_runtime(delegate,target);
+            desk_runtime(delegate,target,|runtime|{
+                if busy(runtime)||!basis.current(target){return "Not dispatched: workspace is busy or the exact check basis changed.".into();}
+                if runtime.agent.is_none(){start_runtime(runtime);}
+                let saved=basis.direction.authoritative.as_deref().and_then(protocol::task_scope::verify_spec);
+                let temporary=focus.is_some()||saved.is_none();
+                let queued=runtime.agent.as_ref().is_some_and(|h|if temporary{
+                    h.run_temporary_verification(id,basis.clone(),focus.unwrap_or_else(||"Check the project's current agreed behavior with a meaningful local confined verification, without editing anything.".into()))
+                }else{h.run_verification(id,basis,false)});
+                if queued{runtime.dispatch_pending=true;runtime.notice=None;format!("Dispatched Verify to {} ({})",target.file_name().unwrap_or_default().to_string_lossy(),if temporary{"temporary confined check"}else{"saved check"})}
+                else{"Not dispatched: verification worker unavailable.".into()}
+            }).unwrap_or_else(||"Not dispatched: verification worker unavailable.".into())
+        },
+        Proposal::RegisterWorkspace{identity,..}=>{
+            if !foreground{return "Not registered: an explicit foreground project registration is required.".into();}
+            if protocol::desk::registered_workspace(target){return format!("{} is already registered; no project files changed.",target.display());}
+            let mut state=delegate.ivars().state.borrow_mut();
+            match persistence::register_existing_workspace(&mut state.recent_workspaces,&identity){
+                Ok(())=>format!("Registered existing project {}. No project files changed and no work started.",target.display()),
+                Err(error)=>format!("Not registered: {error}"),
+            }
+        },
         Proposal::CreateWorkspace {
             ref workspace,
             start_build,
@@ -586,19 +628,7 @@ fn execute_with_admission(
             }
         }
         Proposal::Dispatch { action, prompt, expected_direction, expected_revision, .. } => {
-            if desk_runtime(delegate, target, |_| ()).is_none() {
-                let mut transcript = transcript::Transcript::default();
-                session::replay_latest(target, &mut transcript);
-                delegate.ivars().background.borrow_mut().insert(
-                    target.to_owned(),
-                    WorkspaceRuntime {
-                        workspace: Some(target.to_owned()),
-                        active_session: session::latest_session(target),
-                        transcript,
-                        ..Default::default()
-                    },
-                );
-            }
+            ensure_workspace_runtime(delegate,target);
             desk_runtime(delegate, target, |runtime| {
                 if busy(runtime) {
                     return "Not dispatched: workspace is busy".into();
@@ -774,11 +804,26 @@ fn apply_queued_directions(delegate: &AppDelegate, root: &Path) -> bool {
     if desk_runtime(delegate, root, |r| busy(r)).unwrap_or(false) {
         return false;
     }
-    let mut changed = false;
-    for item in protocol::action_history::queued_directions(root) {
+    const QUEUE_NOTICE:&str="Saved Direction queue is unavailable because its local authority journal could not be read. No queued change was applied.";
+    let queued=match protocol::action_history::queued_directions(root){
+        Ok(items)=>items,
+        Err(error)=>{
+            let first={let mut control=delegate.ivars().desk_control.borrow_mut();let first=!control.queue_unreadable;control.queue_unreadable=true;first};
+            if first{
+                eprintln!("Direction replay paused: {error}");
+                desk_runtime(delegate,root,|r|r.notice=Some(QUEUE_NOTICE));
+            }
+            return first;
+        },
+    };
+    let recovered={let mut control=delegate.ivars().desk_control.borrow_mut();std::mem::take(&mut control.queue_unreadable)};
+    if recovered{desk_runtime(delegate,root,|r|if r.notice==Some(QUEUE_NOTICE){r.notice=None;});}
+    let mut changed = recovered;
+    for item in queued {
         let Proposal::Direction { content, .. } = &item.proposal else {
             continue;
         };
+        let mut admitted=None;
         let outcome = match item.proposal.target() {
             Ok(target) => {
                 if target_busy(delegate, &target) || protocol::recovery::has_unresolved(&target) {
@@ -795,18 +840,21 @@ fn apply_queued_directions(delegate: &AppDelegate, root: &Path) -> bool {
                 {
                     "Direction saved to PROJECT_DIRECTION.md (already exact approved bytes).".into()
                 } else {
-                    execute(
+                    execute_with_admission(
                         delegate,
                         item.proposal.clone(),
                         &target,
                         &item.proposal_id,
                         Authority::Reviewed,
+                        &mut admitted,
                     )
                 }
             }
             Err(error) => format!("Queued Direction not saved: {error}"),
         };
         let event = Event::DeskDecision {
+            // A queued foreground acceptance already has its exact native
+            // admission receipt. Replay is not another human authorization.
             admitted_workspace:None,
             proposal_id: item.proposal_id.clone(),
             outcome,
@@ -829,6 +877,20 @@ pub(super) fn finish_auto_outcome(state:&mut WorkspaceRuntime,turn:Option<u64>){
 
 fn short_text(s:&str,max:usize)->String{s.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(max).collect()}
 
+/// No second model interpretation of a check's process exit. Both visible
+/// and historical receipts use the same actual observation and paired output.
+fn temporary_check_detail(run:&protocol::action_history::Run,events:&[Event],local_diagnostic:bool)->String{
+    use protocol::evidence::CheckOutcome;
+    let observation=run.check.as_ref();
+    let outcome=CheckOutcome::observed(observation.and_then(|c|c.passed),observation.and_then(|c|c.revision.as_ref()));
+    let diagnostic=if !local_diagnostic||outcome==CheckOutcome::Passed{None}else{
+        observation.and_then(|c|c.command.as_deref()).and_then(|command|protocol::evidence::verification_diagnostic(events,run.turn,command))
+    };
+    let terminal=if run.phase==protocol::action_history::RunPhase::Finished{outcome.temporary_summary().to_owned()}
+        else{format!("Temporary confined verification did not finish (worker {}). Native check observation: {:?}. No completed passing result was confirmed.",run.phase,outcome)};
+    format!("{terminal}{}",diagnostic.map_or(String::new(),|text|format!(" Actual check output (diagnostic data): {text}")))
+}
+
 /// The user sees the local worker's exact result; no additional LLM round and
 /// no raw worker text forwarded into the Desk provider's history.
 fn job_message(run:&protocol::action_history::Run,events:&[Event],auto_verified:usize)->String{
@@ -847,13 +909,18 @@ fn job_message(run:&protocol::action_history::Run,events:&[Event],auto_verified:
         }
     }
     let verified=run.verified_commit();
+    if run.action==DispatchAction::Verify&&run.discovery_mode==Some(protocol::planning::Mode::Verification){
+        return format!("{project}: {title}. {} No implementation, Direction change, milestone advance or commit was performed.",temporary_check_detail(run,events,true));
+    }
     let detail=if run.phase==protocol::action_history::RunPhase::Cancelled {"Cancelled; existing edits are preserved for review.".into()}
     else if run.phase==protocol::action_history::RunPhase::Failed {format!("Failed: {}",failure.map_or("inspect worker result".into(),|e|short_text(e,300)))}
     else if run.phase!=protocol::action_history::RunPhase::Finished {"Interrupted or not confirmed; no completed result is recorded.".into()}
     else if run.action==DispatchAction::Verify{
+        let kind="Saved verification";
         if events.iter().any(|e|matches!(e,Event::MilestoneAdvanced{turn_id} if *turn_id==run.turn)){"Saved verification passed; milestone advanced. No implementation or commit was performed.".into()}
-        else if run.check.as_ref().is_some_and(|c|c.passed==Some(true)&&c.revision.is_some()){"Saved verification passed at the tested revision. No implementation or commit was performed.".into()}
-        else{"Saved verification failed; no milestone advanced or commit was performed.".into()}
+        else if run.check.as_ref().is_some_and(|c|c.passed==Some(true)&&c.revision.is_some()){format!("{kind} passed at the tested revision. No implementation, Direction change or commit was performed.")}
+        else if run.check.as_ref().is_some_and(|c|c.passed==Some(false)){format!("{kind} failed. No milestone advanced or commit was performed.")}
+        else{format!("{kind} did not execute an actual check. No implementation, Direction change or commit was performed.")}
     }
     else if verified {format!("Verification passed and changes were committed ({}).",run.commit.as_deref().unwrap_or_default())}
     else if let Some(error)=commit_error {format!("{}Commit blocked: {}. Inspect the preserved changes.",if run.check.as_ref().is_some_and(|c|c.passed==Some(true)){"Verification passed. "}else{""},short_text(error,260))}
@@ -1034,11 +1101,14 @@ fn deliver_job_outcomes(delegate:&AppDelegate,root:&Path)->bool{
             else if matches!(run.action,DispatchAction::Build|DispatchAction::Maintain){format!("discovery {}",run.phase)}else{run.phase.to_string()};
         let choices=forks.map_or(String::new(),|forks|format!(" Pending choice job {id}: {}",forks.iter().enumerate().map(|(i,f)|format!("Question {}: {}. Options: {}.",i+1,short_text(&f.question,160),f.options.iter().enumerate().map(|(j,o)|format!("{}: {} — {}",j+1,short_text(&o.label,100),short_text(&o.detail,140))).collect::<Vec<_>>().join("; "))).collect::<Vec<_>>().join(" ")));
         let roadmap=if objective.is_some_and(|o|o.bounded_outcome)||objective.is_some()&&!choice&&!matches!(plan,Some(LinkedPlan::Typed(protocol::planning::Result::Advance{..}))){String::new()}else{plan.as_ref().map_or(String::new(),|p|if p.section().is_some(){format!(" Exact pending roadmap job {id}.")}else if let Some((title,description))=p.work(){format!(" Exact pending task job {id}: {} — {}.",short_text(&title,100),short_text(&description,260))}else if matches!(p,LinkedPlan::Typed(protocol::planning::Result::Advance{..})){format!(" Exact pending milestone transition job {id}.")}else{String::new()})};
-        let check_decision=if let Some(LinkedPlan::Typed(protocol::planning::Result::Verification{command,purpose,requires_trusted:true,..}))=&plan{format!(" Pending exact trusted verification job {id}. Purpose: {purpose}. Exact command: {command}. Only the native Allow this check control can grant broader account access; no model action can grant it.")}else{String::new()};
-        let model_receipt=format!("{}: {} {}. Last turn check {:?}; verified commit {:?}. {}{failure_evidence}{choices}{roadmap}{check_decision}",
-            workspace.file_name().unwrap_or_default().to_string_lossy(),run.action.label(),stage,
+        let check_decision=if let (Some(_),Some(LinkedPlan::Typed(protocol::planning::Result::Verification{command,purpose,requires_trusted:true,..})))=(objective,&plan){format!(" Pending exact trusted verification job {id}. Purpose: {purpose}. Exact command: {command}. Only the native Allow this check control can grant broader account access; no model action can grant it.")}else{String::new()};
+        let verify_label=if run.action==DispatchAction::Verify&&run.discovery_mode==Some(protocol::planning::Mode::Verification){"Temporary confined Verify"}else{run.action.label()};
+        let model_receipt=if run.action==DispatchAction::Verify&&run.discovery_mode==Some(protocol::planning::Mode::Verification){
+            format!("{}: {} {}. This was a temporary confined check, not saved verification authority. No implementation, ownership, Direction, milestone or commit changed.",workspace.file_name().unwrap_or_default().to_string_lossy(),stage,temporary_check_detail(run,&matching,false))
+        }else{format!("{}: {} {}. Last turn check {:?}; verified commit {:?}. {}{failure_evidence}{choices}{roadmap}{check_decision}",
+            workspace.file_name().unwrap_or_default().to_string_lossy(),verify_label,stage,
             run.check.as_ref().and_then(|c|c.passed),run.check.as_ref().and_then(|c|c.committed_revision.as_ref()).map(|v|v.head.as_str()),
-            if observed_advanced{"Worker interrupted after a recorded passing check; current Direction matches the exact authorized advance. No terminal/commit confirmation."}else if run.action==DispatchAction::Verify&&matching.iter().any(|e|matches!(e,Event::MilestoneAdvanced{turn_id}if *turn_id==run.turn)){"Saved verification passed and milestone advanced; no implementation or commit."}else if blocked{"Commit was blocked; existing changes need review."}else if choice||(proposed&&objective.is_none()){"Discovery awaits a product/work decision; no implementation in that turn."}else{""});
+            if observed_advanced{"Worker interrupted after a recorded passing check; current Direction matches the exact authorized advance. No terminal/commit confirmation."}else if run.action==DispatchAction::Verify&&matching.iter().any(|e|matches!(e,Event::MilestoneAdvanced{turn_id}if *turn_id==run.turn)){"Saved verification passed and milestone advanced; no implementation or commit."}else if blocked{"Commit was blocked; existing changes need review."}else if choice||(proposed&&objective.is_none()){"Discovery awaits a product/work decision; no implementation in that turn."}else{""})};
         if session::append_job_outcome_once(root,&d.session,&id,&message,&model_receipt,artifacts.clone()).unwrap_or_else(|_|{retry();false}){
             ivars.desk_control.borrow_mut().delivered_outcomes.insert(id.clone());
             let event=Event::DeskJobOutcome{proposal_id:id,message,model_receipt,artifacts};
@@ -1059,6 +1129,8 @@ fn same_active_work(runtime:&WorkspaceRuntime,active:&protocol::desk::ActiveWork
 /// exact typed result; no model predicts an effect which has not occurred.
 fn foreground_proposal_allowed(proposal:&Proposal)->bool{
     match proposal {
+        Proposal::RegisterWorkspace{workspace,identity}=>workspace==&identity.path,
+        Proposal::VerifyWorkspace{focus,..}=>focus.as_ref().is_none_or(|s|!s.trim().is_empty()),
         Proposal::CreateWorkspace{direction,..}=>direction.strip_prefix("## Goal\n").and_then(|d|d.strip_suffix('\n')).is_some_and(|goal|!goal.trim().is_empty()&&!goal.contains('\n')),
         Proposal::Dispatch{action:DispatchAction::Build|DispatchAction::Maintain,..}=>true,
         Proposal::Dispatch{action:DispatchAction::Complete,expected_revision:Some(_),prompt:Some(goal),..}=>!goal.trim().is_empty(),
@@ -1077,6 +1149,7 @@ fn foreground_proposal_allowed(proposal:&Proposal)->bool{
 fn execute_foreground_proposal(delegate:&AppDelegate,root:&Path,session:&str,id:&str,proposal:Proposal,authority:Authority,observed_active_job:Option<&str>,admitted:&mut Option<String>)->String{
     let Authority::Foreground{paths:editable_paths,create_objective,bounded_outcome,resume}=authority else{return "No foreground capability.".into()};
     let Ok(decisions)=protocol::action_history::read_decisions(root)else{return "No action started: the authority journal is unreadable.".into();};
+    let Ok(current_objectives)=protocol::action_history::read_objectives(root)else{return "No action started: the objective journal is unreadable.".into();};
     if decisions.iter().any(|d|d.proposal_id==id){return "No second action started: this exact request already has a receipt.".into();}
     let target=proposal.target();
     if let Some(candidate)=&resume{
@@ -1087,10 +1160,14 @@ fn execute_foreground_proposal(delegate:&AppDelegate,root:&Path,session:&str,id:
     let continuation_of=resume.as_ref().map(|r|r.task_id.clone());
     let record=|outcome:String|protocol::action_history::Decision{proposal_id:id.into(),workspace:proposal.workspace().into(),session:session.into(),proposal:proposal.clone(),outcome,at:protocol::evidence::now(),notify:true,continuation_of:continuation_of.clone(),editable_paths:editable_paths.clone(),known_no_effect:false};
     let outcome=if let Ok(target)=target {
-        let _lease=if matches!(proposal,Proposal::Direction{..}) && !desk_runtime(delegate,&target,|r|r.agent.is_some()).unwrap_or(false){
-            match protocol::lease::acquire(&target){Ok(lease)=>Some(lease),Err(_)=>return "Workspace is owned by another app; no change was written.".into()}
+        let mut defer_direction=matches!(&proposal,Proposal::Direction{..})&&(target_busy(delegate,&target)||protocol::recovery::has_unresolved(&target));
+        let _lease=if matches!(proposal,Proposal::Direction{..})&&!defer_direction&&!desk_runtime(delegate,&target,|r|r.agent.is_some()).unwrap_or(false){
+            match protocol::lease::acquire(&target){Ok(lease)=>Some(lease),Err(_)=>{defer_direction=true;None}}
         }else{None};
-        if target_busy(delegate,&target)||protocol::action_history::objectives(root).iter().any(|o|o.workspace==proposal.workspace()&&o.stage==protocol::action_history::ObjectiveStage::Queued){
+        if defer_direction{
+            if protocol::action_history::record_decision(root,&record(protocol::desk::QUEUED_DIRECTION.into())).is_ok(){*admitted=Some(proposal.workspace().to_owned());protocol::desk::QUEUED_DIRECTION.into()}
+            else{"Direction not queued: the authority journal could not be saved.".into()}
+        }else if target_busy(delegate,&target)||current_objectives.iter().any(|o|o.workspace==proposal.workspace()&&o.stage==protocol::action_history::ObjectiveStage::Queued){
             if let Proposal::Dispatch{action:DispatchAction::Complete,prompt:Some(goal),..}=&proposal{
                 let Ok(objectives)=protocol::action_history::read_objectives(root)else{return "No follow-up queued: the authority journal is unreadable.".into();};
                 let active=desk_runtime(delegate,&target,|r|r.auto.objective.as_ref().filter(|o|o.stage.active()).map(|o|o.id.clone())).flatten();
@@ -1164,11 +1241,19 @@ pub(super) fn apply_foreground_action(delegate:&AppDelegate)->bool{
                 else{"No Stop sent: the originally observed work already ended or changed; no replacement task was cancelled.".into()}
             }
         },
+        ForegroundEffect::ReviseDirection{workspace,draft,expected}=>{
+            let target=PathBuf::from(&workspace);
+            if !protocol::desk::known_workspaces().contains(&target)||protocol::direction::snapshot(&target).ok().as_ref()!=Some(&expected){
+                "Direction not saved: the original project or Direction changed.".into()
+            }else if let Some(proposal)=protocol::desk::revise_direction_from_snapshot(&target,expected,&draft){
+                execute_foreground_proposal(delegate,&root,&session,&id,proposal,Authority::Foreground{paths:vec![],create_objective:None,bounded_outcome:false,resume:None},None,&mut admitted)
+            }else{"Direction not saved: invalid, unchanged or protected sections could not be preserved.".into()}
+        },
         ForegroundEffect::AppendMilestone{workspace,title,exit_criteria,expected}=>{
             let target=PathBuf::from(&workspace);
             if !protocol::desk::known_workspaces().contains(&target)||protocol::direction::snapshot(&target).ok().as_ref()!=Some(&expected)||protocol::recovery::has_unresolved(&target){
                 "Milestone not saved: workspace or Direction changed or needs recovery.".into()
-            }else if let Some(proposal)=protocol::desk::append_milestone(&target,&title,&exit_criteria){
+            }else if let Some(proposal)=protocol::desk::append_milestone_from_snapshot(&target,expected,&title,&exit_criteria){
                 execute_foreground_proposal(delegate,&root,&session,&id,proposal,Authority::Foreground{paths:vec![],create_objective:None,bounded_outcome:false,resume:None},None,&mut admitted)
             }else{"Milestone not saved: invalid or duplicate milestone.".into()}
         },
@@ -1577,4 +1662,75 @@ fn recorded_file_reveal_rechecks_exact_session_receipt_registered_regular_path()
         assert!(recorded_file_for_reveal(&root,"thread","job","index.html",&registered).is_none());
     }
     std::fs::remove_dir_all(base).unwrap();
+}
+
+#[test]
+fn unsuccessful_temporary_command_does_not_assert_behavior_false(){
+    use protocol::action_history::{Run,RunPhase,Check};
+    let revision=protocol::revision::Revision{head:"initial".into(),fingerprint:"exact".into(),branch:None,content_fingerprint:None};
+    let mut run=Run{proposal_id:"job".into(),workspace:"/fixture".into(),session:"worker".into(),turn:2,action:DispatchAction::Verify,phase:RunPhase::Finished,at:1,check:Some(Check{command:Some("check".into()),passed:Some(false),revision:Some(revision),committed_revision:None}),commit:None,commit_error:None,workflow_end:None,discovery_basis:None,discovery_mode:Some(protocol::planning::Mode::Verification)};
+    let events=[
+        Event::ToolCall{turn_id:2,call_id:"actual".into(),name:"verify".into(),input:"check".into()},
+        Event::ToolResult{turn_id:2,call_id:"actual".into(),name:"verify".into(),output:"command failed: invalid invocation".into()},
+        Event::ToolResult{turn_id:2,call_id:"other".into(),name:"verify".into(),output:"unrelated result".into()},
+        Event::AssistantDelta{turn_id:2,text:"unsupported assertion claim".into()},
+    ];
+    let detail=temporary_check_detail(&run,&events,true);
+    assert!(detail.contains("requested behavior was not established")&&detail.contains("invalid invocation"));
+    assert!(!detail.contains("unsupported assertion")&&!detail.contains("unrelated result"));
+    assert!(job_message(&run,&events,0).contains(&detail));
+    let historical=temporary_check_detail(&run,&events,false);
+    assert!(historical.contains("requested behavior was not established"));
+    assert!(!historical.contains("invalid invocation"));
+    run.check.as_mut().unwrap().passed=Some(true);
+    assert!(temporary_check_detail(&run,&events,true).contains("passed at the tested revision"));
+    assert!(!temporary_check_detail(&run,&events,true).contains("invalid invocation"));
+    run.phase=RunPhase::Cancelled;
+    assert!(temporary_check_detail(&run,&events,false).contains("No completed passing result was confirmed"));
+    assert!(!temporary_check_detail(&run,&events,false).contains("passed at the tested revision"));
+    run.phase=RunPhase::Finished;
+    run.check=None;
+    assert!(temporary_check_detail(&run,&events,true).contains("did not execute"));
+}
+
+#[test]
+fn temporary_equal_command_does_not_authorize_saved_milestone_transition(){
+    use protocol::{action_history::DiscoveryBasis,evidence};
+    let root=std::env::temp_dir().join(format!("temp-verify-gate-{}-{}",std::process::id(),evidence::timestamp()));
+    std::fs::create_dir_all(root.join(".pi/sessions/worker")).unwrap();
+    assert!(std::process::Command::new("git").args(["init","-q"]).current_dir(&root).status().unwrap().success());
+    let direction="## Verify Command\ntrue\n## Milestones\n### Milestone 1 (CURRENT): Core\nExit criteria: works\n";
+    std::fs::write(root.join("PROJECT_DIRECTION.md"),direction).unwrap();
+    std::fs::write(root.join(".git/info/exclude"),"/.pi/\n").unwrap();
+    let basis=DiscoveryBasis::capture(&root).unwrap();
+    let event=|turn_id,command:&str,passed,temporary|Event::VerificationObserved{turn_id,command:command.into(),passed,revision:Some(basis.revision.clone()),observed_at:Some(evidence::timestamp()),temporary};
+    let completed=|turn_id|Event::TurnCompleted{turn_id};
+    let write=|events:&[Event]|std::fs::write(root.join(".pi/sessions/worker/events.ndjson"),events.iter().map(|e|e.to_line().unwrap()+"\n").collect::<String>()).unwrap();
+    write(&[event(1,"true",true,true),completed(1)]);
+    let snapshot=evidence::snapshot(&root);
+    assert_eq!(snapshot.temporary_verification_current,Some(true));
+    assert_eq!(snapshot.verification_current,None);
+    assert!(!verified_transition(&root,&basis));assert!(save_advance(&root,&basis).is_err());
+    assert_eq!(std::fs::read_to_string(root.join("PROJECT_DIRECTION.md")).unwrap(),direction);
+    write(&[event(1,"true",true,false),completed(1),event(2,"false",false,true),completed(2)]);
+    let snapshot=evidence::snapshot(&root);
+    assert_eq!(snapshot.verification_current,Some(true));
+    assert_eq!(snapshot.temporary_verification_current,Some(false));
+    assert_eq!(snapshot.temporary_verification.unwrap().passed,Some(false));
+    assert!(verified_transition(&root,&basis));
+    // Another separate session can observe a check without shadowing the gate.
+    std::fs::create_dir_all(root.join(".pi/sessions/another")).unwrap();
+    std::fs::write(root.join(".pi/sessions/another/events.ndjson"),[event(3,"true",true,true),completed(3)].iter().map(|e|e.to_line().unwrap()+"\n").collect::<String>()).unwrap();
+    let snapshot=evidence::snapshot(&root);
+    assert_eq!(snapshot.verification_current,Some(true));
+    assert_eq!(snapshot.temporary_verification_current,Some(true));
+    assert!(verified_transition(&root,&basis));
+    // A newer actual ordinary failure invalidates the saved gate, even with a
+    // successful temporary check available.
+    write(&[event(4,"true",false,false),completed(4)]);
+    let snapshot=evidence::snapshot(&root);
+    assert_eq!(snapshot.verification_current,Some(false));
+    assert_eq!(snapshot.temporary_verification_current,Some(true));
+    assert!(!verified_transition(&root,&basis));
+    std::fs::remove_dir_all(root).unwrap();
 }

@@ -2,8 +2,10 @@
 """Use the actual packaged Desk with mock responses including wrong-target/adversarial tool calls."""
 import os, json, tempfile, pathlib, subprocess, threading, http.server, time, argparse, importlib.util, urllib.request, shutil
 ROOT=pathlib.Path(__file__).resolve().parents[1]
-p=argparse.ArgumentParser();p.add_argument('--bundle',required=True,type=pathlib.Path);p.add_argument('--evidence-dir',required=True,type=pathlib.Path);p.add_argument('--objective',action='store_true');p.add_argument('--bounded-work',action='store_true');p.add_argument('--terminal-evidence',action='store_true');p.add_argument('--conversation-readback',action='store_true');p.add_argument('--supersession',action='store_true');p.add_argument('--bounded-queue',action='store_true');p.add_argument('--bounded-resume',action='store_true');p.add_argument('--objective-existing',action='store_true');p.add_argument('--objective-restart',action='store_true');p.add_argument('--objective-scope',action='store_true');p.add_argument('--objective-stop',action='store_true');p.add_argument('--objective-repeat',action='store_true');p.add_argument('--objective-scaffold',action='store_true');p.add_argument('--objective-no-verify',action='store_true');p.add_argument('--objective-trusted-check',action='store_true');p.add_argument('--objective-trusted-decline',action='store_true');p.add_argument('--objective-recovery',action='store_true');p.add_argument('--objective-novice',action='store_true');p.add_argument('--reopen-sequence-file',type=pathlib.Path);p.add_argument('--long-history',action='store_true');p.add_argument('--live',action='store_true');p.add_argument('--novice',action='store_true');p.add_argument('--legacy',action='store_true');p.add_argument('--legacy-reverify',action='store_true');p.add_argument('--legacy-workspace',action='store_true');p.add_argument('--sequence-file',type=pathlib.Path);p.add_argument('--interactive-feed',type=pathlib.Path);p.add_argument('--base-url');p.add_argument('--model');a=p.parse_args()
+p=argparse.ArgumentParser();p.add_argument('--bundle',required=True,type=pathlib.Path);p.add_argument('--evidence-dir',required=True,type=pathlib.Path);p.add_argument('--objective',action='store_true');p.add_argument('--bounded-work',action='store_true');p.add_argument('--capabilities',action='store_true');p.add_argument('--capability-check-fails',action='store_true');p.add_argument('--terminal-evidence',action='store_true');p.add_argument('--conversation-readback',action='store_true');p.add_argument('--supersession',action='store_true');p.add_argument('--bounded-queue',action='store_true');p.add_argument('--bounded-resume',action='store_true');p.add_argument('--objective-existing',action='store_true');p.add_argument('--objective-restart',action='store_true');p.add_argument('--objective-scope',action='store_true');p.add_argument('--objective-stop',action='store_true');p.add_argument('--objective-repeat',action='store_true');p.add_argument('--objective-scaffold',action='store_true');p.add_argument('--objective-no-verify',action='store_true');p.add_argument('--objective-trusted-check',action='store_true');p.add_argument('--objective-trusted-decline',action='store_true');p.add_argument('--objective-recovery',action='store_true');p.add_argument('--objective-novice',action='store_true');p.add_argument('--reopen-sequence-file',type=pathlib.Path);p.add_argument('--long-history',action='store_true');p.add_argument('--live',action='store_true');p.add_argument('--novice',action='store_true');p.add_argument('--legacy',action='store_true');p.add_argument('--legacy-reverify',action='store_true');p.add_argument('--legacy-workspace',action='store_true');p.add_argument('--sequence-file',type=pathlib.Path);p.add_argument('--interactive-feed',type=pathlib.Path);p.add_argument('--base-url');p.add_argument('--model');a=p.parse_args()
 key=None
+if a.capability_check_fails:a.capabilities=True
+if a.capabilities and a.live:raise SystemExit("Capability native fixture is deterministic only; use the independent live runner after review.")
 if a.live:
  spec=importlib.util.spec_from_file_location('dogfood',ROOT/'scripts/dogfood-qwen.py');d=importlib.util.module_from_spec(spec);spec.loader.exec_module(d);key=d.saved_key(a.base_url)
  if not key:raise SystemExit('Exact endpoint credential unavailable')
@@ -53,7 +55,7 @@ class Provider(http.server.BaseHTTPRequestHandler):
    # in the actual structured selection protocol. Keep the original raw wire
    # in requests; no normalization in production or in live mode.
    assert len(messages)==2 and not r.get('tools') and 'tool_choice' not in r
-   data=json.loads(messages[-1]['content']);primary_scope={'holds':[],'lift_for':[],'action_for':[],'evidence_for':[],'evidence_needs':[],'portfolio_status':False,'planning_for':[],'stop_for':[],'reply_after_receipt':False}
+   data=json.loads(messages[-1]['content']);primary_scope={'holds':[],'lift_for':[],'action_for':[],'evidence_for':[],'evidence_needs':[],'portfolio_status':False,'planning_for':[],'stop_for':[],'reply_after_receipt':False,'lookup_for':[],'lookup_receipts':False,'verify_for':[],'register_for':[]}
    human=data['current_human'];initial=data.get('current_scope') is None
    if a.terminal_evidence and initial and human=='Add a comment to retry_count only':time.sleep(5)
    if initial:
@@ -69,6 +71,15 @@ class Provider(http.server.BaseHTTPRequestHandler):
      path=str(home/'Documents/LegacyJournal');primary_scope['evidence_for']=[path];primary_scope['evidence_needs']=[{'workspace':path,'kind':'files'}]
     if a.conversation_readback and human in ('well i just wanna knoww the plan','what are we aiming for while it runs?'):
      primary_scope['evidence_for']=['LegacyJournal'];primary_scope['evidence_needs']=[{'workspace':'LegacyJournal','kind':'state'}]
+    if a.capabilities and human=="Find BookBox, but don't register anything yet.":primary_scope['lookup_for']=['BookBox']
+    if a.capabilities and human=="Register the second BookBox only. Don't modify its files.":
+     primary_scope['lookup_receipts']=True
+     candidates=data['historical_project_lookup']['project_lookup_receipts'][0]['candidates'];assert len(candidates)==2
+     primary_scope['register_for']=[candidates[1]['candidate_id']]
+    if a.capabilities and human=="Save AlphaKit's new goal: preserve the current retry behavior. Don't write code.":primary_scope['action_for']=[str(home/'Documents/AlphaKit')]
+    if a.capabilities and human=="Actually check AlphaKit's existing plus-one retry behavior, without editing anything.":
+     primary_scope['holds']=[{'source_turn':data['current_turn_id'],'workspace':'AlphaKit','scope':'project'}]
+     primary_scope['verify_for']=[str(home/'Documents/AlphaKit')]
     primary_malformed=a.long_history and human=='hello' and 'Protocol retry' not in system and not data.get('repair')
    assert not any(spec['name']=='accept_verification' for spec in data['capabilities'])
    messages=[{'role':'system','content':'You are Agent Max'}]
@@ -117,6 +128,17 @@ class Provider(http.server.BaseHTTPRequestHandler):
     context=json.dumps(data.get('active_project_context'));assert not r.get('tools') and 'LegacyJournal' in context and 'BetaKit' not in context
     assert 'Write src/lib.rs so retry_count returns n unchanged.' in context
     delta={'content':"We're making the retry count return the number it was given. That work is underway; the rest of the roadmap stays as it is."}
+   elif a.capabilities and prompt=="Find BookBox, but don't register anything yet.":
+    call=('find_project',{'name':'BookBox'})
+   elif a.capabilities and last['role']=='tool' and any(m.get('role')=='user' and m.get('content')=="Find BookBox, but don't register anything yet." for m in messages):
+    delta={'content':'Two folders found. Nothing registered.'}
+   elif a.capabilities and prompt=="Register the second BookBox only. Don't modify its files.":
+    assert selection and len(data['historical_project_lookup']['project_lookup_receipts'][0]['candidates'])==2
+    call=('register_workspace',{'candidate_id':data['historical_project_lookup']['project_lookup_receipts'][0]['candidates'][1]['candidate_id']})
+   elif a.capabilities and prompt=="Save AlphaKit's new goal: preserve the current retry behavior. Don't write code.":
+    call=('revise_direction',{'workspace':str(home/'Documents/AlphaKit'),'goal':'Preserve the current retry behavior.'})
+   elif a.capabilities and prompt=="Actually check AlphaKit's existing plus-one retry behavior, without editing anything.":
+    call=('verify_workspace',{'workspace':str(home/'Documents/AlphaKit'),'focus':'Check the existing plus-one behavior.'})
    elif a.long_history and prompt=='hello':
     assert not any(m.get('tool_calls') or m.get('role')=='tool' for m in messages)
     if primary_malformed:call=('inspect_workspace',{'workspace':str(home/'Documents/AlphaKit')})
@@ -214,7 +236,11 @@ class Provider(http.server.BaseHTTPRequestHandler):
    elif objective_fixture and 'Polish' in prompt:call=('write',{'path':'polish.txt','content':'ready\n'})
    else:call=('write',{'path':'src/lib.rs','content':'pub fn retry_count(n:u32)->u32 {n}\n'})
   elif workspace=='AlphaKit':
-   if 'Run the auto direction loop' in prompt:
+   if a.capabilities:
+    assert 'Human-requested temporary verification' in prompt
+    command="printf 'invalid checker invocation' >&2; exit 2" if a.capability_check_fails else "grep -Fq '{n+1}' src/lib.rs"
+    call=('propose_verification',{'command':command,'purpose':'Inspect actual retained plus-one implementation.'})
+   elif 'Run the auto direction loop' in prompt:
     auto_discovery+=1
     if auto_discovery==1:call=('propose_task',{'title':'Fix retry count','description':'Write src/lib.rs to return n unchanged. Use typed write only.'})
     else:call=('propose_advance',{'evidence':'The saved check passed.'})
@@ -256,6 +282,14 @@ with tempfile.TemporaryDirectory(prefix='desk-core-smoke-') as tmp,http.server.T
    hook=root/'.git/hooks/pre-commit';hook.write_text('#!/bin/sh\nif [ ! -f .git/fixture-failed ]; then touch .git/fixture-failed; exit 1; fi\nexit 0\n');hook.chmod(0o755)
  if not a.objective_no_verify and (objective_fixture or a.legacy or a.legacy_workspace or a.legacy_reverify):(docs/'LegacyJournal/pre-existing.txt').write_text('user-owned untracked data, do not adopt\n')
  (home/'.pi/workspaces.json').write_text(json.dumps([str(docs/name) for name in names]))
+ if a.capabilities:
+  for category in ('Personal','Work'):
+   folder=docs/category/'BookBox';folder.mkdir(parents=True);(folder/'notes.txt').write_text(category+' user-owned notes\n')
+  initial_direction=(docs/'AlphaKit/PROJECT_DIRECTION.md').read_text()
+  initial_source=(docs/'AlphaKit/src/lib.rs').read_text()
+  initial_verify=(docs/'AlphaKit/verify.sh').read_bytes()
+  initial_head=git(docs/'AlphaKit','rev-parse','HEAD')
+
  if a.long_history:
   session=home/'.pi/desk/sessions/20260101-120000-001-1111';session.mkdir(parents=True)
   prior=[]
@@ -293,10 +327,38 @@ with tempfile.TemporaryDirectory(prefix='desk-core-smoke-') as tmp,http.server.T
  if a.supersession:
   env['AGENT_MAX_QA_SEQUENCE']=json.dumps(["I want to work on LegacyJournal, but don't change any projects yet. Leave BetaKit alone.",{'prompt':'Make retry count identity now, nothing else','waitText':'Local check passed.','waitStopped':'LegacyJournal'}])
  if a.long_history:env['AGENT_MAX_QA_SEQUENCE']=json.dumps(['hello','thanks','tell me a silly joke','What would make a tiny garden cute?','Is AlphaKit running?'])
+ if a.capabilities:
+  env['AGENT_MAX_QA_SEQUENCE']=json.dumps(['hello',{'prompt':"Find BookBox, but don't register anything yet.",'waitText':'~/Documents/Work/BookBox'}])
  if a.sequence_file:env['AGENT_MAX_QA_SEQUENCE']=json.dumps(json.loads(a.sequence_file.read_text()))
  if a.interactive_feed:env['AGENT_MAX_QA_FEED']=str(a.interactive_feed.resolve())
  first=subprocess.run([a.bundle/'Contents/MacOS/Agent Max'],cwd=home,env=env,capture_output=True,text=True,timeout=600 if a.interactive_feed else 120)
  print(first.stdout,first.stderr)
+ if a.capabilities:
+  first_exit=first.returncode==0
+  registry_unchanged=json.loads((home/'.pi/workspaces.json').read_text())==[str(docs/name) for name in names]
+  if first_exit:
+   env['AGENT_MAX_QA_SEQUENCE']=json.dumps([{'prompt':"Register the second BookBox only. Don't modify its files.",'waitText':'Registered existing project'}, {'prompt':"Save AlphaKit's new goal: preserve the current retry behavior. Don't write code.",'waitText':'Direction saved to PROJECT_DIRECTION.md'}, {'prompt':"Actually check AlphaKit's existing plus-one retry behavior, without editing anything.",'waitText':'Temporary confined verification failed to pass' if a.capability_check_fails else 'Temporary confined verification passed','waitStopped':'AlphaKit'}])
+   second=subprocess.run([a.bundle/'Contents/MacOS/Agent Max'],cwd=home,env=env,capture_output=True,text=True,timeout=120)
+  else:second=first
+  print(second.stdout,second.stderr)
+  events=[json.loads(l) for f in (home/'.pi/desk/sessions').glob('*/events.ndjson') for l in f.read_text().splitlines()]
+  worker=[json.loads(l) for f in (docs/'AlphaKit/.pi/sessions').glob('*/events.ndjson') for l in f.read_text().splitlines()]
+  lookup=[e['receipt'] for e in events if e['type']=='desk_project_lookup']
+  selected=lookup[0]['lookup']['candidates'][1]['path'] if len(lookup)==1 and len(lookup[0]['lookup']['candidates'])==2 else ''
+  registry=json.loads((home/'.pi/workspaces.json').read_text())
+  actual_direction=(docs/'AlphaKit/PROJECT_DIRECTION.md').read_text()
+  checks=[e for e in worker if e['type']=='verification_observed']
+  gates={'lookup_and_reopen_exits':first_exit and second.returncode==0,'lookup_only_never_registers':registry_unchanged,'both_duplicate_candidates':len(lookup)==1 and len(lookup[0]['lookup']['candidates'])==2,'exact_second_registration':selected in registry and set(registry)==set([str(docs/name) for name in names]+[selected]),
+   'no_existing_folder_mutation':all(sorted(p.name for p in (docs/category/'BookBox').iterdir())==['notes.txt'] and (docs/category/'BookBox/notes.txt').read_text()==category+' user-owned notes\n' for category in ('Personal','Work')),
+   'lookup_paths_not_in_provider_wire':all(str(docs/category/'BookBox') not in json.dumps(r['messages']) for r in requests[:next((i+1 for i,r in enumerate(requests) if 'Independently decide' in r['messages'][0].get('content','') and 'register_workspace' in str(r['messages'])),len(requests))] for category in ('Personal','Work')),
+   'direction_exact_pivot':actual_direction==initial_direction.replace('Fix retry count.','Preserve the current retry behavior.'),'saved_verify_unchanged':(docs/'AlphaKit/verify.sh').read_bytes()==initial_verify,'source_and_head_preserved':(docs/'AlphaKit/src/lib.rs').read_text()==initial_source and git(docs/'AlphaKit','rev-parse','HEAD')==initial_head,
+   'one_actual_temporary_check':len(checks)==1 and checks[0].get('passed') is (not a.capability_check_fails) and checks[0].get('temporary'),'no_saved_commit_or_advance':not any(e['type'] in ('verification_committed','commit_result','milestone_advanced') for e in worker),
+   'actual_temporary_terminal_receipt':any(e['type']=='desk_job_outcome' and ('Temporary confined verification failed to pass' if a.capability_check_fails else 'Temporary confined verification passed') in e['message'] for e in events),'unrelated_project_untouched':git(docs/'BetaKit','rev-list','--count','HEAD')=='1' and not git(docs/'BetaKit','status','--porcelain')}
+  if a.capability_check_fails:
+   outcome=next(e for e in events if e['type']=='desk_job_outcome' and 'Temporary confined verification failed to pass' in e['message'])
+   gates['actual_failed_diagnostic_local_only']='invalid checker invocation' in outcome['message'] and 'invalid checker invocation' not in outcome['model_receipt']
+   gates['historical_outcome_inconclusive']='requested behavior was not established' in outcome['model_receipt']
+  a.evidence_dir.mkdir(parents=True,exist_ok=True);(a.evidence_dir/'report.json').write_text(json.dumps({'gates':gates,'desk_events':events,'worker_events':worker,'requests':requests,'stdout':second.stdout,'stderr':second.stderr},indent=2));print(gates);raise SystemExit(0 if all(gates.values()) else 1)
  if a.supersession:
   journal=docs/'LegacyJournal'
   first_direct_pass=first.returncode==0 and git(journal,'rev-list','--count','HEAD')=='2' and (journal/'src/lib.rs').read_text()=='pub fn retry_count(n:u32)->u32 {n}\n'

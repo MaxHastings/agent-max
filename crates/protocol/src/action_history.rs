@@ -170,18 +170,20 @@ pub fn runs(root: &Path) -> Vec<Run> {
 }
 /// Latest durable outcome wins for each proposal; queued authorization survives
 /// deleting a conversation or restarting the GUI.
-pub fn queued_directions(root: &Path) -> Vec<Decision> {
+pub fn queued_directions(root: &Path) -> std::io::Result<Vec<Decision>> {
     let mut latest = std::collections::BTreeMap::new();
-    for item in decisions(root) {
+    // This reader can later perform an actual write: never recover authority
+    // from only the parseable subset of a corrupt journal.
+    for item in read_decisions(root)? {
         latest.insert(item.proposal_id.clone(), item);
     }
-    latest
+    Ok(latest
         .into_values()
         .filter(|d| {
             d.outcome == crate::desk::QUEUED_DIRECTION
                 && matches!(d.proposal, Proposal::Direction { .. })
         })
-        .collect()
+        .collect())
 }
 /// Small model-facing pages; the append-only journals remain the source of truth.
 /// The default is newest distinct actions, not every state transition. An exact
@@ -224,8 +226,10 @@ pub fn workspace_history(
     let evidence:Vec<_>=observations.into_iter().skip(offset).take(HISTORY_PAGE_SIZE).map(|r|{
         if evidence_id.is_some(){serde_json::to_value(r).unwrap_or_default()}else{json!({
             "id":r.id,"at":r.at,"head":r.snapshot.head,"dirty":r.snapshot.dirty,"coherent":r.snapshot.coherent,
-            "verification":r.snapshot.verification.map(|v|json!({"session":v.session,"turn":v.turn,"passed":v.passed,"terminal":v.terminal})),
+            "verification":r.snapshot.verification.map(|v|json!({"session":v.session,"turn":v.turn,"passed":v.passed,"terminal":v.terminal,"temporary":v.temporary})),
             "verification_current_at_observation":r.snapshot.verification_current,
+            "temporary_verification":r.snapshot.temporary_verification.map(|v|json!({"session":v.session,"turn":v.turn,"passed":v.passed,"terminal":v.terminal,"temporary":true})),
+            "temporary_verification_current_at_observation":r.snapshot.temporary_verification_current,
         })}
     }).collect();
     let decisions:Vec<_>=all_decisions.into_iter().skip(offset).take(HISTORY_PAGE_SIZE).map(|d|{
@@ -234,6 +238,8 @@ pub fn workspace_history(
                 Proposal::Dispatch{action,prompt,..}=>("dispatch",Some(*action),prompt.as_deref()),
                 Proposal::Direction{summary,..}=>("direction",None,Some(summary.as_str())),
                 Proposal::CreateWorkspace{..}=>("create_workspace",None,None),
+                Proposal::RegisterWorkspace{..}=>("register_workspace",None,None),
+                Proposal::VerifyWorkspace{focus,..}=>("verify_workspace",Some(DispatchAction::Verify),focus.as_deref()),
                 Proposal::SelfUpdate{..}=>("self_update",None,None),
             };
             json!({"proposal_id":d.proposal_id,"session":d.session,"at":d.at,"kind":kind,"action":action,
@@ -289,7 +295,17 @@ fn queued_direction_survives_restart_and_stale_document_refuses_overwrite() {
         continuation_of:None,editable_paths:vec![],known_no_effect:false,
     };
     record_decision(&desk, &decision).unwrap();
-    assert_eq!(queued_directions(&desk), vec![decision.clone()]); // a fresh reader sees authorization
+    assert_eq!(queued_directions(&desk).unwrap(), vec![decision.clone()]); // a fresh reader sees authorization
+    // A mixed valid/corrupt journal must not replay the valid prefix. The
+    // original durable queue stays byte-for-byte available for recovery.
+    let path=desk.join("decisions.ndjson");
+    let original_journal=std::fs::read(&path).unwrap();
+    let mut corrupt=original_journal.clone();corrupt.extend_from_slice(b"{not-json}\n");
+    std::fs::write(&path,&corrupt).unwrap();
+    assert!(queued_directions(&desk).is_err());
+    assert_eq!(std::fs::read(&path).unwrap(),corrupt);
+    std::fs::write(&path,&original_journal).unwrap();
+    assert_eq!(queued_directions(&desk).unwrap(),vec![decision.clone()]);
     assert_eq!(
         crate::direction::read_authoritative(&workspace)
             .unwrap()
@@ -306,7 +322,7 @@ fn queued_direction_survives_restart_and_stale_document_refuses_overwrite() {
     );
     decision.outcome = "Not saved: Direction changed. Review again.".into();
     record_decision(&desk, &decision).unwrap();
-    assert!(queued_directions(&desk).is_empty());
+    assert!(queued_directions(&desk).unwrap().is_empty());
     std::fs::remove_dir_all(root).unwrap();
 }
 
@@ -316,7 +332,7 @@ fn history_pages_distinct_actions_and_retrieves_exact_originals_without_mutating
     let workspace=root.join("project"); let workspace_name=workspace.display().to_string();
     std::fs::create_dir_all(&workspace).unwrap();
     let full_direction="original complete direction\n".repeat(300);
-    let snapshot=crate::evidence::Snapshot{head:Some("0123456789abcdef".into()),branch:Some("main".into()),dirty:Some(false),commits:vec!["old commit".into()],tags_at_head:vec![],recent_tags:vec![],diff_stat:None,changed_paths:None,direction:Some(full_direction.clone()),verification:None,revision:None,verification_current:None,pending_recovery:false,coherent:true};
+    let snapshot=crate::evidence::Snapshot{head:Some("0123456789abcdef".into()),branch:Some("main".into()),dirty:Some(false),commits:vec!["old commit".into()],tags_at_head:vec![],recent_tags:vec![],diff_stat:None,changed_paths:None,direction:Some(full_direction.clone()),verification:None,revision:None,verification_current:None,temporary_verification:None,temporary_verification_current:None,pending_recovery:false,coherent:true};
     for i in 0..12 {
         append(&root,"evidence.ndjson",&crate::evidence::Observation{id:i+1,at:i,workspace:workspace_name.clone(),snapshot:snapshot.clone()}).unwrap();
         let mut d=Decision{proposal_id:format!("p{i}"),workspace:workspace_name.clone(),session:"desk".into(),proposal:Proposal::Direction{workspace:workspace_name.clone(),content:full_direction.clone(),summary:format!("direction {i}"),expected:None,expected_legacy:None},outcome:"approved".into(),at:i,notify:false,continuation_of:None,editable_paths:vec![],known_no_effect:false};

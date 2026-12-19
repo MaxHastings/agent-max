@@ -71,7 +71,7 @@ pub struct Transcript {
 }
 
 #[derive(Debug,Clone,PartialEq)]
-enum ForegroundAck { Dispatch{action:protocol::desk::DispatchAction,workspace:String,name:String,followup:bool}, Create{workspace:String,name:String,objective:bool}, Other }
+enum ForegroundAck { Dispatch{action:protocol::desk::DispatchAction,workspace:String,name:String,followup:bool}, Create{workspace:String,name:String,objective:bool}, Register{workspace:String,name:String}, Verify{name:String}, Other }
 fn foreground_ack(effect:&ForegroundAck,outcome:&str)->String{
     use protocol::desk::DispatchAction;
     if let ForegroundAck::Create{workspace,name,objective}=effect{
@@ -93,6 +93,18 @@ fn foreground_ack(effect:&ForegroundAck,outcome:&str)->String{
             if outcome=="Queued the requested follow-up after the current job. No second writer started."{
                 return format!("I've queued this for {name} after its current work finishes.");
             }
+    }
+    if let ForegroundAck::Register{workspace,name}=effect{
+        if outcome==format!("Registered existing project {workspace}. No project files changed and no work started."){
+            return format!("I've added {name} to your workspaces. Nothing in the project changed.");
+        }
+    }
+    if let ForegroundAck::Verify{name,..}=effect{
+        for kind in ["temporary confined check","saved check"]{
+            if outcome==format!("Dispatched Verify to {name} ({kind})"){
+                return format!("I've requested a {kind} for {name}. I'll report its actual result.");
+            }
+        }
     }
     // Unknown, partial or blocked outcomes retain their full exact native
     // wording. Never convert a refusal, partial success or pending dispatch
@@ -119,12 +131,12 @@ impl Transcript {
             },
 
             Event::ToolCall { name, input, .. } => {
-                if matches!(name.as_str(), "propose_direction_update" | "propose_workspace_dispatch" | "propose_workspace_create" | "create_workspace" | "dispatch_workspace" | "work_on_project" | "plan_project" | "verify_workspace" | "stop_workspace" | "append_milestone" | "accept_roadmap" | "accept_task" | "accept_advance" | "answer_decision" | "react" | "source_workspace" | "workspace_status" | "inspect_workspace" | "workspace_history" | "investigate_workspace") { return; }
+                if matches!(name.as_str(), "propose_direction_update" | "propose_workspace_dispatch" | "propose_workspace_create" | "create_workspace" | "dispatch_workspace" | "work_on_project" | "plan_project" | "verify_workspace" | "stop_workspace" | "append_milestone" | "accept_roadmap" | "accept_task" | "accept_advance" | "answer_decision" | "react" | "source_workspace" | "workspace_status" | "inspect_workspace" | "workspace_history" | "investigate_workspace" | "find_project" | "register_workspace" | "revise_direction") { return; }
                 self.rows.push(Row::ToolCall { name: name.clone(), input: input.clone() });
             }
 
             Event::ToolResult { name, output, .. } => {
-                if matches!(name.as_str(), "propose_direction_update" | "propose_workspace_dispatch" | "propose_workspace_create" | "create_workspace" | "dispatch_workspace" | "work_on_project" | "plan_project" | "verify_workspace" | "stop_workspace" | "append_milestone" | "accept_roadmap" | "accept_task" | "accept_advance" | "answer_decision" | "react" | "source_workspace" | "workspace_status" | "inspect_workspace" | "workspace_history" | "investigate_workspace") { return; }
+                if matches!(name.as_str(), "propose_direction_update" | "propose_workspace_dispatch" | "propose_workspace_create" | "create_workspace" | "dispatch_workspace" | "work_on_project" | "plan_project" | "verify_workspace" | "stop_workspace" | "append_milestone" | "accept_roadmap" | "accept_task" | "accept_advance" | "answer_decision" | "react" | "source_workspace" | "workspace_status" | "inspect_workspace" | "workspace_history" | "investigate_workspace" | "find_project" | "register_workspace" | "revise_direction") { return; }
                 self.rows.push(Row::ToolResult { name: name.clone(), output: output.clone() });
             }
 
@@ -167,11 +179,27 @@ impl Transcript {
                 self.rows.push(Row::DeskJobOutcome{proposal_id:proposal_id.clone(),text:message.clone(),headline,artifacts:artifacts.clone()});
             },
             Event::DeskTrustedCheckDecision{outcome,..}=>self.rows.push(Row::DeskOutcome(outcome.clone())),
+            Event::DeskProjectLookup{receipt,..}=>{
+                // These path labels are rendered locally from the exact
+                // persisted native result, never copied into provider context.
+                let count=receipt.lookup.candidates.len();
+                let coverage=if receipt.lookup.truncated{" Search was incomplete."}else{""};
+                self.rows.push(Row::DeskOutcome(format!("Found {count} matching project folder(s) in the checked locations.{coverage}")));
+                for (index,candidate) in receipt.lookup.candidates.iter().enumerate(){
+                    let path=std::path::Path::new(&candidate.path);
+                    let relative=std::env::var_os("HOME").and_then(|home|path.strip_prefix(std::path::Path::new(&home)).ok().map(|part|format!("~/{}",part.display())));
+                    let location=relative.unwrap_or_else(||candidate.path.clone());
+                    let changed=if receipt.changed.contains(&receipt.candidate_id(index)){" (folder identity changed; confirm this newly found candidate before registration)"}else{""};
+                    self.rows.push(Row::DeskOutcome(format!("{}. {location}{changed}",index+1)));
+                }
+            }
             Event::DeskEffectRequested{proposal_id,effect,..}=>{
                 let dispatch=match effect{
                     protocol::desk::ForegroundEffect::Proposal{proposal,start_objective,observed_active_job,..}=>match proposal.as_ref(){
                         protocol::desk::Proposal::Dispatch{workspace,action,..}=>ForegroundAck::Dispatch{action:*action,workspace:workspace.clone(),name:std::path::Path::new(workspace).file_name().unwrap_or_default().to_string_lossy().into_owned(),followup:observed_active_job.is_some()},
                         protocol::desk::Proposal::CreateWorkspace{workspace,..}=>ForegroundAck::Create{workspace:workspace.clone(),name:std::path::Path::new(workspace).file_name().unwrap_or_default().to_string_lossy().into_owned(),objective:start_objective.is_some()},
+                        protocol::desk::Proposal::RegisterWorkspace{workspace,..}=>ForegroundAck::Register{workspace:workspace.clone(),name:std::path::Path::new(workspace).file_name().unwrap_or_default().to_string_lossy().into_owned()},
+                        protocol::desk::Proposal::VerifyWorkspace{workspace,..}=>ForegroundAck::Verify{name:std::path::Path::new(workspace).file_name().unwrap_or_default().to_string_lossy().into_owned()},
                         _=>ForegroundAck::Other,
                     },
                     _=>ForegroundAck::Other,
@@ -371,6 +399,18 @@ mod tests {
     }
 
     #[test]
+    fn duplicate_lookup_names_have_distinct_local_numbered_paths(){
+        let mut transcript=Transcript::default();
+        let home=std::env::var_os("HOME").map(std::path::PathBuf::from).unwrap();
+        let candidate=|parent:&str,inode|protocol::desk::ExistingWorkspace{path:home.join("Documents").join(parent).join("BookBox").to_string_lossy().into_owned(),device:1,inode};
+        let receipt=protocol::desk::ProjectLookupReceipt{id:"lookup-1".into(),lookup:protocol::desk::ProjectLookup{candidates:vec![candidate("Personal",1),candidate("Work",2)],truncated:false,checked_roots:vec!["Documents".into()],max_depth:6},changed:vec!["lookup-1:2".into()]};
+        transcript.apply(&Event::DeskProjectLookup{turn_id:1,receipt});
+        assert!(matches!(&transcript.rows()[0],Row::DeskOutcome(text)if text.contains("Found 2")));
+        assert!(matches!(&transcript.rows()[1],Row::DeskOutcome(text)if text=="1. ~/Documents/Personal/BookBox"));
+        assert!(matches!(&transcript.rows()[2],Row::DeskOutcome(text)if text.starts_with("2. ~/Documents/Work/BookBox")&&text.contains("identity changed")));
+    }
+
+    #[test]
     fn a_cancelled_turn_gets_its_own_row_not_a_failure() {
         let mut transcript = Transcript::default();
 
@@ -457,7 +497,7 @@ mod desk_ack_tests{
     fn desk_evidence_protocol_is_not_a_conversation_row(){
         let mut t=Transcript::default();
         t.apply(&Event::TurnStarted{turn_id:1,prompt:"Where do I open it?".into()});
-        for name in ["source_workspace","workspace_status","inspect_workspace","workspace_history","investigate_workspace"]{
+        for name in ["source_workspace","workspace_status","inspect_workspace","workspace_history","investigate_workspace","find_project","register_workspace","revise_direction"]{
             t.apply(&Event::ToolCall{turn_id:1,call_id:name.into(),name:name.into(),input:"{}".into()});
             t.apply(&Event::ToolResult{turn_id:1,call_id:name.into(),name:name.into(),output:"native evidence".into()});
         }

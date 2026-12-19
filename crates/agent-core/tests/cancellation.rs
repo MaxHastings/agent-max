@@ -80,3 +80,28 @@ fn stopped_verification_has_no_false_failure_or_commit() {
     assert!(std::fs::read_dir(workspace.path().join(".pi/sessions")).unwrap().filter_map(Result::ok).any(|entry|entry.path().join("pending.json").is_file()));
     send(&mut process.0,Request::Shutdown);assert!(process.0.wait().unwrap().success());server.stop();reader.join().unwrap();
 }
+
+#[test]
+fn stopped_temporary_check_never_records_a_false_terminal_verification_or_edit(){
+    let home=TempWorkspace::new("temporary-cancel-home");let workspace=TempWorkspace::new("temporary-cancel-project");
+    let root=workspace.path().canonicalize().unwrap();
+    assert!(Command::new("git").args(["init","-q"]).current_dir(&root).status().unwrap().success());
+    std::fs::write(root.join("source.txt"),"original").unwrap();
+    std::fs::create_dir_all(home.path().join(".pi")).unwrap();
+    std::fs::write(home.path().join(".pi/workspaces.json"),serde_json::json!([root]).to_string()).unwrap();
+    let basis=protocol::action_history::DiscoveryBasis::capture(&root).unwrap();
+    let mut server=support::MockServer::start(vec![support::Reply{text:None,tool_call:Some(("propose_verification",r#"{"command":"sleep 30","purpose":"Test cancelling a long confined check"}"#))}],false);
+    let mut process=Process(Command::new(env!("CARGO_BIN_EXE_agent-core")).current_dir(&root)
+        .env("HOME",home.path()).env("AGENT_BASE_URL",&server.base_url).env("AGENT_MODEL","test-model").env("AGENT_API_KEY","test-key")
+        .stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap());
+    let stdout=process.0.stdout.take().unwrap();let(tx,rx)=mpsc::channel();
+    let reader=thread::spawn(move||for line in BufReader::new(stdout).lines().map_while(Result::ok){if let Ok(e)=serde_json::from_str(&line){if tx.send(e).is_err(){break;}}});
+    send(&mut process.0,Request::RunTemporaryVerification{proposal_id:"cancel".into(),basis:basis.clone(),focus:"Read-only test".into()});
+    let mut events=until(&rx,|e|matches!(e,Event::ToolCall{turn_id:1,name,..}if name=="verify"));
+    send(&mut process.0,Request::Cancel{turn_id:1});
+    events.extend(until(&rx,|e|matches!(e,Event::TurnCancelled{turn_id:1})));
+    assert!(!events.iter().any(|e|matches!(e,Event::VerificationObserved{..}|Event::VerificationCommitted{..}|Event::CommitResult{..}|Event::MilestoneAdvanced{..})));
+    assert_eq!(protocol::action_history::DiscoveryBasis::capture(&root).unwrap(),basis);
+    assert!(!protocol::recovery::has_unresolved(&root));
+    send(&mut process.0,Request::Shutdown);assert!(process.0.wait().unwrap().success());server.stop();reader.join().unwrap();
+}

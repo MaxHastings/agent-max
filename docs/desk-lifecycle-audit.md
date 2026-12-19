@@ -116,3 +116,13 @@ the native effect/job count, whether reply appears before worker completion,
 and actual filesystem/Git outcome. A deterministic test passing is not evidence
 of conversational taste; independently held-out live phrasing and frozen real
 regressions are the last line, not a substitute for code/contract review.
+
+### Capability-extension regression matrix
+
+| Boundary | Deterministic coverage |
+|---|---|
+| Scoped existing-project lookup and registration | Desk subprocess: exact lookup name, compact candidate wire before/after reopen, stale identity and replacement within a single human turn rejected, exact new human selection resolves original local receipt. Protocol/persistence tests: bounded roots, symlink/alias and inode validation, atomic registration without touching project files. |
+| Explicit Direction pivot | Desk subprocess: actual current Act and exact-effect judgment, typed native pivot carrying original snapshot without source writes. Protocol tests: preserve completed milestones, protected Verify and unrelated bytes; stale CAS refuses. Native queued application uses the same exact snapshot. |
+| Temporary check | Desk subprocess: actual scoped read-only verification retains no-edit hold. Worker tests: confined check against exact retained dirty revision, no code/Direction/ownership/commit changes, scratch correction, stale basis and broader permissions refused, cancellation. Native evidence tests: temporary equal-command observation cannot become a saved milestone gate or shadow ordinary saved verification. |
+
+The new capabilities require their own packaged native and independent real-model gate before release; the published v0.4.9 behavioral evidence remains scoped to the released runtime.

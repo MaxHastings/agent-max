@@ -28,6 +28,11 @@ pub struct Snapshot {
     pub revision: Option<crate::revision::Revision>,
     #[serde(default)]
     pub verification_current: Option<bool>,
+    /// Latest one-off check, separate from ordinary saved/task check evidence.
+    #[serde(default)]
+    pub temporary_verification: Option<Verification>,
+    #[serde(default)]
+    pub temporary_verification_current: Option<bool>,
     #[serde(default)]
     pub pending_recovery: bool,
     #[serde(default)]
@@ -48,7 +53,51 @@ pub struct Verification {
     pub reason: Option<String>,
     #[serde(default)]
     pub committed_revision: Option<crate::revision::Revision>,
+    /// A one-off confined check is actual evidence, never saved gate authority.
+    #[serde(default)]
+    pub temporary:bool,
 }
+/// A process's unsuccessful exit is not an assertion verdict. These are
+/// derived from the existing native observation, not another authoritative log.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all="snake_case")]
+pub enum CheckOutcome { Passed, Unsuccessful, NotExecuted, Unconfirmed }
+impl CheckOutcome {
+    pub fn observed(passed:Option<bool>,revision:Option<&crate::revision::Revision>)->Self{
+        match (passed,revision){
+            (Some(true),Some(_))=>Self::Passed,
+            (Some(false),Some(_))=>Self::Unsuccessful,
+            (None,_)=>Self::NotExecuted,
+            _=>Self::Unconfirmed,
+        }
+    }
+    pub fn temporary_summary(self)->&'static str{
+        match self{
+            Self::Passed=>"Temporary confined verification passed at the tested revision.",
+            Self::Unsuccessful=>"Temporary confined verification failed to pass. The requested behavior was not established; command failure alone does not disprove it.",
+            Self::NotExecuted=>"Temporary confined verification did not execute an actual check.",
+            Self::Unconfirmed=>"Temporary confined verification did not establish a result on the exact authorized source snapshot.",
+        }
+    }
+}
+
+/// The native executor's paired output, not arbitrary model prose. Bounded
+/// diagnostic evidence remains untrusted data and never extends authorization.
+pub fn verification_diagnostic(events:&[Event],turn:u64,command:&str)->Option<String>{
+    let mut call_id=None;
+    let mut result=None;
+    for event in events{
+        match event{
+            Event::ToolCall{turn_id,call_id:id,name,input} if *turn_id==turn&&name=="verify"&&input==command=>{call_id=Some(id);result=None;},
+            Event::ToolResult{turn_id,call_id:id,name,output} if *turn_id==turn&&name=="verify"&&call_id==Some(id)=>{
+                result=Some(output.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(480).collect());
+            },
+            _=>{}
+        }
+    }
+    result
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Observation {
     pub id: u64,
@@ -158,16 +207,16 @@ pub fn timestamp() -> u64 {
 }
 
 /// Only explicit harness verification events qualify. A finished chat or model assurance is not a check.
-fn verification(path: &Path) -> Option<Verification> {
+fn verification(path: &Path) -> (Option<Verification>,Option<Verification>) {
     let dirs = crate::desk::sessions(path);
-    let mut logs: Vec<_> = fs::read_dir(dirs)
-        .ok()?
+    let Ok(entries)=fs::read_dir(dirs) else {return (None,None);};
+    let mut logs: Vec<_> = entries
         .flatten()
         .filter(|e| e.file_type().is_ok_and(|kind| kind.is_dir()))
         .map(|e| e.path())
         .collect();
     logs.sort();
-    let mut newest: Option<Verification> = None;
+    let mut newest: [Option<Verification>;2] = [None,None];
     for dir in logs.into_iter().rev() {
         let log = dir.join("events.ndjson");
         if !log.symlink_metadata().is_ok_and(|m| m.is_file()) {
@@ -176,23 +225,35 @@ fn verification(path: &Path) -> Option<Verification> {
         let Ok(file) = fs::File::open(log) else {
             continue;
         };
-        let session = dir.file_name()?.to_string_lossy().into_owned();
-        let mut last: Option<Verification> = None;
+        let Some(name)=dir.file_name() else {continue;};
+        let session = name.to_string_lossy().into_owned();
+        let mut last: [Option<Verification>;2] = [None,None];
         let mut terminal = BTreeMap::new();
+        let mut temporary_turns=std::collections::BTreeSet::new();
+        let mut native_check_events=Vec::new();
         for event in BufReader::new(file)
             .lines()
             .map_while(Result::ok)
             .filter_map(|line| serde_json::from_str::<Event>(&line).ok())
         {
+            if matches!(&event,Event::TurnStarted{..}){native_check_events.clear();}
+            if matches!(&event,Event::ToolCall{name,..}|Event::ToolResult{name,..} if name=="verify"){native_check_events.push(event.clone());}
             match event {
+                Event::DeskDispatchLinked{turn_id,action:crate::desk::DispatchAction::Verify,mode:Some(crate::planning::Mode::Verification),..}=>{temporary_turns.insert(turn_id);},
                 Event::VerificationObserved {
                     turn_id,
                     command,
                     passed,
                     revision,
                     observed_at,
+                    temporary,
                 } => {
-                    last = Some(Verification {
+                    let temporary=temporary||temporary_turns.contains(&turn_id);
+                    let reason=if temporary&&!passed{
+                        let summary=CheckOutcome::observed(Some(passed),revision.as_ref()).temporary_summary();
+                        Some(format!("{summary}{}",verification_diagnostic(&native_check_events,turn_id,&command).map_or(String::new(),|output|format!(" Actual check output (diagnostic data): {output}"))))
+                    }else{None};
+                    last[usize::from(temporary)] = Some(Verification {
                         session: session.clone(),
                         turn: turn_id,
                         command: Some(command),
@@ -200,16 +261,19 @@ fn verification(path: &Path) -> Option<Verification> {
                         terminal: String::new(),
                         revision,
                         observed_at,
-                        reason: None,
+                        reason,
                         committed_revision: None,
+                        temporary,
                     })
                 }
                 Event::VerificationSkipped {
                     turn_id,
                     reason,
                     observed_at,
+                    temporary,
                 } => {
-                    last = Some(Verification {
+                    let temporary=temporary||temporary_turns.contains(&turn_id);
+                    last[usize::from(temporary)] = Some(Verification {
                         session: session.clone(),
                         turn: turn_id,
                         command: None,
@@ -219,6 +283,7 @@ fn verification(path: &Path) -> Option<Verification> {
                         observed_at,
                         reason: Some(reason),
                         committed_revision: None,
+                        temporary,
                     })
                 }
                 Event::VerificationCommitted {
@@ -226,7 +291,7 @@ fn verification(path: &Path) -> Option<Verification> {
                     tested,
                     committed,
                 } => {
-                    if let Some(check) = last
+                    if let Some(check) = last[0]
                         .as_mut()
                         .filter(|r| r.turn == turn_id && r.revision.as_ref() == Some(&tested))
                     {
@@ -245,27 +310,28 @@ fn verification(path: &Path) -> Option<Verification> {
                 _ => {}
             }
         }
-        if let Some(mut record) = last {
+        for (latest, mut record) in newest.iter_mut().zip(last).filter_map(|(latest,record)|record.map(|record|(latest,record))) {
             record.terminal = terminal
                 .get(&record.turn)
                 .copied()
                 .unwrap_or("in progress or interrupted")
                 .into();
-            if newest
+            if latest
                 .as_ref()
                 .is_none_or(|old| record.observed_at.unwrap_or(0) > old.observed_at.unwrap_or(0))
             {
-                newest = Some(record);
+                *latest = Some(record);
             }
         }
     }
-    newest
+    let [ordinary,temporary]=newest;
+    (ordinary,temporary)
 }
 
 pub fn snapshot(path: &Path) -> Snapshot {
     let revision = crate::revision::capture(path);
-    let verification = verification(path);
-    let verification_current = verification.as_ref().map(|check| {
+    let (verification,temporary_verification) = verification(path);
+    let current=|check:&Verification| {
         check.passed == Some(true)
             && check.revision.is_some()
             && (check.revision == revision
@@ -274,7 +340,9 @@ pub fn snapshot(path: &Path) -> Snapshot {
                     .as_ref()
                     .is_some_and(|committed| Some(committed) == revision.as_ref()))
             && check.terminal == "finished"
-    });
+    };
+    let verification_current=verification.as_ref().map(current);
+    let temporary_verification_current=temporary_verification.as_ref().map(current);
     let mut snapshot = Snapshot {
         head: git(path, &["rev-parse", "HEAD"]),
         branch: git(path, &["branch", "--show-current"]),
@@ -323,6 +391,8 @@ pub fn snapshot(path: &Path) -> Snapshot {
         verification,
         revision,
         verification_current,
+        temporary_verification,
+        temporary_verification_current,
         pending_recovery: crate::recovery::has_unresolved(path),
         coherent: true,
     };
@@ -331,6 +401,7 @@ pub fn snapshot(path: &Path) -> Snapshot {
         snapshot.coherent = false;
         snapshot.revision = None;
         snapshot.verification_current = None;
+        snapshot.temporary_verification_current = None;
     }
     snapshot
 }
@@ -477,7 +548,8 @@ mod tests {
                 command: "cargo test".into(),
                 passed: false,
                 revision: None,
-                observed_at: Some(now())
+                observed_at: Some(now()),
+                temporary:false,
             }
             .to_line()
             .unwrap()
