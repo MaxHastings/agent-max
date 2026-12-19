@@ -5,6 +5,7 @@
   const wait=async(label,ready)=>{const end=Date.now()+(window.coreLive?180000:45000);while(!ready()){if(Date.now()>end)throw Error(label+': '+text().slice(-500));await new Promise(r=>setTimeout(r,50));}};
   const send=async p=>{q('#prompt-input').value=p;q('#btn-send').click();await wait('prompt '+p,()=>text().includes(p));await wait('idle '+p,idle);};
   const noCards=()=>!q('[data-action="desk-approve"]');
+  const createdAck=name=>text().includes("I've created "+name+". It's ready for us to work on.");
   const running=n=>q('[data-ws-path$="/'+n+'"] .activity-dot');
   try {
     await wait('Desk ready',()=>q('#workspace-name').textContent==='Desk'&&(window.coreLive?q('#config-pill').textContent.length>0:q('#config-pill').textContent==='core-fixture'));
@@ -95,7 +96,7 @@
     }
     if(window.coreNovice){
       await send('omg a plant that grows when i finish homework!! can u make a folder for that i wanna call it Sprouty but dont start coding yet');
-      await wait('novice workspace created',()=>q('[data-ws-path$="/Sprouty"]')&&text().includes('Created and registered'));
+      await wait('novice workspace created',()=>q('[data-ws-path$="/Sprouty"]')&&createdAck('Sprouty'));
       if(!noCards())throw Error('novice create approval');
       await send('ok got the direction thing fixed. can u start auto for StickerTimer now? still dont want the garden touched');
       await wait('novice auto runs exact StickerTimer',()=>running('StickerTimer'));
@@ -117,7 +118,7 @@
     if(window.coreLive){
       if(!noCards())throw Error('selected idea generated an approval card');
       const newProject=()=>[...document.querySelectorAll('[data-ws-path]')].find(e=>!['alphakit','betakit','desk'].includes(e.dataset.wsPath.split('/').at(-1).toLowerCase()));
-      await wait('selected idea created without approval',()=>newProject()&&text().includes('Created and registered'));
+      await wait('selected idea created without approval',()=>newProject()&&createdAck(newProject().dataset.wsPath.split('/').at(-1)));
       const name=newProject().dataset.wsPath.split('/').at(-1);
       await send('Could we start Build '+name+'?');
       await wait('Build outcome',()=>text().includes(name+': Build.')&&!running(name));
@@ -131,7 +132,7 @@
       }
       post({kind:'smoke_result',error:''});return;
     }
-    await wait('created without approval',()=>q('[data-ws-path$="/LocalJournal"]')&&text().includes('Created and registered'));
+    await wait('created without approval',()=>q('[data-ws-path$="/LocalJournal"]')&&createdAck('LocalJournal'));
     if(!noCards())throw Error('creation requested redundant approval');
     await send('Could we start Build LocalJournal?');
     await wait('Build active',()=>running('LocalJournal'));
