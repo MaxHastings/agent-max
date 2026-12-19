@@ -516,7 +516,7 @@ pub fn run_turn(
                     let assessment=conversation_assessment.as_ref();
                     let target=args["workspace"].as_str();
                     let scoped=call.name!="workspace_status";
-                    if !assessment.is_some_and(|a|(!scoped||target.is_some())&&crate::desk_intent::evidence_permits(a,if scoped{target}else{None})){
+                    if !assessment.is_some_and(|a|if plan{(!scoped||target.is_some())&&crate::desk_intent::evidence_permits(a,if scoped{target}else{None})}else{crate::desk_intent::evidence_operation_permits(a,&call.name,&args)}){
                         public_refusal=Some("I couldn't retrieve evidence within the requested project scope.".into());
                         refusal=Some("No project research performed: the current human request does not call for this project evidence. Answer the current message, or clarify the project if genuinely unclear.".into());
                     }else if plan{

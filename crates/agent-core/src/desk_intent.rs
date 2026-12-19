@@ -327,6 +327,29 @@ pub fn evidence_permits(assessment:&ConversationAssessment,target:Option<&str>)-
     matches!(assessment.intent,SpeechAct::Act|SpeechAct::Inspect)
         &&target.map_or(assessment.portfolio_status||!assessment.evidence_for.is_empty(),|target|assessment.evidence_for.iter().any(|p|p==target))
 }
+/// One evidence-category contract controls both admission and accounting.
+/// A code question can list files before reading; a status question cannot
+/// silently launch a source investigator. Act may inspect its authorized
+/// project as part of work, independent of any separate factual question.
+fn operation_evidence_kind(name:&str,args:&Value)->Option<EvidenceKind>{
+    Some(match name{
+        "workspace_status"|"inspect_workspace"=>EvidenceKind::State,
+        "workspace_history"=>EvidenceKind::History,
+        "investigate_workspace"=>EvidenceKind::Source,
+        "source_workspace"=>match args["operation"].as_str(){Some("list"|"changes")=>EvidenceKind::Files,Some("read"|"search"|"diff")=>EvidenceKind::Source,_=>return None},
+        _=>return None,
+    })
+}
+pub fn evidence_operation_permits(assessment:&ConversationAssessment,name:&str,args:&Value)->bool{
+    let target=args["workspace"].as_str();
+    let scoped=name!="workspace_status";
+    if !evidence_permits(assessment,if scoped{target}else{None})||scoped&&target.is_none(){return false;}
+    if assessment.intent==SpeechAct::Act{return true;}
+    let Some(kind)=operation_evidence_kind(name,args)else{return false;};
+    if name=="workspace_status"&&assessment.portfolio_status{return true;}
+    assessment.evidence_needs.iter().any(|need|(!scoped||target==Some(need.workspace.as_str()))&&(need.kind==EvidenceKind::Project||need.kind==kind||need.kind==EvidenceKind::Source&&kind==EvidenceKind::Files))
+}
+
 /// Track actual successful read operations across exact workspace and
 /// evidence category. A single status/read cannot satisfy a sibling or a
 /// different kind of requested observation. Source semantics remain model assessed.
@@ -347,13 +370,7 @@ impl EvidenceCoverage{
         if !value.is_object()||value.get("error").is_some(){return;}
         if name=="workspace_status"{self.status(&value["workspace_status"]);return;}
         let Some(workspace)=args["workspace"].as_str()else{return;};
-        let kind=match name{
-            "inspect_workspace"=>EvidenceKind::State,
-            "workspace_history"=>EvidenceKind::History,
-            "investigate_workspace"=>EvidenceKind::Source,
-            "source_workspace"=>match args["operation"].as_str(){Some("list"|"changes")=>EvidenceKind::Files,Some("read"|"search"|"diff")=>EvidenceKind::Source,_=>return},
-            _=>return,
-        };
+        let Some(kind)=operation_evidence_kind(name,args)else{return;};
         self.observed.insert((workspace.into(),kind));
     }
     pub fn missing(&self,assessment:&ConversationAssessment)->Vec<String>{
