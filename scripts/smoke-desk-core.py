@@ -245,7 +245,7 @@ class Provider(http.server.BaseHTTPRequestHandler):
   elif workspace=='AlphaKit':
    if a.capabilities:
     assert 'Human-requested temporary verification' in prompt
-    command="printf 'invalid checker invocation' >&2; exit 2" if a.capability_check_fails else '''mkdir "$TMPDIR/check-output" && { cat src/lib.rs; printf 'fn main(){ assert_eq!(retry_count(0),1); assert_eq!(retry_count(9),10); println!("actual private scratch check passed"); }\\n'; } > "$TMPDIR/check-output/check.rs" && rustc --edition 2021 "$TMPDIR/check-output/check.rs" -o "$TMPDIR/check-output/check" && "$TMPDIR/check-output/check"''' 
+    command="printf 'invalid checker invocation' >&2; exit 2" if a.capability_check_fails else '''mkdir "$TMPDIR/check-output" && { cat src/lib.rs; printf 'fn main(){ assert_eq!(retry_count(0),1); assert_eq!(retry_count(9),10); println!("actual private scratch check passed"); }\\n'; } > "$TMPDIR/check-output/check.rs" && rustc --edition 2021 "$TMPDIR/check-output/check.rs" -o "$TMPDIR/check-output/check" && "$TMPDIR/check-output/check"'''
     call=('propose_verification',{'command':command,'purpose':'Inspect actual retained plus-one implementation.'})
    elif 'Run the auto direction loop' in prompt:
     auto_discovery+=1
