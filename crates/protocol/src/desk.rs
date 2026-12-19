@@ -353,7 +353,7 @@ pub enum HoldScope { #[default] Legacy, Thread, Project, Turn }
 pub struct ConversationHold {pub source_turn:u64,pub workspace:Option<String>,#[serde(default)] pub scope:HoldScope}
 #[derive(Clone,Debug,Serialize,Deserialize,PartialEq,Eq)]
 #[serde(deny_unknown_fields)]
-pub struct ConversationAssessment {pub intent:SpeechAct,pub holds:Vec<ConversationHold>,pub lift_for:Vec<String>,#[serde(default)] pub evidence_for:Vec<String>,#[serde(default)] pub evidence_needs:Vec<EvidenceNeed>,#[serde(default)] pub portfolio_status:bool,#[serde(default)] pub readback:bool,#[serde(default)] pub planning_for:Vec<String>,#[serde(default)] pub stop_for:Vec<String>,#[serde(default,skip_serializing_if="Option::is_none")] pub reply:Option<String>,#[serde(default,skip_serializing_if="Option::is_none")] pub reaction:Option<String>}
+pub struct ConversationAssessment {pub intent:SpeechAct,pub holds:Vec<ConversationHold>,pub lift_for:Vec<String>,#[serde(default)] pub evidence_for:Vec<String>,#[serde(default)] pub action_for:Vec<String>,#[serde(default)] pub evidence_needs:Vec<EvidenceNeed>,#[serde(default)] pub portfolio_status:bool,#[serde(default)] pub readback:bool,#[serde(default)] pub planning_for:Vec<String>,#[serde(default)] pub stop_for:Vec<String>,#[serde(default,skip_serializing_if="Option::is_none")] pub reply:Option<String>,#[serde(default,skip_serializing_if="Option::is_none")] pub reaction:Option<String>}
 
 /// One native effect protocol for every foreground action. The model never
 /// receives or supplies invocation identity; only the native caller does.

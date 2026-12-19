@@ -1086,7 +1086,7 @@ fn mixed_accepted_and_denied_effect_round_displays_actual_partial_receipt(){
         {"index":0,"id":"one","function":{"name":"create_workspace","arguments":r#"{"name":"Calendar","direction":"Calendar"}"#}},
         {"index":1,"id":"two","function":{"name":"create_workspace","arguments":r#"{"name":"Books","direction":"Books"}"#}}
     ]},"finish_reason":"tool_calls"}]});
-    let speech=serde_json::json!({"choices":[{"delta":{"content":r#"{"intent":"act","holds":[],"lift_for":[]}"#},"finish_reason":"stop"}]});
+    let speech=serde_json::json!({"choices":[{"delta":{"content":r#"{"intent":"act","holds":[],"lift_for":[],"action_for":["Calendar"]}"#},"finish_reason":"stop"}]});
     let allow=serde_json::json!({"choices":[{"delta":{"content":r#"{"decision":"allow"}"#},"finish_reason":"stop"}]});
     let deny=serde_json::json!({"choices":[{"delta":{"content":r#"{"decision":"decline"}"#},"finish_reason":"stop"}]});
     if denied_first{

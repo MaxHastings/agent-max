@@ -359,7 +359,7 @@ pub fn run_turn(
             if missing{
                 // Never place speculative no-tool completion in history or UI.
                 // Retry the actual structured request once, then tell the truth.
-                if !route_repair&&(route.intent==protocol::desk::SpeechAct::Inspect||denied_targets.is_empty()||route.evidence_for.iter().any(|p|!denied_targets.contains(p))){
+                if !route_repair&&(route.intent==protocol::desk::SpeechAct::Inspect||denied_targets.is_empty()||route.action_for.iter().any(|p|!denied_targets.contains(p))){
                     route_repair=true;continue;
                 }
                 let reply=if route.intent==protocol::desk::SpeechAct::Inspect{
@@ -620,7 +620,7 @@ pub fn run_turn(
                             Some(protocol::desk::SpeechAct::Act)=>"No action performed: the current instruction did not clearly lift the existing read-only restriction for this exact workspace. Respect the restriction; no mutation of this target.",
                             None=>"No action performed: the independent conversation assessment did not return a usable result. This is a technical failure, not a request for repeated human confirmation.",
                         }.into());
-                    }else if denied_targets.contains(&target_key) {refusal=Some("No action performed: this exact target's prior proposed effect lacked clear conversational authorization. Do not retry it.".into());}
+                    }else if denied_targets.contains(&target_key)||!denied_targets.is_empty()&&!assessment.is_some_and(|a|a.action_for.contains(&target_key)) {refusal=Some("No action performed: the prior proposed effect lacked clear conversational authorization. Only a distinct independently identified explicitly requested target may proceed; do not retry or substitute another action.".into());}
                     else {
                         let keys:&[&str]=match call.name.as_str(){
                             "create_workspace"=>&["name","direction","objective","whole_roadmap"],
