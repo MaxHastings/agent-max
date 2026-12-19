@@ -177,7 +177,7 @@ pub fn run_turn(
     let mut semantic_revisions=std::collections::BTreeMap::<String,(String,Value)>::new();
     let mut any_tool_call=false;
     let mut empty_retry=false;
-    let mut stop_followup=false;
+    let mut receipt_followup=false;
     let mut repair:Option<bool>=None; // Some(true) is a text-only retry after prior tool use.
     let mut submitted_plan=false;
     // The permitted tool set belongs to this turn's actual authority/phase.
@@ -202,7 +202,7 @@ pub fn run_turn(
         // and operation selection. Only an actual proposed effect receives the
         // separate exact authorization judgment below.
         if invocation_id.is_none(){return Err(HttpError::Policy("No active native foreground invocation.".into()));}
-        let judgment=crate::desk_intent::primary(desk_dialogue,visible_prompt,turn_id,None,&specs,&[],native_status.as_ref(),desk_active_work,&active_context,false,false,budget,images,client,cancel)?;
+        let judgment=crate::desk_intent::primary(desk_dialogue,visible_prompt,turn_id,None,&specs,&[],native_status.as_ref(),desk_active_work,&active_context,false,false,false,budget,images,client,cancel)?;
         let last=judgment.completions.last().cloned().unwrap_or(crate::llm::Completion{prompt_tokens:None,completion_tokens:None,content:String::new(),tool_calls:vec![]});
         let decision=record_judgment_usage(judgment,&mut usage_rounds,client.model());
         check_cancelled(cancel,messages,current_user)?;
@@ -243,8 +243,8 @@ pub fn run_turn(
                     messages.push(json!({"role":"assistant","content":reply}));emit(Event::AssistantDelta{turn_id,text:reply});emit(Event::TurnCompleted{turn_id});return Ok(());
                 }
                 primary_round_number+=1;
-                let text_only=stop_followup||repair==Some(true);
-                let judgment=crate::desk_intent::primary(desk_dialogue,visible_prompt,turn_id,Some(route),&specs,&messages[current_user+1..],native_status.as_ref(),desk_active_work,&active_context,route_repair,text_only,budget,images,client,cancel)?;
+                let text_only=receipt_followup||repair==Some(true);
+                let judgment=crate::desk_intent::primary(desk_dialogue,visible_prompt,turn_id,Some(route),&specs,&messages[current_user+1..],native_status.as_ref(),desk_active_work,&active_context,route_repair,text_only,route.intent==protocol::desk::SpeechAct::Inspect&&evidence_coverage.complete(route),budget,images,client,cancel)?;
                 let last=judgment.completions.last().cloned().unwrap_or(crate::llm::Completion{prompt_tokens:None,completion_tokens:None,content:String::new(),tool_calls:vec![]});
                 let decision=record_judgment_usage(judgment,&mut usage_rounds,client.model());
                 check_cancelled(cancel,messages,current_user)?;
@@ -293,14 +293,14 @@ pub fn run_turn(
             }else{usage_rounds=None;}
             completion
         };
-        let repaired_text_only=repair.take()==Some(true)||stop_followup;
+        let repaired_text_only=repair.take()==Some(true)||receipt_followup;
         if repaired_text_only&&!completion.tool_calls.is_empty(){return Err(HttpError::Policy("The model returned a tool call during text-only response recovery; no new action was performed.".into()));}
-        if stop_followup&&completion.content.trim().is_empty()&&completion.tool_calls.is_empty(){
+        if receipt_followup&&completion.content.trim().is_empty()&&completion.tool_calls.is_empty(){
             report_usage(emit,&completion,usage_rounds.as_deref(),limits,client.model());
             emit(Event::TurnCompleted{turn_id});return Ok(());
         }
         if let Some(route)=&conversation_assessment{
-            let missing=completion.tool_calls.is_empty()&&!stop_followup&&(
+            let missing=completion.tool_calls.is_empty()&&!receipt_followup&&(
                 route.intent==protocol::desk::SpeechAct::Act
                 ||route.intent==protocol::desk::SpeechAct::Inspect&&!evidence_coverage.complete(route));
             if missing{
@@ -928,6 +928,18 @@ pub fn run_turn(
             emit(Event::AssistantDelta{turn_id,text:receipt});
         }
         if tools.is_desk()&&interactive_desk&&round_host_effect{
+            // The effect already has a native acknowledgment. A separate
+            // explicitly requested factual question may still deserve a
+            // bounded text-only answer from actual observed evidence.
+            let separate_read=conversation_assessment.as_ref().is_some_and(|route|!route.evidence_needs.is_empty()||route.portfolio_status);
+            if round_stop_effect||separate_read&&conversation_assessment.as_ref().is_some_and(|route|evidence_coverage.complete(route)){
+                receipt_followup=true;continue;
+            }
+            if separate_read{
+                let missing=conversation_assessment.as_ref().map(|route|evidence_coverage.missing(route)).unwrap_or_default();
+                let reply=if missing.is_empty(){"I couldn't retrieve the additional information you asked for.".into()}else{format!("I couldn't retrieve the additional information about {}.",missing.join(", "))};
+                messages.push(json!({"role":"assistant","content":reply}));emit(Event::AssistantDelta{turn_id,text:reply});
+            }
             report_usage(emit,&completion,usage_rounds.as_deref(),limits,client.model());
             emit(Event::TurnCompleted{turn_id});return Ok(());
         }
@@ -940,7 +952,7 @@ pub fn run_turn(
             messages.push(json!({"role":"assistant","content":reply}));emit(Event::AssistantDelta{turn_id,text:reply});
             report_usage(emit,&completion,usage_rounds.as_deref(),limits,client.model());emit(Event::TurnCompleted{turn_id});return Ok(());
         }
-        if round_stop_effect{stop_followup=true;}
+        if round_stop_effect{receipt_followup=true;}
         // A typed planning result is a terminal host transition, not another
         // conversation turn for the worker to retry competing result tools.
         if planning_mode.is_some()&&submitted_plan {
