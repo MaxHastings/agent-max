@@ -226,7 +226,7 @@ pub fn run_turn(
             report_usage(emit,&last,usage_rounds.as_deref(),limits,client.model());emit(Event::TurnCompleted{turn_id});return Ok(());
         };
         conversational_followup=decision.reply_after_receipt;
-        let route=decision.assessment(desk_dialogue,turn_id,desk_active_work).ok_or_else(||HttpError::Policy("Unable to establish the actual current scope.".into()))?;
+        let route=decision.assessment(desk_dialogue,visible_prompt,turn_id,desk_active_work).ok_or_else(||HttpError::Policy("Unable to establish the actual current scope.".into()))?;
         emit(Event::DeskConversationAssessed{turn_id,assessment:Box::new(route.clone())});
         use protocol::desk::SpeechAct;
         use crate::desk_intent::PrimaryResponse;
@@ -259,7 +259,10 @@ pub fn run_turn(
                 }
                 primary_round_number+=1;
                 let text_only=receipt_followup||repair==Some(true);
-                let judgment=crate::desk_intent::primary(desk_dialogue,visible_prompt,turn_id,Some(route),&specs,&messages[current_user+1..],native_status.as_ref(),desk_active_work,&active_context,route_repair,text_only,route.intent==protocol::desk::SpeechAct::Inspect&&evidence_coverage.complete(route),budget,images,client,cancel)?;
+                let mut current_results=messages[current_user+1..].to_vec();
+                let lookup_paths:Vec<_>=current_lookups.iter().flat_map(|r|r.lookup.candidates.iter().enumerate().filter(|(_,c)|!crate::desk_intent::explicit_current_path(&c.path,visible_prompt)).map(|(i,c)|(c.path.as_str(),r.candidate_id(i)))).collect();
+                for result in &mut current_results{crate::research::redact_project_paths(result,&lookup_paths);}
+                let judgment=crate::desk_intent::primary(desk_dialogue,visible_prompt,turn_id,Some(route),&specs,&current_results,native_status.as_ref(),desk_active_work,&active_context,route_repair,text_only,route.intent==protocol::desk::SpeechAct::Inspect&&evidence_coverage.complete(route),budget,images,client,cancel)?;
                 let last=judgment.completions.last().cloned().unwrap_or(crate::llm::Completion{prompt_tokens:None,completion_tokens:None,content:String::new(),tool_calls:vec![]});
                 let decision=record_judgment_usage(judgment,&mut usage_rounds,client.model());
                 check_cancelled(cancel,messages,current_user)?;
@@ -505,7 +508,7 @@ pub fn run_turn(
                 round_new_operation|=!repeat;
                 if conversation_assessment.as_ref().is_some_and(|route|!crate::desk_intent::available_operation(route,&call.name,&specs)){
                     let output="This action is not a foreground capability for the current disposition. No action was performed.".to_owned();
-                    last_blocker=Some("No new action was started; the selected operation was not available.".into());
+                    last_blocker=Some(if call.name=="register_workspace"&&!current_lookups.is_empty(){"No folder was registered. Choose the exact folder from the displayed lookup results, or provide its exact path.".into()}else{"No new action was started; the selected operation was not available.".into()});
                     round_blocked_effects.push("An unavailable selected operation: No action was performed.".into());
                     emit(Event::ToolResult{turn_id,call_id:call.id.clone(),name:call.name.clone(),output:output.clone()});
                     messages.push(json!({"role":"tool","tool_call_id":call.id,"content":output}));

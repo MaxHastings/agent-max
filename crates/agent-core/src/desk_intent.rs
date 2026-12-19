@@ -392,6 +392,13 @@ pub struct RegistrationSelection{
 /// A fresh lookup is not a fresh human decision. Bind a confirmation to the
 /// original completed lookup, unless the human explicitly supplied this path
 /// in the current message. A changed target needs a new visible lookup/choice.
+pub fn explicit_current_path(path:&str,human:&str)->bool{
+    Path::new(path).is_absolute()&&human.match_indices(path).any(|(offset,_)|{
+        let before=human[..offset].chars().next_back();let mut rest=human[offset+path.len()..].chars();let after=rest.next();
+        before.is_none_or(|c|c.is_whitespace()||matches!(c,'"'|'\''|'`'|'('| '[' | ':' ))
+            &&after.is_none_or(|c|c.is_whitespace()||matches!(c,'"'|'\''|'`'|')'|']')||matches!(c,','|'.'|'!'|'?')&&rest.next().is_none_or(char::is_whitespace))
+    })
+}
 pub fn registration_selection(dialogue:&Dialogue,current:&[protocol::desk::ProjectLookupReceipt],raw:Option<&str>,id:Option<&str>,human:&str)->Result<RegistrationSelection,String>{
     let requested=id.filter(|s|!s.is_empty());
     let current_by_id=requested.and_then(|id|current.iter().find_map(|r|r.candidate(id)));
@@ -400,11 +407,7 @@ pub fn registration_selection(dialogue:&Dialogue,current:&[protocol::desk::Proje
     if requested.is_some()&&by_id.is_none(){return Err("The exact lookup candidate is unavailable; locate the folder again.".into());}
     let path=raw.filter(|s|!s.is_empty()).or_else(||by_id.map(|c|c.path.as_str())).ok_or("Choose an exact existing project candidate.")?;
     if by_id.is_some_and(|c|c.path!=path){return Err("The path and candidate identifier select different folders.".into());}
-    let explicit_path=Path::new(path).is_absolute()&&human.match_indices(path).any(|(offset,_)|{
-        let before=human[..offset].chars().next_back();let mut rest=human[offset+path.len()..].chars();let after=rest.next();
-        before.is_none_or(|c|c.is_whitespace()||matches!(c,'"'|'\''|'`'|'('| '[' | ':' ))
-            &&after.is_none_or(|c|c.is_whitespace()||matches!(c,'"'|'\''|'`'|')'|']')||matches!(c,','|'.'|'!'|'?')&&rest.next().is_none_or(char::is_whitespace))
-    });
+    let explicit_path=explicit_current_path(path,human);
     let current_for_path=current.iter().find_map(|r|r.lookup.candidates.iter().enumerate().find_map(|(i,c)|(c.path==path).then(||(r.candidate_id(i),c))));
     if let Some((_,first))=&current_for_path{
         if current.iter().flat_map(|r|&r.lookup.candidates).any(|candidate|candidate.path==path&&candidate!=*first){
@@ -595,7 +598,7 @@ pub struct SelectedOperation { name:String, arguments:serde_json::Map<String,Val
 impl PrimaryDecision{
     /// The durable assessment is a projection of the one decision, not a
     /// second model classification or a second execution path.
-    pub fn assessment(&self,dialogue:&Dialogue,turn:u64,active_work:&[protocol::desk::ActiveWork])->Option<ConversationAssessment>{
+    pub fn assessment(&self,dialogue:&Dialogue,current:&str,turn:u64,active_work:&[protocol::desk::ActiveWork])->Option<ConversationAssessment>{
         let mut act=!self.action_for.is_empty()||!self.stop_for.is_empty()||!self.register_for.is_empty();
         let mut inspect=!self.evidence_for.is_empty()||!self.evidence_needs.is_empty()||self.portfolio_status||!self.planning_for.is_empty()||!self.lookup_for.is_empty()||self.lookup_receipts||!self.verify_for.is_empty();
         if let PrimaryResponse::Operations{calls}=&self.response{
@@ -609,7 +612,7 @@ impl PrimaryDecision{
         if matches!(self.response,PrimaryResponse::Reaction{..})&&intent!=SpeechAct::Discuss{return None;}
         let mut evidence_for=self.evidence_for.clone();
         evidence_for.extend(self.evidence_needs.iter().map(|n|n.workspace.clone()));
-        dialogue.validate_assessment(ConversationAssessment{intent,holds:self.holds.clone(),lift_for:self.lift_for.clone(),action_for:self.action_for.clone(),lookup_for:self.lookup_for.clone(),lookup_receipts:self.lookup_receipts,verify_for:self.verify_for.clone(),register_for:self.register_for.clone(),evidence_for,evidence_needs:self.evidence_needs.clone(),portfolio_status:self.portfolio_status,readback:false,planning_for:self.planning_for.clone(),stop_for:self.stop_for.clone(),reply,reaction},turn,active_work)
+        dialogue.validate_assessment(ConversationAssessment{intent,holds:self.holds.clone(),lift_for:self.lift_for.clone(),action_for:self.action_for.clone(),lookup_for:self.lookup_for.clone(),lookup_receipts:self.lookup_receipts,verify_for:self.verify_for.clone(),register_for:self.register_for.iter().filter(|s|!Path::new(s.as_str()).is_absolute()||explicit_current_path(s,current)).cloned().collect(),evidence_for,evidence_needs:self.evidence_needs.clone(),portfolio_status:self.portfolio_status,readback:false,planning_for:self.planning_for.clone(),stop_for:self.stop_for.clone(),reply,reaction},turn,active_work)
     }
 }
 impl PrimaryResponse{
@@ -720,7 +723,7 @@ pub fn authorize(dialogue:&Dialogue,current:&str,name:&str,args:&Value,previous:
 pub fn primary(dialogue:&Dialogue,current:&str,turn:u64,route:Option<&ConversationAssessment>,specs:&[Value],current_results:&[Value],native_status:Option<&Value>,active_work:&[protocol::desk::ActiveWork],active_context:&[Value],repair:bool,text_only:bool,repair_text_only:bool,budget:usize,images:&[String],client:&dyn Provider,cancel:&CancelFlag)->Result<Judgment<PrimaryDecision>,HttpError>{
     structured(dialogue.primary_wire(current,turn,route,specs,current_results,native_status,active_work,active_context,repair,text_only,budget,images),PRIMARY_POLICY,budget,client,cancel,|text,attempt|{
         let decision=parse_primary(text)?;
-        if route.is_none(){decision.assessment(dialogue,turn,active_work)?;}
+        if route.is_none(){decision.assessment(dialogue,current,turn,active_work)?;}
         else if matches!(decision.response,PrimaryResponse::Reaction{..}){return None;}
         if (text_only||attempt>0&&repair_text_only)&&!matches!(decision.response,PrimaryResponse::Reply{..}){return None;}
         Some(decision)
