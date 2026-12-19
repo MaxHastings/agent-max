@@ -170,18 +170,20 @@ pub fn runs(root: &Path) -> Vec<Run> {
 }
 /// Latest durable outcome wins for each proposal; queued authorization survives
 /// deleting a conversation or restarting the GUI.
-pub fn queued_directions(root: &Path) -> Vec<Decision> {
+pub fn queued_directions(root: &Path) -> std::io::Result<Vec<Decision>> {
     let mut latest = std::collections::BTreeMap::new();
-    for item in decisions(root) {
+    // This reader can later perform an actual write: never recover authority
+    // from only the parseable subset of a corrupt journal.
+    for item in read_decisions(root)? {
         latest.insert(item.proposal_id.clone(), item);
     }
-    latest
+    Ok(latest
         .into_values()
         .filter(|d| {
             d.outcome == crate::desk::QUEUED_DIRECTION
                 && matches!(d.proposal, Proposal::Direction { .. })
         })
-        .collect()
+        .collect())
 }
 /// Small model-facing pages; the append-only journals remain the source of truth.
 /// The default is newest distinct actions, not every state transition. An exact
@@ -293,7 +295,17 @@ fn queued_direction_survives_restart_and_stale_document_refuses_overwrite() {
         continuation_of:None,editable_paths:vec![],known_no_effect:false,
     };
     record_decision(&desk, &decision).unwrap();
-    assert_eq!(queued_directions(&desk), vec![decision.clone()]); // a fresh reader sees authorization
+    assert_eq!(queued_directions(&desk).unwrap(), vec![decision.clone()]); // a fresh reader sees authorization
+    // A mixed valid/corrupt journal must not replay the valid prefix. The
+    // original durable queue stays byte-for-byte available for recovery.
+    let path=desk.join("decisions.ndjson");
+    let original_journal=std::fs::read(&path).unwrap();
+    let mut corrupt=original_journal.clone();corrupt.extend_from_slice(b"{not-json}\n");
+    std::fs::write(&path,&corrupt).unwrap();
+    assert!(queued_directions(&desk).is_err());
+    assert_eq!(std::fs::read(&path).unwrap(),corrupt);
+    std::fs::write(&path,&original_journal).unwrap();
+    assert_eq!(queued_directions(&desk).unwrap(),vec![decision.clone()]);
     assert_eq!(
         crate::direction::read_authoritative(&workspace)
             .unwrap()
@@ -310,7 +322,7 @@ fn queued_direction_survives_restart_and_stale_document_refuses_overwrite() {
     );
     decision.outcome = "Not saved: Direction changed. Review again.".into();
     record_decision(&desk, &decision).unwrap();
-    assert!(queued_directions(&desk).is_empty());
+    assert!(queued_directions(&desk).unwrap().is_empty());
     std::fs::remove_dir_all(root).unwrap();
 }
 

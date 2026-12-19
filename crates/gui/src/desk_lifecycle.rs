@@ -27,6 +27,7 @@ pub(super) struct Control {
     pub policy: Policy,
     pub review: ReviewState,
     last_queue_check: Option<std::time::Instant>,
+    queue_unreadable:bool,
     outcomes_initialized:bool,
     delivered_outcomes:std::collections::HashSet<String>,
     outcome_retry:Option<std::time::Instant>,
@@ -803,8 +804,22 @@ fn apply_queued_directions(delegate: &AppDelegate, root: &Path) -> bool {
     if desk_runtime(delegate, root, |r| busy(r)).unwrap_or(false) {
         return false;
     }
-    let mut changed = false;
-    for item in protocol::action_history::queued_directions(root) {
+    const QUEUE_NOTICE:&str="Saved Direction queue is unavailable because its local authority journal could not be read. No queued change was applied.";
+    let queued=match protocol::action_history::queued_directions(root){
+        Ok(items)=>items,
+        Err(error)=>{
+            let first={let mut control=delegate.ivars().desk_control.borrow_mut();let first=!control.queue_unreadable;control.queue_unreadable=true;first};
+            if first{
+                eprintln!("Direction replay paused: {error}");
+                desk_runtime(delegate,root,|r|r.notice=Some(QUEUE_NOTICE));
+            }
+            return first;
+        },
+    };
+    let recovered={let mut control=delegate.ivars().desk_control.borrow_mut();std::mem::take(&mut control.queue_unreadable)};
+    if recovered{desk_runtime(delegate,root,|r|if r.notice==Some(QUEUE_NOTICE){r.notice=None;});}
+    let mut changed = recovered;
+    for item in queued {
         let Proposal::Direction { content, .. } = &item.proposal else {
             continue;
         };
