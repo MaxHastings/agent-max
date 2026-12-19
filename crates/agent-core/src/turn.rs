@@ -182,7 +182,6 @@ pub fn run_turn(
     let active_context=if tools.is_desk()&&interactive_desk{desk_dialogue.active_context(desk_active_work)}else{vec![]};
     let mut last_blocker:Option<String>=None;
     let mut denied_targets=std::collections::BTreeSet::<String>::new();
-    let mut semantic_revisions=std::collections::BTreeMap::<String,(String,Value)>::new();
     let mut any_tool_call=false;
     let mut empty_retry=false;
     let mut receipt_followup=false;
@@ -324,7 +323,7 @@ pub fn run_turn(
             if missing{
                 // Never place speculative no-tool completion in history or UI.
                 // Retry the actual structured request once, then tell the truth.
-                if !route_repair&&(route.intent==protocol::desk::SpeechAct::Inspect||denied_targets.is_empty()||route.action_for.iter().any(|p|!denied_targets.contains(p))){
+                if !route_repair&&route.intent==protocol::desk::SpeechAct::Inspect{
                     route_repair=true;continue;
                 }
                 let reply=if route.intent==protocol::desk::SpeechAct::Inspect{
@@ -509,6 +508,13 @@ pub fn run_turn(
                 let canonical=(call.name.clone(),seen_key);
                 let repeat=desk_seen.contains(&canonical)||!desk_attempts.insert((call.name.clone(),args.to_string()));
                 round_new_operation|=!repeat;
+                if primary_round&&primary_round_number>1&&(foreground_action||call.name=="find_project"&&args["register_if_unique"]==true)&&!combined_calls.contains(&call.id){
+                    let output="No action performed: this effect was not in the immutable initial operation plan. No progressive effect substitution or rewording is permitted.".to_owned();
+                    last_blocker=Some("No new action was started; the proposed effect was not in the initial request plan.".into());
+                    round_blocked_effects.push("No new action was started; the proposed effect was not in the initial request plan.".into());
+                    emit(Event::ToolResult{turn_id,call_id:call.id.clone(),name:call.name.clone(),output:output.clone()});
+                    messages.push(json!({"role":"tool","tool_call_id":call.id,"content":output}));continue;
+                }
                 if conversation_assessment.as_ref().is_some_and(|route|!crate::desk_intent::available_operation(route,&call.name,&specs)){
                     let output="This action is not a foreground capability for the current disposition. No action was performed.".to_owned();
                     last_blocker=Some(if call.name=="register_workspace"&&!current_lookups.is_empty(){"No folder was registered. Choose the exact folder from the displayed lookup results, or provide its exact path.".into()}else{"No new action was started; the selected operation was not available.".into()});
@@ -599,7 +605,7 @@ pub fn run_turn(
                     // Stop is an interruption, not permission to write. The
                     // initial current Act and exact-effect judge are required;
                     // a read-only hold need not be lifted merely to stop work.
-                    if !assessment.is_some_and(|a|if call.name=="stop_workspace"{a.intent==protocol::desk::SpeechAct::Act}else if call.name=="verify_workspace"{args["workspace"].as_str().is_some_and(|target|a.verify_for.iter().any(|scope|scope==target))}else if call.name=="register_workspace"{exact_registration_scope}else{(call.name!="revise_direction"||target.as_ref().is_some_and(|t|a.action_for.contains(t)))&&crate::desk_intent::conversation_permits(desk_dialogue,a,target.as_deref())}){
+                    if !assessment.is_some_and(|a|if call.name=="stop_workspace"{a.intent==protocol::desk::SpeechAct::Act}else if call.name=="verify_workspace"{args["workspace"].as_str().is_some_and(|target|a.verify_for.iter().any(|scope|scope==target))}else if call.name=="register_workspace"{exact_registration_scope}else{target.as_ref().is_some_and(|t|a.action_for.contains(t))&&crate::desk_intent::conversation_permits(desk_dialogue,a,target.as_deref())}){
                         denied_targets.insert(target_key.clone());
                         public_refusal=Some(if call.name=="register_workspace"{"No folder was registered. Choose the exact folder from the displayed lookup results, or provide its exact path.".into()}else{"No new work started; the required authorization for this exact action was not established.".into()});
                         refusal=Some(match assessment.map(|a|a.intent){
@@ -647,13 +653,7 @@ pub fn run_turn(
                                 action["observed_active_project_context"]=context.clone();
                             }
                         }
-                        let prior=semantic_revisions.remove(&target_key);
-                        let revised=prior.is_some();
-                        if prior.as_ref().is_some_and(|(name,old)|name!=&call.name||old==&action||old["retained_interrupted_work"]!=action["retained_interrupted_work"]||!crate::desk_intent::structural_narrowing(old,&action)){
-                            denied_targets.insert(target_key.clone());
-                            refusal=Some("No action performed: the single scope correction must be materially narrower on the same exact target and retained work. No further mutation of this target.".into());
-                        }else{
-                            let result=crate::desk_intent::authorize(desk_dialogue,visible_prompt,&call.name,&action,prior.as_ref().map(|(_,old)|old),budget,images,client,cancel);
+                            let result=crate::desk_intent::authorize(desk_dialogue,visible_prompt,&call.name,&action,None,budget,images,client,cancel);
                             let judgment=foreground_result(result,messages,round_start)?;
                             let verdict=record_judgment_usage(judgment,&mut usage_rounds,client.model());
                             use crate::desk_intent::Decision;
@@ -667,16 +667,12 @@ pub fn run_turn(
                             };
                             refusal=match verdict.map(|v|v.decision){
                                 Some(Decision::Allow)=>None,
-                                Some(Decision::Narrow) if !revised=>{
-                                    semantic_revisions.insert(target_key.clone(),(call.name.clone(),action));
-                                    Some(format!("No action performed yet: the user authorized a narrower effect on this target. Scope mismatch: {reason}. You may submit ONE materially narrower version of the same effect, removing unauthorized scope; do not ask the user to repeat a clear request."))
-                                },
-                                Some(Decision::Narrow|Decision::Decline)=>Some("No action performed: the current human conversation did not authorize this exact effect. Respond conversationally, respecting the user's restrictions. If current evidence shows the requested outcome is already true, report that evidence rather than seeking permission for unrequested additional changes.".into()),
+                                Some(Decision::Narrow)=>Some(format!("No action performed: the proposed scope exceeded the actual request. Scope mismatch: {reason}. The initial effect was not authorized.")),
+                                Some(Decision::Decline)=>Some("No action performed: the current human conversation did not authorize this exact effect. Respond conversationally, respecting the user's restrictions. If current evidence shows the requested outcome is already true, report that evidence rather than seeking permission for unrequested additional changes.".into()),
                                 Some(Decision::Clarify)=>Some("No action performed: the intended target or scope is unclear. If needed, ask one natural question; no approval card is waiting.".into()),
                                 None=>Some("No action performed: the independent authorization check did not return a usable decision after protocol recovery. This is a technical failure, not a request for more human confirmation. Do not ask them to repeat a clear request or claim success.".into()),
                             };
-                            if revised||refusal.is_some()&&!semantic_revisions.contains_key(&target_key){denied_targets.insert(target_key);}
-                        }
+                            if refusal.is_some(){denied_targets.insert(target_key);}
                     }
                 }
                 let output=if repeat {
@@ -1100,6 +1096,14 @@ pub fn run_turn(
             }
             report_usage(emit,&completion,usage_rounds.as_deref(),limits,client.model());
             emit(Event::TurnCompleted{turn_id});return Ok(());
+        }
+        if primary_round&&conversation_assessment.as_ref().is_some_and(|route|route.intent==protocol::desk::SpeechAct::Act){
+            let reply=last_blocker.clone().unwrap_or_else(||"No new action was started. The requested effect could not be authorized or dispatched.".into());
+            messages.push(json!({"role":"assistant","content":reply}));emit(Event::AssistantDelta{turn_id,text:reply});
+            if conversation_assessment.as_ref().is_some_and(|route|(!route.evidence_needs.is_empty()||route.portfolio_status||route.lookup_receipts)&&evidence_coverage.reads_complete(route)){
+                receipt_followup=true;continue;
+            }
+            report_usage(emit,&completion,usage_rounds.as_deref(),limits,client.model());emit(Event::TurnCompleted{turn_id});return Ok(());
         }
         if primary_round&&!round_new_operation&&!round_host_effect&&!round_stop_effect{
             // Every selection repeated an operation already attempted at the
