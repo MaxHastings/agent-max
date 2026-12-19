@@ -306,7 +306,7 @@ pub fn run_turn(
         let mut completion=if let Some(route)=conversation_assessment.as_ref(){
             if let Some(first)=initial_primary.take(){first}else{
                 if primary_round_number>=8{
-                    let reply=last_blocker.clone().unwrap_or_else(||"I couldn't complete the requested project operation. No new work was started.".into());
+                    let reply=if receipt_followup{"I couldn’t finish the remaining answer.".into()}else{last_blocker.clone().unwrap_or_else(||"I couldn't complete the requested project operation. No new work was started.".into())};
                     messages.push(json!({"role":"assistant","content":reply}));emit(Event::AssistantDelta{turn_id,text:reply});emit(Event::TurnCompleted{turn_id});return Ok(());
                 }
                 primary_round_number+=1;
@@ -319,7 +319,9 @@ pub fn run_turn(
                 let decision=record_judgment_usage(judgment,&mut usage_rounds,client.model());
                 check_cancelled(cancel,messages,current_user)?;
                 let Some(decision)=decision else{
-                    let reply=last_blocker.clone().unwrap_or_else(||"I couldn't finish that response just now. No additional work was started.".into());
+                    // A receipt-followup starts only after the native receipt or the
+                    // initial blocker has already been shown. Do not repeat it.
+                    let reply=if receipt_followup{"I couldn’t finish the remaining answer.".into()}else{last_blocker.clone().unwrap_or_else(||"I couldn't finish that response just now. No additional work was started.".into())};
                     messages.push(json!({"role":"assistant","content":reply}));emit(Event::AssistantDelta{turn_id,text:reply});report_usage(emit,&last,usage_rounds.as_deref(),limits,client.model());emit(Event::TurnCompleted{turn_id});return Ok(());
                 };
                 decision.response.into_completion(last,turn_id,primary_round_number)

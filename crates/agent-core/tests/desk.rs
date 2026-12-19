@@ -2127,6 +2127,23 @@ fn retrospective_check_question_after_actual_source_read_never_invents_saved_exe
     assert!(!judge["messages"].to_string().contains("CURRENT_PRIVATE_SOURCE_MARKER")&&!judge["messages"].to_string().contains("SIBLING_PRIVATE_SOURCE_MARKER"));
     assert!(events.iter().any(|e|matches!(e,Event::AssistantDelta{text,..}if text.contains("No check was run; a new check wasn't authorized by this request."))),"{events:?}");
     assert!(retrospective.requests.try_iter().next().is_none(),"one exact initial effect judgment, no repeated selection");
+    // A denied new check and a real separate read can have a text-only
+    // followup. If both provider responses are malformed, the earlier
+    // native blocker must not be emitted again or mistaken for the answer.
+    let mut failed_followup=MockServer::start(vec![
+        Reply{text:Some(r#"{"response":{"kind":"operations","calls":[{"name":"verify_workspace","arguments":{"workspace":"Numbers","check_mode":"behavior","focus":"quantity adds three"}},{"name":"source_workspace","arguments":{"workspace":"Numbers","operation":"changes","scope":"worktree"}}]}}"#),tool_call:None},
+        Reply{text:Some(r#"{"decision":"decline","reason":"The human asked about the earlier check, not new execution."}"#),tool_call:None},
+        Reply{text:Some(r#"{"response":{"kind":"invalid"}}"#),tool_call:None},
+        Reply{text:Some(r#"{"response":{"kind":"invalid"}}"#),tool_call:None},
+    ],false);
+    let requests=[Request::OpenSession{session_id:session.clone()},start("Did the prior check actually run, and did the files change?"),Request::Shutdown].map(|r|serde_json::to_string(&r).unwrap());
+    let (events,code,_)=run_stdin_with_env(&desk,&failed_followup.base_url,&requests,&env);assert_eq!(code,Some(0));
+    assert!(!events.iter().any(|e|matches!(e,Event::DeskEffectRequested{..}|Event::VerificationObserved{..})));
+    assert_eq!(events.iter().filter(|e|matches!(e,Event::AssistantDelta{text,..}if text.contains("No check was run; a new check wasn't authorized by this request."))).count(),1,"{events:?}");
+    assert!(events.iter().any(|e|matches!(e,Event::AssistantDelta{text,..}if text=="I couldn’t finish the remaining answer.")),"{events:?}");
+    let wires:Vec<_>=(0..4).map(|_|request_from(&mut failed_followup)).collect();
+    assert!(wires[2..].iter().all(|w|primary_data(w)["text_only"]==true&&support::capability_schemas(w).as_array().unwrap().is_empty()));
+    assert!(failed_followup.requests.try_iter().next().is_none());
     // A fresh clear instruction to actually run the saved check does dispatch.
     let mut saved=MockServer::start(vec![
         capability_primary(serde_json::json!({}),"verify_workspace",serde_json::json!({"workspace":"Numbers","check_mode":"saved"})),
