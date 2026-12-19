@@ -1183,7 +1183,9 @@ fn active_project_plan_question_reads_native_goal_without_dispatch_or_source_wor
     std::fs::write(roots[1].join("PROJECT_DIRECTION.md"),"## Goal\nUNREQUESTED_PRIVATE_SIBLING_GOAL\n").unwrap();
     let objective=protocol::action_history::Objective{id:"active".into(),workspace:roots[0].to_string_lossy().into_owned(),goal:"Playable local game with keyboard controls".into(),bounded_outcome:true,queued_after:None,editable_paths:vec![],basis:protocol::action_history::DiscoveryBasis{revision:protocol::revision::Revision{head:"initial".into(),fingerprint:"exact".into(),branch:None,content_fingerprint:None},direction:protocol::direction::Snapshot{authoritative:None,legacy:None}},stage:protocol::action_history::ObjectiveStage::Implementing,step:1,detail:"Building the game now; not yet verified".into(),previous_turn:None,previous_session:None,verified_milestone:None,seen_work:vec![],stop_requested:false};
     protocol::action_history::record_objective(&desk,&objective).unwrap();
-    let status=serde_json::json!({"registered":2,"workspaces":[{"workspace":roots[0],"runtime":"Running"},{"workspace":roots[1],"runtime":"UNREQUESTED_SIBLING_RUNTIME"}]});
+    let mut queued=objective.clone();queued.id="queued".into();queued.goal="A separate future correction".into();queued.stage=protocol::action_history::ObjectiveStage::Queued;queued.queued_after=Some("active".into());
+    protocol::action_history::record_objective(&desk,&queued).unwrap();
+    let status=serde_json::json!({"registered":2,"workspaces":[{"workspace":roots[0],"runtime":"Running","active_objective_id":"active"},{"workspace":roots[1],"runtime":"UNREQUESTED_SIBLING_RUNTIME"}]});
     let prompt=format!("well i just wanna knoww the plan{}{}",protocol::desk::CONTEXT_MARKER,status);
     let mut server=MockServer::start(vec![
         Reply{text:Some(r#"{"intent":"inspect","holds":[],"lift_for":[],"evidence_for":["Tetris"],"readback":true,"planning_for":[]}"#),tool_call:None},
@@ -1198,6 +1200,7 @@ fn active_project_plan_question_reads_native_goal_without_dispatch_or_source_wor
     assert!(first.get("tools").is_none()&&second.get("tools").is_none());
     let evidence=second["messages"].to_string();
     assert!(evidence.contains("Playable local game with keyboard controls")&&evidence.contains("Building the game now; not yet verified"));
+    assert!(evidence.contains("queued_objectives")&&evidence.contains("A separate future correction"));
     assert!(!evidence.contains("UNREQUESTED_PRIVATE_SIBLING_GOAL")&&!evidence.contains("UNREQUESTED_SIBLING_RUNTIME"));
     assert!(server.requests.try_iter().next().is_none());
     let blocked=Box::leak(serde_json::json!({"workspace":roots[0],"question":"Invent a source job"}).to_string().into_boxed_str());

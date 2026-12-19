@@ -1137,7 +1137,11 @@ fn scoped_workspace_status(prompt:&str,scope:Option<&protocol::desk::Conversatio
             let plan=direction.as_deref().map(protocol::milestones::state);
             row["saved_goal"]=json!(goal);
             row["roadmap"]=json!(plan.as_ref().and_then(|s|s.plan()).map(|p|p.milestones.iter().take(20).map(|m|json!({"number":m.number,"status":m.status.as_str(),"title":m.title,"exit_criteria":m.exit_criteria.as_ref().map(|c|c.chars().take(320).collect::<String>())})).collect::<Vec<_>>()));
-            row["durable_objective"]=objectives.as_ref().and_then(|items|items.iter().rev().find(|o|o.workspace==path.to_string_lossy())).map_or(Value::Null,|o|json!({"id":o.id,"stage":o.stage,"step":o.step,"goal":o.goal.chars().take(1200).collect::<String>(),"detail":o.detail.chars().take(440).collect::<String>()}));
+            let describe=|o:&protocol::action_history::Objective|json!({"id":o.id,"stage":o.stage,"step":o.step,"goal":o.goal.chars().take(1200).collect::<String>(),"detail":o.detail.chars().take(440).collect::<String>()});
+            let active_id=row["active_objective_id"].as_str();
+            let selected=objectives.as_ref().and_then(|items|items.iter().rev().find(|o|o.workspace==path.to_string_lossy()&&active_id.map_or(o.stage!=protocol::action_history::ObjectiveStage::Queued,|id|o.id==id)));
+            row["durable_objective"]=selected.map_or(Value::Null,describe);
+            row["queued_objectives"]=json!(objectives.as_ref().map(|items|items.iter().filter(|o|o.workspace==path.to_string_lossy()&&o.stage==protocol::action_history::ObjectiveStage::Queued).take(10).map(describe).collect::<Vec<_>>()));
             row["objective_journal_readable"]=json!(objectives.is_some());
         }
         if !assessment.portfolio_status{value.as_object_mut()?.remove("registered");}
