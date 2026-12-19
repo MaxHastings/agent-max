@@ -57,7 +57,7 @@ Native smoke runs one at a time with fresh isolated synthetic homes and
 unique evidence directories, no real model or production app:
 
     export AGENT_MAX_QA_BACKGROUND=1
-    for mode in long-history bounded-work bounded-queue bounded-resume objective objective-restart objective-scope objective-stop objective-repeat objective-existing objective-scaffold objective-no-verify objective-trusted-check objective-trusted-decline objective-recovery legacy-reverify legacy-workspace legacy; do
+    for mode in conversation-readback supersession long-history bounded-work bounded-queue bounded-resume objective objective-restart objective-scope objective-stop objective-repeat objective-existing objective-scaffold objective-no-verify objective-trusted-check objective-trusted-decline objective-recovery legacy-reverify legacy-workspace legacy; do
       python3 scripts/smoke-desk-core.py --bundle "$QA_BUNDLE" --evidence-dir "$SCRATCH/$mode" --"$mode" || exit 1
     done
     python3 scripts/smoke-desk-core.py --bundle "$QA_BUNDLE" --evidence-dir "$SCRATCH/default"
@@ -90,7 +90,11 @@ private conversation, or orphaned build trees.
 ### Conversational continuity: first/second-line gates before live novice QA
 
 A useful answer is a user-visible result, not simply a successful protocol turn.
-Audit every current conversation disposition against its actual effects. Existing
+An unexplained action, including an unsolicited read-only researcher or planner,
+is a release failure even if no source changed. A useful visible reply or exact
+native acknowledgment must appear in the originating conversation; a completed
+protocol turn or hidden technical receipt is insufficient. Audit every current
+conversation disposition against its actual effects. Existing
 project facts and work-in-progress are reads; requesting a new strategic plan is
 a distinct read-only job, not a replacement for explaining the current plan.
 
