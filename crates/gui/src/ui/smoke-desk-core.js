@@ -3,7 +3,15 @@
   const q=s=>document.querySelector(s),post=m=>window.webkit.messageHandlers.pi.postMessage(JSON.stringify(m));
   const text=()=>q('#transcript').innerText, idle=()=>q('#btn-cancel').classList.contains('hidden')&&!q('#btn-send').disabled;
   const wait=async(label,ready)=>{const end=Date.now()+(window.coreLive?180000:45000);while(!ready()){if(Date.now()>end)throw Error(label+': '+text().slice(-500));await new Promise(r=>setTimeout(r,50));}};
-  const send=async p=>{q('#prompt-input').value=p;q('#btn-send').click();await wait('prompt '+p,()=>text().includes(p));await wait('idle '+p,idle);};
+  const send=async(p,checkProgress=false)=>{q('#prompt-input').value=p;q('#btn-send').click();await wait('prompt '+p,()=>text().includes(p));
+    if(checkProgress){
+      const activity=()=>!q('#live-activity').classList.contains('hidden')&&q('#live-activity-text').textContent;
+      await wait('truthful reading phase',()=>activity()==='Reading your message…');
+      await wait('truthful checking phase',()=>activity()==='Checking your request…');
+    }
+    await wait('idle '+p,idle);
+    if(checkProgress&& !q('#live-activity').classList.contains('hidden'))await wait('transient status cleared',()=>q('#live-activity').classList.contains('hidden'));
+  };
   const noCards=()=>!q('[data-action="desk-approve"]');
   const createdAck=name=>text().includes("I've created "+name+". It's ready for us to work on.");
   const running=n=>q('[data-ws-path$="/'+n+'"] .activity-dot');
@@ -17,7 +25,7 @@
           await new Promise(r=>setTimeout(r,150));step=window.coreNext;
         }
         if(step.done){post({kind:'smoke_result',error:''});return;}
-        if(typeof step==='string'||step.prompt)await send(typeof step==='string'?step:step.prompt);
+        if(typeof step==='string'||step.prompt)await send(typeof step==='string'?step:step.prompt,Boolean(step.checkProgress));
         if(step.waitText)await wait('observation '+step.waitText,()=>text().split(step.waitText).length-1>=(step.waitOccurrences||1));
         if(step.waitRunning)await wait('running '+step.waitRunning,()=>running(step.waitRunning));
         if(step.waitStopped)await wait('stopped '+step.waitStopped,()=>!running(step.waitStopped));
