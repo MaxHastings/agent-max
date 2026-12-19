@@ -154,7 +154,7 @@ fn sessions_dir(root: &Path) -> Option<PathBuf> {
 /// Append a receipt to the current Desk session. Approval is durably recorded
 /// before any effect, so a crash never silently replays an already accepted card.
 pub fn append_desk_event(root: &Path, session_id: &str, event: &Event) -> std::io::Result<()> {
-    use std::io::{Error, Write};
+    use std::io::{Error, Read, Seek, SeekFrom, Write};
     if !protocol::desk::is_desk(root) || !list_sessions(root).iter().any(|id| id == session_id) {
         return Err(Error::other("Invalid Desk session"));
     }
@@ -164,8 +164,12 @@ pub fn append_desk_event(root: &Path, session_id: &str, event: &Event) -> std::i
     }
     let path = dir.join("events.ndjson");
     if !path.symlink_metadata()?.is_file() { return Err(Error::other("Invalid Desk session log")); }
-    let mut file = fs::OpenOptions::new().append(true).open(path)?;
-    file.write_all(format!("{}\n", event.to_line().map_err(Error::other)?).as_bytes())?;
+    let mut file = fs::OpenOptions::new().read(true).append(true).open(path)?;
+    let separator=if file.metadata()?.len()>0{
+        file.seek(SeekFrom::End(-1))?;let mut last=[0];file.read_exact(&mut last)?;
+        if last[0]==b'\n'{""}else{"\n"}
+    }else{""};
+    file.write_all(format!("{separator}{}\n", event.to_line().map_err(Error::other)?).as_bytes())?;
     file.sync_data()
 }
 
@@ -186,7 +190,7 @@ fn read_session_events(root:&Path,session_id:&str,strict:bool)->Option<Vec<Event
 
 pub fn append_job_outcome_once(root:&Path,session_id:&str,id:&str,message:&str,model_receipt:&str)->std::io::Result<bool>{
     let _lease=protocol::lease::acquire_named(root,"desk-outcome.lock")?;
-    let events=session_events(root,session_id).ok_or_else(||std::io::Error::other("Originating Desk session unavailable"))?;
+    let events=strict_session_events(root,session_id).ok_or_else(||std::io::Error::other("Originating Desk session unavailable or malformed"))?;
     if events.iter().any(|e|matches!(e,Event::DeskJobOutcome{proposal_id,..} if proposal_id==id)){return Ok(false);}
     append_desk_event(root,session_id,&Event::DeskJobOutcome{proposal_id:id.into(),message:message.into(),model_receipt:model_receipt.into()})?;
     Ok(true)
@@ -304,6 +308,33 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn terminal_outcome_retry_recovers_exactly_once_after_malformed_session(){
+        let scratch=ScratchRoot::new("outcome-retry");
+        // HOME is process-global; run actual append in a child test process
+        // with an isolated Desk, rather than altering parallel test settings.
+        if std::env::var_os("MAX_TEST_OUTCOME_HOME").is_none(){
+            let status=std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact","session::tests::terminal_outcome_retry_recovers_exactly_once_after_malformed_session"])
+                .env("HOME",&scratch.0).env("MAX_TEST_OUTCOME_HOME","1").status().unwrap();
+            assert!(status.success());return;
+        }
+        let root=protocol::desk::root().unwrap();
+        let dir=root.join("sessions/desk");
+        fs::create_dir_all(&dir).unwrap();let log=dir.join("events.ndjson");
+        let start=Event::TurnCompleted{turn_id:7}.to_line().unwrap();
+        let corrupted=format!("{start}\n{{incomplete");
+        fs::write(&log,&corrupted).unwrap();
+        assert!(append_job_outcome_once(&root,"desk","job-7","Actual check failed","failed").is_err());
+        assert_eq!(fs::read_to_string(&log).unwrap(),corrupted);
+        fs::write(&log,&start).unwrap(); // repair complete event, no terminal newline
+        assert!(append_job_outcome_once(&root,"desk","job-7","Actual check failed","failed").unwrap());
+        assert!(!append_job_outcome_once(&root,"desk","job-7","Actual check failed","failed").unwrap());
+        let events=strict_session_events(&root,"desk").unwrap();
+        assert_eq!(events.len(),2);
+        assert!(matches!(&events[1],Event::DeskJobOutcome{proposal_id,message,..}if proposal_id=="job-7"&&message=="Actual check failed"));
     }
 
     #[test]

@@ -891,7 +891,8 @@ fn observed_advanced_after_interruption(d:&protocol::action_history::Decision,ru
 }
 fn deliver_job_outcomes(delegate:&AppDelegate,root:&Path)->bool{
     let ivars=delegate.ivars();
-    let (first,fresh)={let mut c=ivars.desk_control.borrow_mut();let retry=c.outcome_retry.is_some_and(|t|t<=std::time::Instant::now());if retry{c.outcome_retry=None;}let first=!c.outcomes_initialized;c.outcomes_initialized=true;(first,first||retry)};
+    let (first,fresh)={let mut c=ivars.desk_control.borrow_mut();let retry=c.outcome_retry.is_some_and(|t|t<=std::time::Instant::now());if retry{c.outcome_retry=None;}let first=!c.outcomes_initialized;(first,(first&&c.outcome_retry.is_none())||retry)};
+    let retry=||{let mut c=ivars.desk_control.borrow_mut();c.outcome_retry=Some(std::time::Instant::now()+std::time::Duration::from_secs(2));};
     let changed={let mut active=ivars.state.borrow_mut();std::mem::take(&mut active.outcome_ready)};
     let mut triggered=fresh||changed;
     for r in ivars.background.borrow_mut().values_mut(){triggered|=std::mem::take(&mut r.outcome_ready);}
@@ -900,24 +901,34 @@ fn deliver_job_outcomes(delegate:&AppDelegate,root:&Path)->bool{
     // actions are routed; old and optional proactive reviews remain quiet.
     let mut latest=std::collections::BTreeMap::new();
     let mut dispatched=std::collections::BTreeSet::new();
-    let Ok(decisions)=protocol::action_history::read_decisions(root)else{return false;};
+    let Ok(decisions)=protocol::action_history::read_decisions(root)else{retry();return false;};
     for d in decisions{if d.notify&&(d.outcome.starts_with("Dispatched ")||d.outcome.contains(". Dispatched ")){dispatched.insert(d.proposal_id.clone());}latest.insert(d.proposal_id.clone(),d);}
-    let (Ok(runs),Ok(objectives))=(protocol::action_history::read_runs(root),protocol::action_history::read_objectives(root))else{return false;};
-    let mut dirty=false;
+    let (Ok(runs),Ok(objectives))=(protocol::action_history::read_runs(root),protocol::action_history::read_objectives(root))else{retry();return false;};
+    let mut dirty=false;let mut startup_reconciled=true;
     for (id,d) in latest {
+        if !first&&(!d.notify||ivars.desk_control.borrow().delivered_outcomes.contains(&id)){continue;}
         // Restore an exact missing foreground chat receipt from the durable
         // journal only on startup. Do not infer effects from assistant prose.
-        if first&&!desk_runtime(delegate,root,|r|r.active_session.as_deref()==Some(d.session.as_str())&&busy(r)).unwrap_or(false)
-            &&session::strict_session_events(root,&d.session).is_some_and(|events|events.iter().any(|e|matches!(e,Event::DeskEffectRequested{proposal_id,..}if proposal_id==&id))
-                &&!events.iter().any(|e|matches!(e,Event::DeskDecision{proposal_id,..}if proposal_id==&id))){
+        let origin_busy=desk_runtime(delegate,root,|r|r.active_session.as_deref()==Some(d.session.as_str())&&busy(r)).unwrap_or(false);
+        if origin_busy{
+            if first{startup_reconciled=false;}
+            if first||d.notify{retry();}
+            continue;
+        }
+        let Some(events)=session::strict_session_events(root,&d.session)else{
+            if first{startup_reconciled=false;}
+            if first||d.notify{retry();}
+            continue;
+        };
+        if first&&events.iter().any(|e|matches!(e,Event::DeskEffectRequested{proposal_id,..}if proposal_id==&id))
+            &&!events.iter().any(|e|matches!(e,Event::DeskDecision{proposal_id,..}if proposal_id==&id)){
             let receipt=Event::DeskDecision{proposal_id:id.clone(),outcome:d.outcome.clone(),admitted_workspace:None};
             if session::append_desk_event(root,&d.session,&receipt).is_ok(){
                 desk_runtime(delegate,root,|r|if r.active_session.as_deref()==Some(d.session.as_str()){r.transcript.apply(&receipt);});dirty=true;
-            }
+            }else{startup_reconciled=false;retry();continue;}
         }
         if !d.notify || ivars.desk_control.borrow().delivered_outcomes.contains(&id){continue;}
-        if desk_runtime(delegate,root,|r|r.active_session.as_deref()==Some(d.session.as_str())&&busy(r)).unwrap_or(false){continue;}
-        if session::session_events(root,&d.session).is_some_and(|events|events.iter().any(|e|matches!(e,Event::DeskJobOutcome{proposal_id,..}if proposal_id==&id))){
+        if events.iter().any(|e|matches!(e,Event::DeskJobOutcome{proposal_id,..}if proposal_id==&id)){
             ivars.desk_control.borrow_mut().delivered_outcomes.insert(id.clone());
             continue;
         }
@@ -930,7 +941,7 @@ fn deliver_job_outcomes(delegate:&AppDelegate,root:&Path)->bool{
             if let Some(o)=objective.filter(|o|!o.stage.active()&&o.stage!=protocol::action_history::ObjectiveStage::Queued){
                 let message=format!("{}: {}",workspace.file_name().unwrap_or_default().to_string_lossy(),o.detail);
                 let model_receipt=format!("{}: objective {:?}. No worker run started. {}",workspace.file_name().unwrap_or_default().to_string_lossy(),o.stage,o.detail);
-                if session::append_job_outcome_once(root,&d.session,&id,&message,&model_receipt).unwrap_or(false){
+                if session::append_job_outcome_once(root,&d.session,&id,&message,&model_receipt).unwrap_or_else(|_|{retry();false}){
                     let event=Event::DeskJobOutcome{proposal_id:id.clone(),message,model_receipt};
                     desk_runtime(delegate,root,|r|if r.active_session.as_deref()==Some(d.session.as_str()){r.transcript.apply(&event);});dirty=true;
                 }
@@ -940,7 +951,7 @@ fn deliver_job_outcomes(delegate:&AppDelegate,root:&Path)->bool{
         }
         let Some(run)=linked.last() else{
             // App crash before worker acknowledged: do not invent a terminal result.
-            if !live && session::append_job_outcome_once(root,&d.session,&id,&format!("{}: Dispatch was recorded but the worker never confirmed it; inspect before retrying.",workspace.file_name().unwrap_or_default().to_string_lossy()),"Dispatch recorded; no worker confirmation.").unwrap_or(false) {
+            if !live && session::append_job_outcome_once(root,&d.session,&id,&format!("{}: Dispatch was recorded but the worker never confirmed it; inspect before retrying.",workspace.file_name().unwrap_or_default().to_string_lossy()),"Dispatch recorded; no worker confirmation.").unwrap_or_else(|_|{retry();false}) {
                 let event=Event::DeskJobOutcome{proposal_id:id.clone(),message:format!("{}: Dispatch was recorded but the worker never confirmed it; inspect before retrying.",workspace.file_name().unwrap_or_default().to_string_lossy()),model_receipt:"Dispatch recorded; no worker confirmation.".into()};
                 desk_runtime(delegate,root,|r|if r.active_session.as_deref()==Some(d.session.as_str()){r.transcript.apply(&event);});dirty=true;
             }
@@ -951,7 +962,7 @@ fn deliver_job_outcomes(delegate:&AppDelegate,root:&Path)->bool{
             ivars.desk_control.borrow_mut().outcome_retry=Some(std::time::Instant::now()+std::time::Duration::from_secs(2));
             continue;
         }
-        let events=session::session_events(workspace,&run.session).unwrap_or_default();
+        let Some(events)=session::strict_session_events(workspace,&run.session)else{retry();continue;};
         // Choose exact worker turn segment, including CommitResult which has no turn ID.
         let mut matching=Vec::new();let mut inside=false;
         for e in events{
@@ -987,13 +998,14 @@ fn deliver_job_outcomes(delegate:&AppDelegate,root:&Path)->bool{
             workspace.file_name().unwrap_or_default().to_string_lossy(),run.action.label(),stage,
             run.check.as_ref().and_then(|c|c.passed),run.check.as_ref().and_then(|c|c.committed_revision.as_ref()).map(|v|v.head.as_str()),
             if observed_advanced{"Worker interrupted after a recorded passing check; current Direction matches the exact authorized advance. No terminal/commit confirmation."}else if run.action==DispatchAction::Verify&&matching.iter().any(|e|matches!(e,Event::MilestoneAdvanced{turn_id}if *turn_id==run.turn)){"Saved verification passed and milestone advanced; no implementation or commit."}else if blocked{"Commit was blocked; existing changes need review."}else if choice||(proposed&&objective.is_none()){"Discovery awaits a product/work decision; no implementation in that turn."}else{""});
-        if session::append_job_outcome_once(root,&d.session,&id,&message,&model_receipt).unwrap_or(false){
+        if session::append_job_outcome_once(root,&d.session,&id,&message,&model_receipt).unwrap_or_else(|_|{retry();false}){
             ivars.desk_control.borrow_mut().delivered_outcomes.insert(id.clone());
             let event=Event::DeskJobOutcome{proposal_id:id,message,model_receipt};
             desk_runtime(delegate,root,|r|if r.active_session.as_deref()==Some(d.session.as_str()){r.transcript.apply(&event);});
             dirty=true;
         }
     }
+    if first&&startup_reconciled{let mut control=ivars.desk_control.borrow_mut();if control.outcome_retry.is_none(){control.outcomes_initialized=true;}}
     dirty
 }
 
@@ -1101,6 +1113,10 @@ pub(super) fn apply_foreground_action(delegate:&AppDelegate)->bool{
             let target=PathBuf::from(&active.workspace);
             if !protocol::desk::known_workspaces().contains(&target){
                 "No Stop sent: the intended running workspace is not uniquely grounded.".into()
+            }else if active.auto_id.is_none()&&active.turn.is_none(){
+                // Dispatch was visible at submission but no exact worker turn
+                // existed then. Never transfer that Stop to a later/replacement turn.
+                "No Stop sent: the dispatch was awaiting its worker identity when you asked. I cannot safely stop an unidentified or replacement task; check current work and ask again if it is running.".into()
             }else{
                 let same=desk_runtime(delegate,&target,|runtime|same_active_work(runtime,&active)).unwrap_or(false);
                 if same {stop_workspace(delegate,&root,&target)}
@@ -1295,6 +1311,11 @@ fn pinned_stop_cannot_cancel_replacement_worker(){
     let mut pin=protocol::desk::ActiveWork{workspace:"/Fixture".into(),session:Some("worker".into()),turn:Some(7),auto_id:None};
     assert!(same_active_work(&runtime,&pin));
     runtime.streaming_turn=Some(8);
+    assert!(!same_active_work(&runtime,&pin));
+    // A queued dispatch was observed before an exact worker turn existed.
+    pin.turn=None;runtime.dispatch_pending=true;
+    assert!(!same_active_work(&runtime,&pin));
+    runtime.streaming_turn=None;
     assert!(!same_active_work(&runtime,&pin));
     pin.auto_id=Some("original-auto".into());runtime.auto.active=true;runtime.auto.desk_id=Some("original-auto".into());
     assert!(same_active_work(&runtime,&pin)); // same workflow, next internal turn

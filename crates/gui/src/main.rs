@@ -1600,7 +1600,7 @@ fn desk_active_work(delegate:&AppDelegate)->Vec<protocol::desk::ActiveWork>{
     protocol::desk::known_workspaces().into_iter().filter_map(|path|{
         let runtime=background.get(&path).or_else(||(active.workspace.as_deref()==Some(path.as_path())).then_some(&*active))?;
         let auto_id=runtime.auto.active.then(||runtime.auto.desk_id.clone()).flatten();
-        if auto_id.is_none()&&runtime.streaming_turn.is_none(){return None;}
+        if auto_id.is_none()&&runtime.streaming_turn.is_none()&&!runtime.dispatch_pending{return None;}
         Some(protocol::desk::ActiveWork{workspace:path.display().to_string(),session:runtime.active_session.clone(),turn:runtime.streaming_turn,auto_id})
     }).collect()
 }
@@ -1613,10 +1613,14 @@ fn desk_chat_prompt(delegate: &AppDelegate, prompt: &str) -> String {
     let mut runs=HashMap::new();
     let mut verified_runs=HashMap::new();
     let mut objectives=HashMap::new();
-    if let Some(root)=protocol::desk::root(){
-        for run in protocol::action_history::runs(&root){if run.verified_commit(){verified_runs.insert(run.workspace.clone(),run.clone());}runs.insert(run.workspace.clone(),run);}
-        for o in protocol::action_history::objectives(&root){objectives.insert(o.workspace.clone(),o);}
-    }
+    let (runs_readable,objectives_readable)=if let Some(root)=protocol::desk::root(){
+        let runs_result=protocol::action_history::read_runs(&root);
+        let objectives_result=protocol::action_history::read_objectives(&root);
+        let readable=(runs_result.is_ok(),objectives_result.is_ok());
+        if let Ok(items)=runs_result{for run in items{if run.verified_commit(){verified_runs.insert(run.workspace.clone(),run.clone());}runs.insert(run.workspace.clone(),run);}}
+        if let Ok(items)=objectives_result{for o in items{objectives.insert(o.workspace.clone(),o);}}
+        readable
+    }else{(false,false)};
     let known=protocol::desk::known_workspaces();
     let statuses: Vec<_> = known.iter().map(|path| {
         let runtime = background.get(path).or_else(|| (active.workspace.as_deref()==Some(path)).then_some(&*active));
@@ -1636,10 +1640,10 @@ fn desk_chat_prompt(delegate: &AppDelegate, prompt: &str) -> String {
         let path=path.display().to_string();
         let run=runs.get(path.as_str());
         let linked_current=run.is_some_and(|r|identity.is_some_and(|(session,turn)|r.session==session&&r.turn==turn));
-        json!({"workspace":path,"runtime":status,"direction_state":if readable{plan.label()}else{"unreadable"},"active_milestone":plan.active().map(|m|m.number),"objective":objectives.get(path.as_str()).map(|o|json!({"id":o.id,"stage":o.stage,"step":o.step})),"verify_configured":protocol::task_scope::verify_command(&direction).is_some(),"verify_mode":protocol::task_scope::verify_spec(&direction).map(|spec|if spec.mode==protocol::task_scope::VerifyMode::Sandboxed{"confined local check"}else{"trusted saved check"}),"current_session":identity.map(|(session,_)|session),"current_turn":identity.map(|(_,turn)|turn),"latest_linked_run":run.map(|r|compact_linked_run(r,running&&!linked_current)),"last_verified_commit":verified_runs.get(path.as_str()).map(|r|json!({"head":r.commit,"session":r.session,"turn":r.turn,"at":r.at}))})
+        json!({"workspace":path,"runtime":status,"run_history":if runs_readable{"readable"}else{"unknown: journal unavailable or malformed"},"objective_history":if objectives_readable{"readable"}else{"unknown: journal unavailable or malformed"},"direction_state":if readable{plan.label()}else{"unreadable"},"active_milestone":plan.active().map(|m|m.number),"objective":objectives.get(path.as_str()).map(|o|json!({"id":o.id,"stage":o.stage,"step":o.step})),"verify_configured":protocol::task_scope::verify_command(&direction).is_some(),"verify_mode":protocol::task_scope::verify_spec(&direction).map(|spec|if spec.mode==protocol::task_scope::VerifyMode::Sandboxed{"confined local check"}else{"trusted saved check"}),"current_session":identity.map(|(session,_)|session),"current_turn":identity.map(|(_,turn)|turn),"latest_linked_run":run.map(|r|compact_linked_run(r,running&&!linked_current)),"last_verified_commit":verified_runs.get(path.as_str()).map(|r|json!({"head":r.commit,"session":r.session,"turn":r.turn,"at":r.at}))})
 
     }).collect();
-    format!("{prompt}{}{}",protocol::desk::CONTEXT_MARKER,json!({"app_version":running_bundle_version(),"registered":known.len(),"workspaces":statuses,"note":"Runtime state is observed; historical linked outcomes are not current actions. Use inspect_workspace for Git evidence."}))
+    format!("{prompt}{}{}",protocol::desk::CONTEXT_MARKER,json!({"app_version":running_bundle_version(),"registered":known.len(),"workspaces":statuses,"note":"Runtime state is observed; historical linked outcomes are not current actions. If a journal is unknown/unreadable, null linked results or objectives are unknown, not evidence of absence, failure, or completion. Use inspect_workspace for Git evidence."}))
 
 }
 
