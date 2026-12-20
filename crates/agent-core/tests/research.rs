@@ -601,6 +601,51 @@ fn nested_research_distinguishes_git_filename_metadata_dirty_truth_and_filtered_
 }
 
 #[test]
+fn exact_source_read_distinguishes_path_git_status_from_workspace_dirt() {
+    let (home, _workspace, desk, root) = fixture("file-status");
+    fs::write(root.join("src/dirty.rs"), "// initial\n").unwrap();
+    git(&root, &["add", "src/dirty.rs"]);
+    git(&root, &["commit", "-qm", "Tracked source fixture"]);
+    fs::write(root.join("src/dirty.rs"), "// current edit\n").unwrap();
+    git(&root, &["add", "src/dirty.rs"]);
+    fs::write(root.join("keepsake.txt"), "Unrelated human-owned file").unwrap();
+    fs::write(root.join("src/new.rs"), "// untracked source\n").unwrap();
+    let read = |path: &str| Reply {
+        text: None,
+        tool_call: Some(("source_workspace", leak(json!({"workspace":root,"operation":"read","path":path})))),
+    };
+    let mut server = MockServer::start(
+        vec![read("src/lib.rs"), read("src/dirty.rs"), read("src/new.rs"), Reply{text:Some("Observed the three exact files."), tool_call:None}],
+        false,
+    );
+    let (events, code, _) = run_stdin_with_env(
+        &desk, &server.base_url,
+        &[turn("Read the current source of these three files, without changing anything."), r#"{"type":"shutdown"}"#.into()],
+        &[("HOME", home.path().display().to_string())],
+    );
+    assert_eq!(code, Some(0));
+    let _initial = request_from(&mut server);
+    let results: Vec<serde_json::Value> = (0..3).map(|_|{
+        let request = request_from(&mut server);
+        let message = request["messages"].as_array().unwrap().last().unwrap();
+        assert_eq!(message["role"], "tool");
+        serde_json::from_str(message["content"].as_str().unwrap()).unwrap()
+    }).collect();
+    assert_eq!(events.iter().filter(|e|matches!(e,Event::ToolResult{name,..} if name=="source_workspace")).count(),3);
+    for (result, path, changed) in [
+        (&results[0], "src/lib.rs", false),
+        (&results[1], "src/dirty.rs", true),
+        (&results[2], "src/new.rs", true),
+    ] {
+        assert_eq!(result["data"]["path"], path);
+        assert_eq!(result["data"]["path_has_git_changes"], changed);
+        assert!(result.get("working_tree_dirty").is_none());
+        assert!(result["data"].get("working_tree_dirty").is_none());
+        assert!(!result.to_string().contains("keepsake.txt"));
+    }
+}
+
+#[test]
 fn rejected_initial_scratch_can_correct_same_predicate_without_pinning_invalid_scope() {
     use protocol::desk::{DirectTaskGuard,TaskAuthority};
     let (home,_workspace,_desk,root)=fixture("scratch-admission");

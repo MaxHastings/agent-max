@@ -33,6 +33,7 @@ pub(super) struct Control {
     outcome_retry:Option<std::time::Instant>,
     objectives_initialized:bool,
     objective_retry:Option<std::time::Instant>,
+    objective_read_failures:usize,
 }
 impl Control {
     pub fn load(&mut self, root: &Path) {
@@ -951,6 +952,20 @@ fn temporary_check_detail(run:&protocol::action_history::Run,events:&[Event],loc
     format!("{terminal}{}",diagnostic.map_or(String::new(),|text|format!(" Actual check output (diagnostic data): {text}")))
 }
 
+// Saved-check output is local evidence, not Desk provider context. Require
+// the exact linked worker turn and saved observation, not an arbitrary exec.
+fn saved_failure_diagnostic(run:&protocol::action_history::Run,events:&[Event])->Option<String>{
+    let check=run.check.as_ref().filter(|c|c.passed==Some(false))?;
+    let command=check.command.as_deref()?;
+    let (at,observed)=events.iter().enumerate().rev().find_map(|(at,e)|match e{
+        Event::VerificationObserved{turn_id,command:exact,passed,revision,temporary,..}
+            if *turn_id==run.turn&&exact==command=>Some((at,!temporary&&!*passed&&revision==&check.revision)),
+        _=>None,
+    })?;
+    if !observed{return None;}
+    protocol::evidence::verification_diagnostic(&events[..at],run.turn,command).filter(|output|!output.trim().is_empty())
+}
+
 /// The user sees the local worker's exact result; no additional LLM round and
 /// no raw worker text forwarded into the Desk provider's history.
 fn job_message(run:&protocol::action_history::Run,events:&[Event],auto_verified:usize)->String{
@@ -1094,8 +1109,8 @@ fn deliver_job_outcomes(delegate:&AppDelegate,root:&Path)->bool{
             if let Some(o)=objective.filter(|o|!o.stage.active()&&o.stage!=protocol::action_history::ObjectiveStage::Queued){
                 let message=format!("{}: {}",workspace.file_name().unwrap_or_default().to_string_lossy(),o.detail);
                 let model_receipt=format!("{}: objective {:?}. No worker run started. {}",workspace.file_name().unwrap_or_default().to_string_lossy(),o.stage,o.detail);
-                if session::append_job_outcome_once(root,&d.session,&id,&message,&model_receipt,None).unwrap_or_else(|_|{retry();false}){
-                    let event=Event::DeskJobOutcome{proposal_id:id.clone(),message,model_receipt,artifacts:None};
+                if session::append_job_outcome_once(root,&d.session,&id,&message,&model_receipt,None,None).unwrap_or_else(|_|{retry();false}){
+                    let event=Event::DeskJobOutcome{proposal_id:id.clone(),message,model_receipt,artifacts:None,saved_check_error:None};
                     desk_runtime(delegate,root,|r|if r.active_session.as_deref()==Some(d.session.as_str()){r.transcript.apply(&event);});dirty=true;
                 }
                 continue;
@@ -1104,8 +1119,8 @@ fn deliver_job_outcomes(delegate:&AppDelegate,root:&Path)->bool{
         }
         let Some(run)=linked.last() else{
             // App crash before worker acknowledged: do not invent a terminal result.
-            if !live && session::append_job_outcome_once(root,&d.session,&id,&format!("{}: Dispatch was recorded but the worker never confirmed it; inspect before retrying.",workspace.file_name().unwrap_or_default().to_string_lossy()),"Dispatch recorded; no worker confirmation.",None).unwrap_or_else(|_|{retry();false}) {
-                let event=Event::DeskJobOutcome{proposal_id:id.clone(),message:format!("{}: Dispatch was recorded but the worker never confirmed it; inspect before retrying.",workspace.file_name().unwrap_or_default().to_string_lossy()),model_receipt:"Dispatch recorded; no worker confirmation.".into(),artifacts:None};
+            if !live && session::append_job_outcome_once(root,&d.session,&id,&format!("{}: Dispatch was recorded but the worker never confirmed it; inspect before retrying.",workspace.file_name().unwrap_or_default().to_string_lossy()),"Dispatch recorded; no worker confirmation.",None,None).unwrap_or_else(|_|{retry();false}) {
+                let event=Event::DeskJobOutcome{proposal_id:id.clone(),message:format!("{}: Dispatch was recorded but the worker never confirmed it; inspect before retrying.",workspace.file_name().unwrap_or_default().to_string_lossy()),model_receipt:"Dispatch recorded; no worker confirmation.".into(),artifacts:None,saved_check_error:None};
                 desk_runtime(delegate,root,|r|if r.active_session.as_deref()==Some(d.session.as_str()){r.transcript.apply(&event);});dirty=true;
             }
             continue;
@@ -1152,6 +1167,12 @@ fn deliver_job_outcomes(delegate:&AppDelegate,root:&Path)->bool{
             }).unwrap_or_default();
             format!("{}: {} Request: “{label}”{files}{failure_evidence}",workspace.file_name().unwrap_or_default().to_string_lossy(),o.detail)
         }else if let Some(o)=objective{format!("{}: {} {} {step_label}.{}{failure_evidence}",workspace.file_name().unwrap_or_default().to_string_lossy(),o.detail,verified.len(),if let Some(decision)=objective_decision_detail(run,&matching){format!(" {decision}")}else if let Some(error)=run.commit_error.as_deref(){format!(" {}Commit blocked: {}.",if run.check.as_ref().is_some_and(|c|c.passed==Some(true)){"Saved verification passed. "}else{""},short_text(error,200))}else{String::new()})}else if observed_advanced{format!("{}: Verify was interrupted before a terminal receipt, but the saved check passed and current Direction already reflects the exact authorized milestone advance. No commit was confirmed.",workspace.file_name().unwrap_or_default().to_string_lossy())}else{job_message(run,&matching,verified.len())};
+        let saved_diagnostic=saved_failure_diagnostic(run,&matching);
+        let message=match &saved_diagnostic{
+            Some(output)=>format!("{message} Saved check output (diagnostic only): {output}"),
+            None=>message,
+        };
+        let local_evidence=if saved_diagnostic.is_some(){" The job receipt shows the exact saved-check output locally."}else{""};
         let plan=if run.phase==protocol::action_history::RunPhase::Finished{linked_plan(run,&matching)}else{None};
         let proposed=plan.as_ref().is_some_and(|p|p.section().is_some()||p.work().is_some());
         let blocked=run.commit_error.is_some()||matching.iter().any(|e|matches!(e,Event::CommitResult{error:Some(_),..}));
@@ -1165,13 +1186,13 @@ fn deliver_job_outcomes(delegate:&AppDelegate,root:&Path)->bool{
         let verify_label=if run.action==DispatchAction::Verify&&run.discovery_mode==Some(protocol::planning::Mode::Verification){"Temporary confined Verify"}else{run.action.label()};
         let model_receipt=if run.action==DispatchAction::Verify&&run.discovery_mode==Some(protocol::planning::Mode::Verification){
             format!("{}: {} {}. This was a temporary confined check, not saved verification authority. No implementation, ownership, Direction, milestone or commit changed.",workspace.file_name().unwrap_or_default().to_string_lossy(),stage,temporary_check_detail(run,&matching,false))
-        }else{format!("{}: {} {}. Last turn check {:?}; verified commit {:?}. {}{failure_evidence}{choices}{roadmap}{check_decision}",
+        }else{format!("{}: {} {}. Last turn check {:?}; verified commit {:?}. {}{failure_evidence}{local_evidence}{choices}{roadmap}{check_decision}",
             workspace.file_name().unwrap_or_default().to_string_lossy(),verify_label,stage,
             run.check.as_ref().and_then(|c|c.passed),run.check.as_ref().and_then(|c|c.committed_revision.as_ref()).map(|v|v.head.as_str()),
             if observed_advanced{"Worker interrupted after a recorded passing check; current Direction matches the exact authorized advance. No terminal/commit confirmation."}else if run.action==DispatchAction::Verify&&matching.iter().any(|e|matches!(e,Event::MilestoneAdvanced{turn_id}if *turn_id==run.turn)){"Saved verification passed and milestone advanced; no implementation or commit."}else if blocked{"Commit was blocked; existing changes need review."}else if choice||(proposed&&objective.is_none()){"Discovery awaits a product/work decision; no implementation in that turn."}else{""})};
-        if session::append_job_outcome_once(root,&d.session,&id,&message,&model_receipt,artifacts.clone()).unwrap_or_else(|_|{retry();false}){
+        if session::append_job_outcome_once(root,&d.session,&id,&message,&model_receipt,artifacts.clone(),saved_diagnostic.as_deref()).unwrap_or_else(|_|{retry();false}){
             ivars.desk_control.borrow_mut().delivered_outcomes.insert(id.clone());
-            let event=Event::DeskJobOutcome{proposal_id:id,message,model_receipt,artifacts};
+            let event=Event::DeskJobOutcome{proposal_id:id,message,model_receipt,artifacts,saved_check_error:saved_diagnostic};
             desk_runtime(delegate,root,|r|if r.active_session.as_deref()==Some(d.session.as_str()){r.transcript.apply(&event);});
             dirty=true;
         }
@@ -1557,11 +1578,63 @@ fn objective_decision_detail(run:&protocol::action_history::Run,events:&[Event])
         _=>None
     }
 }
+fn read_objectives_for_resume(c:&mut Control,root:&Path,now:std::time::Instant)->Option<Vec<protocol::action_history::Objective>>{
+    if c.objectives_initialized&&!c.objective_retry.is_some_and(|t|t<=now){return None;}
+    c.objectives_initialized=true;
+    c.objective_retry=None;
+    match protocol::action_history::read_objectives(root){
+        Ok(objectives)=>{c.objective_read_failures=0;Some(objectives)},
+        Err(_)=>{
+            // A partial append or transient filesystem error conveys no
+            // authority. Retry the strict read, not any individual action.
+            // Cap attempts so a damaged journal doesn't spin indefinitely.
+            const RETRY_SECS:[u64;3]=[1,2,4];
+            c.objective_retry=RETRY_SECS.get(c.objective_read_failures).map(|secs|now+std::time::Duration::from_secs(*secs));
+            c.objective_read_failures=c.objective_read_failures.saturating_add(1);
+            None
+        }
+    }
+}
+
+#[test]
+fn objective_recovery_retries_a_partial_journal_but_never_resumes_from_it(){
+    use protocol::action_history::{DiscoveryBasis,Objective,ObjectiveStage};
+    use std::time::{Duration,Instant};
+    let root=std::env::temp_dir().join(format!("desk-journal-retry-{}-{}",std::process::id(),protocol::evidence::timestamp()));
+    let basis=DiscoveryBasis{revision:protocol::revision::Revision{head:"initial".into(),fingerprint:"exact".into(),branch:None,content_fingerprint:None},direction:protocol::direction::Snapshot{authoritative:None,legacy:None}};
+    let objective=Objective{id:"queued-exact".into(),workspace:"/fixture".into(),goal:"work".into(),bounded_outcome:true,queued_after:Some("preceding".into()),editable_paths:vec![],basis,stage:ObjectiveStage::Queued,step:1,detail:"Queued.".into(),previous_turn:None,previous_session:None,verified_milestone:None,seen_work:vec![],stop_requested:false};
+    protocol::action_history::record_objective(&root,&objective).unwrap();
+    let journal=root.join("objectives.ndjson");
+    let original=std::fs::read(&journal).unwrap();
+    let mut partial=original.clone();partial.extend_from_slice(b"{\"id\":");
+    std::fs::write(&journal,&partial).unwrap();
+    let now=Instant::now();
+    let mut restored=Control::default();
+    let initial=read_objectives_for_resume(&mut restored,&root,now);
+    let scheduled=restored.objective_retry;
+    let not_due=read_objectives_for_resume(&mut restored,&root,now);
+    std::fs::write(&journal,&original).unwrap();
+    let recovered=read_objectives_for_resume(&mut restored,&root,now+Duration::from_secs(1));
+    let inactive_after_success=read_objectives_for_resume(&mut restored,&root,now+Duration::from_secs(2));
+    let mut broken=Control::default();
+    std::fs::write(&journal,&partial).unwrap();
+    for (secs,next) in [(0,Some(1)),(1,Some(3)),(3,Some(7)),(7,None)]{
+        assert!(read_objectives_for_resume(&mut broken,&root,now+Duration::from_secs(secs)).is_none());
+        assert_eq!(broken.objective_retry,next.map(|delta|now+Duration::from_secs(delta)));
+    }
+    let never_again=broken.objective_retry;
+    assert_eq!(std::fs::read(&journal).unwrap(),partial);
+    std::fs::remove_dir_all(root).unwrap();
+    assert!(initial.is_none()&&not_due.is_none()&&inactive_after_success.is_none());
+    assert_eq!(scheduled,Some(now+Duration::from_secs(1)));
+    assert_eq!(recovered.unwrap()[0].id,objective.id);
+    assert_eq!(never_again,None);
+}
+
 fn resume_objectives(delegate:&AppDelegate,root:&Path)->bool{
     use protocol::action_history::{ObjectiveStage,RunPhase};
-    {let mut c=delegate.ivars().desk_control.borrow_mut();if c.objectives_initialized&&!c.objective_retry.is_some_and(|t|t<=std::time::Instant::now()){return false;}c.objectives_initialized=true;c.objective_retry=None;}
+    let Some(objectives)=read_objectives_for_resume(&mut delegate.ivars().desk_control.borrow_mut(),root,std::time::Instant::now())else{return false;};
     let mut changed=false;
-    let Ok(objectives)=protocol::action_history::read_objectives(root)else{return false;};
     let mut counts=std::collections::HashMap::new();
     for o in objectives.iter().filter(|o|o.stage.active()){*counts.entry(o.workspace.clone()).or_insert(0usize)+=1;}
     for mut o in objectives.iter().filter(|o|o.stage.active()).cloned(){
@@ -1703,7 +1776,7 @@ fn recorded_file_reveal_rechecks_exact_session_receipt_registered_regular_path()
     std::fs::write(workspace.join("index.html"),"toy").unwrap();
     std::fs::write(workspace.join("other.html"),"not recorded").unwrap();
     let artifact=protocol::evidence::RecordedArtifacts{workspace:workspace.to_string_lossy().into_owned(),verified_revision:protocol::revision::Revision{head:"head".into(),fingerprint:"exact".into(),branch:None,content_fingerprint:None},changed_files:vec!["index.html".into()],public_changed_file_count:1};
-    let event=Event::DeskJobOutcome{proposal_id:"job".into(),message:"Done".into(),model_receipt:"Verified".into(),artifacts:Some(artifact)};
+    let event=Event::DeskJobOutcome{proposal_id:"job".into(),message:"Done".into(),model_receipt:"Verified".into(),artifacts:Some(artifact),saved_check_error:None};
     // The same canonical session helper is used by the actual native click.
     let sessions=protocol::desk::sessions(&root);
     std::fs::create_dir_all(sessions.join("thread")).unwrap();
@@ -1837,4 +1910,25 @@ fn original_verification_text_requires_exact_unique_native_request_and_human_tur
     assert_eq!(exact_verification_request(&events,"id",&proposal).as_deref(),Some("cargo test --offline"));
     events[1]=Event::DeskForegroundUser{turn_id:2,prompt:"Do a check; also tell me about PRIVATE_UNRELATED_PROJECT.".into()};
     assert!(exact_verification_request(&events,"id",&proposal).is_none());
+}
+
+#[test]
+fn saved_diagnostic_requires_exact_native_failed_observation(){
+    use protocol::action_history::{Run,RunPhase,Check};
+    let revision=protocol::revision::Revision{head:"exact".into(),fingerprint:"exact".into(),branch:None,content_fingerprint:None};
+    let mut run=Run{proposal_id:"job".into(),workspace:"/fixture".into(),session:"worker".into(),turn:9,action:DispatchAction::Verify,phase:RunPhase::Finished,at:1,check:Some(Check{command:Some("saved".into()),passed:Some(false),revision:Some(revision.clone()),committed_revision:None}),commit:None,commit_error:None,workflow_end:None,discovery_basis:None,discovery_mode:None};
+    let call=|turn_id,id:&str,name:&str,input:&str|Event::ToolCall{turn_id,call_id:id.into(),name:name.into(),input:input.into()};
+    let result=|turn_id,id:&str,name:&str,output:&str|Event::ToolResult{turn_id,call_id:id.into(),name:name.into(),output:output.into()};
+    let seen=|turn_id,passed,temporary|Event::VerificationObserved{turn_id,command:"saved".into(),passed,revision:Some(revision.clone()),observed_at:None,temporary};
+    let mut events=vec![call(9,"exact","verify","saved"),result(9,"exact","verify"," exact failure\nsecond line "),call(9,"exec","exec","saved"),result(9,"exec","exec","not a saved result"),seen(9,false,false)];
+    assert_eq!(saved_failure_diagnostic(&run,&events).as_deref(),Some("exact failure second line"));
+    events.extend([call(9,"unobserved","verify","saved"),result(9,"unobserved","verify","not observed"),seen(10,false,false)]);
+    assert_eq!(saved_failure_diagnostic(&run,&events).as_deref(),Some("exact failure second line"));
+    events.push(seen(9,false,true));
+    assert!(saved_failure_diagnostic(&run,&events).is_none());
+    events.pop();
+    run.check.as_mut().unwrap().revision=None;
+    assert!(saved_failure_diagnostic(&run,&events).is_none());
+    run.check.as_mut().unwrap().passed=Some(true);
+    assert!(saved_failure_diagnostic(&run,&events).is_none());
 }

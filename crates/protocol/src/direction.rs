@@ -76,26 +76,37 @@ pub fn snapshot(root:&Path)->std::io::Result<Snapshot>{
     Ok(Snapshot{authoritative,legacy})
 }
 
+#[derive(Debug)]
+struct DirectionConflict;
+impl std::fmt::Display for DirectionConflict {
+    fn fmt(&self,f:&mut std::fmt::Formatter<'_>)->std::fmt::Result {f.write_str("Direction changed. Review again.")}
+}
+impl std::error::Error for DirectionConflict {}
+fn conflict()->std::io::Error{std::io::Error::other(DirectionConflict)}
+pub fn is_write_conflict(error:&std::io::Error)->bool{
+    error.get_ref().is_some_and(|cause|cause.is::<DirectionConflict>())
+}
+
 /// Write the exact approved document atomically, rejecting an intervening edit.
 pub fn write_if_unchanged(root: &Path, expected: Option<&str>, text: &str) -> std::io::Result<()> {
     let state=snapshot(root)?;
-    if state.authoritative.as_deref()!=expected{return Err(std::io::Error::other("Direction changed. Review again."));}
+    if state.authoritative.as_deref()!=expected{return Err(conflict());}
     write_snapshot(root,&state,text)
 }
 pub fn write_snapshot(root:&Path,expected:&Snapshot,text:&str)->std::io::Result<()> {
     if crate::milestones::state(text)==crate::milestones::State::Invalid{return Err(std::io::Error::other("Invalid canonical roadmap; review milestone numbering, status and structure."));}
-    use std::{fs, io::{Error, Write}};
+    use std::{fs, io::Write};
     let path = root.join(AUTHORITATIVE_FILE);
     let tmp = root.join(format!(".direction-write-{}-{}.tmp", std::process::id(),
         std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos()));
     let _lock=crate::lease::acquire_named(root,"direction.lock")?;
     let mut file = fs::File::create_new(&tmp)?;
     let result = (|| {
-        if snapshot(root)? != *expected { return Err(Error::other("Direction changed. Review again.")); }
+        if snapshot(root)? != *expected { return Err(conflict()); }
         if let Ok(meta) = path.symlink_metadata() { file.set_permissions(meta.permissions())?; }
         file.write_all(text.as_bytes())?;
         file.sync_all()?;
-        if snapshot(root)? != *expected { return Err(Error::other("Direction changed. Review again.")); }
+        if snapshot(root)? != *expected { return Err(conflict()); }
         fs::rename(&tmp, path)
     })();
     if result.is_err() { let _ = fs::remove_file(tmp); }

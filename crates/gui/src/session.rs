@@ -188,11 +188,11 @@ fn read_session_events(root:&Path,session_id:&str,strict:bool)->Option<Vec<Event
     else{Some(text.lines().filter_map(|line|serde_json::from_str::<Event>(line).ok()).collect())}
 }
 
-pub fn append_job_outcome_once(root:&Path,session_id:&str,id:&str,message:&str,model_receipt:&str,artifacts:Option<protocol::evidence::RecordedArtifacts>)->std::io::Result<bool>{
+pub fn append_job_outcome_once(root:&Path,session_id:&str,id:&str,message:&str,model_receipt:&str,artifacts:Option<protocol::evidence::RecordedArtifacts>,saved_check_error:Option<&str>)->std::io::Result<bool>{
     let _lease=protocol::lease::acquire_named(root,"desk-outcome.lock")?;
     let events=strict_session_events(root,session_id).ok_or_else(||std::io::Error::other("Originating Desk session unavailable or malformed"))?;
     if events.iter().any(|e|matches!(e,Event::DeskJobOutcome{proposal_id,..} if proposal_id==id)){return Ok(false);}
-    append_desk_event(root,session_id,&Event::DeskJobOutcome{proposal_id:id.into(),message:message.into(),model_receipt:model_receipt.into(),artifacts})?;
+    append_desk_event(root,session_id,&Event::DeskJobOutcome{proposal_id:id.into(),message:message.into(),model_receipt:model_receipt.into(),artifacts,saved_check_error:saved_check_error.map(str::to_owned)})?;
     Ok(true)
 }
 
@@ -327,11 +327,11 @@ mod tests {
         let start=Event::TurnCompleted{turn_id:7}.to_line().unwrap();
         let corrupted=format!("{start}\n{{incomplete");
         fs::write(&log,&corrupted).unwrap();
-        assert!(append_job_outcome_once(&root,"desk","job-7","Actual check failed","failed",None).is_err());
+        assert!(append_job_outcome_once(&root,"desk","job-7","Actual check failed","failed",None,None).is_err());
         assert_eq!(fs::read_to_string(&log).unwrap(),corrupted);
         fs::write(&log,&start).unwrap(); // repair complete event, no terminal newline
-        assert!(append_job_outcome_once(&root,"desk","job-7","Actual check failed","failed",None).unwrap());
-        assert!(!append_job_outcome_once(&root,"desk","job-7","Actual check failed","failed",None).unwrap());
+        assert!(append_job_outcome_once(&root,"desk","job-7","Actual check failed","failed",None,None).unwrap());
+        assert!(!append_job_outcome_once(&root,"desk","job-7","Actual check failed","failed",None,None).unwrap());
         let events=strict_session_events(&root,"desk").unwrap();
         assert_eq!(events.len(),2);
         assert!(matches!(&events[1],Event::DeskJobOutcome{proposal_id,message,..}if proposal_id=="job-7"&&message=="Actual check failed"));

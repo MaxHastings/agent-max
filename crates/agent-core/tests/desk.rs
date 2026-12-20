@@ -879,7 +879,7 @@ fn speech_assessment_sees_actual_pending_worker_choice_after_known_no_effect_ret
         Event::DeskEffectRequested{turn_id:1,proposal_id:"pending".into(),invocation_id:"old".into(),deadline_ms:0,effect:protocol::desk::ForegroundEffect::Proposal{proposal:Box::new(proposal.clone()),editable_paths:vec![],start_objective:None,bounded_outcome:false,continuation:None,observed_active_job:None}},
         Event::DeskDecision{proposal_id:"pending".into(),outcome:"Dispatched read-only planning.".into(),admitted_workspace:None},
         Event::TurnCompleted{turn_id:1},
-        Event::DeskJobOutcome{proposal_id:"pending".into(),message:"Raw worker prose".into(),model_receipt:"Pending choice job pending: Question 1: Platform? Options: 1: Desktop — native; 2: Web — browser.".into(),artifacts:None},
+        Event::DeskJobOutcome{proposal_id:"pending".into(),message:"Raw worker prose".into(),model_receipt:"Pending choice job pending: Question 1: Platform? Options: 1: Desktop — native; 2: Web — browser.".into(),artifacts:None,saved_check_error:None},
     ];
     std::fs::write(session.join("events.ndjson"),old_events.iter().map(|e|serde_json::to_string(e).unwrap()+"\n").collect::<String>()).unwrap();
     let initial=Decision{proposal_id:"pending".into(),workspace:repo.to_string_lossy().into_owned(),session:session_id.into(),proposal:proposal.clone(),outcome:"Read-only discovery dispatched.".into(),at:1,notify:true,continuation_of:None,editable_paths:vec![],known_no_effect:false};
@@ -1432,7 +1432,7 @@ fn completed_related_result_supplies_current_public_file_without_source_call(){
         Event::DeskEffectRequested{turn_id:1,proposal_id:"done".into(),invocation_id:"actual-native".into(),deadline_ms:0,effect:protocol::desk::ForegroundEffect::Proposal{proposal:Box::new(proposal),editable_paths:vec![],start_objective:None,bounded_outcome:true,continuation:None,observed_active_job:None}},
         Event::DeskDecision{proposal_id:"done".into(),outcome:"Dispatched Complete project to PaintToy".into(),admitted_workspace:Some(workspace)},
         Event::TurnCompleted{turn_id:1},
-        Event::DeskJobOutcome{proposal_id:"done".into(),message:"Actual finish.".into(),model_receipt:"Native check passed.".into(),artifacts:Some(protocol::evidence::RecordedArtifacts{workspace:folder.to_string_lossy().into_owned(),verified_revision:basis.revision.clone(),changed_files:vec!["paint.html".into()],public_changed_file_count:1})},
+        Event::DeskJobOutcome{proposal_id:"done".into(),message:"Actual finish.".into(),model_receipt:"Native check passed.".into(),artifacts:Some(protocol::evidence::RecordedArtifacts{workspace:folder.to_string_lossy().into_owned(),verified_revision:basis.revision.clone(),changed_files:vec!["paint.html".into()],public_changed_file_count:1}),saved_check_error:None},
     ];
     std::fs::write(log.join("events.ndjson"),origin.iter().map(|e|e.to_line().unwrap()+"\n").collect::<String>()).unwrap();
     let inputs=[Request::OpenSession{session_id:session.into()},Request::StartDeskTurn{prompt:"Where do I click to try it?".into(),invocation_id:"actual".into(),active_work:vec![],images:vec![]},Request::Shutdown].map(|r|serde_json::to_string(&r).unwrap());
@@ -2237,4 +2237,81 @@ fn unsuccessful_source_operation_cannot_claim_native_source_observation_on_reply
     assert!(!events.iter().any(|e|matches!(e,Event::AssistantDelta{text,..}if text.contains("Source inspected; no runtime test ran for this answer."))));
     let wire=request_from(&mut reopened);assert!(!wire["messages"].to_string().contains("[Historical source observation]"));
     assert!(reopened.requests.try_iter().next().is_none());
+}
+
+#[test]
+fn desk_description_lookup_returns_unregistered_candidate_without_effects(){
+    let home=TempWorkspace::new("desk-description");
+    let desk=home.path().join(".pi/desk");
+    std::fs::create_dir_all(&desk).unwrap();
+    let hac=home.path().join("Documents/AgenticSoftwareHarness");
+    let lang=home.path().join("Documents/Arbor");
+    for path in [&hac,&lang]{std::fs::create_dir_all(path.join(".git")).unwrap();}
+    std::fs::write(hac.join("README.md"),"An agent harness and workbench.").unwrap();
+    std::fs::write(lang.join("README.md"),"Programming language for LLMs. NEVER_SEND_DESCRIPTION_BYTES.").unwrap();
+    let registry=home.path().join(".pi/workspaces.json");
+    std::fs::write(&registry,serde_json::json!([hac.canonicalize().unwrap()]).to_string()).unwrap();
+    let before=std::fs::read(&registry).unwrap();
+    for (label,args) in [
+        ("read",serde_json::json!({"mode":"description","name":"programming language LLMs"})),
+        ("add",serde_json::json!({"mode":"description","name":"programming language LLMs","register_if_unique":true})),
+        ("wrong",serde_json::json!({"mode":"unknown","name":"Arbor"})),
+    ]{
+        let mut provider=MockServer::start(vec![
+            capability_primary(serde_json::json!({}),"find_project",args),
+        ],false);
+        let request=Request::StartDeskTurn{prompt:"Where is that project for a programming language for LLMs? I forgot its name.".into(),invocation_id:label.into(),active_work:vec![],images:vec![]};
+        let (events,code,_)=run_stdin_with_env(&desk,&provider.base_url,&[serde_json::to_string(&request).unwrap(),r#"{"type":"shutdown"}"#.into()],&[("HOME",home.path().display().to_string())]);
+        assert_eq!(code,Some(0));
+        assert!(!events.iter().any(|e|matches!(e,Event::DeskEffectRequested{..})),"{label}");
+        let lookups:Vec<_>=events.iter().filter_map(|e|if let Event::DeskProjectLookup{receipt,..}=e{Some(receipt)}else{None}).collect();
+        if label=="read" {
+            assert_eq!(lookups.len(),1);
+            assert_eq!(lookups[0].lookup.candidates.len(),1);
+            assert!(lookups[0].lookup.by_description);
+            assert_eq!(lookups[0].lookup.candidates[0].path,lang.canonicalize().unwrap().to_str().unwrap());
+        }else{assert!(lookups.is_empty(),"{label}");}
+        let wire=request_from(&mut provider).to_string();
+        assert!(!wire.contains("NEVER_SEND_DESCRIPTION_BYTES")&&!wire.contains(lang.to_str().unwrap()),"{label}");
+    }
+    assert_eq!(std::fs::read(&registry).unwrap(),before);
+}
+
+#[test]
+fn reopened_saved_failure_shows_exact_local_receipt_without_tool_or_provider_output(){
+    let home=TempWorkspace::new("desk-exact-saved-failure");
+    let desk=home.path().join(".pi/desk");
+    let session="20260101-120000-001-4040";
+    let log=desk.join("sessions").join(session);
+    std::fs::create_dir_all(&log).unwrap();
+    let prior=[
+        Event::TurnStarted{turn_id:1,prompt:"Run the saved check for Reports.".into()},
+        Event::DeskForegroundUser{turn_id:1,prompt:"Run the saved check for Reports.".into()},
+        Event::DeskActionRequested{turn_id:1,proposal_id:"linked-check".into(),proposal:Box::new(Proposal::Dispatch{workspace:"/fixture/Reports".into(),action:protocol::desk::DispatchAction::Verify,prompt:None,expected_direction:None,expected_revision:None}),invocation_id:"native".into(),deadline_ms:0},
+        Event::TurnCompleted{turn_id:1},
+        Event::DeskJobOutcome{proposal_id:"linked-check".into(),message:"Original raw check failure UNDISCLOSED_TEST_ERROR".into(),model_receipt:"The native saved check failed.".into(),artifacts:None,saved_check_error:Some("UNDISCLOSED_TEST_ERROR".into())},
+        Event::DeskJobOutcome{proposal_id:"other-thread".into(),message:"Not attributable here.".into(),model_receipt:"Failed".into(),artifacts:None,saved_check_error:Some("OTHER_PROJECT_SECRET".into())},
+    ];
+    std::fs::write(log.join("events.ndjson"),prior.iter().map(|e|e.to_line().unwrap()+"\n").collect::<String>()).unwrap();
+    let ask=|request:&str|[Request::OpenSession{session_id:session.into()},Request::StartDeskTurn{prompt:request.into(),invocation_id:"actual-human".into(),active_work:vec![],images:vec![]},Request::Shutdown].map(|r|serde_json::to_string(&r).unwrap());
+    let env=[("HOME",home.path().display().to_string())];
+    let mut provider=MockServer::start(vec![
+        Reply{text:Some(r#"{"response":{"kind":"saved_check","job_id":"linked-check"}}"#),tool_call:None},
+    ],false);
+    let (events,code,_)=run_stdin_with_env(&desk,&provider.base_url,&ask("What was the exact reason the saved check failed?"),&env);
+    assert_eq!(code,Some(0));
+    assert!(events.iter().any(|e|matches!(e,Event::DeskSavedCheckShown{proposal_id,..} if proposal_id=="linked-check")));
+    assert!(!events.iter().any(|e|matches!(e,Event::ToolCall{..}|Event::DeskEffectRequested{..})));
+    let request=request_from(&mut provider).to_string();
+    assert!(request.contains("saved_check_references")&&request.contains("linked-check"));
+    assert!(!request.contains("UNDISCLOSED_TEST_ERROR")&&!request.contains("OTHER_PROJECT_SECRET")&&!request.contains("other-thread"));
+    assert!(provider.requests.try_iter().next().is_none());
+    let mut forged=MockServer::start(vec![
+        Reply{text:Some(r#"{"response":{"kind":"saved_check","job_id":"other-thread"}}"#),tool_call:None},
+        Reply{text:Some(r#"{"response":{"kind":"reply","text":"I don’t have that run’s error in this thread."}}"#),tool_call:None},
+    ],false);
+    let (events,code,_)=run_stdin_with_env(&desk,&forged.base_url,&ask("What blocked the other thread?"),&env);
+    assert_eq!(code,Some(0));
+    assert!(!events.iter().any(|e|matches!(e,Event::DeskSavedCheckShown{..}|Event::ToolCall{..}|Event::DeskEffectRequested{..})));
+    for _ in 0..2{let wire=request_from(&mut forged).to_string();assert!(!wire.contains("UNDISCLOSED_TEST_ERROR")&&!wire.contains("OTHER_PROJECT_SECRET"));}
 }

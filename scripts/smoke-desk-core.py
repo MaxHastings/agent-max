@@ -349,7 +349,10 @@ with tempfile.TemporaryDirectory(prefix='desk-core-smoke-') as tmp,http.server.T
  if a.legacy_reverify:env['AGENT_MAX_CORE_LEGACY_PHASE']='reverify'
  if a.legacy_workspace:env['AGENT_MAX_CORE_LEGACY_PHASE']='workspace'
  if (a.objective or a.objective_restart or a.objective_scaffold or a.objective_recovery) and not a.sequence_file:env['AGENT_MAX_QA_SEQUENCE']=json.dumps([{'prompt':'Finish LegacyJournal','waitText':'All agreed milestones are marked done after verified work and model-reviewed readiness.'}])
- if a.objective_restart:env['AGENT_MAX_QA_INTERRUPT_OBJECTIVE']='1'
+ if a.objective_restart:
+  # The interrupt hook is intentionally available only to background QA.
+  env['AGENT_MAX_QA_BACKGROUND']='1'
+  env['AGENT_MAX_QA_INTERRUPT_OBJECTIVE']='1'
  if a.objective_scope:env['AGENT_MAX_QA_SEQUENCE']=json.dumps([{'prompt':'Finish LegacyJournal','waitText':'No exact verified committed progress'}])
  if a.objective_repeat:env['AGENT_MAX_QA_SEQUENCE']=json.dumps([{'prompt':'Finish LegacyJournal','waitText':'Repeated work or a long-running milestone'}])
  if a.objective_stop:env['AGENT_MAX_QA_SEQUENCE']=json.dumps([{'prompt':'Finish LegacyJournal','waitRunning':'LegacyJournal'},{'prompt':'Stop LegacyJournal','waitText':'Stopped at your request.','waitStopped':'LegacyJournal'}])

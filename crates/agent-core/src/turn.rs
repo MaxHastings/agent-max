@@ -285,6 +285,10 @@ pub fn run_turn(
         if matches!(route.intent,SpeechAct::Discuss|SpeechAct::Unclear){
             match decision.response{
                 PrimaryResponse::Reaction{emoji}=>{messages.push(json!({"role":"assistant","content":emoji}));emit(Event::DeskReaction{turn_id,emoji});},
+                PrimaryResponse::SavedCheck{job_id} if desk_dialogue.knows_saved_check(&job_id,turn_id)=>{
+                    messages.push(json!({"role":"assistant","content":"The app displayed the recorded saved-check failure locally."}));
+                    emit(Event::DeskSavedCheckShown{turn_id,proposal_id:job_id});
+                },
                 PrimaryResponse::Reply{text}=>{messages.push(json!({"role":"assistant","content":text}));emit(Event::AssistantDelta{turn_id,text});},
                 _=>return Err(HttpError::Policy("No conversational response was selected.".into())),
             }
@@ -796,14 +800,20 @@ pub fn run_turn(
                         Err(error)=>format!("No action performed: {error}")
                     }
                 } else if call.name=="find_project" {
-                    if !interactive_desk||invocation_id.is_none()||desk_session_id.is_none(){"No project lookup: an active human conversation with a durable session is required.".into()}
+                    let mode=crate::desk_intent::project_lookup_mode(&args);
+                    let description=mode==Ok(crate::desk_intent::ProjectLookupMode::Description);
+                    if let Err(error)=mode{format!("No project lookup: {error}")}
+                    else if description&&(!primary_round||primary_round_number!=1){"No project lookup: a description search must be in the initial current Desk plan.".into()}
+                    else if !interactive_desk||invocation_id.is_none()||desk_session_id.is_none(){"No project lookup: an active human conversation with a durable session is required.".into()}
                     else if args.get("name").is_some()&&args["name"].as_str().is_none()||!conversation_assessment.as_ref().is_some_and(|a|crate::desk_intent::lookup_permits(a,args["name"].as_str())){"No project lookup: the actual current request did not authorize this exact name or historical receipt retrieval.".into()}
                     else if args.get("register_if_unique").is_some_and(|v|!v.is_boolean())||args["register_if_unique"]==true&&!args["name"].as_str().is_some_and(|name|conversation_assessment.as_ref().is_some_and(|a|a.register_for.iter().any(|scope|scope.eq_ignore_ascii_case(name.trim())))){
                         "No project registration: the initial current operation did not authorize this exact combined lookup.".into()
                     }
                     else if args.get("name").is_none(){desk_dialogue.compact_lookup_receipts().to_string()}
                     else if current_lookups.len()>=8{"Lookup limit for this turn reached; narrow the project name or choose an observed candidate.".into()}
-                    else{match args["name"].as_str().ok_or("Project name required".to_string()).and_then(protocol::desk::find_projects){
+                    else{match args["name"].as_str().ok_or("Project name required".to_string()).and_then(|query|{
+                        if description{protocol::desk::find_projects_by_description(query)}else{protocol::desk::find_projects(query)}
+                    }){
                         Ok(result)=>{
                             let id=format!("lookup-{}-{turn_id}-{}",desk_session_id.unwrap_or("unavailable"),current_lookups.len()+1);
                             let mut receipt=protocol::desk::ProjectLookupReceipt{id,lookup:result,changed:vec![]};
@@ -819,7 +829,7 @@ pub fn run_turn(
                             // candidate can be presented or authorized.
                             emit(Event::DeskProjectLookup{turn_id,receipt:receipt.clone()});
                             let result=json!({"lookup_id":receipt.id,"candidates":candidates,"changed_candidates":receipt.changed,"truncated":receipt.lookup.truncated,"checked_roots":receipt.lookup.checked_roots,"max_depth":receipt.lookup.max_depth,"searched":"Bounded visible folder metadata only, not a complete filesystem inventory. A changed candidate needs a fresh human selection. No project registration or work performed."}).to_string();
-                            current_lookup_queries.push((receipt.id.clone(),args["name"].as_str().unwrap_or_default().to_owned()));
+                            if !description{current_lookup_queries.push((receipt.id.clone(),args["name"].as_str().unwrap_or_default().to_owned()));}
                             round_lookup_displayed=true;
                             if args["register_if_unique"]==true{
                                 let selected=receipt.lookup.candidates.first().filter(|p|!receipt.lookup.truncated&&receipt.changed.is_empty()&&receipt.lookup.candidates.len()==1&&std::path::Path::new(&p.path).file_name().and_then(|n|n.to_str()).is_some_and(|name|name.eq_ignore_ascii_case(args["name"].as_str().unwrap_or_default().trim())));

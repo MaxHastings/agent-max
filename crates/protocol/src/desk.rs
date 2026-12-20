@@ -129,7 +129,7 @@ fn existing_workspace_metadata(home:&Path,path:&Path)->Result<ExistingWorkspace,
     #[cfg(not(unix))] {let _=meta;Err("Existing workspace identity unavailable on this platform".into())}
 }
 #[derive(Debug,Clone,PartialEq,Eq,Serialize,Deserialize)]
-pub struct ProjectLookup {pub candidates:Vec<ExistingWorkspace>,pub truncated:bool,#[serde(default)] pub checked_roots:Vec<String>,#[serde(default)] pub max_depth:usize}
+pub struct ProjectLookup {pub candidates:Vec<ExistingWorkspace>,pub truncated:bool,#[serde(default)] pub checked_roots:Vec<String>,#[serde(default)] pub max_depth:usize,#[serde(default)] pub by_description:bool}
 /// Local session receipt, never replayed as raw provider context.
 #[derive(Debug,Clone,PartialEq,Eq,Serialize,Deserialize)]
 pub struct ProjectLookupReceipt {pub id:String,pub lookup:ProjectLookup,#[serde(default)] pub changed:Vec<String>}
@@ -156,9 +156,25 @@ pub fn find_projects(query:&str)->Result<ProjectLookup,String>{
     find_projects_in(&home,query)
 }
 fn find_projects_in(home:&Path,query:&str)->Result<ProjectLookup,String>{
+    project_lookup_in(home,query,false)
+}
+/// A separate read-only search lane. It can suggest candidates, never authorize
+/// registration or treat a description as an exact project identity.
+pub fn find_projects_by_description(query:&str)->Result<ProjectLookup,String>{
+    let home=std::env::var_os("HOME").and_then(|p|PathBuf::from(p).canonicalize().ok()).ok_or("Home unavailable")?;
+    project_lookup_in(&home,query,true)
+}
+fn project_words(text:&str)->impl Iterator<Item=&str>{
+    text.split(|c:char|!c.is_alphanumeric()).filter(|w|!w.is_empty())
+}
+fn project_lookup_in(home:&Path,query:&str,description:bool)->Result<ProjectLookup,String>{
     let query=query.trim().to_lowercase();
-    if query.is_empty()||query.len()>120||query.chars().any(|c|c=='/'||c as u32==92||c.is_control()){return Err("Search for a project name, not a path or glob.".into());}
-    let mut candidates=vec![];let mut scanned=0usize;let mut truncated=false;
+    if query.is_empty()||query.len()>120||query.chars().any(|c|c=='/'||c as u32==92||c.is_control()){return Err("Search for a project name or clues, not a path or glob.".into());}
+    let terms:std::collections::BTreeSet<_>=project_words(&query).collect();
+    if description&&(!(2..=6).contains(&terms.len())||terms.iter().any(|s|s.len()<2)){
+        return Err("Search by two to six distinct project clues.".into());
+    }
+    let mut candidates=vec![];let mut scanned=0usize;let mut descriptions=0usize;let mut truncated=false;
     let mut checked_roots=vec![];let mut pending=vec![];
     for name in ["Documents","Desktop"]{
         let root=home.join(name);
@@ -178,7 +194,32 @@ fn find_projects_in(home:&Path,query:&str)->Result<ProjectLookup,String>{
             if name.starts_with('.')||matches!(name.as_str(),"target"|"node_modules"|"vendor"|"build"|"dist"|"Library"|"Applications"|"DerivedData"|"Pods"){continue;}
             let path=entry.path();
             if !path.symlink_metadata().is_ok_and(|m|m.is_dir())||path.canonicalize().ok().as_ref()!=Some(&path){truncated=true;continue;}
-            if name.to_lowercase().contains(&query){
+            let name_lower=name.to_lowercase();
+            let repo=path.join(".git").symlink_metadata();
+            let eligible_repo=repo.as_ref().is_ok_and(|m|m.file_type().is_dir()||m.file_type().is_file());
+            let matched=if !description{name_lower.contains(&query)}else if !eligible_repo{false}else if descriptions>=128{truncated=true;false}else{
+                use std::io::Read;
+                descriptions+=1;
+                let mut words=name_lower.clone();
+                for filename in ["README.md","README","PROJECT_DIRECTION.md"] {
+                    let file=path.join(filename);
+                    match file.symlink_metadata(){
+                        Ok(meta) if meta.file_type().is_file()&&file.canonicalize().ok().as_ref()==Some(&file)=>{
+                            let mut bytes=Vec::new();
+                            match std::fs::File::open(&file).and_then(|f|f.take(4097).read_to_end(&mut bytes)){
+                                Ok(n)=>{if n>4096{truncated=true;bytes.truncate(4096);} words.push(' ');words.push_str(&String::from_utf8_lossy(&bytes).to_lowercase());}
+                                Err(_)=>truncated=true,
+                            }
+                        }
+                        Ok(_)=>truncated=true,
+                        Err(e) if e.kind()==std::io::ErrorKind::NotFound=>(),
+                        Err(_)=>truncated=true,
+                    }
+                }
+                let available:std::collections::BTreeSet<_>=project_words(&words).collect();
+                terms.is_subset(&available)
+            };
+            if matched{
                 if let Ok(candidate)=existing_workspace_metadata(home,&path){
                     if candidates.len()>=20{truncated=true;break;}
                     candidates.push(candidate);
@@ -186,7 +227,7 @@ fn find_projects_in(home:&Path,query:&str)->Result<ProjectLookup,String>{
             }
             // A project root can contain nested projects, but do not enumerate
             // its potentially huge source tree during a name lookup.
-            match path.join(".git").symlink_metadata(){
+            match repo{
                 Ok(_)=>(), // exact repo root is a deliberate bounded leaf
                 Err(e) if e.kind()==std::io::ErrorKind::NotFound=>{
                     if depth<3{dirs.push((path,depth+1));}
@@ -200,7 +241,7 @@ fn find_projects_in(home:&Path,query:&str)->Result<ProjectLookup,String>{
     }
     candidates.sort_by_key(|p|(!Path::new(&p.path).file_name().is_some_and(|n|n.to_string_lossy().to_lowercase()==query),p.path.clone()));
     candidates.dedup_by(|a,b|a.path==b.path);
-    Ok(ProjectLookup{candidates,truncated,checked_roots,max_depth:4})
+    Ok(ProjectLookup{candidates,truncated,checked_roots,max_depth:4,by_description:description})
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -527,7 +568,7 @@ pub fn foreground_specs(mut specs:Vec<Value>)->Vec<Value>{
         }
     }
     specs.push(json!({"type":"function","function":{"name":"plan_project","description":"Start a NEW separate read-only strategic planning job ONLY when the human explicitly requests making a new or revised plan; never use to explain an existing plan, design, progress or current work. Choose roadmap for project direction and review for assessing existing work or maintenance, even if no roadmap exists. For requested concrete work use work_on_project instead.","parameters":{"type":"object","properties":{"workspace":{"type":"string"},"focus":{"type":"string"},"purpose":{"type":"string","enum":["roadmap","review"]}},"required":["workspace"],"additionalProperties":false}}}));
-    specs.push(json!({"type":"function","function":{"name":"find_project","description":"Find an existing project folder by name under Documents/Desktop using bounded local directory metadata only. If name is omitted, retrieve the compact exact candidates already observed in this conversation (no new search or raw paths); use that for a confirmation after older context was compacted. No file contents or project work. Set register_if_unique=true only when the human explicitly asks to add the found folder to projects; the host registers only a complete, unique, unchanged exact-name match after independent authorization. Otherwise it just displays matching folders.","parameters":{"type":"object","properties":{"name":{"type":"string"},"register_if_unique":{"type":"boolean","default":false}},"additionalProperties":false}}}));
+    specs.push(json!({"type":"function","function":{"name":"find_project","description":"Find an existing folder in Documents/Desktop. Default mode name searches folder names; omit name to retrieve historical choices only. For an explicit request to locate an existing but unnamed project, use mode description and put two to six distinctive user-supplied clue words in name. This searches bounded project metadata and returns possible folders, not project identity or file contents. Description searches cannot register. Set register_if_unique=true only for an explicit request to find and add an exact named folder; the host independently validates uniqueness and authorization.","parameters":{"type":"object","properties":{"name":{"type":"string"},"mode":{"type":"string","enum":["name","description"],"default":"name"},"register_if_unique":{"type":"boolean","default":false}},"additionalProperties":false}}}));
     specs.push(json!({"type":"function","function":{"name":"register_workspace","description":"Register one exact existing project folder selected by the human. Use its native lookup candidate_id (including from an earlier turn) or exact absolute path explicitly provided by the human. A replaced folder needs a fresh human selection, never relookup automatically to override old consent. No project edits, init or work.","parameters":{"type":"object","properties":{"workspace":{"type":"string"},"candidate_id":{"type":"string"}},"additionalProperties":false}}}));
     specs.push(json!({"type":"function","function":{"name":"verify_workspace","description":"Actually check the selected project without edits, saved Direction changes, commits or milestone advancement. Select explicit check_mode: behavior means verify the user's requested behavior through a temporary confined check, with a meaningful focus (no exact_command); saved means explicitly run the current authoritative saved Verify Command, no focus or exact_command and no fallback; exact_command means execute the current human's literal command in confinement, no focus, cannot substitute a different check. Broader permissions are never granted.","parameters":{"type":"object","properties":{"workspace":{"type":"string"},"check_mode":{"type":"string","enum":["behavior","saved","exact_command"]},"focus":{"type":"string","description":"Required only for behavior mode: specific behavior the human asked to verify."},"exact_command":{"type":"string","description":"Required only for exact_command mode: literal current human command, never model-written."}},"required":["workspace","check_mode"],"additionalProperties":false}}}));
     specs.push(json!({"type":"function","function":{"name":"stop_workspace","description":"Request immediate Stop of one exact known running workspace; no rollback and no broad cancellation. Use when the human asks to stop or cancel that workspace, even if they also want to discuss something else. Rust validates the target and returns the actual result.","parameters":{"type":"object","properties":{"workspace":{"type":"string","description":"Exact registered workspace path"}},"required":["workspace"],"additionalProperties":false}}}));
@@ -872,6 +913,35 @@ fn find_existing_projects_is_bounded_metadata_and_does_not_follow_aliases(){
     let old=existing_workspace_metadata(&home,&path).unwrap();
     std::fs::rename(&path,home.join("Desktop/Retired")).unwrap();std::fs::create_dir(&path).unwrap();
     assert_ne!(existing_workspace_metadata(&home,&path).unwrap(),old);
+    std::fs::remove_dir_all(temp).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn description_lookup_finds_unregistered_repo_without_exposing_readme(){
+    let temp=std::env::temp_dir().join(format!("desk-description-{}-{}",std::process::id(),crate::evidence::timestamp()));
+    let projects=temp.join("Documents/Projects");
+    for item in ["DigitalLife","WrongHarness","AliasReadme","HugeDescription"]{
+        std::fs::create_dir_all(projects.join(item).join(".git")).unwrap();
+    }
+    let real=projects.join("DigitalLife");
+    std::fs::write(real.join("README.md"),"Randomly initialized programs and evolution in a tiny simulation. RAW_UNSHARED_README_MARKER").unwrap();
+    std::fs::write(projects.join("WrongHarness/README.md"),"Tools for making LLM programs.").unwrap();
+    std::fs::create_dir_all(temp.join("Library")).unwrap();
+    let outside=temp.join("Library/private.txt");
+    std::fs::write(&outside,"programs and evolution").unwrap();
+    std::os::unix::fs::symlink(&outside,projects.join("AliasReadme/README.md")).unwrap();
+    std::fs::write(projects.join("HugeDescription/README.md"),format!("{} programs evolution"," ".repeat(4097))).unwrap();
+    let home=temp.canonicalize().unwrap();
+    let receipt=project_lookup_in(&home,"programs evolution",true).unwrap();
+    assert_eq!(receipt.candidates.len(),1);
+    assert!(receipt.candidates[0].path.ends_with("/DigitalLife"));
+    assert!(receipt.truncated);
+    assert!(!serde_json::to_string(&receipt).unwrap().contains("RAW_UNSHARED_README_MARKER"));
+    assert!(project_lookup_in(&home,"/programs evolution",true).is_err());
+    assert!(project_lookup_in(&home,"evolution",true).is_err());
+    assert!(find_projects_in(&home,"programs evolution").unwrap().candidates.is_empty());
+    assert_eq!(find_projects_in(&home,"DigitalLife").unwrap().candidates.len(),1);
     std::fs::remove_dir_all(temp).unwrap();
 }
 

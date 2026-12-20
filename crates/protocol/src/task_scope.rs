@@ -144,6 +144,11 @@ pub fn path_in_scope(allowed:&str,candidate:&str)->bool{
 /// deliberately declared with a trailing slash; existing file scopes
 /// never widen merely because a later filesystem change creates a directory.
 pub fn normalize_foreground_paths(root:&Path,paths:&[String])->Result<Vec<String>,String>{
+    // Only an exact, sole root selector is equivalent to omitting a
+    // foreground file limit. The workspace and outcome still go through
+    // independent authorization. Never drop or broaden a mixed list; standing
+    // scopes and path checks continue to reject every root selector.
+    if paths.len()==1 && paths[0]=="." {return Ok(vec![]);}
     let mut result=Vec::new();
     for raw in paths {
         let path=safe_relative(raw)?;
@@ -296,6 +301,16 @@ mod tests {
         assert!(path_in_scope("src/file","src/file"));
         assert!(!path_in_scope("src/file","src/file/"));
         assert!(!path_in_scope("src/file","src/file/child"));
+    }
+    #[test]
+    fn sole_foreground_root_means_no_extra_path_restriction_but_never_a_standing_scope() {
+        let root = std::env::current_dir().unwrap();
+        assert_eq!(normalize_foreground_paths(&root,&[".".into()]).unwrap(), Vec::<String>::new());
+        assert!(normalize_foreground_paths(&root,&[".".into(),"src/lib.rs".into()]).is_err());
+        assert!(normalize_foreground_paths(&root,&["./".into()]).is_err());
+        assert!(normalize_foreground_paths(&root,&["../".into()]).is_err());
+        assert!(validate_paths(&root,&[".".into()]).is_err());
+        assert!(!path_in_scope(".","src/lib.rs"));
     }
     #[test]
     fn scoped_paths_cannot_escape_or_edit_direction() {

@@ -68,6 +68,7 @@ pub struct Transcript {
     last_prompt_turn: Option<u64>,
     direct_effects: std::collections::BTreeMap<String,ForegroundAck>,
     direct_receipts: std::collections::BTreeMap<String,String>,
+    saved_check_errors: std::collections::BTreeMap<String,String>,
 }
 
 #[derive(Debug,Clone,PartialEq)]
@@ -167,7 +168,17 @@ impl Transcript {
 
             Event::PlanningResult{turn_id,result}=>self.rows.push(Row::Planning{turn_id:*turn_id,result:result.clone(),decision:None}),
             Event::MilestoneAdvanced{..}=>self.rows.push(Row::DeskOutcome("Saved verification passed; milestone advanced.".into())),
-            Event::DeskJobOutcome { proposal_id,message,artifacts,.. } => {
+            Event::DeskSavedCheckShown{turn_id,proposal_id} if self.last_prompt_turn==Some(*turn_id)=>{
+                let text=self.saved_check_errors.get(proposal_id).map(|error|format!("The saved check failed: {error}"))
+                    .unwrap_or_else(||"The saved-check error is no longer available in this conversation.".into());
+                self.rows.push(Row::DeskAcknowledgment(text));
+                self.last_prompt_turn=None;
+            },
+            Event::DeskSavedCheckShown{..}=>{},
+            Event::DeskJobOutcome { proposal_id,message,artifacts,saved_check_error,.. } => {
+                if let Some(error)=saved_check_error.as_ref().filter(|error|!error.trim().is_empty()){
+                    self.saved_check_errors.insert(proposal_id.clone(),error.clone());
+                }
                 // A native recorded verified commit is a stronger fact than
                 // any assistant wording. Keep the full original notice in
                 // details; only exact typed effects get a compact headline.
@@ -184,7 +195,11 @@ impl Transcript {
                 // persisted native result, never copied into provider context.
                 let count=receipt.lookup.candidates.len();
                 let coverage=if receipt.lookup.truncated{" Search was incomplete."}else{""};
-                let headline=match count{0=>"No matching project folders found in the checked locations.".into(),1=>"Found one matching project folder.".into(),_=>format!("Found {count} matching project folders.")};
+                let headline=if receipt.lookup.by_description{match count{
+                    0=>"No project folders matched those clues in the locations checked.".into(),
+                    1=>"Found one possible project folder.".into(),
+                    _=>format!("Found {count} possible project folders.")
+                }}else{match count{0=>"No matching project folders found in the checked locations.".into(),1=>"Found one matching project folder.".into(),_=>format!("Found {count} matching project folders.")}};
                 self.rows.push(Row::DeskOutcome(format!("{headline}{coverage}")));
                 for (index,candidate) in receipt.lookup.candidates.iter().enumerate(){
                     let path=std::path::Path::new(&candidate.path);
@@ -404,11 +419,16 @@ mod tests {
         let mut transcript=Transcript::default();
         let home=std::env::var_os("HOME").map(std::path::PathBuf::from).unwrap();
         let candidate=|parent:&str,inode|protocol::desk::ExistingWorkspace{path:home.join("Documents").join(parent).join("BookBox").to_string_lossy().into_owned(),device:1,inode};
-        let receipt=protocol::desk::ProjectLookupReceipt{id:"lookup-1".into(),lookup:protocol::desk::ProjectLookup{candidates:vec![candidate("Personal",1),candidate("Work",2)],truncated:false,checked_roots:vec!["Documents".into()],max_depth:6},changed:vec!["lookup-1:2".into()]};
+        let receipt=protocol::desk::ProjectLookupReceipt{id:"lookup-1".into(),lookup:protocol::desk::ProjectLookup{candidates:vec![candidate("Personal",1),candidate("Work",2)],truncated:false,checked_roots:vec!["Documents".into()],max_depth:6,by_description:false},changed:vec!["lookup-1:2".into()]};
+        let mut described=receipt.clone();
+        described.lookup.by_description=true;
+        described.lookup.truncated=true;
         transcript.apply(&Event::DeskProjectLookup{turn_id:1,receipt});
         assert!(matches!(&transcript.rows()[0],Row::DeskOutcome(text)if text.contains("Found 2")));
         assert!(matches!(&transcript.rows()[1],Row::DeskOutcome(text)if text=="1. ~/Documents/Personal/BookBox"));
         assert!(matches!(&transcript.rows()[2],Row::DeskOutcome(text)if text.starts_with("2. ~/Documents/Work/BookBox")&&text.contains("identity changed")));
+        transcript.apply(&Event::DeskProjectLookup{turn_id:2,receipt:described});
+        assert!(matches!(&transcript.rows()[3],Row::DeskOutcome(text)if text=="Found 2 possible project folders. Search was incomplete."));
     }
 
     #[test]
@@ -517,7 +537,7 @@ mod desk_ack_tests{
         assert!(matches!(&t.rows()[1],Row::DeskAcknowledgment(text)if text.contains("handed the work to Tetris")&&!text.contains("completed")));
         t.apply(&Event::AssistantDelta{turn_id:1,text:"Other topic".into()});
         assert!(matches!(&t.rows()[2],Row::Assistant(text)if text=="Other topic"));
-        t.apply(&Event::DeskJobOutcome{proposal_id:"work".into(),message:"Actual verification failed".into(),model_receipt:"failed".into(),artifacts:None});
+        t.apply(&Event::DeskJobOutcome{proposal_id:"work".into(),message:"Actual verification failed".into(),model_receipt:"failed".into(),artifacts:None,saved_check_error:None});
         assert!(matches!(&t.rows()[3],Row::DeskJobOutcome{text,..}if text=="Actual verification failed"));
     }
     #[test]
@@ -530,6 +550,22 @@ mod desk_ack_tests{
         t.apply(&create("two"));
         t.apply(&receipt("two","Created and registered /fixture/OrbitGame. Worker unavailable"));
         assert!(matches!(&t.rows()[1],Row::DeskAcknowledgment(text)if text.contains("Worker unavailable")&&!text.contains("started building it")));
+    }
+    #[test]
+    fn reopened_saved_check_reference_renders_exact_local_diagnostic_for_its_turn() {
+        let mut t=Transcript::default();
+        let events=[
+            Event::DeskJobOutcome{proposal_id:"exact".into(),message:"Saved check failed earlier.".into(),model_receipt:"Failure observed.".into(),artifacts:None,saved_check_error:Some("exit status 65: missing settlement sample".into())},
+            Event::DeskJobOutcome{proposal_id:"other".into(),message:"Unrelated result.".into(),model_receipt:"Observed.".into(),artifacts:None,saved_check_error:None},
+            Event::TurnStarted{turn_id:7,prompt:"What blocked it?".into()},
+            Event::DeskSavedCheckShown{turn_id:6,proposal_id:"exact".into()},
+            Event::DeskSavedCheckShown{turn_id:7,proposal_id:"exact".into()},
+        ];
+        for event in events {
+            t.apply(&serde_json::from_str::<Event>(&event.to_line().unwrap()).unwrap());
+        }
+        assert_eq!(t.rows().len(),4);
+        assert!(matches!(&t.rows()[3],Row::DeskAcknowledgment(text)if text=="The saved check failed: exit status 65: missing settlement sample"));
     }
     #[test]
     fn only_typed_foreground_receipts_get_ack_and_blocker_stays_exact(){

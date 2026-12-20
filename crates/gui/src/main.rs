@@ -1515,7 +1515,7 @@ fn save_direction_expected(state: &mut WorkspaceRuntime, text: String, expected:
             }
         }
         Err(err) => {
-            state.direction_save_result=Some("invalid".into());
+            state.direction_save_result=Some(if protocol::direction::is_write_conflict(&err){"conflict"}else{"invalid"}.into());
             state.status = Some(format!("Could not save PROJECT_DIRECTION.md: {err}"));
         }
     }
@@ -2164,6 +2164,24 @@ Exit criteria: Checks run.
     }
 
 
+
+    #[test]
+    fn workspace_direction_editor_reports_external_change_as_a_conflict() {
+        let root = std::env::temp_dir().join(format!("gui-direction-conflict-{}-{}", std::process::id(),protocol::evidence::timestamp()));
+        std::fs::create_dir_all(&root).unwrap();
+        let file=root.join(protocol::direction::AUTHORITATIVE_FILE);
+        std::fs::write(&file,"Original project direction.").unwrap();
+        let opened=protocol::direction::snapshot(&root).unwrap();
+        let mut state=WorkspaceRuntime{workspace:Some(root.clone()),direction:"Original project direction.".into(),
+            direction_editor_snapshot:Some(opened.clone()),..Default::default()};
+        std::fs::write(&file,"Newer project direction.").unwrap();
+        save_direction_expected(&mut state,"My draft project direction.".into(),Some(opened));
+        let result=state.direction_save_result;
+        let persisted=std::fs::read_to_string(&file).unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+        assert_eq!(persisted,"Newer project direction.");
+        assert_eq!(result.as_deref(),Some("conflict"));
+    }
 
     #[test]
     fn compact_desk_facts_keep_terminal_and_evidence_provenance() {
