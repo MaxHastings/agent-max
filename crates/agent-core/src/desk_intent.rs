@@ -7,6 +7,28 @@ use serde::Deserialize;
 use serde_json::{json,Value};
 use std::{collections::{BTreeMap,BTreeSet},path::Path};
 
+/// A JSON object has no semantic field order, but an autoregressive cache does.
+/// Keep the stable capability and project catalog first, then append prior turns,
+/// then place turn-local evidence and the actual request last. Every value is
+/// still serialized by serde; no string interpolation of untrusted content.
+fn context_json(data: &Value) -> String {
+    let Some(object) = data.as_object() else { return data.to_string(); };
+    let first = ["capabilities", "registered_workspaces", "prior_dialogue"];
+    let last = ["current_scope", "current_operation_results", "current_turn_id", "current_human"];
+    let mut fields = Vec::with_capacity(object.len());
+    let mut append = |key: &str| {
+        if let Some(value) = object.get(key) {
+            fields.push(format!("{}:{}", serde_json::to_string(key).expect("JSON key"), value));
+        }
+    };
+    for key in first { append(key); }
+    for key in object.keys() {
+        if !first.contains(&key.as_str()) && !last.contains(&key.as_str()) { append(key); }
+    }
+    for key in last { append(key); }
+    format!("{{{}}}", fields.join(","))
+}
+
 #[derive(Default)]
 pub struct Dialogue {
     turns:BTreeMap<u64,DialogueTurn>,
@@ -288,7 +310,7 @@ impl Dialogue {
         }).collect();
         let request=|past:&[Value]|{
             let mut data=data.clone();data["prior_dialogue"]=json!(past);data["historical_project_lookup"]=self.compact_lookup_receipts();
-            vec![json!({"role":"system","content":policy}),json!({"role":"user","content":data.to_string()})]
+            vec![json!({"role":"system","content":policy}),json!({"role":"user","content":context_json(&data)})]
         };
         let mut wire=request(&past);
         if crate::context::wire_size(&wire)>budget {
@@ -896,7 +918,7 @@ pub fn primary(dialogue:&Dialogue,current:&str,turn:u64,route:Option<&Conversati
             // same actual evidence; it cannot open a new read or effect.
             let content=&mut wire[1]["content"];
             let text=if content.is_string(){content}else{&mut content[0]["text"]};
-            if let Some(raw)=text.as_str(){if let Ok(mut data)=serde_json::from_str::<Value>(raw){data["text_only"]=json!(true);data["capabilities"]=json!([]);*text=json!(data.to_string());}}
+            if let Some(raw)=text.as_str(){if let Ok(mut data)=serde_json::from_str::<Value>(raw){data["text_only"]=json!(true);data["capabilities"]=json!([]);*text=json!(context_json(&data));}}
         }
     })
 }
@@ -905,6 +927,42 @@ pub fn primary(dialogue:&Dialogue,current:&str,turn:u64,route:Option<&Conversati
 mod tests {
     use super::*;
     fn line(e:Event)->String{serde_json::to_string(&e).unwrap()}
+    #[test]
+    fn stable_catalog_and_append_only_dialogue_precede_current_request() {
+        let specs=protocol::desk::foreground_specs(protocol::desk::tool_specs());
+        let mut events=Vec::new();
+        // Long but synthetic conversation; no actual user logs or project content.
+        for n in 1..=67 {
+            events.push(line(Event::DeskForegroundUser{turn_id:n,prompt:format!("Fixture turn {n}: {}", "Preserve the current project and explain the options. ".repeat(10))}));
+            events.push(line(Event::AssistantDelta{turn_id:n,text:format!("Fixture answer {n}: {}", "Here is a possible design and the tradeoff. ".repeat(16))}));
+            events.push(line(Event::TurnCompleted{turn_id:n}));
+        }
+        let d=Dialogue::from_events(&events);
+        let wire=d.primary_wire("Hello",68,None,&specs,&[],None,&[],&[],false,false,192*1024,&[]).unwrap();
+        events.push(line(Event::DeskForegroundUser{turn_id:68,prompt:"Hello".into()}));
+        events.push(line(Event::AssistantDelta{turn_id:68,text:"Hey.".into()}));
+        events.push(line(Event::TurnCompleted{turn_id:68}));
+        let fresh=Dialogue::from_events(&events);
+        let next=fresh.primary_wire("How are you?",69,None,&specs,&[],None,&[],&[],false,false,192*1024,&[]).unwrap();
+        let a=wire[1]["content"].as_str().unwrap();
+        let b=next[1]["content"].as_str().unwrap();
+        let first_diff=a.bytes().zip(b.bytes()).take_while(|(a,b)|a==b).count();
+        let before:Value=serde_json::from_str(a).unwrap();
+        let after:Value=serde_json::from_str(b).unwrap();
+        assert_eq!(before["capabilities"],after["capabilities"]);
+        assert_eq!(before["current_human"],"Hello");
+        assert_eq!(after["current_human"],"How are you?");
+        assert_eq!(before["prior_dialogue"].as_array().unwrap().len(),67);
+        assert_eq!(after["prior_dialogue"].as_array().unwrap().len(),68);
+        assert!(first_diff > a.len()*95/100);
+        // A semantic round-trip must contain every value exactly once.
+        assert_eq!(serde_json::from_str::<Value>(&context_json(&after)).unwrap(),after);
+        let old_a=before.to_string();let old_b=after.to_string();
+        let legacy=old_a.bytes().zip(old_b.bytes()).take_while(|(a,b)|a==b).count();
+        assert!(first_diff>legacy);
+        eprintln!("initial user envelope {} bytes, old common prefix {} bytes, new {} bytes",a.len(),legacy,first_diff);
+    }
+
     #[test]
     fn actual_dialogue_keeps_prior_negative_and_offer_but_not_tools_or_background(){
         let d=Dialogue::from_events(&[
