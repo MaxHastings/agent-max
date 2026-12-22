@@ -62,6 +62,48 @@ fn save_sidebar_layout_at(path: &Path, width: u32, collapsed: bool) -> std::io::
     result
 }
 
+const DRAFT_LIMIT: usize = 1_048_576;
+
+pub fn load_composer_drafts() -> Vec<(String, String)> {
+    pi_home_file("composer-drafts.json").map(|path| load_composer_drafts_at(&path)).unwrap_or_default()
+}
+
+fn load_composer_drafts_at(path: &Path) -> Vec<(String, String)> {
+    if !path.symlink_metadata().is_ok_and(|m| m.is_file() && m.len() <= DRAFT_LIMIT as u64) {
+        return Vec::new();
+    }
+    std::fs::read_to_string(path).ok().and_then(|text| serde_json::from_str(&text).ok()).unwrap_or_default()
+}
+
+pub fn save_composer_drafts(entries: &Value) -> std::io::Result<()> {
+    let path = pi_home_file("composer-drafts.json").ok_or_else(|| std::io::Error::other("No home directory"))?;
+    save_composer_drafts_at(&path, entries)
+}
+
+fn save_composer_drafts_at(path: &Path, entries: &Value) -> std::io::Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let pairs: Vec<(String, String)> = serde_json::from_value(entries.clone()).map_err(std::io::Error::other)?;
+    if pairs.len() > 64 || pairs.iter().any(|(key, text)| key.len() > 8192 || text.len() > 200_000) {
+        return Err(std::io::Error::other("Composer draft exceeds local limits"));
+    }
+    let body = serde_json::to_vec(&pairs).map_err(std::io::Error::other)?;
+    if body.len() > DRAFT_LIMIT { return Err(std::io::Error::other("Too many composer drafts")); }
+    if path.symlink_metadata().is_ok_and(|m| !m.is_file()) {
+        return Err(std::io::Error::other("Draft preferences must be a regular file"));
+    }
+    let parent = path.parent().ok_or_else(|| std::io::Error::other("Missing preference directory"))?;
+    std::fs::create_dir_all(parent)?;
+    let temp = parent.join(format!(".composer-{}-{}.tmp", std::process::id(), protocol::evidence::timestamp()));
+    let result = (|| {
+        let mut file = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&temp)?;
+        file.write_all(&body)?;
+        std::fs::rename(&temp, path)
+    })();
+    if result.is_err() { let _ = std::fs::remove_file(temp); }
+    result
+}
+
 pub fn load_recent_workspaces() -> Vec<PathBuf> {
     let Some(path) = pi_home_file("workspaces.json") else {
         return Vec::new();
@@ -351,6 +393,24 @@ pub fn repo_snapshot(root: &Path, milestone: Option<&str>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn composer_drafts_are_private_bounded_and_reloaded() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = std::env::temp_dir().join(format!("composer-drafts-{}-{}", std::process::id(), protocol::evidence::timestamp()));
+        std::fs::create_dir(&root).unwrap();
+        let path = root.join("composer-drafts.json");
+        assert!(load_composer_drafts_at(&path).is_empty());
+        save_composer_drafts_at(&path, &json!([["thread-1", "A private draft"], ["thread-2", "Another draft"]])).unwrap();
+        assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        assert_eq!(load_composer_drafts_at(&path), vec![("thread-1".into(), "A private draft".into()), ("thread-2".into(), "Another draft".into())]);
+        assert!(save_composer_drafts_at(&path, &json!([["thread-1", "x".repeat(200_001)]])).is_err());
+        assert_eq!(load_composer_drafts_at(&path).len(), 2);
+        save_composer_drafts_at(&path, &json!([])).unwrap();
+        assert!(load_composer_drafts_at(&path).is_empty());
+        std::fs::remove_file(&path).unwrap();
+        std::fs::remove_dir(&root).unwrap();
+    }
 
     #[test]
     fn existing_registration_is_metadata_only_and_rejects_a_replaced_folder(){

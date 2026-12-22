@@ -287,6 +287,7 @@ define_class!(
         #[unsafe(method(webView:didFinishNavigation:))]
         fn did_finish_navigation(&self, _view: &WKWebView, _nav: Option<&WKNavigation>) {
             self.ivars().state.borrow_mut().web_loaded = true;
+            evaluate(self, &format!("window.piApp.loadDraftText({})", json!(persistence::load_composer_drafts())));
             paint(self);
             if std::env::var_os("AGENT_MAX_SMOKE").is_some() {
                 if std::env::var_os("AGENT_MAX_SMOKE_SCREENSHOT_DIR").is_some(){evaluate(self,"window.captureScreenshots=true;");}
@@ -636,6 +637,13 @@ fn handle_ui_message(delegate: &AppDelegate, msg: &Value) {
         "install_update"=>self_update::install(delegate,&msg["drafts"]),
         "update_drafts_restored"=>{if self_update::draft_ack(delegate,msg){ivars.state.borrow_mut().update_drafts_restored=true;}},
         "attach_images" => attach_images(delegate),
+        "save_composer_drafts" => {
+            if let Err(error) = persistence::save_composer_drafts(&msg["entries"]) {
+                eprintln!("Could not save composer drafts: {error}");
+                evaluate(delegate, "window.piApp.draftSaveFailed()");
+            }
+            return;
+        }
         "dogfood_summary" if matches!(std::env::var("AGENT_MAX_SMOKE").as_deref(),Ok("dogfood"|"first-session"|"desk-multitask")) => {println!("Dogfood summary: {}",msg["summary"]);},
         "smoke_resize" if std::env::var_os("AGENT_MAX_SMOKE").is_some() => {
             if let Some(window)=ivars.window.get(){window.setContentSize(if msg["wide"]==true{NSSize::new(1180.0,780.0)}else{NSSize::new(760.0,620.0)});}

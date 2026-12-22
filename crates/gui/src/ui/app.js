@@ -49,6 +49,29 @@
   const drafts = new Map();
   const dot = '<span class="activity-dot" aria-label="Running"></span>';
   let currentKey;
+  let draftTimer;
+  let lastDraftSave = "";
+  function saveDraftText() {
+    clearTimeout(draftTimer);
+    if (!currentKey) return;
+    const values = new Map(Array.from(drafts, ([key, value]) => [key, value.text]));
+    values.set(currentKey, $("prompt-input").value);
+    const encoder = new TextEncoder();
+    const entries = [];
+    let remaining = 960000;
+    for (const [key, text] of Array.from(values).reverse()) {
+      if (!text || entries.length === 64 || encoder.encode(key).byteLength > 8192) continue;
+      const bytes = encoder.encode(JSON.stringify([key, text])).byteLength + 1;
+      if (encoder.encode(text).byteLength > 200000 || bytes > remaining) continue;
+      entries.push([key, text]);
+      remaining -= bytes;
+    }
+    const payload = JSON.stringify(entries);
+    if (payload === lastDraftSave) return;
+    lastDraftSave = payload;
+    post({kind: "save_composer_drafts", entries});
+  }
+  window.addEventListener("blur", saveDraftText);
   const localKeys = ["pendingImages", "decisionStep", "decisionSelections", "decisionCustomOpen",
     "decisionCustomText", "decisionAddToDir", "lastDecisionKey", "forks"];
 
@@ -60,13 +83,16 @@
       const local = Object.fromEntries(localKeys.map(k => [k, state[k]]));
       drafts.set(currentKey, { text: input.value, local });
     }
+    if (currentKey) saveDraftText();
     const draft = drafts.get(key);
     input.value = draft?.text || "";
+    sizeComposer();
     Object.assign(state, draft?.local || { pendingImages: [], lastDecisionKey: "", forks: [], decisionAddToDir: false });
     drafts.delete(key);
     currentKey = key;
     state.lastDraftState=null;
     state.stickToBottom = true;
+    $("btn-jump-latest").classList.add("hidden");
     $("transcript").replaceChildren();
     renderAttachments();
     renderDecisionHost(p.decision_forks || [], p.advance_card);
@@ -126,12 +152,17 @@
   const sidebarMax = 480;
   const sidebarClamp = width => Math.max(sidebarMin, Math.min(sidebarMax, Math.round(width)));
 
+  const sidebarAvailable = () => Math.max(sidebarMin, Math.min(sidebarMax, document.documentElement.clientWidth - 480));
+  const sidebarVisibleWidth = () => Math.min(state.sidebarWidth, sidebarAvailable());
+  const sidebarDragWidth = value => Math.min(sidebarClamp(value), sidebarAvailable());
+
   function renderSidebar() {
     const app = $("app");
     app.classList.toggle("sidebar-collapsed", state.sidebarCollapsed);
     app.classList.toggle("sidebar-resizing", state.sidebarDragging);
-    $("sidebar").style.setProperty("--sidebar-width", `${state.sidebarWidth}px`);
-    $("sidebar-divider").setAttribute("aria-valuenow", String(state.sidebarWidth));
+    $("sidebar").style.setProperty("--sidebar-width", `${sidebarVisibleWidth()}px`);
+    $("sidebar-divider").setAttribute("aria-valuenow", String(sidebarVisibleWidth()));
+    $("sidebar-divider").setAttribute("aria-valuemax", String(sidebarAvailable()));
     $("btn-sidebar-collapse").setAttribute("aria-expanded", String(!state.sidebarCollapsed));
     $("btn-sidebar-collapse").title = state.sidebarCollapsed ? "Expand sidebar" : "Collapse sidebar";
     $("sidebar-strip-toggle").title = state.sidebarCollapsed ? "Expand sidebar" : "Collapse sidebar";
@@ -157,20 +188,20 @@
     event.preventDefault();
     state.sidebarDragging = true;
     state.sidebarDragStartX = event.clientX;
-    state.sidebarDragStartWidth = state.sidebarWidth;
+    state.sidebarDragStartWidth = sidebarVisibleWidth();
     if (divider.setPointerCapture) divider.setPointerCapture(event.pointerId);
     renderSidebar();
   });
   divider.addEventListener("pointermove", event => {
     if (!state.sidebarDragging) return;
     event.preventDefault();
-    state.sidebarWidth = sidebarClamp(state.sidebarDragStartWidth + event.clientX - state.sidebarDragStartX);
+    state.sidebarWidth = sidebarDragWidth(state.sidebarDragStartWidth + event.clientX - state.sidebarDragStartX);
     renderSidebar();
   });
   const finishSidebarDrag = event => {
     if (!state.sidebarDragging) return;
     event.preventDefault();
-    state.sidebarWidth = sidebarClamp(state.sidebarDragStartWidth + event.clientX - state.sidebarDragStartX);
+    if (event.type === "pointerup") state.sidebarWidth = sidebarDragWidth(state.sidebarDragStartWidth + event.clientX - state.sidebarDragStartX);
     state.sidebarDragging = false;
     if (divider.hasPointerCapture?.(event.pointerId)) divider.releasePointerCapture(event.pointerId);
     renderSidebar();
@@ -188,11 +219,17 @@
     if (state.sidebarCollapsed || !["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) return;
     event.preventDefault();
     if (event.key === "Home") state.sidebarWidth = sidebarMin;
-    else if (event.key === "End") state.sidebarWidth = sidebarMax;
-    else state.sidebarWidth = sidebarClamp(state.sidebarWidth + (event.key === "ArrowRight" ? 16 : -16));
+    else if (event.key === "End") state.sidebarWidth = sidebarAvailable();
+    else state.sidebarWidth = sidebarDragWidth(sidebarVisibleWidth() + (event.key === "ArrowRight" ? 16 : -16));
     renderSidebar();
     saveSidebar();
   });
+  divider.addEventListener("dblclick", () => {
+    state.sidebarWidth = 248;
+    renderSidebar();
+    saveSidebar();
+  });
+  window.addEventListener("resize", renderSidebar);
   renderSidebar();
 
   // Sidebar & Settings
@@ -306,7 +343,19 @@
     state.lastDraftState=editing;
     post({kind:"draft_status",editing});
   }
-  $("prompt-input").addEventListener("input",reportDeskDraft);
+  function sizeComposer() {
+    const box = $("prompt-input");
+    if (!box.getClientRects().length) return;
+    box.style.height = "auto";
+    box.style.height = Math.min(box.scrollHeight, Math.round(window.innerHeight * 0.24), 180) + "px";
+  }
+  window.addEventListener("resize", sizeComposer);
+  $("prompt-input").addEventListener("input", () => {
+    clearTimeout(draftTimer);
+    draftTimer = setTimeout(saveDraftText, 250);
+    sizeComposer();
+    reportDeskDraft();
+  });
   // Composer & Image attachments
   $("btn-install-update").addEventListener("click",()=>{
     post({kind:"install_update",drafts:{text:$("prompt-input").value,images:state.pendingImages,other:[...drafts]}});
@@ -318,7 +367,15 @@
   $("btn-auto").addEventListener("click", () => post({ kind: "auto" }));
   $("transcript-scroll").addEventListener("scroll", () => {
     const el = $("transcript-scroll");
-    state.stickToBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 8;
+    state.stickToBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 20;
+    $("btn-jump-latest").classList.toggle("hidden", state.stickToBottom);
+  });
+  $("btn-jump-latest").addEventListener("click", () => {
+    const scroll = $("transcript-scroll");
+    state.stickToBottom = true;
+    scroll.scrollTop = scroll.scrollHeight;
+    $("prompt-input").focus({ preventScroll: true });
+    $("btn-jump-latest").classList.add("hidden");
   });
   if (typeof ResizeObserver !== "undefined") {
     const observer = new ResizeObserver(() => {
@@ -335,6 +392,7 @@
   $("plan-bar-toggle").addEventListener("click", () => {
     state.planCollapsed = !state.planCollapsed;
     $("plan-bar-steps").classList.toggle("hidden", state.planCollapsed);
+    $("plan-bar-toggle").setAttribute("aria-expanded", String(!state.planCollapsed));
     $("plan-bar-caret").textContent = state.planCollapsed ? "▸" : "▾";
   });
 
@@ -392,6 +450,24 @@
   }
 
   // Review toolbar
+  const reviewActions = $("review-actions");
+  const closeReviewActions = (focus = false) => {
+    if (!reviewActions.open) return;
+    reviewActions.open = false;
+    if (focus) reviewActions.querySelector("summary").focus({preventScroll: true});
+  };
+  reviewActions.addEventListener("click", event => {
+    if (event.target.closest("button")) closeReviewActions(true);
+  });
+  reviewActions.addEventListener("keydown", event => {
+    if (event.key === "Escape" && reviewActions.open) {
+      event.stopPropagation();
+      closeReviewActions(true);
+    }
+  });
+  document.addEventListener("pointerdown", event => {
+    if (!reviewActions.contains(event.target)) closeReviewActions();
+  });
   $("btn-commit-all").addEventListener("click", () => {
     const msg = $("commit-msg-input").value.trim() || "Update workspace changes";
     post({ kind: "commit_task", message: msg });
@@ -406,6 +482,7 @@
     $("btn-review-toggle-all").textContent = state.allReviewCollapsed ? "Expand all" : "Collapse all";
     document.querySelectorAll(".review-card-body").forEach((el) => {
       el.classList.toggle("hidden", state.allReviewCollapsed);
+      el.closest(".review-card")?.querySelector("[data-toggle-card]")?.setAttribute("aria-expanded", String(!state.allReviewCollapsed));
     });
   });
 
@@ -507,6 +584,7 @@
 
   // Keyboard shortcuts
   $("prompt-input").addEventListener("keydown", (e) => {
+    if (e.isComposing || e.keyCode === 229) return;
     if (e.key === "Enter" && !e.shiftKey) {
       e.preventDefault();
       sendPrompt();
@@ -551,19 +629,35 @@
       post({ kind: "send", prompt: text });
     }
     input.value = "";
+    saveDraftText();
+    sizeComposer();
     reportDeskDraft();
   }
 
   function setTab(tab) {
     if (state.isDesk && tab !== "chat") return;
     state.activeTab = tab;
-    $("tab-chat").classList.toggle("active", tab === "chat");
-    $("tab-review").classList.toggle("active", tab === "review");
-    $("tab-files").classList.toggle("active", tab === "files");
-    $("chat-view").classList.toggle("hidden", tab !== "chat");
-    $("review-view").classList.toggle("hidden", tab !== "review");
-    $("files-view").classList.toggle("hidden", tab !== "files");
+    for (const name of ["chat", "review", "files"]) {
+      const selected = name === tab;
+      const button = $("tab-" + name);
+      button.classList.toggle("active", selected);
+      button.setAttribute("aria-selected", String(selected));
+      button.tabIndex = selected ? 0 : -1;
+      $(name + "-view").classList.toggle("hidden", !selected);
+    }
+    if (tab === "chat") sizeComposer();
   }
+
+  $("workspace-tabs").addEventListener("keydown", event => {
+    if (!["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key) || state.isDesk) return;
+    event.preventDefault();
+    const tabs = ["chat", "review", "files"];
+    const i = tabs.indexOf(state.activeTab);
+    const next = event.key === "Home" ? 0 : event.key === "End" ? 2 : (i + (event.key === "ArrowLeft" ? 2 : 1)) % 3;
+    const tab = $("tab-" + tabs[next]);
+    tab.click();
+    tab.focus();
+  });
 
   function toggleDirection(force) {
     state.directionOpen = typeof force === "boolean" ? force : !state.directionOpen;
@@ -620,17 +714,37 @@
     }
   }
 
-  function openSettings() {
+  let settingsOpener;
+  function openSettings(event) {
+    if (!$("settings-modal").classList.contains("hidden")) return;
+    settingsOpener = event?.currentTarget || document.activeElement;
+    $("app").inert = true;
     $("settings-modal").classList.remove("hidden");
     reportDeskDraft();
     $("settings-base-url").focus();
   }
 
   function closeSettings() {
+    if ($("settings-modal").classList.contains("hidden")) return;
     $("settings-modal").classList.add("hidden");
+    $("app").inert = false;
+    if (settingsOpener?.isConnected && settingsOpener.getClientRects().length) settingsOpener.focus({ preventScroll: true });
+    settingsOpener = null;
     state.lastDeskPolicy = null;
     reportDeskDraft();
   }
+
+  $("settings-modal").addEventListener("keydown", event => {
+    if (event.key !== "Tab") return;
+    const nodes = Array.from($("settings-modal").querySelectorAll("button, input, select, textarea, summary, a[href]"))
+      .filter(node => !node.disabled && node.tabIndex >= 0 && node.getClientRects().length);
+    const target = event.shiftKey ? nodes.at(-1) : nodes[0];
+    const boundary = event.shiftKey ? nodes[0] : nodes.at(-1);
+    if (target && document.activeElement === boundary) {
+      event.preventDefault();
+      target.focus();
+    }
+  });
 
   // Delegate transcript button clicks (Approvals, Proposals, Copy)
   $("transcript").addEventListener("click", (e) => {
@@ -813,6 +927,9 @@
     const feed = $("review-feed");
     const badge = $("review-badge");
     const summary = $("review-summary");
+    const files = $("review-files");
+    files.classList.toggle("hidden", Boolean(error) || !changes?.length);
+    if (files.classList.contains("hidden")) files.replaceChildren();
 
     if (error) {
       badge.classList.add("hidden");
@@ -833,6 +950,14 @@
     const stagedCount = changes.filter((c) => c.staged).length;
     summary.textContent = `${changes.length} changed file${changes.length === 1 ? "" : "s"}${stagedCount ? ` · ${stagedCount} staged` : ""}`;
 
+    files.innerHTML = changes.map((c, index) => {
+      const name = c.path.split("/").at(-1);
+      return `<button type="button" class="review-file-item" data-jump-review="${index}" title="${escapeHtml(c.path)}"><span class="status-badge ${escapeHtml(c.status || "M")}">${escapeHtml(c.status || "M")}</span><span>${escapeHtml(name)}</span></button>`;
+    }).join("");
+    const previousTop = feed.scrollTop;
+    const selected = state.reviewFilePath;
+    const selectedIndex = changes.findIndex(c => c.path === selected);
+    if (selectedIndex >= 0) files.children[selectedIndex]?.setAttribute("aria-current", "true");
     feed.innerHTML = changes
       .map((c, idx) => {
         const status = c.status || "M";
@@ -842,10 +967,10 @@
         const collapsed = state.allReviewCollapsed || isReviewed;
         return `
           <article class="review-card ${isReviewed ? "reviewed" : ""}" data-idx="${idx}">
-            <div class="review-card-header" data-toggle-card="${idx}">
+            <div class="review-card-header">
               <div class="review-card-left">
                 <span class="status-badge ${escapeHtml(status)}">${escapeHtml(status)}</span>
-                <span class="review-path">${escapeHtml(c.path)}</span>
+                <button type="button" class="review-path review-path-toggle" data-toggle-card="${idx}" aria-controls="review-body-${idx}" aria-expanded="${!collapsed}" title="${escapeHtml(c.path)}">${escapeHtml(c.path)}</button>
               </div>
               <div class="review-card-right">
                 <label class="reviewed-label" data-stop-prop="1">
@@ -863,7 +988,21 @@
         `;
       })
       .join("");
+    feed.scrollTop = previousTop;
   }
+
+  $("review-files").addEventListener("click", event => {
+    const link = event.target.closest("[data-jump-review]");
+    if (!link) return;
+    const button = $("review-feed").querySelector(`[data-toggle-card="${link.dataset.jumpReview}"]`);
+    if (!button) return;
+    if (button.getAttribute("aria-expanded") === "false") button.click();
+    state.reviewFilePath = button.title;
+    $("review-files").querySelector('[aria-current="true"]')?.removeAttribute("aria-current");
+    link.setAttribute("aria-current", "true");
+    button.closest(".review-card").scrollIntoView({block: "start"});
+    button.focus({preventScroll: true});
+  });
 
   $("review-feed").addEventListener("click", (e) => {
     if (e.target.closest("[data-stop-prop]")) {
@@ -877,6 +1016,7 @@
           card.classList.toggle("reviewed", cb.checked);
           const body = card.querySelector(".review-card-body");
           if (body) body.classList.toggle("hidden", cb.checked);
+          card.querySelector("[data-toggle-card]")?.setAttribute("aria-expanded", String(!cb.checked));
         }
       }
       return;
@@ -897,7 +1037,7 @@
     if (header) {
       const idx = header.dataset.toggleCard;
       const body = $("review-body-" + idx);
-      if (body) body.classList.toggle("hidden");
+      if (body) header.setAttribute("aria-expanded", String(!body.classList.toggle("hidden")));
     }
   });
 
@@ -1191,8 +1331,20 @@
   }
 
   window.piApp = {
+    loadDraftText(entries) {
+      if (!Array.isArray(entries)) return;
+      for (const [key, text] of entries.slice().reverse()) {
+        if (typeof key === "string" && typeof text === "string" && !drafts.has(key)) drafts.set(key, {text});
+      }
+    },
+    draftSaveFailed() {
+      lastDraftSave = "";
+      $("status-bar").classList.remove("hidden");
+      $("status-text").textContent = "Couldn’t save this draft locally. Copy it before closing.";
+    },
     restoreUpdateDrafts(data) {
       $("prompt-input").value=typeof data?.text==="string"?data.text:"";
+      sizeComposer();
       state.pendingImages=Array.isArray(data?.images)?data.images:[];
       if(Array.isArray(data?.other)){for(const [key,value] of data.other)drafts.set(key,value);}
       renderAttachments();
@@ -1234,7 +1386,7 @@
       for (const id of ["tab-review","tab-files","btn-direction","btn-build","btn-maintain","btn-auto","branch","milestone-pill"]) {
         $(id).classList.toggle("desk-hidden", state.isDesk);
       }
-      $("settings-auto-commit").closest("label").classList.toggle("hidden", state.isDesk);
+      $("settings-workspace-group").classList.toggle("hidden", state.isDesk);
       $("settings-director").closest("label").classList.toggle("hidden", state.isDesk);
       $("verify-direction-note").classList.toggle("hidden",state.isDesk);
       $("prompt-input").placeholder = state.isDesk ? "Think with Agent Max, or ask about your projects…" : "What do you want to build or fix?";
@@ -1248,6 +1400,7 @@
       if (state.root !== p.workspace_path) {
         state.root = p.workspace_path;
         state.reviewedPaths.clear();
+        state.reviewFilePath = null;
         $("commit-msg-input").value = "";
         $("files-filter").value = "";
         $("thread-filter").value = "";
@@ -1272,7 +1425,8 @@
         $("inspect-task").onclick = () => recover(true);
         $("dismiss-task").onclick = () => recover(false);
       }
-      $("workspace-name").textContent = p.workspace_name || "Pi-Max";
+      $("workspace-name").textContent = p.workspace_name || "Agent Max";
+      $("workspace-name").title = p.workspace_name || "Agent Max";
 
       // Multi-workspace switcher (memoized so streaming never causes flicker)
       const wsList = p.recent_workspaces || [];
@@ -1288,7 +1442,7 @@
           $("workspace-list").innerHTML = wsList
             .map(
               (w) =>
-                `<button class="workspace-item ${w.path === p.workspace_path ? "active" : ""}" data-ws-path="${escapeHtml(w.path)}" title="${escapeHtml(w.path + (w.needs_review ? " · Needs review" : ""))}">${w.running ? dot : ""}${w.notice ? `<span class="workspace-notice">${escapeHtml(w.notice)}</span>` : ""}${escapeHtml(w.name)}</button>`
+                `<button class="workspace-item ${w.path === p.workspace_path ? "active" : ""}" data-ws-path="${escapeHtml(w.path)}" title="${escapeHtml(w.name + " · " + w.path + (w.needs_review ? " · Needs review" : ""))}">${w.running ? dot : ""}${w.notice ? `<span class="workspace-notice">${escapeHtml(w.notice)}</span>` : ""}${escapeHtml(w.name)}</button>`
             )
             .join("");
           $("workspace-list").querySelectorAll("[data-ws-path]").forEach((btn) =>

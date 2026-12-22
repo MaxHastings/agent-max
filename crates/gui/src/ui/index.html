@@ -32,14 +32,16 @@
     <div class="sidebar-group desk-section">
       <button id="btn-desk" class="workspace-item desk-item" title="Desk · Your cross-workspace assistant (⌘0)"><img class="desk-avatar" src="data:image/png;base64,/*__DESK_AVATAR__*/" alt="" /><span>Desk</span><span class="desk-running"></span></button>
     </div>
-    <div id="workspaces-section" class="sidebar-group hidden">
-      <div class="sidebar-section-label workspace-heading">WORKSPACES <span id="workspace-summary"></span></div>
+    <div class="sidebar-scroll" id="sidebar-scroll">
+    <details id="workspaces-section" class="sidebar-group hidden" open>
+      <summary class="sidebar-section-label workspace-heading"><span>Workspaces</span><span id="workspace-summary"></span></summary>
       <div id="workspace-list" class="workspace-list"></div>
-    </div>
+    </details>
 
-    <div class="sidebar-section-label">THREADS</div>
+    <div class="sidebar-section-label">Threads</div>
     <input type="search" id="thread-filter" placeholder="Filter threads…" aria-label="Filter threads" autocomplete="off" />
     <div id="thread-list" class="thread-list"></div>
+    </div>
 
     <div class="sidebar-footer">
       <button class="sidebar-action" id="btn-settings">
@@ -47,18 +49,18 @@
       </button>
     </div>
   </aside>
-  <div id="sidebar-divider" role="separator" aria-label="Resize sidebar" aria-orientation="vertical" aria-valuemin="180" aria-valuemax="480" aria-valuenow="248" tabindex="0"></div>
+  <div id="sidebar-divider" role="separator" aria-label="Resize sidebar" title="Drag to resize · double-click to reset" aria-controls="sidebar" aria-orientation="vertical" aria-valuemin="180" aria-valuemax="480" aria-valuenow="248" tabindex="0"></div>
 
   <main id="main">
     <header id="topbar">
       <div class="topbar-left">
         <span id="desk-topbar" class="desk-topbar hidden"><img class="desk-avatar" src="data:image/png;base64,/*__DESK_AVATAR__*/" alt="" /><span>Agent Max <small>Desk</small></span></span>
         <div id="workspace-tabs" class="segmented" role="tablist">
-          <button class="seg-btn active" id="tab-chat" role="tab">Chat</button>
-          <button class="seg-btn" id="tab-review" role="tab">
+          <button class="seg-btn active" id="tab-chat" role="tab" aria-controls="chat-view" aria-selected="true" tabindex="0">Chat</button>
+          <button class="seg-btn" id="tab-review" role="tab" aria-controls="review-view" aria-selected="false" tabindex="-1">
             Review <span id="review-badge" class="badge hidden">0</span>
           </button>
-          <button class="seg-btn" id="tab-files" role="tab">Files</button>
+          <button class="seg-btn" id="tab-files" role="tab" aria-controls="files-view" aria-selected="false" tabindex="-1">Files</button>
         </div>
         <span id="branch" class="branch hidden"></span>
         <span id="milestone-pill" class="milestone-pill hidden" title="The workspace's current milestone">
@@ -82,7 +84,7 @@
           </div>
         </div>
         <div id="direction-source-status" class="direction-source-status muted"></div>
-        <textarea id="direction-input" rows="5" placeholder="Describe what you're building, architecture bets, and standing engineering rules…"></textarea>
+        <textarea id="direction-input" aria-label="Project Direction" rows="5" placeholder="Describe what you're building, architecture bets, and standing engineering rules…"></textarea>
         <div id="milestones-section" class="milestones-section hidden">
           <div class="milestones-header">Milestones</div>
           <div id="milestones-list" class="milestones-list"></div>
@@ -90,11 +92,11 @@
       </div>
     </section>
 
-    <section id="chat-view" class="view">
+    <section id="chat-view" role="tabpanel" aria-labelledby="tab-chat" class="view">
       <div id="transcript-scroll" class="transcript-scroll">
         <div id="desk-empty" class="desk-empty hidden"><img class="desk-avatar desk-portrait" src="data:image/png;base64,/*__DESK_AVATAR__*/" alt="Agent Max" /><h2>What’s on your mind?</h2><p>Think through ideas, share a screenshot, or ask Agent Max about your projects. Desk can look at workspace progress without leaving this conversation.</p></div>
         <div id="transcript" class="transcript"></div>
-        <div id="live-activity" class="live-activity hidden">
+        <div id="live-activity" role="status" class="live-activity hidden">
           <span class="thinking-dot"></span>
           <span id="live-activity-text">Working…</span>
         </div>
@@ -114,10 +116,10 @@
       </div>
 
       <div id="plan-bar" class="plan-bar hidden">
-        <div class="plan-bar-header" id="plan-bar-toggle">
+        <button type="button" class="plan-bar-header" id="plan-bar-toggle" aria-expanded="true" aria-controls="plan-bar-steps">
           <span id="plan-bar-title" class="plan-bar-title">Plan</span>
-          <span id="plan-bar-caret" class="muted">▾</span>
-        </div>
+          <span id="plan-bar-caret" class="muted" aria-hidden="true">▾</span>
+        </button>
         <div id="plan-bar-steps" class="plan-bar-steps"></div>
       </div>
 
@@ -127,15 +129,16 @@
       </div>
 
       <div class="composer-wrap">
+        <button id="btn-jump-latest" class="btn-ghost jump-latest hidden" type="button">↓ Latest message</button>
         <div class="composer">
           <div id="composer-attachments" class="composer-attachments hidden"></div>
-          <textarea id="prompt-input" rows="2" placeholder="Ask the agent… (Enter to send, Shift+Enter newline, ⌘V to paste screenshot)"></textarea>
+          <textarea id="prompt-input" aria-label="Message Agent Max" rows="1" placeholder="Ask the agent… (Enter to send, Shift+Enter newline, ⌘V to paste screenshot)"></textarea>
           <div class="composer-footer">
             <div class="composer-left">
               <button class="btn-chip" id="btn-build" title="Plan next step against Direction">Build</button>
               <button class="btn-chip" id="btn-maintain" title="Audit workspace for defects">Maintain</button>
               <button class="btn-chip btn-chip-auto" id="btn-auto" title="Run while making progress, pause for decisions">Auto</button>
-              <button id="btn-attach" class="btn-chip file-attach-label" title="Attach image">+ Image</button>
+              <button id="btn-attach" class="btn-chip file-attach-label" title="Attach image" aria-label="Attach image">+ Image</button>
             </div>
             <div class="composer-right">
               <span id="tokens" class="muted" ></span>
@@ -147,31 +150,39 @@
       </div>
     </section>
 
-    <section id="review-view" class="view hidden">
+    <section id="review-view" role="tabpanel" aria-labelledby="tab-review" class="view hidden">
       <div class="review-toolbar">
         <div class="review-toolbar-left">
           <span id="review-summary" class="review-summary">Working tree</span>
         </div>
         <div class="review-toolbar-right">
-          <input id="commit-msg-input" class="inline-input" type="text" placeholder="Commit all changes…" autocomplete="off" />
+          <input id="commit-msg-input" aria-label="Commit message" class="inline-input" type="text" placeholder="Commit all changes…" autocomplete="off" />
           <button class="btn-primary btn-sm" id="btn-commit-all">Commit all</button>
-          <button class="btn-ghost btn-sm" id="btn-stage-all">Stage all</button>
-          <button class="btn-ghost btn-sm" id="btn-unstage-all">Unstage all</button>
-          <button class="btn-ghost btn-sm" id="btn-undo-commit" title="Undo the last local Agent Max commit, keeping edits staged">Undo commit</button>
           <button class="btn-ghost btn-sm" id="btn-review-refresh">Refresh</button>
-          <button class="btn-ghost btn-sm" id="btn-review-toggle-all">Collapse all</button>
+          <details class="review-menu" id="review-actions">
+            <summary class="btn-ghost btn-sm">More</summary>
+            <div class="review-menu-items">
+              <button class="btn-ghost btn-sm" id="btn-stage-all">Stage all</button>
+              <button class="btn-ghost btn-sm" id="btn-unstage-all">Unstage all</button>
+              <button class="btn-ghost btn-sm" id="btn-undo-commit" title="Undo the last local Agent Max commit, keeping edits staged">Undo commit</button>
+              <button class="btn-ghost btn-sm" id="btn-review-toggle-all">Collapse all</button>
+            </div>
+          </details>
         </div>
       </div>
+      <div class="review-layout">
+      <nav id="review-files" class="review-files hidden" aria-label="Changed files"></nav>
       <div id="review-feed" class="review-feed">
-        <div class="review-empty">Click Refresh to inspect git worktree changes.</div>
+        <div class="review-empty">Refresh to see uncommitted changes in this workspace.</div>
+      </div>
       </div>
     </section>
 
-    <section id="files-view" class="view hidden">
+    <section id="files-view" role="tabpanel" aria-labelledby="tab-files" class="view hidden">
       <div class="files-layout">
         <div class="files-sidebar">
           <div class="files-filter-wrap">
-            <input id="files-filter" class="inline-input full-width" type="text" placeholder="Filter files…" autocomplete="off" spellcheck="false" />
+            <input id="files-filter" aria-label="Filter files" class="inline-input full-width" type="text" placeholder="Filter files…" autocomplete="off" spellcheck="false" />
           </div>
           <div id="files-list" class="files-list"></div>
         </div>
@@ -196,7 +207,7 @@
           <span class="terminal-title">Terminal</span>
           <span id="terminal-status" class="muted">idle</span>
         </div>
-        <button class="btn-ghost btn-sm" id="btn-terminal-close">×</button>
+        <button class="btn-ghost btn-sm" id="btn-terminal-close" aria-label="Close terminal">×</button>
       </div>
       <pre id="terminal-screen" class="terminal-screen" tabindex="0" role="textbox" aria-label="Interactive shell"></pre>
     </section>
@@ -208,12 +219,13 @@
   <div id="quick-results"></div>
 </dialog>
 <div id="settings-modal" class="modal-backdrop hidden">
-  <div class="modal" role="dialog" aria-modal="true">
+  <div class="modal" role="dialog" aria-modal="true" aria-labelledby="settings-title">
     <div class="modal-header">
-      <h2>Settings</h2>
-      <button class="btn-ghost btn-sm" id="btn-settings-close">×</button>
+      <div><p class="eyebrow">Agent Max</p><h2 id="settings-title">Settings</h2></div>
+      <button class="btn-ghost btn-sm" id="btn-settings-close" aria-label="Close settings">×</button>
     </div>
     <div class="modal-body">
+      <fieldset class="settings-group"><legend>Model connection</legend>
       <div id="presets-section" class="presets-section hidden">
         <div class="field-label">Saved Presets</div>
         <div id="presets-list" class="presets-list"></div>
@@ -236,9 +248,10 @@
         <input id="settings-api-key" type="password" placeholder="Leave blank to keep existing key" autocomplete="off" />
       </label>
       <div class="preset-save-row">
-        <input id="settings-preset-name" class="inline-input full-width" type="text" placeholder="Preset name (e.g. Strata Qwen)…" autocomplete="off" />
+        <input id="settings-preset-name" aria-label="Preset name" class="inline-input full-width" type="text" placeholder="Preset name (e.g. Strata Qwen)…" autocomplete="off" />
         <button class="btn-ghost btn-sm" id="btn-save-preset">Save preset</button>
       </div>
+      </fieldset>
       <section id="desk-policy-section" class="hidden" aria-label="Desk proactive review">
         <div class="field-label">Proactive review</div>
         <label class="checkbox-field"><input id="desk-review-enabled" type="checkbox" /> <span>Review meaningful project changes while Agent Max is running</span></label>
@@ -246,10 +259,12 @@
         <p class="muted desk-policy-help">Desk sends workspace names, Git metadata, saved direction and verification records to the configured provider. Desk advises by default. It never changes projects without explicit approvals or the precise standing permissions below. Overdue reviews resume on reopen. Scoped tasks edit only allowed paths directly; the saved Verify Command runs trusted project code with normal process access, not in an OS sandbox.</p>
         <details><summary>Standing workspace permissions</summary><div id="desk-grants" class="desk-grants"></div></details>
       </section>
+      <fieldset id="settings-workspace-group" class="settings-group"><legend>Workspace</legend>
       <label class="checkbox-field">
         <input id="settings-auto-commit" type="checkbox" checked />
         <span>Auto-commit verified tasks locally <span class="muted">(never pushes or amends)</span></span>
       </label>
+      </fieldset>
     </div>
     <div class="modal-footer">
       <button class="btn-ghost" id="btn-settings-cancel">Cancel</button>

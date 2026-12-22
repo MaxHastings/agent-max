@@ -3,6 +3,7 @@
 import json, os, pathlib, shutil, subprocess, tempfile, time
 ROOT=pathlib.Path(__file__).resolve().parents[1]
 BUNDLE=pathlib.Path(os.environ.get("AGENT_MAX_PACKAGE_DIR",str(ROOT/"target/release")))/"Agent Max.app"
+OLD_BUNDLE=pathlib.Path(os.environ.get("AGENT_MAX_SMOKE_OLD_BUNDLE",str(BUNDLE)))
 
 def wait_for(fn,timeout=70):
     deadline=time.monotonic()+timeout
@@ -51,7 +52,7 @@ def fixture(fail):
         (home/".pi/workspaces.json").write_text(json.dumps([str(project)]))
         target=case/"old/Agent Max.app";candidate=case/"candidate/Agent Max.app"
         for bundle,generation in [(target,"old"),(candidate,"candidate")]:
-            shutil.copytree(BUNDLE,bundle)
+            shutil.copytree(OLD_BUNDLE if generation=="old" else BUNDLE,bundle)
             resource=bundle/"Contents/Resources/update-smoke-generation.txt"
             resource.write_text(generation)
             subprocess.run(["/usr/bin/codesign","--force","--sign","-",str(bundle)],check=True,capture_output=True)
