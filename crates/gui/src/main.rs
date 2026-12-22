@@ -300,6 +300,7 @@ define_class!(
                             evaluate(self,&format!("window.sidebarPersistenceExpected={};{}",json!(expected),include_str!("ui/smoke-sidebar.js")));
                         } else { evaluate(self,"window.webkit.messageHandlers.pi.postMessage(JSON.stringify({kind:'smoke_result',error:'missing sidebar persistence fixture'}));"); }
                     },
+                    Ok("interface-native")=>{if std::env::var_os("AGENT_MAX_INTERFACE_RESUME").is_some(){evaluate(self,"window.interfaceResume=true;");}evaluate(self,include_str!("ui/smoke-interface-native.js"));},
                     Ok("first-launch")=>evaluate(self,include_str!("ui/smoke-first-launch.js")),
                     Ok("desk-core")=>{if std::env::var_os("AGENT_MAX_CORE_RESUME").is_some(){evaluate(self,"window.coreResume=true;");}
                         if std::env::var_os("AGENT_MAX_CORE_LIVE").is_some(){evaluate(self,"window.coreLive=true;");}
