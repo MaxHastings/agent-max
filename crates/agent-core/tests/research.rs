@@ -235,7 +235,8 @@ fn busy_worker_cannot_overwrite_newly_approved_direction() {
         approved
     );
     assert!(events.iter().any(|e|matches!(e,Event::ToolResult{name,output,..}if name=="write"&&output.contains("Direction changed"))));
-    let _ = request_from(&mut server);
+    assert!(events.iter().any(|e|matches!(e,Event::TurnFailed{error,..}if error.contains("PROJECT_DIRECTION.md")&&error.contains("preserved"))));
+    assert_eq!(events.iter().filter(|e|matches!(e,Event::ToolCall{..})).count(),1);
     let _ = request_from(&mut server);
 }
 
