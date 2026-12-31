@@ -65,7 +65,17 @@ const fixtures = {
       const encoded = Array.from({length: 36}, (_, i) => ({kind:"assistant",sig:"msg-"+i, html:"<p>Message "+i+"</p>"}));
       await page.evaluate(rows => window.piApp.patchTranscript(rows), encoded);
       await page.locator("#transcript-scroll").evaluate(el => { el.scrollTop=35; el.dispatchEvent(new Event("scroll")); });
-      await page.evaluate(rows => window.piApp.patchTranscript([...rows,{kind:"assistant",sig:"new",html:"<p>New streamed text</p>"}]), encoded);
+      await page.evaluate(() => {
+        window.firstStableRow = document.querySelector("#transcript").children[0];
+        window.piApp.patchTranscriptDelta(36,37,[{kind:"assistant",sig:"new",html:"<p>New streamed text</p>"}]);
+      });
+      assert.equal(await page.locator("#transcript > .row").count(), 37);
+      assert.equal(await page.evaluate(() => document.querySelector("#transcript").children[0] === window.firstStableRow), true);
+      await page.evaluate(() => window.piApp.patchTranscriptDelta(36,37,[{kind:"assistant",sig:"new",html:"<p>Now streamed text</p>"}]));
+      assert.equal(await page.locator("#transcript > .row").last().textContent(), "Now streamed text");
+      await page.evaluate(() => window.piApp.patchTranscriptDelta(36,36,[]));
+      assert.equal(await page.locator("#transcript > .row").count(), 36);
+      await page.evaluate(() => window.piApp.patchTranscriptDelta(36,37,[{kind:"assistant",sig:"new",html:"<p>New streamed text</p>"}]));
       assert.equal(await page.locator("#transcript-scroll").evaluate(el => el.scrollTop), 35);
       assert.equal(await page.evaluate(() => document.activeElement.id), "prompt-input");
       await page.locator("#btn-jump-latest").click();

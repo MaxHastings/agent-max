@@ -10,6 +10,7 @@ use std::cell::{OnceCell, RefCell};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::rc::Rc;
 use std::sync::mpsc::{channel, Receiver};
 use std::time::Instant;
 
@@ -63,6 +64,8 @@ use workflow::{AutoState, advance_auto_loop, advance_card};
 mod workflow;
 mod desk_lifecycle;
 mod self_update;
+mod paint_mailbox;
+use paint_mailbox::PaintMailbox;
 
 #[derive(Debug,PartialEq,Eq)]
 enum SessionNavigation { New, Open(String) }
@@ -204,6 +207,7 @@ struct DelegateIvars {
     evidence: RefCell<EvidencePoll>,
     desk_control: RefCell<desk_lifecycle::Control>,
     self_update:RefCell<self_update::Control>,
+    paint_mailbox: Rc<RefCell<PaintMailbox>>,
 }
 
 define_class!(
@@ -1208,7 +1212,8 @@ fn drain_updates(delegate: &AppDelegate) {
     dirty |= desk_lifecycle::apply_foreground_action(delegate);
     dirty |= self_update::tick(delegate);
     if !self_update::blocked(delegate){dirty |= desk_lifecycle::tick(delegate, focused);}
-    if dirty { paint(delegate); }
+    let ui_pending=ivars.paint_mailbox.borrow().pending();
+    if dirty || ui_pending { paint(delegate); }
     for (workspace, notice) in notices {
         notifications::notify(delegate.mtm(), &workspace, notice);
     }
@@ -1825,10 +1830,20 @@ fn paint(delegate: &AppDelegate) {
         return;
     };
 
-    let (state_json, rows_json) = {
+    if !ivars.state.borrow().web_loaded { return; }
+    let refresh = {
+        let mut mailbox = ivars.paint_mailbox.borrow_mut();
+        mailbox.request();
+        if !mailbox.begin(Instant::now()) { return; }
+        mailbox.take_refresh()
+    };
+    let (state_json, row_start, row_total, rows_json) = {
         let mut state = ivars.state.borrow_mut();
-        if !state.web_loaded {
-            return;
+        if refresh {
+            state.review_dirty = true;
+            state.dir_reset = true;
+            state.dir_updated = true;
+            state.file_content_dirty = true;
         }
 
         let workspace_name = state
@@ -1925,7 +1940,7 @@ fn paint(delegate: &AppDelegate) {
         state.direction = direction.clone();
 
         let sidebar = ivars.sidebar.borrow();
-        let payload = json!({
+        let mut payload = json!({
             "sidebar": { "width": sidebar.width, "collapsed": sidebar.collapsed, "revision": sidebar.revision },
             "workspace_name": if is_desk { "Desk".into() } else { workspace_name },
             "branch": state.workspace.as_deref().and_then(persistence::branch),
@@ -1962,9 +1977,9 @@ fn paint(delegate: &AppDelegate) {
             "live_activity": state.live_activity,
             "status": state.status,
             "terminal_status": state.terminal_status,
-            "terminal_text": state.terminal_text,
+            "terminal_text": Value::Null,
             "review_updated": review_updated,
-            "changes": state.changes,
+            "changes": if review_updated {json!(state.changes)} else {Value::Null},
             "review_error": state.review_error,
             "dir_reset": dir_reset,
             "dir_updated": dir_updated,
@@ -1972,7 +1987,7 @@ fn paint(delegate: &AppDelegate) {
             "dir_items": dir_items,
             "file_content_updated": file_content_updated,
             "file_view_path": state.file_view_path,
-            "file_view_content": state.file_view_content,
+            "file_view_content": if file_content_updated {json!(state.file_view_content)} else {Value::Null},
             "file_view_error": state.file_view_error,
             "advance_card": advance_card(&state),
             "decision_forks": decision::forks_to_json(&forks),
@@ -1995,13 +2010,21 @@ fn paint(delegate: &AppDelegate) {
                 }
             }
         }
-        (payload.to_string(), Value::Array(rows).to_string())
+        let key = (state.workspace.as_ref().map(|p|p.display().to_string()).unwrap_or_default(),state.active_session.clone());
+        let mut mailbox=ivars.paint_mailbox.borrow_mut();
+        let (start,total,suffix)=mailbox.delta(key,rows);
+        payload["terminal_text"]=json!(mailbox.terminal_delta(&state.terminal_text));
+        (payload.to_string(), start,total,Value::Array(suffix).to_string())
     };
 
-    let js = format!("window.piApp && (window.piApp.applyState({state_json}), window.piApp.patchTranscript({rows_json}));");
+    let js = format!("window.piApp && (window.piApp.applyState({state_json}), window.piApp.patchTranscriptDelta({row_start},{row_total},{rows_json}));");
     let ns_js = NSString::from_str(&js);
+    let mailbox=ivars.paint_mailbox.clone();
+    let completion=block2::RcBlock::new(move |_: *mut objc2::runtime::AnyObject,error: *mut objc2_foundation::NSError| {
+        mailbox.borrow_mut().complete(error.is_null());
+    });
     unsafe {
-        webview.evaluateJavaScript_completionHandler(&ns_js, None);
+        webview.evaluateJavaScript_completionHandler(&ns_js, Some(&completion));
     }
 }
 

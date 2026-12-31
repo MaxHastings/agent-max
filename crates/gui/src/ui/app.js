@@ -1639,19 +1639,22 @@
       if (p.advance_card || state.advance || JSON.stringify(p.decision_forks || []) !== JSON.stringify(state.forks)) renderDecisionHost(p.decision_forks || [], p.advance_card);
     },
 
-    patchTranscript(rows) {
+    patchTranscript(rows) { this.patchTranscriptDelta(0, rows.length, rows, false); },
+
+    patchTranscriptDelta(start, total, rows, force = true) {
       const scroll = $("transcript-scroll");
       const shouldStick = state.stickToBottom;
       const readingPosition = scroll.scrollTop;
       const root = $("transcript");
-      $("desk-empty").classList.toggle("hidden",!state.isDesk||rows.length>0||state.streaming);
+      $("desk-empty").classList.toggle("hidden",!state.isDesk||total>0||state.streaming);
 
-      while (root.children.length > rows.length) {
+      while (root.children.length > total) {
         root.removeChild(root.lastElementChild);
       }
-      rows.forEach((row, i) => {
+      rows.forEach((row, offset) => {
+        const i = start + offset;
         let el = root.children[i];
-        if (!el || el.dataset.sig !== row.sig) {
+        if (!el || force || el.dataset.sig !== row.sig) {
           const wasOpen = el?.querySelector("details")?.open;
           const next = document.createElement("div");
           next.className = "row " + row.kind;
