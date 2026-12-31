@@ -1156,3 +1156,25 @@ fn temporary_raw_plan_and_diagnosis_stay_local_across_workspace_reopen_and_provi
     assert!(persisted.starts_with(&local),"reopen must not delete the local audit");
     assert_eq!(protocol::action_history::DiscoveryBasis::capture(&root).unwrap(),basis);
 }
+
+#[test]
+fn direct_dirty_file_conflict_stops_once_and_preserves_every_byte() {
+    let (home,_workspace,_desk,root)=fixture("direct-dirty-conflict");
+    let old="pub fn retry_count(n:u32)->u32 {n+7}\n";
+    fs::write(root.join("src/lib.rs"),old).unwrap();
+    let guard=protocol::desk::DirectTaskGuard{workspace:root.display().to_string(),direction:None,revision:protocol::revision::capture(&root).unwrap(),named_paths:vec!["src/lib.rs".into()]};
+    let mut server=MockServer::start(vec![
+        Reply{text:None,tool_call:Some(("write",r#"{"path":"src/lib.rs","content":"replaced"}"#))},
+        Reply{text:None,tool_call:Some(("exec",r#"{"command":"touch bad-marker","outputs":["bad-marker"]}"#))},
+    ],false);
+    let request=Request::RunDeskTask{proposal_id:"direct-dirty".into(),action:protocol::desk::DispatchAction::Complete,title:"Requested outcome".into(),description:"Fix retry_count.".into(),authority:protocol::desk::TaskAuthority::Foreground{guard}};
+    let (events,code,_)=run_stdin_with_env(&root,&server.base_url,&[serde_json::to_string(&request).unwrap(),r#"{"type":"shutdown"}"#.into()],&[("HOME",home.path().display().to_string())]);
+    assert_eq!(code,Some(0));
+    assert_eq!(fs::read_to_string(root.join("src/lib.rs")).unwrap(),old);
+    assert!(!root.join("bad-marker").exists());
+    assert_eq!(events.iter().filter(|e|matches!(e,Event::ToolCall{..})).count(),1);
+    assert!(events.iter().any(|e|matches!(e,Event::TurnFailed{error,..}if error.contains("src/lib.rs")&&error.contains("Existing edits were preserved"))));
+    let (_,pending)=protocol::recovery::sole_pending(&root).unwrap().unwrap();
+    assert!(pending.ownership.unwrap().conflict.unwrap().contains("src/lib.rs"));
+    let _=request_from(&mut server);
+}

@@ -508,6 +508,8 @@ impl Task {
         Ok((format!("{output}\nIsolated command succeeded; {} declared output file(s) imported: {:?}. All other outputs discarded from project; $AGENT_MAX_TASK_SCRATCH and Cargo target persist during this task.",imported.len(),imported),imported))
     }
 
+    pub fn conflict_reason(&self) -> Option<&str> { self.conflict.as_deref() }
+
     pub fn can_write(&self)->bool{self.conflict.is_none()&&(self.start.is_ok()||self.root.join(".git").symlink_metadata().is_err())}
 
     pub fn before_write(&mut self, path: &str) {

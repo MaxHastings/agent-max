@@ -1196,6 +1196,15 @@ pub fn run_turn(
                 "content": outcome.output.clone(),
             }));
 
+            // An ownership conflict is terminal for this task. Repeatedly
+            // sending rejected writes back to the model cannot resolve it.
+            // Preserve the exact original edits and recorded outputs.
+            if let Some(owner) = task.as_deref_mut() {
+                if let Some(reason) = owner.conflict_reason().map(str::to_owned) {
+                    owner.checkpoint_stage("Paused: existing edits require review").map_err(HttpError::Policy)?;
+                    return Err(HttpError::Policy(format!("{reason} Existing edits were preserved. Review them before continuing; retrying the same task cannot fix this.")));
+                }
+            }
 
         }
         // An actual native effect receipt already exists in the originating
