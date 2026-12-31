@@ -55,6 +55,7 @@ impl Snapshot {
                 return Err("Unresolved git state. Review changes manually.".into());
             }
         }
+        state.dirty.extend(protocol::revision::local_inputs(root).ok_or("Invalid AGENT_MAX_INPUTS.txt")?);
         if state.head.is_empty() || state.branch.is_empty() {
             return Err("Cannot identify Git baseline".into());
         }
@@ -148,24 +149,46 @@ fn set_safe_permissions(target:&Path,source:&Path)->Result<()>{
 fn ignored(base:&Path,path:&str)->bool{
     std::process::Command::new("/usr/bin/git").args(["check-ignore","-q","--",path]).current_dir(base).env_clear().env("PATH","/usr/bin:/bin:/usr/sbin:/sbin").env("GIT_CONFIG_NOSYSTEM","1").env("GIT_CONFIG_GLOBAL","/dev/null").status().is_ok_and(|s|s.success())
 }
+/// Copy-on-write on APFS. Fall back to the portable byte copy and retain
+/// the same before/after content checks; never use hard links to live inputs.
+fn copy_snapshot_input(source:&Path,dest:&Path)->Result<()>{
+    #[cfg(target_os="macos")] {
+        use std::os::unix::ffi::OsStrExt;
+        let src=std::ffi::CString::new(source.as_os_str().as_bytes()).map_err(|e|e.to_string())?;
+        let dst=std::ffi::CString::new(dest.as_os_str().as_bytes()).map_err(|e|e.to_string())?;
+        // Source was checked as a regular, exact-spelling non-symlink file.
+        // clonefile creates an independent inode; the hash is checked again.
+        if unsafe{libc::clonefile(src.as_ptr(),dst.as_ptr(),0)}==0{return Ok(());}
+    }
+    fs::copy(source,dest).map(|_|()).map_err(|e|e.to_string())
+}
 /// A private copy of precisely the Git-visible regular source inputs. New
 /// artifacts exist only here until an explicit task output is imported.
 struct Isolated { scratch:Scratch, stage:PathBuf, inputs:BTreeMap<String,String>, revision:protocol::revision::Revision }
 impl Isolated{
-    fn new(root:&Path)->Result<Self>{
+    fn new(root:&Path)->Result<Self>{Self::with_scratch(root,Scratch::new()?)}
+    fn for_task(root:&Path,persistent:&Path)->Result<Self>{
+        // Keep the compiler's source pathname stable within a task while
+        // replacing the source copy on every call. Never reuse source edits.
+        let path=persistent.join("snapshot");
+        fs::create_dir(&path).map_err(|e|format!("Cannot prepare a fresh task snapshot: {e}"))?;
+        Self::with_scratch(root,Scratch(path))
+    }
+    fn with_scratch(root:&Path,scratch:Scratch)->Result<Self>{
         let revision=protocol::revision::capture(root).ok_or("Cannot pin workspace revision")?;
-        let scratch=Scratch::new()?;
         let stage=scratch.0.join("work").join(root.file_name().ok_or("Workspace has no name")?);fs::create_dir_all(&stage).map_err(|e|e.to_string())?;
         let mut inputs=BTreeMap::new();
         let listed=run_git(root,&["ls-files","-z","--cached","--others","--exclude-standard"])?;
         let text=std::str::from_utf8(&listed).map_err(|_|"Non-UTF8 workspace paths cannot be isolated")?;
-        for path in text.split_terminator('\0').collect::<BTreeSet<_>>(){
+        let explicit=protocol::revision::local_inputs(root).ok_or("Invalid AGENT_MAX_INPUTS.txt")?;
+        let paths=text.split_terminator('\0').chain(explicit.iter().map(String::as_str)).collect::<BTreeSet<_>>();
+        for path in paths{
             if !public_relative(path){continue;}
             let source=root.join(path);
             if !source.exists(){continue;}
             let observed=regular_hash(root,path)?;
             let dest=stage.join(path);if let Some(parent)=dest.parent(){fs::create_dir_all(parent).map_err(|e|e.to_string())?;}
-            fs::copy(&source,&dest).map_err(|e|e.to_string())?;
+            copy_snapshot_input(&source,&dest)?;
             if regular_hash(&stage,path)?!=observed{return Err(format!("Snapshot changed while copying {path}"));}
             inputs.insert(path.to_owned(),observed);
         }
@@ -178,7 +201,7 @@ impl Isolated{
         let clean_git=std::process::Command::new("/usr/bin/git").args(["init","-q","--template="]).current_dir(&self.stage).env_clear().env("PATH","/usr/bin:/bin:/usr/sbin:/sbin").env("GIT_CONFIG_NOSYSTEM","1").env("GIT_CONFIG_GLOBAL","/dev/null").output().map_err(|e|e.to_string())?;
         if !clean_git.status.success(){return Err("Cannot initialize disposable workspace metadata".into());}Ok(())
     }
-    fn run(&self,root:&Path,command:&str,cancel:&crate::http::CancelFlag)->Result<(bool,String)>{crate::tools::ToolRegistry::isolated_command(root,&self.stage,&self.scratch.0,command,cancel)}
+    fn run(&self,root:&Path,command:&str,cancel:&crate::http::CancelFlag,persistent:&Path)->Result<(bool,String)>{crate::tools::ToolRegistry::isolated_command(root,&self.stage,&self.scratch.0,command,cancel,persistent)}
     fn current(&self,root:&Path)->bool{protocol::revision::capture(root).as_ref()==Some(&self.revision)}
 }
 
@@ -351,6 +374,7 @@ pub struct Task {
     owned: BTreeMap<String, String>,
     conflict: Option<String>,
     checkpoint: Option<(String, protocol::recovery::Pending)>,
+    command_scratch: Option<Scratch>,
 }
 
 impl Task {
@@ -361,6 +385,7 @@ impl Task {
             owned: BTreeMap::new(),
             conflict: None,
             checkpoint: None,
+            command_scratch: None,
         }
     }
 
@@ -424,7 +449,7 @@ impl Task {
             if manifest.initial_dirty.contains(path)||now.staged.contains(path)||fingerprint(root,path).as_ref()!=Ok(expected){return Err(format!("Recorded task bytes changed: {path}"));}
         }
         if now.dirty.difference(&manifest.initial_dirty).any(|p|!manifest.owned.contains_key(p)){return Err("Unattributed changes remain; review required".into());}
-        Ok(Self{root:root.into(),start:Ok(Snapshot{head:manifest.head.clone(),branch:manifest.branch.clone(),dirty:manifest.initial_dirty.clone(),staged:manifest.initial_staged.clone()}),owned:manifest.owned.clone(),conflict:None,checkpoint:None})
+        Ok(Self{root:root.into(),start:Ok(Snapshot{head:manifest.head.clone(),branch:manifest.branch.clone(),dirty:manifest.initial_dirty.clone(),staged:manifest.initial_staged.clone()}),owned:manifest.owned.clone(),conflict:None,checkpoint:None,command_scratch:None})
     }
 
     /// Export only explicitly declared files from a successful disposable
@@ -435,9 +460,11 @@ impl Task {
         if self.conflict.is_some(){return Err("Task has an ownership conflict; review first".into());}
         let declared=declared.iter().map(|p|output_path(p).ok_or_else(||format!("Invalid declared output path: {p}"))).collect::<Result<BTreeSet<_>>>()?;
         if declared.iter().any(|path|!public_relative(path)||path.eq_ignore_ascii_case(protocol::direction::AUTHORITATIVE_FILE)||!allowed(path)){return Err("Declared output outside task's approved regular file paths; command not run".into());}
-        let isolated=Isolated::new(&root)?;
+        if self.command_scratch.is_none(){self.command_scratch=Some(Scratch::new()?);}
+        let persistent=&self.command_scratch.as_ref().unwrap().0;
+        let isolated=Isolated::for_task(&root,persistent)?;
         let stage=&isolated.stage;let original=&isolated.inputs;
-        let (passed,output)=isolated.run(&root,command,cancel)?;
+        let (passed,output)=isolated.run(&root,command,cancel,persistent)?;
         if !passed{return Ok((format!("{output}\nIsolated command failed; no outputs imported."),vec![]));}
         if cancel.load(std::sync::atomic::Ordering::SeqCst){return Err("Command cancelled; no outputs imported".into());}
         isolated.reset_git()?;
@@ -478,7 +505,7 @@ impl Task {
             self.wrote(&path);if self.conflict.is_some(){return Err("Imported outputs preserved; ownership journal unavailable".into());}
             imported.push(path);
         }
-        Ok((format!("{output}\nIsolated command succeeded; {} declared output file(s) imported: {:?}. All other outputs discarded.",imported.len(),imported),imported))
+        Ok((format!("{output}\nIsolated command succeeded; {} declared output file(s) imported: {:?}. All other outputs discarded from project; $AGENT_MAX_TASK_SCRATCH and Cargo target persist during this task.",imported.len(),imported),imported))
     }
 
     pub fn can_write(&self)->bool{self.conflict.is_none()&&(self.start.is_ok()||self.root.join(".git").symlink_metadata().is_err())}
@@ -641,6 +668,69 @@ mod isolation_tests{
         let (_output,paths)=task.isolated_exec("mkdir -p src; printf 'hello' > src/main.txt; printf 'manifest' > manifest.txt",&["manifest.txt".into(),"src/main.txt".into()],&cancel,|_|true).unwrap();
         assert_eq!(paths,vec!["manifest.txt","src/main.txt"]);assert_eq!(fs::read_to_string(root.0.join("human.txt")).unwrap(),"human work");
         assert!(task.commit("Scaffold").unwrap().is_some());assert_eq!(git_text(&root.0,&["show","--format=","--name-only","HEAD"]).unwrap(),"manifest.txt\nsrc/main.txt");
+    }
+    #[test]
+    fn task_retains_work_scratch_and_reads_only_explicit_ignored_inputs(){
+        let _guard=super::super::tests::lock_git_tests();
+        let root=fixture();
+        fs::write(root.0.join(".gitignore"),"*.bin
+").unwrap();
+        fs::write(root.0.join("asset.bin"),"asset bytes").unwrap();
+        fs::write(root.0.join("other.bin"),"not admitted").unwrap();
+        fs::write(root.0.join(protocol::revision::LOCAL_INPUTS_FILE),"asset.bin
+").unwrap();
+        let cancel=crate::http::CancelFlag::new(std::sync::atomic::AtomicBool::new(false));
+        let mut task=Task::begin(&root.0);
+        let (first,_)=task.isolated_exec(r#"test "$(cat asset.bin)" = "asset bytes" && test ! -e other.bin && printf '%s' "$PWD" > "$AGENT_MAX_TASK_SCRATCH/source-path" && printf saved > "$TMPDIR/artifact" && touch discarded.txt"#,&[],&cancel,|_|true).unwrap();
+        assert!(first.contains("Isolated command succeeded"),"{first}");
+        let (next,_)=task.isolated_exec(r#"test "$(cat "$AGENT_MAX_TASK_SCRATCH/source-path")" = "$PWD" && test "$(cat "$TMPDIR/artifact")" = saved && test ! -e discarded.txt && echo reused"#,&[],&cancel,|_|true).unwrap();
+        assert!(next.contains("reused")&&next.contains("Isolated command succeeded"),"{next}");
+        let (failed,_)=task.isolated_exec("false | cat",&[],&cancel,|_|true).unwrap();
+        assert!(failed.contains("Isolated command failed"),"{failed}");
+        assert!(task.isolated_exec("printf overwrite > asset.bin",&["asset.bin".into()],&cancel,|_|true).is_err());
+        assert_eq!(fs::read_to_string(root.0.join("asset.bin")).unwrap(),"asset bytes");
+    }
+    #[test]
+    fn task_cargo_uses_cached_dependencies_and_preserves_artifacts(){
+        let _guard=super::super::tests::lock_git_tests();
+        let root=fixture();
+        fs::create_dir(root.0.join("src")).unwrap();
+        fs::write(root.0.join("Cargo.toml"),r#"[package]
+name = "agent_max_cache_fixture"
+version = "0.1.0"
+edition = "2021"
+[dependencies]
+serde_json = "1"
+"#).unwrap();
+        fs::write(root.0.join("src/lib.rs"),r#"#[test] fn uses_dep(){assert_eq!(serde_json::json!({"answer":42})["answer"],42);}"#).unwrap();
+        let cancel=crate::http::CancelFlag::new(std::sync::atomic::AtomicBool::new(false));
+        let mut task=Task::begin(&root.0);
+        let (first,_)=task.isolated_exec("cargo test --offline",&[],&cancel,|_|true).unwrap();
+        assert!(first.contains("1 passed")&&first.contains("Isolated command succeeded"),"{first}");
+        let (next,_)=task.isolated_exec(r#"test -d "$CARGO_TARGET_DIR" && cargo test --offline"#,&[],&cancel,|_|true).unwrap();
+        assert!(next.contains("1 passed")&&next.contains("Isolated command succeeded")&&!next.contains("Compiling serde_json"),"{next}");
+        assert!(!root.0.join("target").exists());
+    }
+    #[test]
+    #[ignore = "uses crates.io; run explicitly to verify dependency download"]
+    fn exact_dependency_fetch_enables_offline_build(){
+        let _guard=super::super::tests::lock_git_tests();
+        let root=fixture();
+        fs::create_dir(root.0.join("src")).unwrap();
+        fs::write(root.0.join("Cargo.toml"),r#"[package]
+name = "agent_max_fetch_fixture"
+version = "0.1.0"
+edition = "2021"
+[dependencies]
+itoa = "=1.0.1"
+"#).unwrap();
+        fs::write(root.0.join("src/lib.rs"),r#"#[test] fn uses_dep(){assert_eq!(itoa::Buffer::new().format(42),"42");}"#).unwrap();
+        let cancel=crate::http::CancelFlag::new(std::sync::atomic::AtomicBool::new(false));
+        let mut task=Task::begin(&root.0);
+        let (fetch,_)=task.isolated_exec("cargo fetch",&[],&cancel,|_|true).unwrap();
+        assert!(fetch.contains("Isolated command succeeded"),"{fetch}");
+        let (test,_)=task.isolated_exec("cargo test --offline",&[],&cancel,|_|true).unwrap();
+        assert!(test.contains("1 passed")&&test.contains("Isolated command succeeded"),"{test}");
     }
     #[test]
     fn actual_cargo_scaffold_is_imported_and_commit_owned(){

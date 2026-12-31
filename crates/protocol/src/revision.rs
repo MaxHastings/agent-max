@@ -44,6 +44,58 @@ fn hash_bytes(root: &Path, bytes: &[u8]) -> Option<String> {
         })
         .flatten()
 }
+/// Build/Auto need a local revision even in a newly-created folder. Never
+/// stage existing content (which can contain large or private game assets).
+pub fn ensure_repository(root: &Path) -> Result<(), String> {
+    let root = root.canonicalize().map_err(|e| e.to_string())?;
+    if let Some(top) = git(&root, &["rev-parse", "--show-toplevel"]) {
+        let top = String::from_utf8(top).map_err(|e|e.to_string())?;
+        if Path::new(top.trim()).canonicalize().ok().as_ref() != Some(&root) {
+            return Err("This folder belongs to a parent Git repository; open its root instead.".into());
+        }
+        return Ok(());
+    }
+    if root.join(".git").symlink_metadata().is_ok() {
+        return Err("Existing Git metadata could not be read; repair it before planning.".into());
+    }
+    git(&root, &["init", "-q", "--template=", "-b", "main"])
+        .ok_or_else(||"Could not initialize local Git metadata. Git must be installed and the project writable.".to_owned())?;
+    capture(&root).ok_or("Could not capture the new project revision.")?;
+    Ok(())
+}
+
+/// User-selected, read-only local inputs that may be Git-ignored. Never
+/// include whole ignored folders, private metadata, symlinks or outside paths.
+pub const LOCAL_INPUTS_FILE: &str = "AGENT_MAX_INPUTS.txt";
+pub fn local_inputs(root: &Path) -> Option<Vec<String>> {
+    let manifest = root.join(LOCAL_INPUTS_FILE);
+    let metadata = match manifest.symlink_metadata() {
+        Ok(m) if m.is_file() => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Some(vec![]),
+        _ => return None,
+    };
+    if metadata.len() > 64 * 1024 { return None; }
+    let mut inputs = std::collections::BTreeSet::new();
+    for path in std::fs::read_to_string(manifest).ok()?.lines().map(str::trim) {
+        if path.is_empty() || path.starts_with('#') { continue; }
+        if path == LOCAL_INPUTS_FILE || path == crate::direction::AUTHORITATIVE_FILE { return None; }
+        let relative = Path::new(path);
+        let mut cursor = root.to_path_buf();
+        for component in relative.components() {
+            let std::path::Component::Normal(name) = component else { return None; };
+            let name = name.to_str()?;
+            if name.eq_ignore_ascii_case(".git") || name.eq_ignore_ascii_case(".pi") ||
+                name.to_ascii_lowercase().starts_with(".env") { return None; }
+            cursor.push(name);
+            if cursor.symlink_metadata().ok()?.file_type().is_symlink() { return None; }
+        }
+        if relative.components().collect::<std::path::PathBuf>().to_str() != Some(path) ||
+            !cursor.symlink_metadata().ok()?.is_file() { return None; }
+        inputs.insert(path.to_owned());
+    }
+    Some(inputs.into_iter().collect())
+}
+
 /// Hash Git-visible changed bytes and a content identity independent of commit/index.
 pub fn capture(root: &Path) -> Option<Revision> {
     capture_paths(root, false)
@@ -133,6 +185,18 @@ fn capture_paths(root: &Path, omit_direction: bool) -> Option<Revision> {
         };
         components.push((entry.to_owned(), digest));
     }
+    // Explicit local inputs must participate in the exact revision even if
+    // .gitignore excludes them. Hash the bytes, not merely their metadata.
+    for path in local_inputs(root)? {
+        let raw = String::from_utf8(git(root, &["hash-object", "--no-filters", "--", &path])?).ok()?.trim().to_owned();
+        let meta = root.join(&path).symlink_metadata().ok()?;
+        #[cfg(unix)]
+        let mode = if std::os::unix::fs::PermissionsExt::mode(&meta.permissions()) & 0o100 != 0 { "100755" } else { "100644" };
+        #[cfg(not(unix))]
+        let mode = "100644";
+        content.insert(path.clone(), (mode.into(), raw.clone()));
+        components.push((format!("local-input {path}"), raw));
+    }
     components.sort_unstable();
     Some(Revision {
         head: head?,
@@ -159,6 +223,27 @@ mod tests {
         assert_eq!(capture_except_direction(&root).unwrap(), other);
         std::fs::write(root.join("source"), "intervening edit").unwrap();
         assert_ne!(capture_except_direction(&root).unwrap(), other);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn new_folder_and_ignored_input_revisions_are_real() {
+        let root=std::env::temp_dir().join(format!("agent-max-new-inputs-{}",std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join(".gitignore"),"*.bin
+").unwrap();
+        std::fs::write(root.join("asset.bin"),"original").unwrap();
+        ensure_repository(&root).unwrap();
+        assert!(git(&root,&["ls-files"]).unwrap().is_empty());
+        assert!(git(&root,&["rev-parse","--verify","HEAD"]).is_none());
+        std::fs::write(root.join(LOCAL_INPUTS_FILE),"asset.bin
+").unwrap();
+        let before=capture(&root).unwrap();
+        std::fs::write(root.join("asset.bin"),"modified").unwrap();
+        assert_ne!(capture(&root).unwrap(),before);
+        assert!(git(&root,&["ls-files"]).unwrap().is_empty());
+        std::fs::write(root.join(LOCAL_INPUTS_FILE),"../outside
+").unwrap();
+        assert!(capture(&root).is_none());
         std::fs::remove_dir_all(root).unwrap();
     }
     #[test]

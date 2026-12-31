@@ -1554,6 +1554,8 @@ fn begin_discovery_linked(state: &mut WorkspaceRuntime, is_build: bool, focus: O
     state.auto.active = false;
     state.dismissed_decision_row = Some(state.transcript.rows().len());
     let (Some(handle), Some(root)) = (state.agent.clone(), state.workspace.as_deref()) else { return false; };
+    if let Err(error)=protocol::revision::ensure_repository(root){state.status=Some(error);return false;}
+    if protocol::revision::capture(root).is_none(){state.status=Some("Cannot capture a stable project revision. Check Git conflicts and AGENT_MAX_INPUTS.txt before planning.".into());return false;}
     let Ok(snapshot)=protocol::direction::snapshot(root)else{state.status=Some("Direction could not be read safely. Review its file before planning.".into());return false;};
     let direction=snapshot.authoritative.or(snapshot.legacy).unwrap_or_default();
     let classification=protocol::milestones::state(&direction);
@@ -1578,6 +1580,10 @@ fn begin_auto_linked(state: &mut WorkspaceRuntime,link:Option<&str>,scope:Option
     if state.streaming_turn.is_some() || state.dispatch_pending || state.auto.active || state.new_thread_pending || state.pending.is_some() || state.workspace.as_deref().is_some_and(protocol::desk::is_desk) {return false;}
     state.dismissed_decision_row=Some(state.transcript.rows().len());
     let Some(handle)=state.agent.clone() else{return false;};
+    if let Some(root)=state.workspace.as_deref(){
+        if let Err(error)=protocol::revision::ensure_repository(root){state.status=Some(error);return false;}
+        if protocol::revision::capture(root).is_none(){state.status=Some("Cannot capture a stable project revision. Check Git conflicts and AGENT_MAX_INPUTS.txt.".into());return false;}
+    }
     let milestone=active_milestone_summary(state);
     if milestone.is_none()||state.workspace.as_deref().and_then(protocol::direction::read).and_then(|d|protocol::task_scope::verify_command(&d.text)).is_none(){state.status=Some("Auto requires a valid CURRENT milestone and a saved Verify Command. Build can plan an unstructured Direction.".into());return false;}
     let text=auto::prompt(milestone.as_deref());

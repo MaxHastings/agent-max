@@ -92,3 +92,24 @@ open "target/release/Agent Max.app"
 ## License
 
 [MIT](LICENSE)
+
+
+### Local development commands
+
+Build and Auto initialize Git metadata in a new project without staging your
+existing files. A workspace inside another repository must be opened at that
+repository's root. If a required input is intentionally Git-ignored, list its
+exact project-relative filename (one per line) in `AGENT_MAX_INPUTS.txt`.
+Those regular files are included in exact revision checks and may be read in
+the task snapshot; they stay out of commits and cannot be imported as task
+outputs. No whole-directory, private-metadata, or outside paths are admitted.
+
+An accepted task has a stable private `$AGENT_MAX_TASK_SCRATCH`, `$TMPDIR`,
+and Cargo target/cache. Use these paths for intermediate extraction and build
+outputs. The source copy is refreshed per command, and only explicitly
+declared regular project outputs are imported. The installed public crates.io
+index and package cache are available offline. If a package is missing, the
+exact command `cargo fetch` downloads dependencies with a clean private Cargo
+environment; other task shell commands remain network-confined. Compiler
+diagnostics and pipeline failures are reported, not treated as success.
+Verification retains its separate immutable source check.

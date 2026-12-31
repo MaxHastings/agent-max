@@ -496,40 +496,74 @@ impl ToolRegistry {
     /// Run a task shell command in a disposable filesystem copy. The macOS
     /// kernel restricts external writes and network; no original HOME/env.
     #[cfg(target_os="macos")]
-    pub(crate) fn isolated_command(original:&Path,stage:&Path,scratch:&Path,command:&str,cancel:&CancelFlag)->Result<(bool,String),String>{
-        Self::confined_process(original,stage,scratch,ConfinedInvocation::Shell(command),cancel,None)
+    pub(crate) fn isolated_command(original:&Path,stage:&Path,scratch:&Path,command:&str,cancel:&CancelFlag,persistent:&Path)->Result<(bool,String),String>{
+        Self::confined_process(original,stage,scratch,ConfinedInvocation::Shell(command),cancel,None,Some(persistent))
     }
     /// Model-proposed checks have an immutable source copy. Only explicitly
     /// declared scratch roots and the private home can receive writes.
     #[cfg(target_os="macos")]
     pub(crate) fn sandboxed_verify(original:&Path,stage:&Path,scratch:&Path,command:&str,cancel:&CancelFlag,outputs:&[(PathBuf,bool)])->Result<(bool,String),String>{
-        Self::confined_process(original,stage,scratch,ConfinedInvocation::Shell(command),cancel,Some(outputs))
+        Self::confined_process(original,stage,scratch,ConfinedInvocation::Shell(command),cancel,Some(outputs),None)
     }
     #[cfg(target_os="macos")]
     pub(crate) fn sandboxed_plan_step(original:&Path,stage:&Path,scratch:&Path,cwd:&Path,program:&str,args:&[std::ffi::OsString],cancel:&CancelFlag)->Result<(bool,String),String>{
-        Self::confined_process(original,stage,scratch,ConfinedInvocation::Argv{program,args,cwd},cancel,Some(&[]))
+        Self::confined_process(original,stage,scratch,ConfinedInvocation::Argv{program,args,cwd},cancel,Some(&[]),None)
     }
     #[cfg(target_os="macos")]
-    fn confined_process(original:&Path,stage:&Path,scratch:&Path,invocation:ConfinedInvocation<'_>,cancel:&CancelFlag,outputs:Option<&[(PathBuf,bool)]>)->Result<(bool,String),String>{
+    fn confined_process(original:&Path,stage:&Path,scratch:&Path,invocation:ConfinedInvocation<'_>,cancel:&CancelFlag,outputs:Option<&[(PathBuf,bool)]>,persistent:Option<&Path>)->Result<(bool,String),String>{
         let home=std::env::var_os("HOME").map(PathBuf::from).ok_or("HOME unavailable")?;
         let tool_home=if home.join(".cargo/bin/cargo").is_file(){home.clone()}else{
             std::env::var_os("PATH").and_then(|v|std::env::split_paths(&v).find_map(|p|if p.ends_with(".cargo/bin")&&p.join("cargo").is_file(){p.parent()?.parent().map(Path::to_path_buf)}else{None})).unwrap_or_else(||home.clone())
         };
         let scratch=scratch.canonicalize().map_err(|e|e.to_string())?;
         let stage=stage.canonicalize().map_err(|e|e.to_string())?;
-        let private_home=scratch.join("home");
-        std::fs::create_dir_all(&private_home).map_err(|e|e.to_string())?;
+        let task_scratch=persistent.map(Path::canonicalize).transpose().map_err(|e|e.to_string())?.unwrap_or_else(||scratch.clone());
+        let private_home=task_scratch.join("home");
+        let cargo_home=private_home.join(".cargo");
+        let cargo_target=task_scratch.join("target");
+        for directory in [&private_home,&cargo_home,&cargo_target] {
+            std::fs::create_dir_all(directory).map_err(|e|e.to_string())?;
+            if directory.canonicalize().ok().as_ref()!=Some(directory) || !directory.symlink_metadata().is_ok_and(|m|m.is_dir()) {
+                return Err("Unsafe alias in private build directory; start a fresh task.".into());
+            }
+        }
+        // Seed only the public crates.io cache from the installed toolchain.
+        // Never copy ~/.cargo/config.toml, credentials, Git or private registries.
+        // On APFS, cp -c clones the cached files without allocating their bytes
+        // again. The command cannot write to the operator's original cache.
+        if stage.join("Cargo.toml").is_file() || matches!(&invocation,ConfinedInvocation::Shell(command) if command.contains("cargo")) {
+            Self::seed_public_cargo_cache(&tool_home,&cargo_home)?;
+        }
+        let fetch_only=outputs.is_none() && matches!(&invocation,ConfinedInvocation::Shell(command) if command.trim()=="cargo fetch");
+        if fetch_only {
+            if !stage.join("Cargo.toml").is_file(){return Err("cargo fetch requires an existing project Cargo.toml".into());}
+            // Cargo fetch executes no project build scripts. The fixed command
+            // runs from private HOME, not from a project-provided config.
+            // Refuse every Cargo configuration in its search ancestry rather
+            // than letting a previous command install a credential helper.
+            for ancestor in private_home.ancestors(){
+                for name in [".cargo/config",".cargo/config.toml"]{
+                    if ancestor.join(name).symlink_metadata().is_ok(){return Err("Dependency fetch would use a Cargo configuration outside the clean default; remove the task-local config or use an explicitly approved trusted check.".into());}
+                }
+            }
+        }
         let quote=|p:&Path|serde_json::to_string(&p.to_string_lossy()).unwrap_or_default();
         let writable=match outputs{
-            None=>format!("(subpath {})",quote(&scratch)),
-            Some(paths)=>std::iter::once(format!("(subpath {})",quote(&private_home))).chain(paths.iter().map(|(p,directory)|format!("({} {})",if *directory{"subpath"}else{"literal"},quote(p)))).collect::<Vec<_>>().join(" "),
+            None=>format!("(subpath {}) (subpath {})",quote(&scratch),quote(&task_scratch)),
+            Some(paths)=>std::iter::once(format!("(subpath {}) (subpath {})",quote(&private_home),quote(&cargo_target))).chain(paths.iter().map(|(p,directory)|format!("({} {})",if *directory{"subpath"}else{"literal"},quote(p)))).collect::<Vec<_>>().join(" "),
         };
-        let profile=format!("(version 1)(allow default)(deny network*)(deny appleevent-send)(deny mach-lookup)(deny signal)(deny file-write*)(deny file-read-data (subpath \"/Users\") (subpath \"/Volumes\") (subpath \"/private/tmp\") (subpath \"/private/var/folders\") (subpath {}) (subpath {}))(allow file-read-data (literal \"/private/tmp\") (literal \"/Users\") (literal {}) (literal {}) (literal {}) (subpath {}) (subpath {}) (subpath {}))(allow file-write* {} (literal \"/dev/null\"))",quote(original),quote(&home),quote(&home),quote(&tool_home),quote(&tool_home.join(".cargo")),quote(&scratch),quote(&tool_home.join(".rustup")),quote(&tool_home.join(".cargo/bin")),writable);
+        let network_policy=if fetch_only{""}else{"(deny network*)(deny mach-lookup)"};
+        let profile=format!("(version 1)(allow default){network_policy}(deny appleevent-send)(deny signal)(deny file-write*)(deny file-read-data (subpath \"/Users\") (subpath \"/Volumes\") (subpath \"/private/tmp\") (subpath \"/private/var/folders\") (subpath {}) (subpath {}))(allow file-read-data (literal \"/private/tmp\") (literal \"/Users\") (literal {}) (literal {}) (literal {}) (subpath {}) (subpath {}) (subpath {}) (subpath {}))(allow file-write* {} (literal \"/dev/null\"))",quote(original),quote(&home),quote(&home),quote(&tool_home),quote(&tool_home.join(".cargo")),quote(&scratch),quote(&tool_home.join(".rustup")),quote(&tool_home.join(".cargo/bin")),quote(&task_scratch),writable);
         let path=format!("{}:/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin:/usr/local/bin",tool_home.join(".cargo/bin").display());
         let mut cmd=Command::new("/usr/bin/sandbox-exec");
         cmd.arg("-p").arg(profile);
         match &invocation{
-            ConfinedInvocation::Shell(command)=>{cmd.arg("/bin/sh").arg("-c").arg(command).current_dir(&stage);}
+            ConfinedInvocation::Shell(_) if fetch_only=>{
+                let cargo=tool_home.join(".cargo/bin/cargo");
+                if !cargo.is_file(){return Err("Cargo executable not installed".into());}
+                cmd.arg(cargo).args(["fetch","--manifest-path"]).arg(stage.join("Cargo.toml")).current_dir(&private_home);
+            }
+            ConfinedInvocation::Shell(command)=>{cmd.arg("/bin/bash").arg("-o").arg("pipefail").arg("-c").arg(command).current_dir(&stage);}
             ConfinedInvocation::Argv{program,args,cwd}=>{
                 // The stage path is supplied as data by Rust. No shell is
                 // inserted and no textual interpolation of arguments occurs.
@@ -545,7 +579,9 @@ impl ToolRegistry {
                 cmd.arg(executable).args(*args).current_dir(cwd);
             }
         }
-        cmd.env_clear().env("HOME",&private_home).env("TMPDIR",&private_home).env("CARGO_HOME",&private_home)
+        cmd.env_clear().env("HOME",&private_home).env("TMPDIR",&private_home).env("CARGO_HOME",&cargo_home).env("CARGO_TARGET_DIR",&cargo_target).env("CARGO_NET_OFFLINE",if fetch_only{"false"}else{"true"}).env("AGENT_MAX_TASK_SCRATCH",&task_scratch)
+            .env("GIT_CONFIG_NOSYSTEM","1").env("GIT_CONFIG_GLOBAL","/dev/null").env("GIT_TERMINAL_PROMPT","0")
+            .env("CARGO_NET_GIT_FETCH_WITH_CLI","false")
             .env("RUSTUP_HOME",tool_home.join(".rustup")).env("PATH",path)
             .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
         // env_clear above intentionally drops every inherited variable;
@@ -553,8 +589,34 @@ impl ToolRegistry {
         if matches!(invocation,ConfinedInvocation::Argv{..}){cmd.env("AGENT_MAX_SOURCE_ROOT",&stage);}
         let registry=Self{root:stage};registry.run_process(cmd,cancel,true)
     }
+    #[cfg(target_os="macos")]
+    fn seed_public_cargo_cache(tool_home:&Path,cargo_home:&Path)->Result<(),String>{
+        let ready=cargo_home.join(".agent-max-public-cache-ready");
+        if ready.symlink_metadata().is_ok_and(|m|m.is_file()){return Ok(());}
+        if ready.symlink_metadata().is_ok(){return Err("Unsafe alias in Cargo cache marker".into());}
+        let registry=tool_home.join(".cargo/registry");
+        let private_registry=cargo_home.join("registry");
+        std::fs::create_dir_all(&private_registry).map_err(|e|e.to_string())?;
+        if private_registry.canonicalize().ok().as_ref()!=Some(&private_registry){return Err("Unsafe alias in private Cargo registry".into());}
+        for kind in ["index","cache"]{
+            let source=registry.join(kind);
+            let destination=cargo_home.join("registry").join(kind);
+            std::fs::create_dir_all(&destination).map_err(|e|e.to_string())?;
+            if destination.canonicalize().ok().as_ref()!=Some(&destination){return Err("Unsafe alias in private Cargo cache".into());}
+            let entries=match std::fs::read_dir(&source){Ok(entries)=>entries,Err(e) if e.kind()==std::io::ErrorKind::NotFound=>continue,Err(e)=>return Err(e.to_string())};
+            for entry in entries{
+                let entry=entry.map_err(|e|e.to_string())?;
+                if !entry.file_name().to_string_lossy().starts_with("index.crates.io-") || !entry.file_type().map_err(|e|e.to_string())?.is_dir(){continue;}
+                let target=destination.join(entry.file_name());
+                if target.exists(){continue;}
+                let result=Command::new("/bin/cp").args(["-cR"]).arg(entry.path()).arg(&target).output().map_err(|e|e.to_string())?;
+                if !result.status.success(){return Err(format!("Could not seed public Cargo cache: {}",String::from_utf8_lossy(&result.stderr)));}
+            }
+        }
+        std::fs::write(ready,b"public cache only\n").map_err(|e|e.to_string())
+    }
     #[cfg(not(target_os="macos"))]
-    pub(crate) fn isolated_command(_original:&Path,_stage:&Path,_scratch:&Path,_command:&str,_cancel:&CancelFlag)->Result<(bool,String),String>{Err("Isolated task shell is not supported on this platform; use typed file edits.".into())}
+    pub(crate) fn isolated_command(_original:&Path,_stage:&Path,_scratch:&Path,_command:&str,_cancel:&CancelFlag,_persistent:&Path)->Result<(bool,String),String>{Err("Isolated task shell is not supported on this platform; use typed file edits.".into())}
 
     #[cfg(not(target_os="macos"))]
     pub(crate) fn sandboxed_verify(_original:&Path,_stage:&Path,_scratch:&Path,_command:&str,_cancel:&CancelFlag,_outputs:&[(PathBuf,bool)])->Result<(bool,String),String>{Err("Sandboxed source verification is not supported on this platform".into())}
