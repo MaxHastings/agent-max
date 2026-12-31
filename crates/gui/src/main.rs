@@ -859,8 +859,7 @@ fn handle_ui_message(delegate: &AppDelegate, msg: &Value) {
                 state.auto_commit = ac;
             }
             if let Some(handle) = state.agent.clone() {
-                handle.set_settings(&base_url, &model);
-                handle.update_preferences(api_key, auto_commit, msg["verify_command"].as_str().map(String::from),
+                handle.configure_provider(&base_url, &model, api_key, auto_commit, msg["verify_command"].as_str().map(String::from),
                     msg["director_preset"].as_str().map(String::from));
                 state.status = Some("Settings saved.".to_string());
             }
@@ -899,8 +898,7 @@ fn handle_ui_message(delegate: &AppDelegate, msg: &Value) {
                 if let Some((base_url, model, api_key)) = persistence::find_provider_preset(name) {
                     let mut state = ivars.state.borrow_mut();
                     if let Some(handle) = state.agent.clone() {
-                        handle.set_settings(&base_url, &model);
-                        handle.update_preferences(Some(api_key.as_deref().unwrap_or("")), None, None, None);
+                        handle.configure_provider(&base_url, &model, Some(api_key.as_deref().unwrap_or("")), None, None, None);
                         state.status = Some(format!("Switched preset: {name}"));
                     }
                 }

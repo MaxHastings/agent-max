@@ -69,14 +69,21 @@ impl Settings {
     pub fn same_provider(&self, other:&Self)->bool{self.base_url==other.base_url&&self.model==other.model&&self.api_key==other.api_key}
     fn from_files(workspace:FileSettings)->Self{
         let global = read_global_file();
+        let env_url = pick(None, "AGENT_BASE_URL");
+        let base_url = workspace.base_url.clone().or(env_url.clone()).or(global.base_url.clone());
+        // A credential is bound to its endpoint, not to whichever model happens
+        // to be selected. Never borrow another provider's environment/global key.
+        let api_key = if workspace.no_api_key { None } else {
+            workspace.api_key.or_else(|| {
+                if same_endpoint(base_url.as_deref(), env_url.as_deref()) { pick(None, "AGENT_API_KEY") } else { None }
+            }).or_else(|| {
+                if same_endpoint(base_url.as_deref(), global.base_url.as_deref()) { global.api_key } else { None }
+            })
+        };
         Settings {
-            base_url: pick(workspace.base_url.as_deref(), "AGENT_BASE_URL")
-                .or(global.base_url),
-            model: pick(workspace.model.as_deref(), "AGENT_MODEL")
-                .or(global.model),
-            api_key: if workspace.no_api_key { None } else {
-                pick(workspace.api_key.as_deref(), "AGENT_API_KEY").or(global.api_key)
-            },
+            base_url,
+            model: pick(workspace.model.as_deref(), "AGENT_MODEL").or(global.model),
+            api_key,
             auto_commit: workspace.auto_commit.or(global.auto_commit).unwrap_or(true),
         }
     }
@@ -149,10 +156,12 @@ pub fn save_all(
     let path = path().ok_or_else(|| std::io::Error::other("no working directory"))?;
 
     let mut settings = existing_object(&path);
+    let old = Settings::load();
+    let key = provider_key_for_save(&old, base_url, model, api_key, &saved_presets());
     set_field(&mut settings, "base_url", Some(base_url));
     set_field(&mut settings, "model", Some(model));
-    if let Some(key) = api_key.map(str::trim) {
-        settings.insert("api_key".to_string(), if key.is_empty() { Value::Null } else { Value::String(key.to_string()) });
+    if let Some(key) = key {
+        settings.insert("api_key".to_string(), key.map(Value::String).unwrap_or(Value::Null));
     }
     if director_preset.is_some() {
         set_field(&mut settings, "director_preset", director_preset);
@@ -169,7 +178,43 @@ pub fn save_all(
 
     let contents = serde_json::to_string_pretty(&settings)
         .map_err(|err| std::io::Error::other(err.to_string()))?;
-    std::fs::write(&path, format!("{contents}\n"))
+    // Write the new tuple privately and atomically: a worker cannot observe
+    // the new endpoint paired with the previous credential.
+    use std::io::Write;
+    let temp = path.with_extension(format!("json.{}.tmp", std::process::id()));
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)] { use std::os::unix::fs::OpenOptionsExt; options.mode(0o600); }
+    let result = (|| {
+        let mut file = options.open(&temp)?;
+        file.write_all(format!("{contents}\n").as_bytes())?;
+        file.sync_all()?;
+        std::fs::rename(&temp, &path)
+    })();
+    if result.is_err() { let _ = std::fs::remove_file(&temp); }
+    result
+}
+
+fn same_endpoint(a: Option<&str>, b: Option<&str>) -> bool {
+    match (a,b) {
+        (Some(a),Some(b)) => a.trim().trim_end_matches('/') == b.trim().trim_end_matches('/'),
+        _ => false,
+    }
+}
+fn saved_presets() -> Value {
+    std::env::var_os("HOME").and_then(|home| std::fs::read_to_string(PathBuf::from(home).join(".pi/presets.json")).ok())
+        .and_then(|text| serde_json::from_str(&text).ok()).unwrap_or(Value::Null)
+}
+/// None means preserve; Some(None) explicitly removes an old provider key.
+/// Match a unique configured endpoint/model pair; ambiguous presets never guess.
+fn provider_key_for_save(old: &Settings, base_url: &str, model: &str, key: Option<&str>, presets: &Value) -> Option<Option<String>> {
+    if let Some(key) = key { return Some((!key.trim().is_empty()).then(||key.trim().to_owned())); }
+    if same_endpoint(old.base_url(), Some(base_url)) && old.model()==Some(model.trim()) { return None; }
+    let matches: Vec<_> = presets.as_array().into_iter().flatten().filter(|p|
+        same_endpoint(p["base_url"].as_str(), Some(base_url)) && p["model"].as_str()==Some(model.trim())
+    ).collect();
+    if matches.len()==1 { return Some(string_field(matches[0],"api_key")); }
+    if same_endpoint(old.base_url(),Some(base_url)) { None } else { Some(None) }
 }
 
 /// The fields the file at `path` already carries: an object's own keys, empty when there is no
@@ -350,4 +395,18 @@ mod tests {
 
     assert_eq!(serde_json::to_value(fields).unwrap().get("model"), None, "the saved model is gone");
 }
+}
+
+#[cfg(test)]
+mod provider_switch_tests {
+    use super::*;
+    #[test]
+    fn switching_from_flash_to_qwen_uses_the_matching_preset_key() {
+        let old=Settings{base_url:Some("http://flash/v1".into()),model:Some("flash".into()),api_key:Some("flash-key".into()),auto_commit:true};
+        let presets=serde_json::json!([{"base_url":"http://qwen/v1/","model":"qwen","api_key":"qwen-key"}]);
+        assert_eq!(provider_key_for_save(&old,"http://qwen/v1","qwen",None,&presets),Some(Some("qwen-key".into())));
+        assert_eq!(provider_key_for_save(&old,"http://unknown/v1","unknown",None,&presets),Some(None));
+        assert_eq!(provider_key_for_save(&old,"http://flash/v1","flash",None,&presets),None);
+        assert_eq!(provider_key_for_save(&old,"http://qwen/v1","qwen",Some("manual"),&presets),Some(Some("manual".into())));
+    }
 }

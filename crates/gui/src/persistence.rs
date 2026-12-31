@@ -192,7 +192,7 @@ pub fn save_provider_preset(name: &str, base_url: &str, model: &str, api_key: Op
     let mut presets = load_provider_presets();
     let existing_key = presets
         .iter()
-        .find(|(n, _, _, _)| n == name)
+        .find(|(n, u, _, _)| n == name && u.trim_end_matches('/') == base_url.trim_end_matches('/'))
         .and_then(|(_, _, _, k)| k.clone());
     presets.retain(|(n, _, _, _)| n != name);
     presets.insert(

@@ -177,3 +177,53 @@ fn write_settings(workspace: &Path, settings: &serde_json::Value) {
     )
     .expect("failed to write .pi/settings.json");
 }
+
+#[test]
+fn provider_switch_and_auth_failure_do_not_create_recovery_or_leak_the_old_key() {
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::TcpListener;
+    use std::process::Command;
+    let workspace=TempWorkspace::new("atomic-provider-switch");
+    let home=TempWorkspace::new("atomic-provider-home");
+    let root=workspace.path();
+    for args in [vec!["init","-q"],vec!["-c","user.name=Test","-c","user.email=test@example.invalid","commit","--allow-empty","-qm","baseline"]] {
+        assert!(Command::new("git").current_dir(root).args(args).status().unwrap().success());
+    }
+    let listener=TcpListener::bind("127.0.0.1:0").unwrap();
+    let url=format!("http://{}/v1",listener.local_addr().unwrap());
+    let response=std::thread::spawn(move || {
+        let (mut socket,_)=listener.accept().unwrap();
+        socket.set_read_timeout(Some(std::time::Duration::from_secs(5))).unwrap();
+        let mut reader=BufReader::new(&mut socket);
+        let mut header=String::new();let mut auth=false;let mut bytes=0;
+        loop {
+            header.clear();reader.read_line(&mut header).unwrap();
+            if header=="\r\n"||header.is_empty(){break;}
+            let lower=header.to_ascii_lowercase();
+            if lower.starts_with("authorization:"){auth=header.trim_end().ends_with("new-key");}
+            if let Some(len)=lower.strip_prefix("content-length:"){bytes=len.trim().parse().unwrap();}
+        }
+        let mut body=vec![0;bytes];reader.read_exact(&mut body).unwrap();
+        let response=r#"{"error":{"message":"test rejection"}}"#;
+        write!(socket,"HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",response.len(),response).unwrap();
+        auth
+    });
+    write_settings(root,&serde_json::json!({"base_url":"http://127.0.0.1:9/v1","model":"old","api_key":"old-key","auto_commit":false}));
+    std::fs::create_dir_all(home.path().join(".pi")).unwrap();
+    std::fs::write(home.path().join(".pi/presets.json"),serde_json::to_vec(&serde_json::json!([{"name":"new","base_url":url,"model":"new","api_key":"new-key"}])).unwrap()).unwrap();
+    let requests=[
+        Request::ConfigureProvider{base_url:url.clone(),model:"new".into(),api_key:None,auto_commit:None,verify_command:None,director_preset:None},
+        Request::RunApprovedTask{title:"One step".into(),description:"Create a small file".into()},
+        Request::Shutdown,
+    ];
+    let lines=requests.iter().map(|r|serde_json::to_string(r).unwrap()).collect::<Vec<_>>();
+    let (events,status,stdout)=support::run_stdin_with_env(root,"http://127.0.0.1:9/v1",&lines,&[("HOME",home.path().display().to_string())]);
+    assert_eq!(status,Some(0));
+    assert!(response.join().unwrap(),"request must authenticate using the selected provider's key, not old provider");
+    assert!(events.iter().any(|e|matches!(e,Event::TurnFailed{error,..} if error.contains("401"))));
+    assert!(!stdout.contains("old-key")&&!stdout.contains("new-key"));
+    assert!(!protocol::recovery::has_unresolved(root),"no tools ran, so no review gate should be created");
+    let saved:serde_json::Value=serde_json::from_slice(&std::fs::read(root.join(".pi/settings.json")).unwrap()).unwrap();
+    assert_eq!(saved["api_key"],"new-key");
+    assert_eq!(saved["auto_commit"],false);
+}

@@ -142,6 +142,12 @@ impl Agent {
         });
     }
 
+    pub fn configure_provider(&self, base_url: &str, model: &str, api_key: Option<&str>, auto_commit: Option<bool>, verify_command: Option<String>, director_preset: Option<String>) {
+        let _ = self.requests.send(Request::ConfigureProvider {
+            base_url: base_url.into(), model: model.into(), api_key: api_key.map(str::to_owned), auto_commit, verify_command, director_preset,
+        });
+    }
+
     /// Forward one line of typed text to the workspace terminal's shell: the agent
     /// spawns the shell on the first line, announced by `terminal_started`, and writes the
     /// line to its stdin over the PTY. The screen the shell draws comes back as

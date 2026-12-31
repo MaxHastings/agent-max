@@ -58,6 +58,7 @@ impl std::fmt::Display for HttpError {
             HttpError::Io(err) => write!(f, "network error: {err}"),
             HttpError::UnsupportedUrl(msg) => write!(f, "{msg}"),
             HttpError::Cancelled => write!(f, "turn cancelled"),
+            HttpError::Status { code: 401, .. } => write!(f, "Provider authentication failed (401). Check this workspace's selected provider and API key, then retry. No automatic provider switch."),
             HttpError::Status { code, body } => {
                 write!(f, "endpoint returned status {code}: {body}")
             }

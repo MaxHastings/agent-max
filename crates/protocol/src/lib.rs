@@ -81,6 +81,15 @@ pub enum Request {
     /// with `Config`, so later turns drive the endpoint and model just saved. The API key is
     /// never part of this request and stays exactly as the settings file already carried it.
     SetSettings { base_url: String, model: String },
+    /// Save a complete provider selection and optional preferences in one operation.
+    ConfigureProvider {
+        base_url: String, model: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        api_key: Option<String>,
+        #[serde(default)] auto_commit: Option<bool>,
+        #[serde(default)] verify_command: Option<String>,
+        #[serde(default)] director_preset: Option<String>,
+    },
     /// Update optional workspace preferences (API key saved to `.pi/settings.json` when
     /// non-empty, and `auto_commit` toggle). Replies with a live `Preferences` event.
     GetPreferences,

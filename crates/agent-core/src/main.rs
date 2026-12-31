@@ -121,6 +121,15 @@ fn main() {
     spawn_request_reader(requests, tty, approvals, Arc::clone(&cancellation));
 
     while let Ok(request) = received.recv() {
+        let latest = settings::Settings::load();
+        if latest != settings {
+            settings = latest;
+            if limits.enabled { limits.discover(&settings); }
+            if !write_event(&mut stdout,&mut event_log,&Event::Config {
+                base_url: settings.base_url().unwrap_or_default().to_owned(),
+                model: settings.model().unwrap_or_default().to_owned(),
+            }) { std::process::exit(1); }
+        }
         let task_authority=match &request{
             Request::RunDeskTask{proposal_id,authority,..}=>Some((proposal_id.clone(),authority.clone())),
             Request::ResumeDeskTask{proposal_id,guard,..}=>Some((proposal_id.clone(),protocol::desk::TaskAuthority::Foreground{guard:guard.clone()})),
@@ -274,6 +283,7 @@ fn main() {
                         continue;
                     }
                 };
+                let mut tool_started = false;
                 let outcome = turn::run_turn(
                     turn::Turn {
                         turn_id, prompt: &prompt, images: &[], messages: &mut fresh_context,
@@ -281,6 +291,7 @@ fn main() {
                         read_only: false, planning_mode:None, task: Some(&mut task), scope: scope.as_ref(), direct_guard:direct_guard.as_ref(), caller_settings:Some(&settings), interactive_desk,invocation_id:invocation_id.as_deref(),desk_active_work:&desk_active_work,desk_dialogue:&desk_intent::Dialogue::default(),desk_session_id:None,temporary_verify:None,
                     },
                     &mut |event| {
+                        if matches!(event, Event::ToolCall{..}) { tool_started = true; }
                         if let Event::VerificationObserved{passed,revision,..}=&event {verified_revision=if *passed{revision.clone()}else{None};}
                         if autonomous && matches!(event, Event::ApprovalRequest { .. }) { return; }
                         if !write_event(&mut stdout, &mut event_log, &event) {
@@ -299,6 +310,9 @@ fn main() {
                         }
                     }
                     Err(err) => {
+                        if continuation.is_none() && !tool_started && matches!(&err, HttpError::Io(_) | HttpError::Status{..}) {
+                            if let Err(e) = task.clear_checkpoint() { eprintln!("Checkpoint cleanup: {e}"); }
+                        }
                         eprintln!("agent-core: turn {turn_id} failed: {err}");
                         if !write_event(&mut stdout, &mut event_log, &Event::TurnFailed { turn_id, error: err.to_string() }) {
                             std::process::exit(1);
@@ -488,6 +502,22 @@ fn main() {
                 }
             }
 
+            Request::ConfigureProvider { base_url, model, api_key, auto_commit, verify_command, director_preset } => {
+                if let Err(err) = settings::save_all(&base_url, &model, api_key.as_deref(), auto_commit, verify_command.as_deref(), director_preset.as_deref()) {
+                    eprintln!("agent-core: failed to save provider settings: {err}");
+                    continue;
+                }
+                settings = settings::Settings::load();
+                if limits.enabled { limits.discover(&settings); }
+                if !write_event(&mut stdout, &mut event_log, &Event::Config {
+                    base_url: settings.base_url().unwrap_or_default().to_owned(),
+                    model: settings.model().unwrap_or_default().to_owned(),
+                }) || !write_live_event(&mut stdout, &Event::Preferences {
+                    director_preset: settings::workspace_field("director_preset").unwrap_or_default(),
+                    verify_command: settings::workspace_field("verify_command").unwrap_or_default(),
+                    has_api_key: settings.api_key().is_some(), auto_commit: settings.auto_commit(),
+                }) { std::process::exit(1); }
+            }
             Request::SetSettings { base_url, model } => {
                 if let Err(err) = settings::save(&base_url, &model) {
                     eprintln!("agent-core: failed to save the provider settings: {err}");
